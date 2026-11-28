@@ -182,8 +182,11 @@ sessions on VoxelDemo, the client walking 240 to 298 m; the server running at th
 server's copy of it walking on collision and 0.0 to 1.6 uu apart at the end). The two machines stand on the same
 terrain: 520 down-traces of the collision at eight places of the walks, in the editor with the GPU generator and with
 the CPU's alternated twice, hit the same height at every point (0.00 uu apart), and the parity lines are the record's
-(249 identical). The client is still corrected more on the GPU than on the CPU at four places of the walk (G299,
-`Documentation/FINDINGS.md`): a cause the traces put outside the settled terrain. `-VoxelForceCPU` and
+(249 identical). The client was still corrected more on the GPU than on the CPU at four places of the walk (G299,
+closed 2026-11-28): a cause the traces put outside the settled terrain, which was the server lagging its window (its
+scatter launched in the queue's order, [SCATTER_SYSTEM.md](SCATTER_SYSTEM.md), "The launch order", and its neighbour
+re-cooks queued below every first cook, [STREAMING_AND_SEAMS.md](STREAMING_AND_SEAMS.md), "Neighbour re-cooks on a
+server process"). `-VoxelForceCPU` and
 `voxel.Stream.GPUGeneration 0` force the CPU as before (`VoxelWorlds.Streaming.GeneratorChoice.Rules` and
 `.ThisProcess`); in the editor the GPU path is still the one used (the scatter digest on VoxelDemo the record's).
 
