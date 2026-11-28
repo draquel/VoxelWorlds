@@ -123,12 +123,13 @@ static TAutoConsoleVariable<int32> CVarCollisionNeighborWait(
 
 static TAutoConsoleVariable<float> CVarCollisionRecookNearChunks(
 	TEXT("voxel.Collision.RecookNearChunks"),
-	0.0f,
-	TEXT("G299, D201 (open: the user's decision; an A/B switch, 0 by default): N > 0 = a neighbour re-cook of a chunk whose centre is\n")
-	TEXT("within N chunk widths of a focus queues as a first cook at its distance would; 0 = below every first cook (G32), as\n")
-	TEXT("before. A machine whose cooks lag (a dedicated server process: four workers, the CPU generating its window) launches\n")
-	TEXT("first cooks without end, so a re-cook below them was never launched and the server kept a cook that read a neighbour\n")
-	TEXT("as air under a walking player, a few uu off the client's re-cooked collision at every chunk face."),
+	2.0f,
+	TEXT("G299, D201 (decided by the user on 2026-11-28: (b), on for every process at 2): N > 0 = a neighbour re-cook of a chunk whose\n")
+	TEXT("centre is within N chunk widths of a focus queues as a first cook at its distance would; 0 = below every first cook (G32),\n")
+	TEXT("as before D201 (the A/B switch). A machine whose cooks lag (a dedicated server process: four workers, the CPU generating\n")
+	TEXT("its window) launches first cooks without end, so a re-cook below them was never launched and the server kept a cook that\n")
+	TEXT("read a neighbour as air under a walking player, a few uu off the client's re-cooked collision at every chunk face. The\n")
+	TEXT("project's value is UVoxelWorldsSettings::CollisionRecookNearChunks; the cvar overrides it once set."),
 	ECVF_Default);
 
 static TAutoConsoleVariable<float> CVarCollisionNeighborWaitChunks(
@@ -619,9 +620,9 @@ float UVoxelCollisionManager::GetDirtyPriority(const FChunkCollisionData& Data, 
 	const float FirstCook = CollisionRadius - Distance;
 	if (Data.bNeighborRecookOnly)
 	{
-		// Near a focus (D201, off by default): as a first cook at this distance, so a machine whose first cooks never run out
-		// still re-cooks the ground its players walk on (G299).
-		const float NearChunks = CVarCollisionRecookNearChunks.GetValueOnGameThread();
+		// Near a focus (D201, 2 chunk widths by default): as a first cook at this distance, so a machine whose first cooks never
+		// run out still re-cooks the ground its players walk on (G299). Read on the game thread, where the queue is ordered.
+		const float NearChunks = VoxelSettings::Resolve(CVarCollisionRecookNearChunks, UVoxelWorldsSettings::Get().CollisionRecookNearChunks);
 		if (NearChunks > 0.0f && Configuration && Distance <= NearChunks * Configuration->GetChunkWorldSize())
 		{
 			return FirstCook;

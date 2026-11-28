@@ -77,6 +77,15 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Collision", meta = (ClampMin = "0"))
 	float CollisionNeighborWaitMaxSeconds = 3.0f;
 
+	/**
+	 * Decision D201 (the user's, 2026-11-28: (b), on for every process at 2): a neighbour re-cook of a chunk within this many
+	 * chunk widths of a focus queues as a first cook at its distance would, so a machine whose first cooks never run out (a
+	 * dedicated server process) still re-cooks the ground its players walk on; 0 = every re-cook below every first cook, as
+	 * before D201 (voxel.Collision.RecookNearChunks)
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Collision", meta = (ClampMin = "0"))
+	float CollisionRecookNearChunks = 2.0f;
+
 	// ==================== Surface navigation ====================
 
 	/** Surface navigation grid cell size (uu); changing it drops the height cache (voxel.Nav.CellSize) */

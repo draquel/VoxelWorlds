@@ -58,6 +58,7 @@ bool FVoxelSettingsOverrideTest::RunTest(const FString& Parameters)
 		{ TEXT("voxel.Collision.MoveUpdateThreshold"), S.CollisionMoveUpdateThreshold },
 		{ TEXT("voxel.Collision.MaxAppliesPerFrame"), static_cast<float>(S.CollisionMaxAppliesPerFrame) },
 		{ TEXT("voxel.Collision.LookAheadChunks"), static_cast<float>(S.CollisionLookAheadChunks) },
+		{ TEXT("voxel.Collision.RecookNearChunks"), S.CollisionRecookNearChunks },
 		{ TEXT("voxel.Nav.CellSize"), S.NavCellSize },
 		{ TEXT("voxel.Nav.MaxNodes"), static_cast<float>(S.NavMaxNodes) },
 		{ TEXT("voxel.Nav.MaxStepRise"), S.NavMaxStepRise },
