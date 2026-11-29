@@ -332,13 +332,14 @@ namespace VoxelScatterHISMBatchTestUtils
 				Test.TestEqual(FString::Printf(TEXT("%s, %s: type %d draws one instance per spawn point"), Label, Name, ID),
 					PerType.FindRef(ID), Spawns.FindRef(ID));
 			}
-			OutNotes.Add(FString::Printf(TEXT("%s, %s: %d instances drawn (trees %d) of %d in %d HISMs, %d batches, %d compactions, %d writes held"),
+			OutNotes.Add(FString::Printf(TEXT("%s, %s: %d instances drawn (trees %d) of %d in %d HISMs, %d batches, %d compactions, %d emptied HISMs cleared, %d writes held"),
 				Label, Name, Stops.Last().Num(), PerType.FindRef(TreeID), Harness.Renderer()->GetTotalInstanceCount(), Harness.Renderer()->GetHISMCount(),
 				static_cast<int32>(Harness.Renderer()->GetTotalHISMWriteBatches()), static_cast<int32>(Harness.Renderer()->GetTotalHISMCompactions()),
-				Harness.Renderer()->GetPendingHISMWriteCount()));
+				static_cast<int32>(Harness.Renderer()->GetTotalHISMClears()), Harness.Renderer()->GetPendingHISMWriteCount()));
 			if (OutCompactions)
 			{
-				*OutCompactions = Harness.Renderer()->GetTotalHISMCompactions();
+				// HISMs rewritten without their pool: compacted, or since G303 cleared when no live instance was left in them
+				*OutCompactions = Harness.Renderer()->GetTotalHISMCompactions() + Harness.Renderer()->GetTotalHISMClears();
 			}
 			if (OutLeft)
 			{
@@ -1238,6 +1239,362 @@ bool FVoxelScatterHISMBatchDenseByDefaultTest::RunTest(const FString& Parameters
 	TestEqual(TEXT("As many instances drawn by default as in the shared regions"), Default.Drawn.Num(), Off.Drawn.Num());
 	TestEqual(TEXT("Every instance of the shared regions drawn by default, to 0.01 uu"), CountUnmatched(Off.Drawn, Default.Drawn, 0.01), 0);
 	TestEqual(TEXT("and every instance drawn by default by the shared regions"), CountUnmatched(Default.Drawn, Off.Drawn, 0.01), 0);
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// G303: the pools of the HISMs the viewer left. A HISM is compacted only by a batch, as a tick's first write, so one whose
+// chunks have all gone, or whose last batch was not first in its tick, kept its pooled (zero-scaled) instances for the
+// session. With voxel.Scatter.HISMPoolTrim 1:
+// - PoolTrimEmptied: regions of one chunk (a HISM per chunk and type); a chunk unloaded: its HISMs are cleared by their
+//   batch (no instance left in them, the clears counted), and with 0 they keep every instance, zero-scaled; a chunk
+//   unloaded while the trim is off, its writes landed, is cleared by the trim pass once it is on. The other chunks'
+//   instances are the same transforms throughout, each chunk's indices addressing its spawn points.
+// - PoolTrimCompaction: one region for the four chunks; three unloaded while the pools only grow (the trim off,
+//   HISMCompactMinPooled 0), then the trim on: with the viewer within the grass's cull distance (8,000) the grass HISM is
+//   not compacted (it is drawn), with the viewer beyond it the trim pass compacts it: the HISM holds the kept chunk's grass
+//   alone, none zero-scaled, the same transforms, the chunk's indices addressing them; with 0 nothing changes. The three
+//   chunks reloaded and the viewer back, the instances drawn are a fresh world's on both.
+// Both need no GPU (they run headless): they read the HISMs' instances, not what is rendered.
+// ---------------------------------------------------------------------------
+
+namespace VoxelScatterHISMBatchTestUtils
+{
+	/** Tick the manager (and the core ticker, so the HISMs' tree builds land) at a viewer for a while. */
+	void Pump(FHarness& Harness, const FVector& Viewer, double Seconds)
+	{
+		Harness.Viewer = Viewer;
+		const double Start = FPlatformTime::Seconds();
+		while (FPlatformTime::Seconds() < Start + Seconds)
+		{
+			Harness.Update();
+			FTSTicker::GetCoreTicker().Tick(0.0f);
+			FPlatformProcess::Sleep(0.005f);
+		}
+	}
+
+	/** A chunk's instances of a type, as its indices address them, typed for CountUnmatched. */
+	TArray<TPair<int32, FTransform>> ChunkInstances(const UVoxelScatterRenderer* R, const FIntVector& Coord, int32 TypeID)
+	{
+		TArray<FTransform> Transforms;
+		R->GetChunkInstanceTransforms(Coord, TypeID, Transforms);
+		TArray<TPair<int32, FTransform>> Out;
+		for (const FTransform& Xf : Transforms)
+		{
+			Out.Emplace(TypeID, Xf);
+		}
+		return Out;
+	}
+
+	/** A chunk's cached spawn points of a type, as the renderer makes their transforms. */
+	TArray<TPair<int32, FTransform>> ChunkSpawns(const FHarness& Harness, const FIntVector& Coord, int32 TypeID)
+	{
+		TArray<TPair<int32, FTransform>> Out;
+		const FChunkScatterData* Scatter = Harness.Manager->GetChunkScatterData(Coord);
+		const FScatterDefinition* Definition = Harness.Manager->GetScatterDefinition(TypeID);
+		if (Scatter && Definition)
+		{
+			for (const FScatterSpawnPoint& Point : Scatter->SpawnPoints)
+			{
+				if (Point.ScatterTypeID == TypeID)
+				{
+					Out.Emplace(TypeID, Point.GetTransform(Definition->bAlignToSurfaceNormal, Definition->SurfaceOffset));
+				}
+			}
+		}
+		return Out;
+	}
+
+	/** Instances in a HISM, and how many of them are zero-scaled. */
+	void CountInstances(const UHierarchicalInstancedStaticMeshComponent* HISM, int32& OutInstances, int32& OutZeroScaled)
+	{
+		OutInstances = HISM ? HISM->GetInstanceCount() : 0;
+		OutZeroScaled = 0;
+		for (int32 i = 0; i < OutInstances; ++i)
+		{
+			FTransform Xf;
+			OutZeroScaled += (HISM->GetInstanceTransform(i, Xf, /*bWorldSpace=*/false) && Xf.GetScale3D().IsNearlyZero()) ? 1 : 0;
+		}
+	}
+
+	/** A type's HISM in the region of a chunk. */
+	UHierarchicalInstancedStaticMeshComponent* RegionHISM(const UVoxelScatterRenderer* R, int32 TypeID, const FIntVector& Coord)
+	{
+		const FIntVector Region = R->GetTypeRegions(TypeID).GetRegion(Coord);
+		TArray<TPair<FIntVector, UHierarchicalInstancedStaticMeshComponent*>> HISMs;
+		R->GetTypeHISMs(TypeID, HISMs);
+		for (const TPair<FIntVector, UHierarchicalInstancedStaticMeshComponent*>& Pair : HISMs)
+		{
+			if (Pair.Key == Region)
+			{
+				return Pair.Value;
+			}
+		}
+		return nullptr;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterHISMBatchPoolTrimEmptiedTest,
+	"VoxelWorlds.Scatter.HISMBatch.PoolTrimEmptied",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterHISMBatchPoolTrimEmptiedTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelScatterHISMBatchTestUtils;
+
+	const TArray<FIntVector> Coords = { FIntVector(0, 0, 0), FIntVector(1, 0, 0), FIntVector(0, 1, 0), FIntVector(1, 1, 0) };
+	const FIntVector Unloaded(1, 0, 0);
+	const FIntVector UnloadedLater(0, 1, 0);
+	const FVector Near = ChunkCenter(FIntVector(1, 1, 0));
+	struct FResult
+	{
+		int32 UnloadedInstances = 0;
+		int32 UnloadedZeroScaled = 0;
+		int64 ClearsByBatch = 0;
+		int32 LaterInstancesHeld = 0;
+		int32 LaterInstancesAfter = 0;
+		int64 ClearsByPass = 0;
+		int32 KeptUnmatched = 0;
+		int32 KeptSpawnUnmatched = 0;
+		int32 KeptInstances = 0;
+	};
+	auto Run = [&](const TCHAR* Trim) -> FResult
+	{
+		FResult Result;
+		FScopedCVars CVars;
+		CVars.Set(TEXT("voxel.Scatter.RegionChunks"), TEXT("1"));
+		CVars.Set(TEXT("voxel.Scatter.HISMBatchSeconds"), TEXT("0.1"));
+		CVars.Set(TEXT("voxel.Scatter.HISMCompactMinPooled"), TEXT("1024"));
+		CVars.Set(TEXT("voxel.Scatter.HISMPoolTrim"), Trim);
+		FHarness Harness(TEXT("VoxelScatterHISMBatchTestWorld"));
+		for (const FIntVector& Coord : Coords)
+		{
+			Harness.Submit(Coord);
+		}
+		Harness.Settle(Near);
+		UVoxelScatterRenderer* R = Harness.Renderer();
+		WaitForTreeBuilds(R);
+		const FIntVector Kept(1, 1, 0);
+		TArray<TPair<int32, FTransform>> KeptBefore;
+		for (const int32 ID : TypeIDs)
+		{
+			KeptBefore.Append(ChunkInstances(R, Kept, ID));
+		}
+
+		// A chunk unloaded: its HISMs' batch, by ticks
+		const int64 ClearsBefore = R->GetTotalHISMClears();
+		Harness.Manager->OnChunkUnloaded(Unloaded);
+		Pump(Harness, Near, 1.0);
+		WaitForTreeBuilds(R);
+		Result.ClearsByBatch = R->GetTotalHISMClears() - ClearsBefore;
+		for (const int32 ID : TypeIDs)
+		{
+			int32 Instances = 0, ZeroScaled = 0;
+			CountInstances(RegionHISM(R, ID, Unloaded), Instances, ZeroScaled);
+			Result.UnloadedInstances += Instances;
+			Result.UnloadedZeroScaled += ZeroScaled;
+		}
+
+		// Another unloaded while the trim is off, its writes landed (a flush), then the trim on: the trim pass's
+		{
+			FScopedCVars Off;
+			Off.Set(TEXT("voxel.Scatter.HISMPoolTrim"), TEXT("0"));
+			Harness.Manager->OnChunkUnloaded(UnloadedLater);
+			Harness.Settle(Near);
+			for (const int32 ID : TypeIDs)
+			{
+				int32 Instances = 0, ZeroScaled = 0;
+				CountInstances(RegionHISM(R, ID, UnloadedLater), Instances, ZeroScaled);
+				Result.LaterInstancesHeld += Instances;
+			}
+		}
+		const int64 PassBefore = R->GetTotalHISMClears();
+		Pump(Harness, Near, 1.0);
+		Result.ClearsByPass = R->GetTotalHISMClears() - PassBefore;
+		for (const int32 ID : TypeIDs)
+		{
+			int32 Instances = 0, ZeroScaled = 0;
+			CountInstances(RegionHISM(R, ID, UnloadedLater), Instances, ZeroScaled);
+			Result.LaterInstancesAfter += Instances;
+		}
+
+		// The kept chunk: the same instances, its indices addressing its spawn points
+		TArray<TPair<int32, FTransform>> KeptAfter, KeptSpawns;
+		for (const int32 ID : TypeIDs)
+		{
+			KeptAfter.Append(ChunkInstances(R, Kept, ID));
+			KeptSpawns.Append(ChunkSpawns(Harness, Kept, ID));
+		}
+		Result.KeptInstances = KeptAfter.Num();
+		Result.KeptUnmatched = CountUnmatched(KeptBefore, KeptAfter, 0.01) + CountUnmatched(KeptAfter, KeptBefore, 0.01);
+		Result.KeptSpawnUnmatched = CountUnmatched(KeptSpawns, KeptAfter, 0.1) + CountUnmatched(KeptAfter, KeptSpawns, 0.1);
+		return Result;
+	};
+	const FResult On = Run(TEXT("1"));
+	const FResult Off = Run(TEXT("0"));
+	for (const FResult* Res : { &On, &Off })
+	{
+		AddInfo(FString::Printf(TEXT("trim %d: the unloaded chunk's HISMs %d instances (%d zero-scaled), %lld cleared by their batch; the one unloaded with the trim off %d instances, %d after the trim pass (%lld cleared by it); the kept chunk %d instances, %d unmatched against before, %d against its spawn points"),
+			Res == &On ? 1 : 0, Res->UnloadedInstances, Res->UnloadedZeroScaled, Res->ClearsByBatch, Res->LaterInstancesHeld, Res->LaterInstancesAfter,
+			Res->ClearsByPass, Res->KeptInstances, Res->KeptUnmatched, Res->KeptSpawnUnmatched));
+	}
+	TestTrue(TEXT("Scenario: the unloaded chunk had instances (they stay, zero-scaled, with the trim off)"), Off.UnloadedInstances > 0 && Off.UnloadedZeroScaled == Off.UnloadedInstances);
+	TestEqual(TEXT("Trim on: the unloaded chunk's HISMs hold no instance"), On.UnloadedInstances, 0);
+	TestTrue(TEXT("Trim on: cleared by their batch"), On.ClearsByBatch > 0);
+	TestEqual(TEXT("Trim off: none cleared"), Off.ClearsByBatch, 0LL);
+	TestTrue(TEXT("Scenario: the chunk unloaded with the trim off keeps its instances"), On.LaterInstancesHeld > 0);
+	TestEqual(TEXT("The trim pass clears it once the trim is on"), On.LaterInstancesAfter, 0);
+	TestTrue(TEXT("The trim pass counted its clears"), On.ClearsByPass > 0);
+	TestEqual(TEXT("Trim off throughout: the second chunk's HISMs keep theirs"), Off.LaterInstancesAfter, Off.LaterInstancesHeld);
+	for (const FResult* Res : { &On, &Off })
+	{
+		const TCHAR* Label = Res == &On ? TEXT("Trim on") : TEXT("Trim off");
+		TestTrue(FString::Printf(TEXT("%s: the kept chunk has instances"), Label), Res->KeptInstances > 0);
+		TestEqual(FString::Printf(TEXT("%s: the kept chunk's instances unchanged"), Label), Res->KeptUnmatched, 0);
+		TestEqual(FString::Printf(TEXT("%s: the kept chunk's indices address its spawn points"), Label), Res->KeptSpawnUnmatched, 0);
+	}
+	TestEqual(TEXT("The same kept instances on both"), On.KeptInstances, Off.KeptInstances);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterHISMBatchPoolTrimCompactionTest,
+	"VoxelWorlds.Scatter.HISMBatch.PoolTrimCompaction",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterHISMBatchPoolTrimCompactionTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelScatterHISMBatchTestUtils;
+
+	const TArray<FIntVector> Coords = { FIntVector(0, 0, 0), FIntVector(1, 0, 0), FIntVector(0, 1, 0), FIntVector(1, 1, 0) };
+	const FIntVector Kept(1, 1, 0);
+	const FVector Near = ChunkCenter(Kept);
+	// 12,000 east: the grass HISM's nearest point 11,200 away, past its cull distance (8,000); the rocks (20,000) and the
+	// trees (50,000) still drawn there, and the trees within their spawn distance (20,000)
+	const FVector Away = Near + FVector(12000.0, 0.0, 0.0);
+	constexpr int32 GrassID = 0;
+
+	FScopedCVars Common;
+	Common.Set(TEXT("voxel.Scatter.RegionChunks"), TEXT("-1"));
+	Common.Set(TEXT("voxel.Scatter.DenseRegionChunks"), TEXT("0"));
+	Common.Set(TEXT("voxel.Scatter.HISMBatchSeconds"), TEXT("0.1"));
+
+	// What a fresh world draws with the four chunks
+	TArray<TPair<int32, FTransform>> FreshDrawn;
+	{
+		FHarness Fresh(TEXT("VoxelScatterHISMBatchTestWorld"));
+		for (const FIntVector& Coord : Coords)
+		{
+			Fresh.Submit(Coord);
+		}
+		Fresh.Settle(Near);
+		FreshDrawn = Fresh.DrawnTransforms();
+	}
+
+	struct FResult
+	{
+		int32 GrassInstances = 0;
+		int32 GrassZeroScaled = 0;
+		int32 AfterNearInstances = 0;
+		int64 CompactedNear = 0;
+		int32 AfterAwayInstances = 0;
+		int32 AfterAwayZeroScaled = 0;
+		int64 CompactedAway = 0;
+		int32 KeptGrass = 0;
+		int32 DrawnUnmatched = 0;
+		int32 KeptUnmatched = 0;
+		int32 KeptSpawnUnmatched = 0;
+		int32 ReturnedUnmatched = 0;
+		int32 Returned = 0;
+	};
+	auto Run = [&](const TCHAR* Trim) -> FResult
+	{
+		FResult Result;
+		FScopedCVars CVars;
+		CVars.Set(TEXT("voxel.Scatter.HISMPoolTrim"), TEXT("0"));
+		CVars.Set(TEXT("voxel.Scatter.HISMCompactMinPooled"), TEXT("0")); // the pools only grow while the three go
+		FHarness Harness(TEXT("VoxelScatterHISMBatchTestWorld"));
+		for (const FIntVector& Coord : Coords)
+		{
+			Harness.Submit(Coord);
+		}
+		Harness.Settle(Near);
+		UVoxelScatterRenderer* R = Harness.Renderer();
+		WaitForTreeBuilds(R);
+		for (const FIntVector& Coord : Coords)
+		{
+			if (Coord != Kept)
+			{
+				Harness.Manager->OnChunkUnloaded(Coord);
+			}
+		}
+		Harness.Settle(Near);
+		WaitForTreeBuilds(R);
+		UHierarchicalInstancedStaticMeshComponent* Grass = RegionHISM(R, GrassID, Kept);
+		CountInstances(Grass, Result.GrassInstances, Result.GrassZeroScaled);
+		const TArray<TPair<int32, FTransform>> DrawnBefore = Harness.DrawnTransforms();
+		const TArray<TPair<int32, FTransform>> KeptBefore = ChunkInstances(R, Kept, GrassID);
+
+		// The trim as tested, at the usual threshold for the test's small pools
+		CVars.Set(TEXT("voxel.Scatter.HISMCompactMinPooled"), TEXT("1"));
+		CVars.Set(TEXT("voxel.Scatter.HISMPoolTrim"), Trim);
+		const int64 Before = R->GetTotalHISMTrimCompactions();
+		Pump(Harness, Near, 1.0);
+		Result.CompactedNear = R->GetTotalHISMTrimCompactions() - Before;
+		int32 Unused = 0;
+		CountInstances(Grass, Result.AfterNearInstances, Unused);
+		Pump(Harness, Away, 1.5);
+		WaitForTreeBuilds(R);
+		Result.CompactedAway = R->GetTotalHISMTrimCompactions() - Before - Result.CompactedNear;
+		CountInstances(Grass, Result.AfterAwayInstances, Result.AfterAwayZeroScaled);
+		const TArray<TPair<int32, FTransform>> DrawnAfter = Harness.DrawnTransforms();
+		const TArray<TPair<int32, FTransform>> KeptAfter = ChunkInstances(R, Kept, GrassID);
+		Result.KeptGrass = KeptAfter.Num();
+		Result.DrawnUnmatched = CountUnmatched(DrawnBefore, DrawnAfter, 0.01) + CountUnmatched(DrawnAfter, DrawnBefore, 0.01);
+		Result.KeptUnmatched = CountUnmatched(KeptBefore, KeptAfter, 0.01) + CountUnmatched(KeptAfter, KeptBefore, 0.01);
+		const TArray<TPair<int32, FTransform>> Spawns = ChunkSpawns(Harness, Kept, GrassID);
+		Result.KeptSpawnUnmatched = CountUnmatched(Spawns, KeptAfter, 0.1) + CountUnmatched(KeptAfter, Spawns, 0.1);
+
+		// Back: the three chunks again and the viewer near, what a fresh world draws
+		for (const FIntVector& Coord : Coords)
+		{
+			if (Coord != Kept)
+			{
+				Harness.Submit(Coord);
+			}
+		}
+		Harness.Settle(Near);
+		const TArray<TPair<int32, FTransform>> Returned = Harness.DrawnTransforms();
+		Result.Returned = Returned.Num();
+		Result.ReturnedUnmatched = CountUnmatched(Returned, FreshDrawn, 0.01) + CountUnmatched(FreshDrawn, Returned, 0.01);
+		return Result;
+	};
+	const FResult On = Run(TEXT("1"));
+	const FResult Off = Run(TEXT("0"));
+	for (const FResult* Res : { &On, &Off })
+	{
+		AddInfo(FString::Printf(TEXT("trim %d: the grass HISM %d instances (%d zero-scaled) after the three went; near %d (%lld compacted), away %d (%d zero-scaled, %lld compacted); the kept chunk's grass %d, %d unmatched against before, %d against its spawn points; drawn %d unmatched; back %d drawn, %d unmatched against a fresh world's %d"),
+			Res == &On ? 1 : 0, Res->GrassInstances, Res->GrassZeroScaled, Res->AfterNearInstances, Res->CompactedNear, Res->AfterAwayInstances,
+			Res->AfterAwayZeroScaled, Res->CompactedAway, Res->KeptGrass, Res->KeptUnmatched, Res->KeptSpawnUnmatched, Res->DrawnUnmatched, Res->Returned,
+			Res->ReturnedUnmatched, FreshDrawn.Num()));
+	}
+	TestTrue(TEXT("Scenario: the grass HISM mostly pooled"), On.GrassZeroScaled > On.GrassInstances - On.GrassZeroScaled && On.GrassZeroScaled > 0);
+	TestEqual(TEXT("Trim on, the viewer within the cull distance: not compacted"), On.CompactedNear, 0LL);
+	TestEqual(TEXT("and the HISM unchanged"), On.AfterNearInstances, On.GrassInstances);
+	TestTrue(TEXT("Trim on, every viewer beyond it: compacted by the trim pass"), On.CompactedAway > 0);
+	TestEqual(TEXT("Trim on: the grass HISM holds the kept chunk's grass alone"), On.AfterAwayInstances, On.KeptGrass);
+	TestEqual(TEXT("Trim on: none zero-scaled"), On.AfterAwayZeroScaled, 0);
+	TestEqual(TEXT("Trim off: nothing compacted"), Off.CompactedNear + Off.CompactedAway, 0LL);
+	TestEqual(TEXT("Trim off: the HISM keeps its pool"), Off.AfterAwayInstances, Off.GrassInstances);
+	for (const FResult* Res : { &On, &Off })
+	{
+		const TCHAR* Label = Res == &On ? TEXT("Trim on") : TEXT("Trim off");
+		TestTrue(FString::Printf(TEXT("%s: the kept chunk has grass"), Label), Res->KeptGrass > 0);
+		TestEqual(FString::Printf(TEXT("%s: the same instances drawn"), Label), Res->DrawnUnmatched, 0);
+		TestEqual(FString::Printf(TEXT("%s: the kept chunk's grass unchanged"), Label), Res->KeptUnmatched, 0);
+		TestEqual(FString::Printf(TEXT("%s: the kept chunk's indices address its spawn points"), Label), Res->KeptSpawnUnmatched, 0);
+		TestTrue(FString::Printf(TEXT("%s: back, instances drawn"), Label), Res->Returned > 0);
+		TestEqual(FString::Printf(TEXT("%s: back, a fresh world's instances"), Label), Res->ReturnedUnmatched, 0);
+	}
 	return true;
 }
 

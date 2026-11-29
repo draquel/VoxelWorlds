@@ -365,7 +365,7 @@ points cover the cell layers along its faces.
 
 ### Instance Pool / Recycling System
 
-The scatter renderer uses an **instance pool** per HISM to eliminate visual flicker during distance-based streaming. Instances are never removed from the HISM — they are hidden by zero-scaling and placed on a free list for later recycling.
+The scatter renderer uses an **instance pool** per HISM to eliminate visual flicker during distance-based streaming. A released instance is not removed from the HISM — it is hidden by zero-scaling and placed on a free list for later recycling. The pool goes when the HISM is compacted or, with no live instance left, cleared ([the pools the viewer left](#batched-hism-writes-world-modes-review-g42), G303).
 
 #### FHISMInstancePool
 
@@ -591,6 +591,28 @@ scene (frames up to 51 ms). Writes are now batched per HISM:
 - **Compaction.** A HISM taking a batch whose pooled instances are at least `voxel.Scatter.HISMCompactMinPooled` (1,024)
   and outnumber its live ones is rewritten with its live instances only (`CompactHISM`: each chunk's instances, the held
   writes applied, renumbered; one `ClearInstances` + `AddInstances`).
+- **The pools the viewer left (G303).** A batch compacts only as a tick's first write, and a HISM whose chunks have all
+  gone takes no batch after its releases', so until G303 such a HISM kept every instance it pooled for the session. Now
+  (`voxel.Scatter.HISMPoolTrim` 1; 0 = before G303, and off with `HISMCompactMinPooled` 0): a HISM with no live instance
+  left (no chunk holds an index of it) is cleared by its next batch instead of written (`ClearEmptiedHISM`: its instances,
+  held writes and pool dropped; an empty HISM has no scene proxy, so nothing of it stays in the GPU scene or the
+  distance-field scene), however small its pool, and not counted as the tick's first write; and after the tick's batches
+  a trim pass (`TrimHISMPools`, at most once a batch interval, not in a tick whose budget left batches waiting) looks at
+  the HISMs whose pool grew (`TrimCandidates`, added at each release) and that hold no write, are not building and were
+  not written within the interval: each with no live instance is cleared, and each whose pool is at least
+  `HISMCompactMinPooled` and outnumbers its live instances is compacted once every viewer is beyond its type's
+  `CullDistance` from its bounds (nothing of it drawn, so the re-added instances cannot show), the farthest first, until
+  the write budget is spent, one compaction a tick (none when a batch compacted), within the budget by the write
+  estimate unless it is the tick's first costly write. A cleared HISM stays, empty, for the viewer's return: making it
+  again would cost a new component, its materials and its registration, and an empty one costs its object alone. Who
+  holds an instance index: the pool's chunk indices (renumbered by a compaction, gone with a clear: no chunk holds one),
+  its free list (emptied by both), the held writes (applied first by a compaction, dropped by a clear: all of them
+  releases), the HISM's per-instance collision bodies (the engine's, by index: re-made by the add, none live in a cleared
+  HISM); harvesting and chopping (`HarvestScatterNear`) read a transform through `FindNearestInstance` in the same call
+  and keep no index, edits and exclusion volumes replace a chunk's instances by chunk (`UpdateChunkTypeInstances`), and
+  the scatter digest reads the cached spawn points, not the HISMs. `GetChunkInstanceTransforms` returns what a chunk's
+  indices address. `voxel.Scatter.Stats` counts the HISMs cleared and compacted by the pass, and `voxel.Scatter.Stats
+  hism` says where the pooled instances are (HISMs with no live instance, HISMs with more pooled than live, the rest).
 - **Smaller regions than the renderer's.** `voxel.Scatter.RegionChunks` sizes the regions the HISMs are kept per: -1
   (default) = 4 chunks in every world mode (planets since G42, heightmap worlds since world modes review WM-MP5), 0 = the
   render regions (`voxel.Render.RegionChunks`, 16), N > 0 = N chunks.
