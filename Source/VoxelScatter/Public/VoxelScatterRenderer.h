@@ -22,9 +22,10 @@ class UMaterialInterface;
 
 /**
  * Per-HISM instance pool state for recycling instances without structural HISM changes.
- * Instances are never removed from the HISM — they're hidden by setting scale to
+ * A released instance is not removed from the HISM — it's hidden by setting scale to
  * FVector::ZeroVector and placed on a free list. When new instances are needed,
- * they're recycled from the free list first (via UpdateInstanceTransform).
+ * they're recycled from the free list first (via UpdateInstanceTransform). The pool goes when the HISM is compacted (its
+ * live instances rewritten without it) or, with no live instance left, cleared (G303).
  */
 struct FHISMInstancePool
 {
@@ -88,7 +89,9 @@ struct FSkinnedInstanceSet
  * instead of ClearInstances/AddInstances, eliminating visual flicker during
  * distance-based streaming. Writes to a HISM are held and applied at most once per voxel.Scatter.HISMBatchSeconds, and a
  * HISM whose pool outgrows its live instances is rewritten without it (world modes review G42: each change costs a UE HISM
- * all its instances, pooled ones included).
+ * all its instances, pooled ones included). A HISM the viewer left takes no batch: with no live instance left it is
+ * cleared (kept, empty), and with a pool outweighing its live instances it is compacted once nothing of it is drawn, by a
+ * trim pass after the tick's batches (G303, voxel.Scatter.HISMPoolTrim).
  *
  * A skeletal definition (FScatterDefinition::IsSkeletal, the foliage and bolt plan's D68) is drawn through one
  * UInstancedSkinnedMeshComponent per type and region instead, with the Dynamic Wind transform provider and its tick off,
@@ -270,6 +273,24 @@ public:
 
 	/** @return Whether a HISM's writes go the G292 way (voxel.Scatter.HISMWritePath 1): one tree build a batch, writes budgeted by their estimated cost */
 	static bool IsUsingG292WritePath();
+
+	/**
+	 * Whether the HISMs' pools are trimmed (G303, voxel.Scatter.HISMPoolTrim 1; off with voxel.Scatter.HISMCompactMinPooled 0
+	 * as well): a HISM with no live instance left is cleared, and one whose pool outweighs its live instances and takes no
+	 * batch is compacted once nothing of it is drawn.
+	 *
+	 * @return The cvar's setting
+	 */
+	static bool IsTrimmingHISMPools();
+
+	/** @return HISMs cleared since Initialize because no live instance was left in them (G303), by their batch or the trim pass */
+	int64 GetTotalHISMClears() const { return TotalHISMClears; }
+
+	/** @return HISMs the trim pass compacted since Initialize (G303; also counted in GetTotalHISMCompactions) */
+	int64 GetTotalHISMTrimCompactions() const { return TotalHISMTrimCompactions; }
+
+	/** @return HISMs whose pool grew since the trim pass last looked at them (G303), for tests and the stats */
+	int32 GetTrimCandidateCount() const { return TrimCandidates.Num(); }
 
 	// ==================== HISM Management ====================
 
@@ -508,6 +529,17 @@ public:
 	 * @return Its instance count.
 	 */
 	int32 GetChunkInstanceCount(const FIntVector& ChunkCoord, int32 ScatterTypeID = INDEX_NONE) const;
+
+	/**
+	 * A chunk's instances of a static scatter type as its HISM holds them, the held writes applied: what the chunk's indices
+	 * address (G303: kept right through compactions and clears). Queued adds are not included.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param ScatterTypeID The scatter type
+	 * @param OutTransforms World transforms, in the chunk's index order; emptied first
+	 * @return False when the chunk holds no instance of the type in a HISM
+	 */
+	bool GetChunkInstanceTransforms(const FIntVector& ChunkCoord, int32 ScatterTypeID, TArray<FTransform>& OutTransforms) const;
 
 	/**
 	 * The scatter types the renderer tracks for a chunk (the types RemoveChunkInstances releases on unload).
@@ -817,6 +849,39 @@ protected:
 	void CompactHISM(const FVoxelScatterHISMKey& Key, UHierarchicalInstancedStaticMeshComponent* HISM, FHISMInstancePool& Pool);
 
 	/**
+	 * Clear a HISM no chunk holds an instance of (G303): its instances, held writes and pool dropped. An empty HISM has no
+	 * scene proxy, so nothing of it stays in the GPU scene or the distance-field scene; the component is kept for the
+	 * viewer's return (cheaper than making it again: no new component, material set-up or registration).
+	 *
+	 * @param Key The HISM's key
+	 * @param HISM The HISM
+	 * @param Pool Its pool (no chunk's indices in it)
+	 * @param Now FPlatformTime::Seconds, as the HISM's last write
+	 */
+	void ClearEmptiedHISM(const FVoxelScatterHISMKey& Key, UHierarchicalInstancedStaticMeshComponent* HISM, FHISMInstancePool& Pool, double Now);
+
+	/**
+	 * The trim pass (G303), after a tick's batches, at most once per batch interval: of the HISMs whose pool grew
+	 * (TrimCandidates) and that hold no write, not building and not written within the interval, each with no live instance
+	 * is cleared, and each whose pool is at least MinPooled and outnumbers its live instances is compacted when every viewer
+	 * is beyond its type's cull distance (nothing of it drawn); the farthest first, until the write budget is spent, one
+	 * compaction a tick (none if a batch compacted), within the budget by the write estimate unless it is the tick's first
+	 * costly write.
+	 *
+	 * @param StartCycles When the tick's writes began (FPlatformTime::Cycles64)
+	 * @param BudgetMs The tick's write budget (0 = none)
+	 * @param CostlyWritten The tick's writes so far other than clears
+	 * @param bCompacted Whether a batch of the tick compacted a HISM
+	 * @param MinPooled voxel.Scatter.HISMCompactMinPooled
+	 * @param Now FPlatformTime::Seconds
+	 * @param Interval The batch interval (voxel.Scatter.HISMBatchSeconds)
+	 * @param OutCleared Incremented per HISM cleared
+	 * @param OutCompacted Incremented per HISM compacted
+	 */
+	void TrimHISMPools(uint64 StartCycles, float BudgetMs, int32 CostlyWritten, bool bCompacted, int32 MinPooled, double Now, double Interval,
+		int32& OutCleared, int32& OutCompacted);
+
+	/**
 	 * Write one HISM's held batch so it starts one tree build, after all its changes (G292). The HISM's own
 	 * UpdateInstanceTransform starts a build at the first placement, and every later change of the batch then throws that
 	 * build away, which starts another when it lands: two copies of every instance on the game thread for one batch.
@@ -863,6 +928,18 @@ protected:
 
 	/** Tree builds the writes started (GetTotalHISMTreeBuilds, G292) */
 	int64 TotalHISMTreeBuilds = 0;
+
+	/** HISMs whose pool grew (a release) and that the trim pass has not looked at since (G303) */
+	TSet<FVoxelScatterHISMKey> TrimCandidates;
+
+	/** When the trim pass last ran (FPlatformTime::Seconds) */
+	double LastTrimSeconds = 0.0;
+
+	/** Emptied HISMs cleared (GetTotalHISMClears, G303) */
+	int64 TotalHISMClears = 0;
+
+	/** HISMs the trim pass compacted (GetTotalHISMTrimCompactions, G303) */
+	int64 TotalHISMTrimCompactions = 0;
 
 	/**
 	 * A write that starts a tree build, in nanoseconds per instance of its HISM (GetEstimatedWriteNsPerInstance, G292): a
