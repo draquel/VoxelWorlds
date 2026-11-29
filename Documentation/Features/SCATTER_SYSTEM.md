@@ -1,6 +1,6 @@
 # Scatter System
 
-> State as of 2026-11-02 (code review CR5); the HISM writes' budget as of 2026-11-24 (G281); the dense types' regions as of 2026-11-27 (D198, D199). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5); the HISM writes' budget as of 2026-11-24 (G281); the dense types' regions as of 2026-11-27 (D198, D199); the pools the viewer left as of 2026-11-29 (G303). Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelScatter
 **Dependencies**: VoxelCore, VoxelGeneration (the surface queries); the chunk manager (VoxelStreaming) drives it
@@ -667,7 +667,13 @@ every batch of releases), `.DenseRegions` (the test grass dense in regions of on
 shared region, the override at 0 a HISM per type: the same transforms, and the scenario's stops the instances written at
 once) and, since D198, `.DenseByDefault` (a world that sets nothing: the grass made dense in regions of 2 chunks, the
 rocks and trees in the shared region; the configuration's 0 and the override's 0 a HISM per type; the same transforms
-in all three; the test grass of the other tests, 128 a chunk, is under the default threshold). (`WriteBudget`: with regions of one chunk and a budget of one batch a tick, the scenario pumped by ticks alone, a chunk
+in all three; the test grass of the other tests, 128 a chunk, is under the default threshold) and, since G303,
+`.PoolTrimEmptied` (a chunk's region unloaded: its HISMs cleared by their batch; one unloaded with the trim off keeps
+its zero-scaled instances, then the trim pass clears it; the kept chunk's instances and indices unchanged) and
+`.PoolTrimCompaction` (three chunks of a region's four unloaded with the trim off: the grass HISM holds more pooled than
+live; with the viewer by it the trim pass leaves it, beyond the grass's cull distance it compacts it, the drawn
+transforms the same and the kept chunk's indices addressing them; back at the chunks, the HISM the same as a fresh
+world's), both headless (they read the HISMs' instances, no GPU). (`WriteBudget`: with regions of one chunk and a budget of one batch a tick, the scenario pumped by ticks alone, a chunk
 unloaded and a radius cleared while their writes wait included, draws at every stop the instances written at once, as
 the budget 0 does; of four HISMs due in one tick the nearest the viewer is written and the others draw their trees until
 later ticks). The bench logs `ScatBatchN` and `ScatCompactN` per sample, and the scatter section's steps
@@ -735,6 +741,41 @@ unchanged: the block world's digests 188 of 188 chunks the same at 2 and at 0, `
 For D198 itself: the scatter digests are the same either way (`VoxelDemo` against its record, the review
 planet, the block world and island M with the override at 0 and the default), the chord bench's counters the same
 (three runs a side), and a dedicated server, which builds no HISM, stands its players as before (`server_ground.py`).
+
+**The pools the viewer left (G303, 2026-11-29).** Measured with `Scripts/qa/scatter_pool.py` on `VoxelDemo` (a fresh
+world each run, the weather locked, a walk along (1, 0.1) and back the way it came; at each stop `voxel.Scatter.Stats
+hism`, the HISMs' memory by `obj list`, the distance-field objects by `r.LumenScene.DumpStats` and the GPU scene's and
+the distance-field scene's buffers by `rhi.DumpResourceMemory`; the engine's own line for each tree build's copy). On
+`dev`, two fifteen-minute walks (3.9 and 4.0 km), the pool grew with the walk and did not level off: 83 % of the
+instances pooled at five minutes (213,000 and 227,000 in 554 and 579 HISMs), 88 and 92 % at ten, 89 and 92 % at the turn
+(620,000 and 638,000 of 675,000 and 715,000 in 1,326 and 1,352 HISMs), the HISMs' memory 35 to 37, 66 and 91 to 97 MB,
+the GPU scene's instance buffers 16, 32 and 32 to 48 MB (the distance-field scene holds no zero-scaled instance); five
+minutes back the way it came the tree builds copied 215,000 and 251,000 instances a minute. With
+`voxel.Scatter.HISMPoolTrim` 1 and 0 alternated in one editor (four five-minute walks a side, 1.2 to 1.4 km out and
+back): at the turn 4 to 10 % pooled (2,100 to 5,000 of 28,000 to 55,000 instances) against 82 to 90 % (214,000 to
+227,000 of 239,000 to 277,000), the HISMs' memory 3.9 to 7.3 MB against 32.5 to 37.6; after the walk back 2,900 to 8,900
+pooled against 225,000 to 266,000 (the HISMs about the viewer keep their pools until it leaves them) and the GPU scene's
+buffers 16.1 MB against 16.1 to 32.1; as many HISMs (553 to 572 at the turn against 534 to 579: a cleared HISM stays).
+The way back, the cost of the return: the tree builds copied 134,000 to 152,000 instances a minute against 188,000 to
+199,000, as many builds (319 to 366 a minute against 337 to 347), the writes 0.017 to 0.019 ms a frame against 0.023 to
+0.024. The way out the same either way: 443 to 497 builds a minute against 422 to 495, 171,000 to 198,000 copied against
+163,000 to 194,000, the writes 0.024 to 0.027 ms a frame. The frame: P50 16.71 to 16.74 ms on both sides, out and back;
+P95 out 18.65, 18.66, 18.76 and 19.65 against 18.46, 18.55, 18.70 and 18.77, back 18.50, 18.68, 18.68 and 18.72
+against 18.67, 18.77, 18.97 and 19.50. A fifteen-minute walk with the trim (one run, 4.0 km): 11 % pooled at five
+minutes, 19 % at ten, 12 % at the turn (10,000 of 86,000 in 1,363 HISMs), the HISMs' memory 7.4, 8.1 and 11.6 MB, the
+GPU scene's buffers 16.1 MB throughout. The review planet (`PlanetTest` with `Review_Planet`, a walk a side): at the
+turn 6 % pooled (3,300 of 59,000) against 73 % (145,000 of 200,000), the HISMs' memory 8.0 against 27.3 MB; the way
+back 141,000 instances copied a minute against 162,000 (401 builds a minute against 318, over 1,172 m against 1,040);
+the frame P95 18.68 and 18.91 ms against 18.89 and 18.96. The review block world (`Review_Cubic` on `VoxelDemo`, a walk
+a side): at the turn 3 % (4,400 of 130,000) against 63 % (212,000 of 339,000), the HISMs' memory 17.0 against 44.4 MB,
+the GPU scene's buffers 16.1 against 32.1 MB; the way back 407,000 copied a minute against 430,000; the frame P95 17.30
+and 17.28 against 17.28 and 17.34 ms. Writes that start a tree build cost what they did (`scatter_writes.py`, two walks
+a side: the longest tick 2.61 and 2.95 ms against 2.61 and 2.02, the longest write 1.15 and 1.51 against 1.73 and 1.07,
+no tick of 3 ms on either side; the builds copied 696 and 699 instances a metre walked against 669 and 672, the trim
+pass's compactions of HISMs still partly live). The spawn's view (`scatter_view.py`, two runs a side) is the same: 110
+HISMs, draw calls 2,230.5 against 2,228.5, the GPU 5.8 against 5.9 ms. The scatter digests are the same with the trim and
+without it (`VoxelDemo` 176 of 176 as its record, the review planet 195 of 195, the block world 188 of 188), and the
+chord bench's counters the same (two benches a side twice, alternated), its scatter memory peak 185 against 190 MB.
 
 ### Dynamic materials (the foliage and bolt plan's D67)
 
