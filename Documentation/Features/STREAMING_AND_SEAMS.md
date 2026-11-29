@@ -337,7 +337,8 @@ A neighbour without voxel data at cook time is read as air. The cook records tho
 (`FChunkCollisionData::MissingNeighborMask`); when one arrives (`OnChunkVoxelDataAvailable`, from
 `OnChunkGenerationComplete`) the chunk re-cooks unless both sides of that boundary are all air (exact) or all solid (a
 buried wall). Arrivals around a chunk fold into one re-cook once no other missing neighbour is still generating, and
-re-cooks queue below every first cook; the old body stays live until the new one replaces it (G32; tests
+re-cooks queue below every first cook, except within 2 chunk widths of a focus, where a re-cook queues as a first cook
+would ("Neighbour re-cooks on a server process", below, D201); the old body stays live until the new one replaces it (G32; tests
 `Collision.{NeighborArrival,EditNeighbors}`). `voxel.Collision.AuditNeighbors`
 lists cooks that read a neighbour as air and are stale.
 
@@ -397,29 +398,54 @@ mesh jobs are 26.4 to 26.6 thread-seconds of the same teleport (G311), and a che
 second path through collision. What is left is in `Documentation/FINDINGS.md`, G296 and G311. Test `Collision.MeshReach`
 (on a settled block world every re-cooked chunk is drawn at LOD 0 with its neighbours; the counts add up on a plane).
 
-**Neighbour re-cooks on a server process** (G299, decision D201, `Documentation/FINDINGS.md`). A re-cook queues below
-every first cook (`GetDirtyPriority`), and on a machine whose first cooks run out within a frame or two (a client, a
-standalone game, the editor's PIE) it runs right after them. A dedicated server process has four task workers and
-generates its window on the CPU (G289). While its player walks, first cooks keep queueing (each waits 11.5 s on average
-on `VoxelDemo`, against 0.01 s on a client), so the server's re-cooks never launch. The server kept, under the walking
-player, cooks that read a missing neighbour as air: at every chunk face the walk crossed, both chunks were cooked once
-with a re-cook waiting, with 3,400 to 4,000 more vertices than the client's cook of the same chunk. The server's floor
-was 2 to 8 uu off the client's there, and it corrected the client at most faces (`Scripts/qa/server_process.py`: 13 to
-18 corrections in a 60 s walk once the scatter launches the nearest chunk first, G299's other part, in
-[SCATTER_SYSTEM.md](SCATTER_SYSTEM.md), "The launch order"). `voxel.Collision.RecookNearChunks N` (0 by default until
-D201 is decided; an A/B switch) queues a re-cook within N chunk widths of a focus at a first cook's priority at its
-distance. At 2 on the server alone, five runs a side alternated with 0 (`Scripts/qa/server_process_ab.py`, 2026-11-28):
-1 to 3 corrections a walk against 13 to 18, none at a chunk face against 12 to 16, and every run passed against none.
-The server cooked 93 to 99 neighbour re-cooks against 44 to 46, and 12 to 17 cooks were left stale at the walk's end
-against 67 to 73. It costs the outer shell on the server. By the walk's end it had 467 first cooks on average against
-516, 120 of them arriving 3 to 5 widths from the player against 235 and 281 at 2 to 3 widths against 214. The first
-collision within 2 widths came the same (66 chunks, at the same times), so no player stood nearer a chunk without
-collision. On a client alone it changes nothing measurable (`stream_probe.py`, four teleports a side alternated in one
-editor: 82 to 93 re-cooks a teleport at 0 against 85 to 94 at 2, the first collision at 3 to 5 widths after 3.64 to
-4.03 s against 3.68 to 4.31, the frame the same): a client's first cooks run out, so its re-cooks ran right after them
-already. D196's wait (`voxel.Collision.NeighborWait 1` on the server) does not help here: 13 to 15 corrections, 11 to
-12 at a face, because the chunks under a walking player are the ones it never holds. Test `Collision.RecookNear` (the
-priorities at 0 and 2).
+**Neighbour re-cooks on a server process** (G299, decision D201, `Documentation/FINDINGS.md`). A neighbour re-cook of a
+chunk within 2 chunk widths of a focus queues as a first cook at its distance would (`GetDirtyPriority`); farther out it
+queues below every first cook, as every re-cook did before D201. On a machine whose first cooks run out within a frame
+or two (a client, a standalone game, the editor's PIE) the order changes nothing: the re-cooks ran right after the first
+cooks already. A dedicated server process has four task workers and generates its window on the CPU (G289): while its
+player walks, first cooks keep queueing (each waited 11.5 s on average on `VoxelDemo`, against 0.01 s on a client), and
+a re-cook below them never launched. The server kept, under the walking player, cooks that read a missing neighbour as
+air: at every chunk face the walk crossed, both chunks cooked once with a re-cook waiting, 3,400 to 4,000 vertices more
+than the client's cook of the same chunk, the server's floor 2 to 8 uu off the client's, and a correction at most faces.
+The rule is one for every process and every world mode, with no rule per net mode. The distance is
+`UVoxelWorldsSettings::CollisionRecookNearChunks` (2); `voxel.Collision.RecookNearChunks` overrides it once set, and 0
+puts every re-cook below every first cook again (the A/B switch).
+
+Measured with `Scripts/qa/server_process_ab.py` (a dedicated server process on the CPU and a `-game` client on the GPU,
+a 60 s walk of 300 m from the start), 2026-11-28, the default against `voxel.Collision.RecookNearChunks=0` on both
+processes, the sides alternated. Along `vox.AutoRun 1 0.1 0`, ten runs a side: the server sent 2 to 7 corrections a walk
+against 12 to 18, none at a chunk face against 10 to 13 a walk, and every run passed `server_process.py`'s limit of 10
+against none. In 8 of the 10 default runs every correction came when the walk stopped (2 to 5 in its last 0.3 s, the
+largest 6 to 23 uu: `vox.AutoRun 0 0 0` zeroes the client's velocity, which the server does not do); in the other two
+the client also crossed the spruce at x 21,590 that G299 found it walking up (1 correction of 22 uu, and 4 of 7 to
+23 uu). Along `-1 0.1 0` (west, on land the whole walk), three runs a side: 2 to 3 corrections, all at the stop, against
+14 to 39 (79 at a face), every run passed against none. `server_process.py` with no arguments, five runs: 3 to 5
+corrections, all at the stop, every run passed.
+
+What it costs the server is its outer shell. Its stats a few seconds before the walk's end (the second A/B along
+`1 0.1 0`, five runs a side): 457 to 477 first cooks (470 on average) against 498 to 531 (515), 65 to 68 neighbour
+re-cooks against 9 to 12, and 19 to 23 cooks stale (a re-cook waiting) against 77 to 83. The first collision within
+2 widths of the player came the same: 65 or 66 chunks, on average 19.8 to 20.1 s and 30.5 to 31.0 s after the server's
+start at 0 to 1 and 1 to 2 widths both ways, the last of them at 1 to 2 widths 0.6 to 1.4 s later (48.8 to 49.6 s
+against 47.6 to 48.2). At 2 to 3 widths 134 to 174 chunks against 132 to 135, in 3 of 5 default runs the last arriving
+at the walk's end (140 s, against 64 to 67 s); at 3 to 5 widths 218 to 278 against 299 to 331. Along the west heading
+472 to 486 first cooks against 524 to 537. The ground under and ahead of the player is the path coverage's, which
+outranks both kinds of cook.
+
+On a client alone it changes nothing measurable, alternated in one editor (0, 2, 2, 0, 0, 2, 2, 0). On `VoxelDemo`, four
+teleports a side between G282's sites (`stream_probe.py`): 93 to 95 neighbour re-cooks a teleport at 0 against 93 at 2,
+the collision under the pawn after 0.23 to 0.29 s both ways, the first collision by band within 0.1 s of each other
+(within 2 widths the last at 1.09 to 2.14 s both ways), the frame 17.47 to 17.62 ms (P95 21.9 to 22.3) against 17.50
+to 17.55 (21.8 to 22.1), no fall-through. The chord (`bench_gate.py --only=chord`, four a side): 605 chunks generated
+and 1,093 to 1,094 mesh jobs in every run, 852 to 854 first cooks, 118 to 127 neighbour re-cooks against 119 to 128,
+the frame's P95 22.8 to 23.5 ms against 22.5 to 23.3. A planet (`gc`, two a side): 1,030 to 1,033 first cooks, 308 to
+334 re-cooks against 307 to 316, P95 24.3 and 30.9 ms against 23.7 to 23.8. A block world (`cubic`, two a side): 618
+chunks generated and meshed in every run, 863 to 865 first cooks, 118 to 124 re-cooks both ways, P95 17.9 to 18.4 both
+ways. PIE's dedicated server (`server_ground.py`, and with `--listen --walk=100`; `poi_roads.py walk --net`: 0
+corrections along the 0.93 km road, 1 at its stop) passes. D196's wait (`voxel.Collision.NeighborWait 1` on the server)
+does not help with these corrections (13 to 15, 11 to 12 at a face, G299's work): the chunks under a walking player are
+the ones it never holds. Test `Collision.RecookNear` (the priorities with nothing set, with the setting at 0, and with
+the variable over the setting both ways).
 
 `voxel.Collision.CookStats` reports the cooks by kind, the skips, the wait's holds, per distance band from the nearest
 focus when the first collision arrived, and where the cooked chunks' drawn meshes stood (the reach lines, G296).

@@ -384,8 +384,9 @@ public:
 
 	/**
 	 * The cook priority of a dirty chunk at a distance: an edit's above a first cook's at the same distance, a
-	 * neighbour arrival's re-cook below every first cook's (FChunkCollisionData::bNeighborRecookOnly), or with
-	 * voxel.Collision.RecookNearChunks N > 0 a first cook's at that distance within N chunk widths of a focus (D201, G299).
+	 * neighbour arrival's re-cook below every first cook's (FChunkCollisionData::bNeighborRecookOnly), except within
+	 * UVoxelWorldsSettings::CollisionRecookNearChunks chunk widths of a focus (2 by default; voxel.Collision.RecookNearChunks
+	 * overrides it once set, 0 = none), where it has a first cook's priority at that distance (D201, G299). Game thread.
 	 *
 	 * @param Data The chunk's collision state (bNeedsUpdate set)
 	 * @param Distance The chunk centre's distance from the nearest focus
