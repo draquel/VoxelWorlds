@@ -1,6 +1,7 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelChunkManager.h"
+#include "VoxelWaterPullFaces.h"
 #include "VoxelWorkerJobGuard.h"
 #include "Diagnostics/VoxelStreamProbe.h"
 #include "VoxelStreamingBenchmark.h"
@@ -320,6 +321,41 @@ static TAutoConsoleVariable<int32> CVarWaterStridedScans(
 	TEXT("walks them in the array's order: the same masks and the same flood, at a fraction of the cost on the game thread at ")
 	TEXT("each mesh submit under the sea's level."),
 	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarWaterFaceSummary(
+	TEXT("voxel.Water.FaceSummary"),
+	1,
+	TEXT("A/B (G307): 1 (the default) builds a summary of each generated chunk's six faces off the game thread (a bit a voxel ")
+	TEXT("of its dry air and of its water-flagged voxels, FVoxelChunkFaceSummary), and the water pull ANDs its faces' bits with ")
+	TEXT("its neighbours' and tests the water's level only at the voxels left. 0 reads the six faces' voxels at every pull and ")
+	TEXT("builds no summary, as before G307. The same seeds, in the same order. Read at a generation's launch and at each pull; ")
+	TEXT("voxel.Water.StridedScans 1 scans the voxels whatever this says."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarWaterFaceSummaryVerify(
+	TEXT("voxel.Water.FaceSummaryVerify"),
+	0,
+	TEXT("Diagnostic (G307): 1 also scans the voxels at each pull the face summaries answered and compares the seeds, in order; ")
+	TEXT("a difference is a Warning, and both counts are in voxel.Water.Stats. Costs the scan it checks."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarWaterPullCensus(
+	TEXT("voxel.Water.PullCensus"),
+	0,
+	TEXT("Diagnostic (G307): 1 counts, of the faces the pull tests by their summaries, those holding dry air under the water ")
+	TEXT("on the chunk's side (every dry voxel tested against the level), water on the neighbour's, and both; in voxel.Water.Stats. ")
+	TEXT("Costs a level test a dry voxel."),
+	ECVF_Default);
+
+namespace VoxelChunkManagerFaceSummary
+{
+	/** A generated chunk's face summary (G307), built where its voxels are final (a worker, or the readbacks' ParallelFor). */
+	TSharedPtr<const FVoxelChunkFaceSummary> BuildGenerated(const TArray<FVoxelData>& Voxels, int32 ChunkSize, bool bUniform,
+		const FVoxelData& UniformValue)
+	{
+		return bUniform ? FVoxelChunkFaceSummary::BuildUniform(UniformValue, ChunkSize) : FVoxelChunkFaceSummary::Build(Voxels, ChunkSize);
+	}
+}
 
 static TAutoConsoleVariable<float> CVarStreamSubmitBudgetMs(
 	TEXT("voxel.Stream.SubmitBudgetMs"),
@@ -5514,9 +5550,11 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 	}
 
 	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
+	// The water pull's face summary is built with the voxels, on this worker (G307).
+	const bool bBuildFaceSummary = CVarWaterFaceSummary.GetValueOnGameThread() != 0;
 
 	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, GeneratorPtr, GenRequest = MoveTemp(GenRequest), ChunkCoord, DispatchSerial,
-		bInjectTrees, CapturedTreeTemplates = MoveTemp(CapturedTreeTemplates),
+		bInjectTrees, bBuildFaceSummary, CapturedTreeTemplates = MoveTemp(CapturedTreeTemplates),
 		CapturedTreeDensity, CapturedWorldSeed, CapturedWorldOrigin,
 		CapturedNoiseParams, CapturedWorldMode,
 		CapturedBiomeConfig, CapturedEnableWaterLevel, CapturedWaterLevel, TreeConditioning = MoveTemp(TreeConditioning), TreeWaterOver]() mutable
@@ -5557,6 +5595,11 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 			{
 				// Uniform (G67): the scan stops at the first voxel that differs, so it costs a surface chunk nothing.
 				Result.bUniform = FChunkDescriptor::ComputeUniformValue(VoxelData, Result.UniformValue);
+				if (bBuildFaceSummary)
+				{
+					Result.FaceSummary = VoxelChunkManagerFaceSummary::BuildGenerated(VoxelData, GenRequest.ChunkSize, Result.bUniform,
+						Result.UniformValue);
+				}
 				Result.VoxelData = MoveTemp(VoxelData);
 			}
 			This->CompletedGenerationQueue.Enqueue(MoveTemp(Result));
@@ -5601,7 +5644,7 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 			if (State)
 			{
 				double T0 = FPlatformTime::Seconds();
-				State->Descriptor.SetResidentVoxelData(MoveTemp(Result.VoxelData));
+				State->Descriptor.SetResidentVoxelData(MoveTemp(Result.VoxelData), MoveTemp(Result.FaceSummary));
 				// A uniform chunk is collapsed now rather than after far compression's idle wait (G67): its readers take
 				// the shared uniform snapshot (G69) and point queries its value, so nothing expands it again.
 				if (Result.bUniform && State->Descriptor.CollapseToUniform(Result.UniformValue))
@@ -5661,6 +5704,7 @@ void UVoxelChunkManager::ProcessPendingGPUReadbacks()
 		uint32 DispatchSerial = 0;
 		bool bUniform = false;
 		FVoxelData UniformValue;
+		TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary;
 	};
 	TArray<FReadyReadback> Ready;
 	for (TPair<FIntVector, FPendingGPUGeneration>& Pair : PendingGPUReadbacks)
@@ -5709,18 +5753,25 @@ void UVoxelChunkManager::ProcessPendingGPUReadbacks()
 	// worker hop held the slot for another tick and slowed generation). The chunks that landed together are scanned across
 	// workers, so the game thread waits for about the slowest one, not their sum: a fully uniform chunk reads its whole
 	// megabyte, a chunk with any surface stops at its first block that differs. The tree injector scans after injecting.
+	// The water pull's face summary (G307) is built in the same pass: six faces' voxels, a cache line a voxel on the X faces.
 	if (Ready.Num() > 0 && !WillInjectTreesAfterReadback())
 	{
-		ParallelFor(Ready.Num(), [&Ready](int32 Index)
+		const bool bBuildFaceSummary = CVarWaterFaceSummary.GetValueOnGameThread() != 0;
+		ParallelFor(Ready.Num(), [&Ready, bBuildFaceSummary](int32 Index)
 		{
 			FReadyReadback& Landed = Ready[Index];
 			Landed.bUniform = FChunkDescriptor::ComputeUniformValue(Landed.VoxelData, Landed.UniformValue);
+			if (bBuildFaceSummary)
+			{
+				Landed.FaceSummary = VoxelChunkManagerFaceSummary::BuildGenerated(Landed.VoxelData, Landed.GenRequest.ChunkSize,
+					Landed.bUniform, Landed.UniformValue);
+			}
 		});
 	}
 	for (FReadyReadback& Landed : Ready)
 	{
 		LaunchPostReadbackProcessing(Landed.Coord, MoveTemp(Landed.GenRequest), MoveTemp(Landed.VoxelData), Landed.DispatchSerial,
-			Landed.bUniform, Landed.UniformValue);
+			Landed.bUniform, Landed.UniformValue, MoveTemp(Landed.FaceSummary));
 	}
 }
 
@@ -5736,7 +5787,7 @@ bool UVoxelChunkManager::WillInjectTreesAfterReadback() const
 }
 
 void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest GenRequest, TArray<FVoxelData> VoxelData, uint32 DispatchSerial,
-	bool bUniform, const FVoxelData& UniformValue)
+	bool bUniform, const FVoxelData& UniformValue, TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary)
 {
 	// The water/underground post-passes already ran on the GPU (AddVoxelPostPassDispatches), so the
 	// readback data is finished except for cubic-mode voxel-tree injection. Without trees there is
@@ -5746,9 +5797,10 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 		FAsyncGenerationResult Result;
 		Result.ChunkCoord = ChunkCoord;
 		Result.bSuccess = true;
-		// Uniform (G67): scanned as the readbacks landed (ProcessPendingGPUReadbacks).
+		// Uniform (G67) and the face summary (G307): built as the readbacks landed (ProcessPendingGPUReadbacks).
 		Result.bUniform = bUniform;
 		Result.UniformValue = UniformValue;
+		Result.FaceSummary = MoveTemp(FaceSummary);
 		Result.VoxelData = MoveTemp(VoxelData);
 		Result.DispatchSerial = DispatchSerial;
 		CompletedGenerationQueue.Enqueue(MoveTemp(Result));
@@ -5775,8 +5827,9 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 	const TSharedPtr<const FVoxelWaterLevels> TreeWaterOver = GatherTreeWater(FBox2D(FVector2D(TreeBox.Min.X, TreeBox.Min.Y), FVector2D(TreeBox.Max.X, TreeBox.Max.Y)));
 
 	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
+	const bool bBuildFaceSummary = CVarWaterFaceSummary.GetValueOnGameThread() != 0;
 
-	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, DispatchSerial,
+	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, DispatchSerial, bBuildFaceSummary,
 		GenRequest = MoveTemp(GenRequest), VoxelData = MoveTemp(VoxelData),
 		CapturedTreeTemplates = MoveTemp(CapturedTreeTemplates),
 		CapturedTreeDensity, CapturedWorldSeed, CapturedWorldOrigin,
@@ -5806,6 +5859,11 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 			Result.ChunkCoord = ChunkCoord;
 			Result.bSuccess = true;
 			Result.bUniform = FChunkDescriptor::ComputeUniformValue(VoxelData, Result.UniformValue);
+			if (bBuildFaceSummary)
+			{
+				Result.FaceSummary = VoxelChunkManagerFaceSummary::BuildGenerated(VoxelData, GenRequest.ChunkSize, Result.bUniform,
+					Result.UniformValue);
+			}
 			Result.VoxelData = MoveTemp(VoxelData);
 			Result.DispatchSerial = DispatchSerial;
 			This->CompletedGenerationQueue.Enqueue(MoveTemp(Result));
@@ -8679,6 +8737,7 @@ bool UVoxelChunkManager::UsesWaterTiles() const
 bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoord, uint8* OutFloodedFaces, int32* OutFloodedVoxels)
 {
 	const VoxelResidencyStats::FReadScope ResidencyReadScope(TEXT("water pull"));
+	++WaterPullStats.Calls;
 	if (OutFloodedFaces)
 	{
 		*OutFloodedFaces = 0;
@@ -8706,14 +8765,8 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 
 	const int32 CS = Configuration->ChunkSize;
 	const float VS = Configuration->VoxelSize;
-	const int32 VolumeSize = CS * CS * CS;
 	const int32 SliceSize = CS * CS;
 	const FVector ChunkWorldPos = FVoxelCoordinates::ChunkToWorld(ChunkCoord, CS, VS);
-
-	if (!State->Descriptor.HasVoxelDataAvailable())
-	{
-		return false;
-	}
 
 	// "Below the water" as generation's fill pass tests it: under the surface of the body over the voxel (the sea's
 	// plane, or a planet's sea sphere, SP-B8), in world space (the chunk grid is relative to WorldOrigin; a plane's
@@ -8733,6 +8786,7 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 	{
 		return false;
 	}
+	++WaterPullStats.Scanned;
 
 	// World Z levels: voxels above the highest water level over the chunk never seed — clamp the Z iteration up front
 	// instead of rejecting them one by one. For the X/Y faces, loop axis B is Z. A sphere checks every voxel.
@@ -8753,13 +8807,32 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 		}
 		return ReadState.Descriptor.GetVoxelDataForRead();
 	};
+
+	// The faces' summaries (G307): two faces' bits ANDed, the dry air on this side and the water across, and the level
+	// tested only at the voxels left, instead of reading every voxel of the six faces. The same seeds in the same order as
+	// the scan (bit A + B * CS: B outer, A inner). voxel.Water.FaceSummary 0, or voxel.Water.StridedScans 1, scans.
+	const bool bStridedScans = CVarWaterStridedScans.GetValueOnGameThread() != 0;
+	const bool bUseSummaries = !bStridedScans && CVarWaterFaceSummary.GetValueOnGameThread() != 0
+		&& FVoxelChunkFaceSummary::SupportsChunkSize(CS);
+	const bool bVerify = bUseSummaries && CVarWaterFaceSummaryVerify.GetValueOnGameThread() != 0;
+	const bool bCensus = bUseSummaries && CVarWaterPullCensus.GetValueOnGameThread() != 0;
+	const TSharedPtr<const FVoxelChunkFaceSummary> OwnSummary = bUseSummaries ? GetOrBuildFaceSummary(ChunkCoord, *State) : nullptr;
+
 	TSharedPtr<const TArray<FVoxelData>> OwnHold;
-	const TArray<FVoxelData>& OwnVoxels = ReadVoxels(ChunkCoord, *State, OwnHold);
+	const TArray<FVoxelData>* OwnVoxels = nullptr;
+	auto GetOwnVoxels = [&]() -> const TArray<FVoxelData>&
+	{
+		if (!OwnVoxels)
+		{
+			OwnVoxels = &ReadVoxels(ChunkCoord, *State, OwnHold);
+		}
+		return *OwnVoxels;
+	};
 
 	// Collect seed voxels from 6 face neighbors
-	TArray<int32> Seeds;
-	TSet<int32> SeedSet;
-	const bool bStridedScans = CVarWaterStridedScans.GetValueOnGameThread() != 0;
+	VoxelWaterPullFaces::FSeeds Found;
+	// voxel.Water.FaceSummaryVerify: the scan's seeds beside the summaries', compared in order at the end.
+	VoxelWaterPullFaces::FSeeds Verify;
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_PullFaces);
 
 	static const FIntVector FaceOffsets[6] = {
@@ -8775,12 +8848,7 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 			continue;
 		}
 
-		TSharedPtr<const TArray<FVoxelData>> NeighborHold;
-		const TArray<FVoxelData>& NeighborData = ReadVoxels(NeighborCoord, *NeighborState, NeighborHold);
-
-		// Determine which boundary face to check on each chunk
-		// For face direction F, check our boundary face and the neighbor's opposite face
-		// e.g. +X neighbor: our X=CS-1 face vs neighbor's X=0 face
+		// For face direction F, our boundary face against the neighbour's opposite one (e.g. +X: our X=CS-1, its X=0).
 		const int32 MaxIdx = CS - 1;
 
 		// +Z face: the whole plane sits at Z=MaxIdx — skip it when that plane is above water
@@ -8788,116 +8856,93 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 		{
 			continue;
 		}
+		++WaterPullStats.Faces;
 
 		// X/Y faces iterate Z on axis B — only the underwater band can seed
 		const int32 MaxB = (F < 4) ? MaxSeedZ : MaxIdx;
+		const int32 SeedsBefore = Found.Order.Num();
 
-		// One boundary voxel pair: A and B are the two axes across this face
-		auto VisitFaceVoxel = [&](int32 A, int32 B)
+		const TSharedPtr<const FVoxelChunkFaceSummary> NeighborSummary = OwnSummary.IsValid()
+			? GetOrBuildFaceSummary(NeighborCoord, *NeighborState) : nullptr;
+		if (OwnSummary.IsValid() && NeighborSummary.IsValid() && OwnSummary->ChunkSize == CS && NeighborSummary->ChunkSize == CS)
 		{
-			int32 OurX, OurY, OurZ;
-			int32 NbrX, NbrY, NbrZ;
-
-			switch (F)
+			++WaterPullStats.SummaryFaces;
+			const int64 Tests = VoxelWaterPullFaces::SummaryFace(*OwnSummary, *NeighborSummary, F, MaxB, IsBelowSea, Found);
+			WaterPullStats.LevelTests += Tests;
+			const int32 Opposite = FVoxelChunkFaceSummary::OppositeFace(F);
+			if (OwnSummary->GetKind(F, FVoxelChunkFaceSummary::Dry) == FVoxelChunkFaceSummary::EMaskKind::None
+				|| NeighborSummary->GetKind(Opposite, FVoxelChunkFaceSummary::Water) == FVoxelChunkFaceSummary::EMaskKind::None)
 			{
-			case 0: // +X neighbor: our X=MaxIdx, neighbor X=0
-				OurX = MaxIdx; OurY = A; OurZ = B;
-				NbrX = 0;      NbrY = A; NbrZ = B;
-				break;
-			case 1: // -X neighbor: our X=0, neighbor X=MaxIdx
-				OurX = 0;      OurY = A; OurZ = B;
-				NbrX = MaxIdx; NbrY = A; NbrZ = B;
-				break;
-			case 2: // +Y neighbor: our Y=MaxIdx, neighbor Y=0
-				OurX = A; OurY = MaxIdx; OurZ = B;
-				NbrX = A; NbrY = 0;      NbrZ = B;
-				break;
-			case 3: // -Y neighbor: our Y=0, neighbor Y=MaxIdx
-				OurX = A; OurY = 0;      OurZ = B;
-				NbrX = A; NbrY = MaxIdx; NbrZ = B;
-				break;
-			case 4: // +Z neighbor: our Z=MaxIdx, neighbor Z=0
-				OurX = A; OurY = B; OurZ = MaxIdx;
-				NbrX = A; NbrY = B; NbrZ = 0;
-				break;
-			case 5: // -Z neighbor: our Z=0, neighbor Z=MaxIdx
-				OurX = A; OurY = B; OurZ = 0;
-				NbrX = A; NbrY = B; NbrZ = MaxIdx;
-				break;
-			default:
-				return;
+				++WaterPullStats.SummaryFacesEmpty;
 			}
-
-			const int32 OurIdx = OurX + OurY * CS + OurZ * SliceSize;
-			const FVoxelData& OurVoxel = OwnVoxels[OurIdx];
-
-			// Our voxel must be dry air below the sea
-			if (OurVoxel.IsSolid() || OurVoxel.HasWaterFlag())
+			if (bCensus)
 			{
-				return;
+				bool bDryUnder = false;
+				bool bWaterAcross = false;
+				VoxelWaterPullFaces::CensusFace(*OwnSummary, *NeighborSummary, F, MaxB, IsBelowSea, bDryUnder, bWaterAcross);
+				WaterPullStats.CensusDryUnderFaces += bDryUnder ? 1 : 0;
+				WaterPullStats.CensusWaterFaces += bWaterAcross ? 1 : 0;
+				WaterPullStats.CensusBothFaces += (bDryUnder && bWaterAcross) ? 1 : 0;
 			}
-
-			if (!IsBelowSea(OurX, OurY, OurZ))
+			if (bVerify)
 			{
-				return;
-			}
-
-			// Only propagate water from neighbors that already have water flags.
-			// No special-casing for +Z face — the column scan in
-			// ApplyWaterFillPass handles seeding for the water-level chunk.
-			const int32 NbrIdx = NbrX + NbrY * CS + NbrZ * SliceSize;
-			if (!NeighborData[NbrIdx].HasWaterFlag())
-			{
-				return;
-			}
-
-			// Seed this voxel (once: a voxel on a chunk edge faces two neighbours)
-			bool bAlreadySeeded = false;
-			SeedSet.Add(OurIdx, &bAlreadySeeded);
-			if (!bAlreadySeeded)
-			{
-				Seeds.Add(OurIdx);
-			}
-		};
-
-		// Iterate boundary face voxels (2D loop over the two axes perpendicular to this face). A, the inner loop, steps a
-		// voxel or a row in memory on every face; B, the outer, a row or a slice (G294: B inner stepped a slice, 16 KB on a
-		// 64-voxel chunk, per voxel on the four side faces). The seeds come in another order and flood the same voxels.
-		if (bStridedScans)
-		{
-			for (int32 A = 0; A < CS; ++A)
-			{
-				for (int32 B = 0; B <= MaxB; ++B)
-				{
-					VisitFaceVoxel(A, B);
-				}
+				TSharedPtr<const TArray<FVoxelData>> NeighborHold;
+				VoxelWaterPullFaces::ScanFace(GetOwnVoxels(), ReadVoxels(NeighborCoord, *NeighborState, NeighborHold), CS, F, MaxB,
+					false, IsBelowSea, Verify);
 			}
 		}
 		else
 		{
-			for (int32 B = 0; B <= MaxB; ++B)
+			++WaterPullStats.VoxelFaces;
+			TSharedPtr<const TArray<FVoxelData>> NeighborHold;
+			WaterPullStats.LevelTests += VoxelWaterPullFaces::ScanFace(GetOwnVoxels(), ReadVoxels(NeighborCoord, *NeighborState, NeighborHold),
+				CS, F, MaxB, bStridedScans, IsBelowSea, Found);
+			if (bVerify)
 			{
-				for (int32 A = 0; A < CS; ++A)
+				// A face scanned is its own check.
+				for (int32 I = SeedsBefore; I < Found.Order.Num(); ++I)
 				{
-					VisitFaceVoxel(A, B);
+					Verify.Add(Found.Order[I]);
 				}
 			}
 		}
+		if (Found.Order.Num() > SeedsBefore)
+		{
+			++WaterPullStats.SeedFaces;
+		}
 	}
+
+	if (bVerify)
+	{
+		++WaterPullStats.Verified;
+		if (Verify.Order != Found.Order)
+		{
+			++WaterPullStats.VerifyMismatches;
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("Chunk (%d,%d,%d): the water pull's face summaries gave %d seeds, the scan %d (voxel.Water.FaceSummaryVerify)"),
+				ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, Found.Order.Num(), Verify.Order.Num());
+		}
+	}
+
+	TArray<int32> Seeds = MoveTemp(Found.Order);
 
 	if (Seeds.Num() == 0)
 	{
 		return false;
 	}
+	++WaterPullStats.SeededPulls;
+	WaterPullStats.Seeds += Seeds.Num();
 
 	// The flags go into the voxel array without a ContentVersion bump (GetVoxelDataMutable): an edit-merged snapshot
 	// built before them would lack them, and the water tile reads one for a chunk with edits (G59). Dropped before the
 	// write, so a snapshot sharing the resident array (G71) does not make the write clone it unless a job still holds it.
 	OwnHold.Reset();
+	OwnVoxels = nullptr;
 	SnapshotCounters.RemovedOnWater += VoxelSnapshotCache.Remove(ChunkCoord);
 	FaceSlabsCache.Remove(ChunkCoord);
 
-	// Water flows in: write the seeds' flags into the chunk's own array, and flood from them.
+	// Water flows in: write the seeds' flags into the chunk's own array, and flood from them. The write drops the array's
+	// face summary; the one it held before is brought up to date with the voxels flagged after the flood (G307).
+	const TSharedPtr<const FVoxelChunkFaceSummary> SummaryBefore = State->Descriptor.FaceSummary;
 	TArray<FVoxelData>& VoxelData = State->Descriptor.GetVoxelDataMutable();
 	for (const int32 SeedIdx : Seeds)
 	{
@@ -8949,6 +8994,10 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 			BFSQueue.Add(NeighborIdx);
 		}
 	}
+	if (SummaryBefore.IsValid())
+	{
+		State->Descriptor.SetFaceSummary(SummaryBefore->WithWaterAdded(BFSQueue));
+	}
 
 	UE_LOG(LogVoxelStreaming, Verbose, TEXT("Chunk (%d,%d,%d): PropagateWaterFromNeighbors — %d seeds, %d total propagated"),
 		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, NumSeeds, BFSQueue.Num());
@@ -8977,6 +9026,73 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 	}
 
 	return true;
+}
+
+TSharedPtr<const FVoxelChunkFaceSummary> UVoxelChunkManager::GetOrBuildFaceSummary(const FIntVector& ChunkCoord, FVoxelChunkState& State)
+{
+	if (State.Descriptor.FaceSummary.IsValid())
+	{
+		return State.Descriptor.FaceSummary;
+	}
+	const int32 CS = State.Descriptor.ChunkSize;
+	if (!FVoxelChunkFaceSummary::SupportsChunkSize(CS) || !State.Descriptor.HasVoxelDataAvailable())
+	{
+		return nullptr;
+	}
+	// The voxels the pull reads (G65): a far-compressed chunk without edits through its snapshot, else its own array (the
+	// generated voxels either way; the summary describes them, and the descriptor keeps it until a write).
+	TSharedPtr<const FVoxelChunkFaceSummary> Built;
+	if (State.Descriptor.Residency == EVoxelDataResidency::Uniform && State.Descriptor.bUniformValueValid)
+	{
+		Built = FVoxelChunkFaceSummary::BuildUniform(State.Descriptor.UniformValue, CS);
+	}
+	else if (State.Descriptor.IsCompact() && !(EditManager && EditManager->ChunkHasEdits(ChunkCoord)))
+	{
+		if (const TSharedPtr<const TArray<FVoxelData>> Snapshot = GetVoxelSnapshot(ChunkCoord, State))
+		{
+			Built = FVoxelChunkFaceSummary::Build(*Snapshot, CS);
+		}
+	}
+	else
+	{
+		Built = FVoxelChunkFaceSummary::Build(State.Descriptor.GetVoxelDataForRead(), CS);
+	}
+	if (Built.IsValid())
+	{
+		++WaterPullStats.SummariesBuilt;
+		State.Descriptor.SetFaceSummary(Built);
+	}
+	return Built;
+}
+
+UVoxelChunkManager::FFaceSummaryMemory UVoxelChunkManager::GetFaceSummaryMemory() const
+{
+	FFaceSummaryMemory Out;
+	for (const TPair<FIntVector, FVoxelChunkState>& Pair : ChunkStates)
+	{
+		const FChunkDescriptor& D = Pair.Value.Descriptor;
+		if (!D.HasVoxelDataAvailable())
+		{
+			continue;
+		}
+		++Out.ChunksWithData;
+		if (!D.FaceSummary.IsValid())
+		{
+			continue;
+		}
+		++Out.ChunksWithSummary;
+		Out.Bytes += static_cast<int64>(D.FaceSummary->GetAllocatedSize());
+		for (int32 Slot = 0; Slot < FVoxelChunkFaceSummary::NumFaces * 2; ++Slot)
+		{
+			switch (D.FaceSummary->Kinds[Slot])
+			{
+			case FVoxelChunkFaceSummary::EMaskKind::None: ++Out.MasksNone; break;
+			case FVoxelChunkFaceSummary::EMaskKind::All: ++Out.MasksAll; break;
+			default: ++Out.MasksBits; break;
+			}
+		}
+	}
+	return Out;
 }
 
 // ==================== 2D Water Tile System ====================
@@ -9045,6 +9161,7 @@ void UVoxelChunkManager::ProcessWaterRepulls()
 			continue;
 		}
 		++WaterRepullStats.Run;
+		++WaterPullStats.RepullCalls;
 		uint8 FloodedFaces = 0;
 		int32 FloodedVoxels = 0;
 		if (PropagateWaterFromNeighbors(ChunkCoord, &FloodedFaces, &FloodedVoxels))

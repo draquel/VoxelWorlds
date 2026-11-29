@@ -1578,6 +1578,68 @@ public:
 		return Out;
 	}
 
+	/**
+	 * What the water pull's face scans did since Initialize (G307), for tests and voxel.Water.Stats: the pulls (a mesh
+	 * submit's and the second pulls), the faces they tested by the faces' summaries (FVoxelChunkFaceSummary: two faces' bits
+	 * ANDed) or by reading the voxels, the voxels tested against the water's level and the seeds found.
+	 */
+	struct FWaterPullStats
+	{
+		/** Calls of PropagateWaterFromNeighbors, and of those the second pulls'. */
+		int64 Calls = 0;
+		int64 RepullCalls = 0;
+		/** Pulls that reached the face scan (the chunk has voxels and is not wholly above the water). */
+		int64 Scanned = 0;
+		/** Faces tested (a neighbour with voxels across them, not above the water). */
+		int64 Faces = 0;
+		/** Of those, tested by the summaries, and of those with no dry air on this side or no water on the other. */
+		int64 SummaryFaces = 0;
+		int64 SummaryFacesEmpty = 0;
+		/** Of those, tested by reading the voxels (voxel.Water.FaceSummary 0, or a size the summary does not fit). */
+		int64 VoxelFaces = 0;
+		/** Voxels tested against the water's level (dry air here, water across: the summaries' AND, or the scan's). */
+		int64 LevelTests = 0;
+		/** Faces with a seed, the seeds, and the pulls that seeded. */
+		int64 SeedFaces = 0;
+		int64 Seeds = 0;
+		int64 SeededPulls = 0;
+		/** Summaries built on the game thread (a chunk without one: generated with the summary off, or a test's chunk). */
+		int64 SummariesBuilt = 0;
+		/** voxel.Water.FaceSummaryVerify: pulls whose summary seeds were compared with the scan's, and how many differed. */
+		int64 Verified = 0;
+		int64 VerifyMismatches = 0;
+		/**
+		 * voxel.Water.PullCensus: of the faces tested by the summaries, those holding dry air under the water on this side
+		 * (each dry voxel tested against the level), those holding water on the other, and those holding both.
+		 */
+		int64 CensusDryUnderFaces = 0;
+		int64 CensusWaterFaces = 0;
+		int64 CensusBothFaces = 0;
+	};
+
+	/** @return The water pull's face scans since Initialize (see FWaterPullStats) */
+	const FWaterPullStats& GetWaterPullStats() const { return WaterPullStats; }
+
+	/**
+	 * The memory the chunks' face summaries hold (G307; voxel.Water.Stats). A summary is shared with the descriptor's copies,
+	 * so each counts once per chunk state.
+	 */
+	struct FFaceSummaryMemory
+	{
+		/** Chunk states with voxel data, and of those with a summary. */
+		int32 ChunksWithData = 0;
+		int32 ChunksWithSummary = 0;
+		/** The summaries' bytes (struct and words). */
+		int64 Bytes = 0;
+		/** Masks held as None, All and bits, over every summary's twelve. */
+		int64 MasksNone = 0;
+		int64 MasksAll = 0;
+		int64 MasksBits = 0;
+	};
+
+	/** @return The face summaries' memory over the chunk states (see FFaceSummaryMemory) */
+	FFaceSummaryMemory GetFaceSummaryMemory() const;
+
 	// ==================== Terrain Conditioning (Phase 6c) ====================
 
 	/**
@@ -3063,6 +3125,16 @@ private:
 	/** The water pull's second passes (GetWaterRepullStats). */
 	FWaterRepullStats WaterRepullStats;
 
+	/** The water pull's face scans (GetWaterPullStats). */
+	FWaterPullStats WaterPullStats;
+
+	/**
+	 * A chunk's face summary for the water pull (G307): the one its descriptor holds, else built from its voxels on the game
+	 * thread and kept (a chunk generated with voxel.Water.FaceSummary 0, or one a test made). Null for a chunk size the
+	 * summary does not fit.
+	 */
+	TSharedPtr<const FVoxelChunkFaceSummary> GetOrBuildFaceSummary(const FIntVector& ChunkCoord, FVoxelChunkState& State);
+
 	/** Chunks a system or editor edit changed since the last ProcessEditScatterReaders (their scatter re-extracts with their re-mesh). */
 	TSet<FIntVector> EditScatterEditedChunks;
 
@@ -3335,6 +3407,8 @@ private:
 		FVoxelData UniformValue;
 		/** FAsyncJobStamp::Serial of the dispatch that produced this result. */
 		uint32 DispatchSerial = 0;
+		/** The voxels' face summary for the water pull, built with them off the game thread (G307), or null. */
+		TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary;
 	};
 
 	/** Thread-safe queue for completed async generation results */
@@ -3376,10 +3450,11 @@ private:
 	 * post-passes already ran on the GPU inside the generation graph (AddVoxelPostPassDispatches),
 	 * so this only runs cubic-mode voxel-tree injection — on a thread-pool worker, never the game
 	 * thread (per-chunk volume work there caused multi-chunk frame spikes; readbacks arrive in
-	 * batches). Without tree injection the result is enqueued directly.
+	 * batches). Without tree injection the result is enqueued directly, with the face summary built as the readback landed
+	 * (G307); the injector's worker builds its own after injecting.
 	 */
 	void LaunchPostReadbackProcessing(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest GenRequest, TArray<FVoxelData> VoxelData, uint32 DispatchSerial,
-		bool bUniform = false, const FVoxelData& UniformValue = FVoxelData());
+		bool bUniform = false, const FVoxelData& UniformValue = FVoxelData(), TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary = nullptr);
 
 	/** Whether GPU-generated chunks get voxel trees injected after the readback (cubic heightmap worlds with tree templates). */
 	bool WillInjectTreesAfterReadback() const;
