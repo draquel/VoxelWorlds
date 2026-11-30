@@ -124,6 +124,9 @@ struct FVoxelChunkState
 	/** When the chunk's last mesh was submitted (FPlatformTime::Seconds; 0 = never): G296's measure of a mesh's age at its cook */
 	double MeshSubmitSeconds = 0.0;
 
+	/** When the chunk's last generation completed on its worker, until its first mesh submit after it (0 = none; G310) */
+	double GenerationCompleteSeconds = 0.0;
+
 	FVoxelChunkState() = default;
 
 	explicit FVoxelChunkState(const FIntVector& InChunkCoord)
@@ -729,6 +732,17 @@ public:
 	 * @return The snapshot, or null when the chunk has no voxel data
 	 */
 	TSharedPtr<const TArray<FVoxelData>> GetVoxelSnapshot(const FIntVector& ChunkCoord);
+
+	/**
+	 * GetVoxelSnapshot without waiting here: a far-compressed chunk's snapshot may still be decoding on a worker (G65), and
+	 * the decode to wait for comes back instead of running on the game thread (G310: the collision manager's arrival check
+	 * reads it a tick later). Game thread only.
+	 *
+	 * @param ChunkCoord Chunk coordinate
+	 * @param OutReady Receives the decode to wait for (invalid when the snapshot is filled now)
+	 * @return The snapshot (filled once OutReady completes), or null when the chunk has no voxel data
+	 */
+	TSharedPtr<const TArray<FVoxelData>> GetVoxelSnapshotNoWait(const FIntVector& ChunkCoord, UE::Tasks::FTask& OutReady);
 
 	/**
 	 * Whether a chunk has voxel data (resident or compressed), i.e. whether GetVoxelSnapshot would return one.
@@ -2011,6 +2025,21 @@ public:
 		float GenStoreMs = 0.0f;    // apply: move result into chunk state (frees any old data)
 		float GenNotifyMs = 0.0f;   // apply: OnChunkGenerationComplete (queues + neighbors + delegates)
 		int32 GenApplyCount = 0;    // completions applied this tick
+		// The apply's parts (G310): the store's uniform collapse (the array dropped), the face summaries' install
+		// (ProcessCompletedFaceSummaries), and within the notify the meshing queue's insert, the seam registry, the collision
+		// manager's arrival and the delegate.
+		float GenCollapseMs = 0.0f;
+		float GenFaceSumMs = 0.0f;
+		float GenMeshQueueMs = 0.0f;
+		float GenSeamsMs = 0.0f;
+		float GenCollArrivalMs = 0.0f;
+		float GenBroadcastMs = 0.0f;
+		int32 GenUniformCount = 0;  // applies collapsed to uniform this tick
+		int32 GenApplyLeft = 0;     // 1 when results were still queued after the drain (its cap reached)
+		float GenWaitMaxMs = 0.0f;  // the longest an applied result waited in the queue after its generation completed
+		float GenToMeshMs = 0.0f;   // summed over this tick's first submits after a generation: completion to submit
+		int32 GenToMeshCount = 0;   // those submits
+		float CollArrivalWaitMs = 0.0f; // the collision update's wait for the arrival checks' workers (G310)
 
 		// Meshing sub-phases (MeshingMs = launch + apply)
 		float MeshLaunchMs = 0.0f;  // ProcessMeshingQueue: snapshot + slices + dispatch
@@ -3454,6 +3483,8 @@ private:
 		uint32 DispatchSerial = 0;
 		/** The voxels' face summary for the water pull, built with them off the game thread (G307), or null. */
 		TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary;
+		/** When the result was queued (FPlatformTime::Seconds; 0 for a failure): the wait before its apply (G310). */
+		double CompletedSeconds = 0.0;
 	};
 
 	/** Thread-safe queue for completed async generation results */
@@ -3470,6 +3501,19 @@ private:
 	double SubmitScatterSecondsThisTick = 0.0;
 	double SubmitWaterSecondsThisTick = 0.0;
 	int32 SubmitsThisTick = 0;
+
+	/** The generation apply's notify parts (G310; reset each tick, filled in OnChunkGenerationComplete) */
+	double ApplyMeshQueueSecondsThisTick = 0.0;
+	double ApplySeamsSecondsThisTick = 0.0;
+	double ApplyCollArrivalSecondsThisTick = 0.0;
+	double ApplyBroadcastSecondsThisTick = 0.0;
+
+	/** From a generation's completion to its chunk's first mesh submit (G310; summed until the tick reports them) */
+	double GenerationToMeshSecondsThisTick = 0.0;
+	int32 GenerationToMeshCountThisTick = 0;
+
+	/** Count a chunk's first mesh submit since its generation completed in the G310 latency (its stamp cleared). */
+	void NoteGenerationToMesh(FVoxelChunkState& State);
 
 	/** Launch async noise generation for a chunk */
 	void LaunchAsyncGeneration(const FChunkLODRequest& Request, FVoxelNoiseGenerationRequest GenRequest);

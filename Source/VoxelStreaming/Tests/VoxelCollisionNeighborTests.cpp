@@ -9,6 +9,7 @@
 #include "VoxelCollisionManager.h"
 #include "VoxelWorldConfiguration.h"
 #include "Testing/VoxelTestChunkWorld.h"
+#include "Testing/VoxelTestScopedCVar.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -23,6 +24,13 @@
 //   load. Down-traces along each such face (inside the chunk's last voxel cell, at every voxel along the face) are
 //   compared with the same traces after re-cooking those chunks from scratch: identical, the re-cooks having come from
 //   neighbour arrivals (before the fix they differed).
+// - Collision.NeighborArrival.Shortcuts (G310): the same pass with voxel.Collision.ArrivalShortcuts 0 and 1, the far
+//   compression let down to the nearest band after two idle frames so cooked chunks are far-compressed when their
+//   neighbours arrive. With 1 an arrival's check takes a uniform chunk's slab from its value and reads the others (and a
+//   compressed neighbour's decode) on a worker, applied in the collision manager's update of the same tick; with 0 every
+//   slab is read in the generation's apply. Both sides: every face equals a fresh cook, no cook reads as air a neighbour
+//   that has data, no check is left pending once the pipeline is idle; side 1 took slabs from uniform values and read
+//   others on workers, side 0 neither.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCollisionNeighborTest
@@ -102,6 +110,9 @@ namespace VoxelCollisionNeighborTest
 		int32 BuriedHits = 0;  // stale hits where a fresh cook has nothing (walls inside solid rock)
 		int32 AuditStale = 0;  // AuditNeighborCooks: cooks that read as air a neighbour with data now, no re-cook pending
 		int32 AuditCooked = 0;
+		int64 UniformSlabs = 0;    // slabs an arrival check read from a uniform value (G310)
+		int64 OnWorkers = 0;       // arrival checks read on a worker (G310)
+		int32 Pending = 0;          // those not applied when the pipeline is idle
 		bool bSettled = false;
 	};
 
@@ -176,6 +187,9 @@ namespace VoxelCollisionNeighborTest
 		R.NeighborRecooks = Collision->GetTotalNeighborRecooks();
 		R.ArrivalsSkipped = Collision->GetTotalNeighborArrivalsSkipped();
 		R.ArrivalsSkippedSolid = Collision->GetTotalNeighborArrivalsSkippedSolid();
+		R.UniformSlabs = Collision->GetTotalArrivalUniformSlabs();
+		R.OnWorkers = Collision->GetTotalArrivalChecksOnWorkers();
+		R.Pending = Collision->GetPendingArrivalCheckCount();
 		{
 			int32 WithMissing = 0, Awaiting = 0;
 			Collision->AuditNeighborCooks(R.AuditCooked, WithMissing, R.AuditStale, Awaiting);
@@ -228,6 +242,39 @@ bool FVoxelCollisionNeighborArrivalTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Every face equals a fresh cook once its neighbour loaded"), On.Mismatches, 0);
 	TestTrue(TEXT("The re-cooks came from neighbour arrivals"), On.NeighborRecooks > 0);
 	TestEqual(TEXT("No cook reads as air a neighbour that has data"), On.AuditStale, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCollisionArrivalShortcutsTest, "VoxelWorlds.Collision.NeighborArrival.Shortcuts",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FVoxelCollisionArrivalShortcutsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCollisionNeighborTest;
+
+	// Cooked chunks far-compressed soon: their snapshots decode on a worker when a neighbour's arrival reads them.
+	VoxelTesting::FScopedCVar MinStride(TEXT("voxel.FarCompression.MinStride"), 1);
+	VoxelTesting::FScopedCVar IdleFrames(TEXT("voxel.FarCompression.IdleFrames"), 2);
+	FPassResult Sides[2];
+	for (int32 Side = 0; Side < 2; ++Side)
+	{
+		VoxelTesting::FScopedCVar Shortcuts(TEXT("voxel.Collision.ArrivalShortcuts"), Side);
+		Sides[Side] = RunPass(*this);
+		const FPassResult& R = Sides[Side];
+		AddInfo(FString::Printf(TEXT("ArrivalShortcuts %d: %d faces, %d probes, %d differ from a fresh cook; %lld neighbour re-cooks (arrivals needing none: %lld air, %lld solid); %lld slabs taken from a uniform value, %lld checks read on a worker (%d pending at the end); audit: %d of %d stale"),
+			Side, R.Faces, R.Probes, R.Mismatches, R.NeighborRecooks, R.ArrivalsSkipped, R.ArrivalsSkippedSolid, R.UniformSlabs,
+			R.OnWorkers, R.Pending, R.AuditStale, R.AuditCooked));
+		const FString Label = FString::Printf(TEXT(" (ArrivalShortcuts %d)"), Side);
+		TestTrue(TEXT("Streaming and collision settle") + Label, R.bSettled);
+		TestTrue(TEXT("Faces cooked before their neighbour loaded (non-vacuous)") + Label, R.Faces > 0 && R.Probes > 0);
+		TestEqual(TEXT("Every face equals a fresh cook once its neighbour loaded") + Label, R.Mismatches, 0);
+		TestEqual(TEXT("No cook reads as air a neighbour that has data") + Label, R.AuditStale, 0);
+		TestEqual(TEXT("No arrival check is left pending") + Label, R.Pending, 0);
+	}
+	TestEqual(TEXT("With the shortcuts off no slab is read from a uniform value"), Sides[0].UniformSlabs, static_cast<int64>(0));
+	TestEqual(TEXT("With the shortcuts off no check is read on a worker"), Sides[0].OnWorkers, static_cast<int64>(0));
+	TestTrue(TEXT("With the shortcuts on uniform chunks' slabs are taken from their values"), Sides[1].UniformSlabs > 0);
+	TestTrue(TEXT("With the shortcuts on the other slabs are read on workers"), Sides[1].OnWorkers > 0);
 	return true;
 }
 

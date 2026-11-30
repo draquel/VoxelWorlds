@@ -955,8 +955,10 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	Timing.GenPollMs = VoxelTickTiming::MsBetween(SubStart, SubEnd);
 	SubStart = SubEnd;
 	ProcessCompletedAsyncGenerations(Timing);
+	const double FaceSumStart = FPlatformTime::Seconds();
 	ProcessCompletedFaceSummaries();
 	SubEnd = FPlatformTime::Seconds();
+	Timing.GenFaceSumMs = VoxelTickTiming::MsBetween(FaceSumStart, SubEnd);
 	Timing.GenApplyMs = VoxelTickTiming::MsBetween(SubStart, SubEnd);
 	Timing.GenerationMs = VoxelTickTiming::MsBetween(SectionStart, SubEnd);
 
@@ -1008,6 +1010,11 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	Timing.RenderSubScatterMs = static_cast<float>(SubmitScatterSecondsThisTick * 1000.0);
 	Timing.RenderSubWaterMs = static_cast<float>(SubmitWaterSecondsThisTick * 1000.0);
 	Timing.RenderSubmitCount = SubmitsThisTick;
+	// From a generation's completion to its chunk's first mesh submit (G310), every submit since the last tick's report.
+	Timing.GenToMeshMs = static_cast<float>(GenerationToMeshSecondsThisTick * 1000.0);
+	Timing.GenToMeshCount = GenerationToMeshCountThisTick;
+	GenerationToMeshSecondsThisTick = 0.0;
+	GenerationToMeshCountThisTick = 0;
 
 	SubStart = SubEnd;
 	const int32 MaxUnloadsPerFrame = Configuration ? Configuration->MaxChunksToUnloadPerFrame : 8;
@@ -1130,6 +1137,7 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 		CollisionManager->Update(Context.ViewerPosition, DeltaTime, &TickBudget);
 		Timing.CollisionPrepMs = CollisionManager->LastPrepMs;
 		Timing.CollisionApplyMs = CollisionManager->LastApplyMs;
+		Timing.CollArrivalWaitMs = CollisionManager->LastArrivalWaitMs;
 		Timing.CollisionDestroysPending = CollisionManager->GetPendingDestroyCount();
 	}
 	Timing.CollisionMs = VoxelTickTiming::MsSince(SectionStart);
@@ -2237,6 +2245,18 @@ TSharedPtr<const TArray<FVoxelData>> UVoxelChunkManager::GetVoxelSnapshot(const 
 		return nullptr;
 	}
 	return GetVoxelSnapshot(ChunkCoord, *State);
+}
+
+TSharedPtr<const TArray<FVoxelData>> UVoxelChunkManager::GetVoxelSnapshotNoWait(const FIntVector& ChunkCoord, UE::Tasks::FTask& OutReady)
+{
+	OutReady = UE::Tasks::FTask();
+	const VoxelResidencyStats::FReadScope ResidencyReadScope(TEXT("snapshot"));
+	FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
+	if (!bIsInitialized || !State || !State->Descriptor.HasVoxelDataAvailable())
+	{
+		return nullptr;
+	}
+	return GetVoxelSnapshot(ChunkCoord, *State, &OutReady);
 }
 
 bool UVoxelChunkManager::HasChunkVoxelData(const FIntVector& ChunkCoord) const
@@ -5619,6 +5639,7 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 				}
 				Result.VoxelData = MoveTemp(VoxelData);
 			}
+			Result.CompletedSeconds = FPlatformTime::Seconds();
 			This->CompletedGenerationQueue.Enqueue(MoveTemp(Result));
 		}
 	});
@@ -5632,6 +5653,13 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 
 	double StoreSeconds = 0.0;
 	double NotifySeconds = 0.0;
+	double CollapseSeconds = 0.0;
+	double WaitMaxSeconds = 0.0;
+	int32 UniformCount = 0;
+	ApplyMeshQueueSecondsThisTick = 0.0;
+	ApplySeamsSecondsThisTick = 0.0;
+	ApplyCollArrivalSecondsThisTick = 0.0;
+	ApplyBroadcastSecondsThisTick = 0.0;
 
 	// Bounded drain: results beyond this tick's budget stay queued (see VoxelDrainBounded).
 	VoxelDrainBounded(CompletedGenerationQueue, MaxProcessPerFrame, [&](FAsyncGenerationResult& Result) -> bool
@@ -5661,16 +5689,32 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 			if (State)
 			{
 				double T0 = FPlatformTime::Seconds();
-				State->Descriptor.SetResidentVoxelData(MoveTemp(Result.VoxelData), MoveTemp(Result.FaceSummary));
+				if (Result.CompletedSeconds > 0.0)
+				{
+					WaitMaxSeconds = FMath::Max(WaitMaxSeconds, T0 - Result.CompletedSeconds);
+				}
+				State->GenerationCompleteSeconds = Result.CompletedSeconds;
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Store);
+					State->Descriptor.SetResidentVoxelData(MoveTemp(Result.VoxelData), MoveTemp(Result.FaceSummary));
+				}
 				// A uniform chunk is collapsed now rather than after far compression's idle wait (G67): its readers take
 				// the shared uniform snapshot (G69) and point queries its value, so nothing expands it again.
-				if (Result.bUniform && State->Descriptor.CollapseToUniform(Result.UniformValue))
+				if (Result.bUniform)
 				{
-					++UniformAtGenerationCount;
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Collapse);
+					const double C0 = FPlatformTime::Seconds();
+					if (State->Descriptor.CollapseToUniform(Result.UniformValue))
+					{
+						++UniformAtGenerationCount;
+						++UniformCount;
+					}
+					CollapseSeconds += FPlatformTime::Seconds() - C0;
 				}
 				// The water pull's face summary (G307), where the generation did not build it (a GPU readback's voxels).
 				if (!State->Descriptor.FaceSummary.IsValid() && CVarWaterFaceSummary.GetValueOnGameThread() != 0)
 				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_FaceSummaryLaunch);
 					LaunchFaceSummaryBuild(Result.ChunkCoord, *State);
 				}
 				double T1 = FPlatformTime::Seconds();
@@ -5699,6 +5743,14 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 	Timing.GenStoreMs = static_cast<float>(StoreSeconds * 1000.0);
 	Timing.GenNotifyMs = static_cast<float>(NotifySeconds * 1000.0);
 	Timing.GenApplyCount = ProcessedCount;
+	Timing.GenCollapseMs = static_cast<float>(CollapseSeconds * 1000.0);
+	Timing.GenUniformCount = UniformCount;
+	Timing.GenMeshQueueMs = static_cast<float>(ApplyMeshQueueSecondsThisTick * 1000.0);
+	Timing.GenSeamsMs = static_cast<float>(ApplySeamsSecondsThisTick * 1000.0);
+	Timing.GenCollArrivalMs = static_cast<float>(ApplyCollArrivalSecondsThisTick * 1000.0);
+	Timing.GenBroadcastMs = static_cast<float>(ApplyBroadcastSecondsThisTick * 1000.0);
+	Timing.GenApplyLeft = CompletedGenerationQueue.IsEmpty() ? 0 : 1;
+	Timing.GenWaitMaxMs = static_cast<float>(WaitMaxSeconds * 1000.0);
 }
 
 void UVoxelChunkManager::ProcessPendingGPUReadbacks()
@@ -5819,6 +5871,7 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 		Result.UniformValue = UniformValue;
 		Result.VoxelData = MoveTemp(VoxelData);
 		Result.DispatchSerial = DispatchSerial;
+		Result.CompletedSeconds = FPlatformTime::Seconds();
 		CompletedGenerationQueue.Enqueue(MoveTemp(Result));
 		return;
 	}
@@ -5882,6 +5935,7 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 			}
 			Result.VoxelData = MoveTemp(VoxelData);
 			Result.DispatchSerial = DispatchSerial;
+			Result.CompletedSeconds = FPlatformTime::Seconds();
 			This->CompletedGenerationQueue.Enqueue(MoveTemp(Result));
 		}
 	});
@@ -8360,8 +8414,19 @@ void UVoxelChunkManager::DispatchFarCompression(const FIntVector& ChunkCoord, FC
 
 // ==================== Generation/Meshing Callbacks ====================
 
+void UVoxelChunkManager::NoteGenerationToMesh(FVoxelChunkState& State)
+{
+	if (State.GenerationCompleteSeconds > 0.0)
+	{
+		GenerationToMeshSecondsThisTick += State.MeshSubmitSeconds - State.GenerationCompleteSeconds;
+		++GenerationToMeshCountThisTick;
+		State.GenerationCompleteSeconds = 0.0;
+	}
+}
+
 void UVoxelChunkManager::OnChunkGenerationComplete(const FIntVector& ChunkCoord)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Notify);
 	FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
 	if (!State || State->State != EChunkState::Generating)
 	{
@@ -8376,8 +8441,15 @@ void UVoxelChunkManager::OnChunkGenerationComplete(const FIntVector& ChunkCoord)
 	Request.LODLevel = State->LODLevel;
 	Request.Priority = State->Priority;
 
-	AddToMeshingQueue(Request);
-	SetChunkState(ChunkCoord, EChunkState::PendingMeshing);
+	double PartStart = FPlatformTime::Seconds();
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_MeshQueue);
+		AddToMeshingQueue(Request);
+		SetChunkState(ChunkCoord, EChunkState::PendingMeshing);
+	}
+	double PartEnd = FPlatformTime::Seconds();
+	ApplyMeshQueueSecondsThisTick += PartEnd - PartStart;
+	PartStart = PartEnd;
 
 	// No neighbour re-meshes: chunk meshes never read neighbour data. This chunk's arrival restales
 	// the seams it participates in, through the registry below.
@@ -8386,21 +8458,33 @@ void UVoxelChunkManager::OnChunkGenerationComplete(const FIntVector& ChunkCoord)
 	// seams). ContentVersion is the seam-invalidation key; rendered LOD is not set yet (mesh follows).
 	if (SeamRegistry.IsValid())
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Seams);
 		SeamRegistry->RegisterChunk(ChunkCoord, State->Descriptor.ContentVersion, State->MeshedLODLevel);
 	}
+	PartEnd = FPlatformTime::Seconds();
+	ApplySeamsSecondsThisTick += PartEnd - PartStart;
+	PartStart = PartEnd;
 
 	// Collision is cooked whole-chunk with its 26 neighbours' voxels, a missing one read as air: re-cook the neighbours
 	// that were cooked before this chunk had data (G32: stale collision strips along chunk faces).
 	if (CollisionManager)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_CollisionArrival);
 		CollisionManager->OnChunkVoxelDataAvailable(ChunkCoord);
 	}
+	PartEnd = FPlatformTime::Seconds();
+	ApplyCollArrivalSecondsThisTick += PartEnd - PartStart;
+	PartStart = PartEnd;
 
 	// New voxel data has no water pulled from the neighbours yet: its first mesh submit does that (G58).
 	State->bWaterSettled = false;
 
 	// Fire event
-	OnChunkGenerated.Broadcast(ChunkCoord);
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Broadcast);
+		OnChunkGenerated.Broadcast(ChunkCoord);
+	}
+	ApplyBroadcastSecondsThisTick += FPlatformTime::Seconds() - PartStart;
 
 	UE_LOG(LogVoxelStreaming, Verbose, TEXT("Chunk (%d, %d, %d) generation complete"),
 		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
@@ -8529,6 +8613,7 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 					SubmitRendererSecondsThisTick += FPlatformTime::Seconds() - RendT0;
 					State->MeshedLODLevel = PendingMeshQueue[i].LODLevel;
 					State->MeshSubmitSeconds = FPlatformTime::Seconds();
+					NoteGenerationToMesh(*State);
 					if (CollisionManager)
 					{
 						CollisionManager->NoteChunkMeshSubmitted(ChunkCoord, State->MeshedLODLevel);
@@ -8634,6 +8719,7 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 		// LOD level for MergeLODBoundaryCells and transition face setup.
 		State->MeshedLODLevel = PendingMesh.LODLevel;
 		State->MeshSubmitSeconds = FPlatformTime::Seconds();
+		NoteGenerationToMesh(*State);
 		if (CollisionManager)
 		{
 			CollisionManager->NoteChunkMeshSubmitted(ChunkCoord, State->MeshedLODLevel);
