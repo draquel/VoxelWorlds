@@ -342,6 +342,17 @@ would ("Neighbour re-cooks on a server process", below, D201); the old body stay
 `Collision.{NeighborArrival,EditNeighbors}`). `voxel.Collision.AuditNeighbors`
 lists cooks that read a neighbour as air and are stale.
 
+A chunk to cook again is dirty (`FChunkCollisionData::bNeedsUpdate`): an edit marks the chunk and its face neighbours
+(`MarkChunkDirty`) and the edge and corner neighbours it reaches (`MarkNeighborsDirtyForEdit`), and a neighbour's arrival
+marks the chunk once its arrivals are folded (`ProcessNeighborRecooks`). Every tick, `ProcessDirtyChunks` requests each
+dirty chunk that is not cooking again at its priority now (`GetDirtyPriority`), which moves it up the queue when the
+focus came nearer; the chunk stays dirty until its cook launches. The chunk's turning dirty is logged once, at Log, with
+why (`LogVoxelCollision`: `Chunk (X,Y,Z) dirty collision queued for regeneration (an edit)`, `(an edit's edge or corner
+neighbour)`, `(a neighbour's voxels arrived)`); each tick's request is logged at VeryVerbose only (G313). Logged at Log
+on every request, a dedicated server process, whose re-cooks wait behind its first cooks, wrote the line 48,000 to
+53,000 times in a session of `Scripts/qa/server_process.py` (two thirds of its log, up to 972 a second) and spent 5.9 s
+of its game thread in `ProcessDirtyChunks` doing it (1.2 ms a tick on average, against 7 µs with the line not written).
+
 **The arrival check off the generation's apply** (G310). The check runs in `OnChunkGenerationComplete`, inside the
 chunk manager's apply of completed generations, once for every cooked neighbour that read the arrived chunk as air: it
 read the arrived chunk's slab and the neighbour's, and a far-compressed neighbour's snapshot was decoded for it on the

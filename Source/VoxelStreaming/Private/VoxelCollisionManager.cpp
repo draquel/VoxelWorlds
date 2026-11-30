@@ -681,8 +681,11 @@ void UVoxelCollisionManager::ProcessDirtyChunks(const FVector& ViewerPosition)
 			// Request regeneration
 			RequestCollision(Data.ChunkCoord, Priority);
 
-			UE_LOG(LogVoxelCollision, Log, TEXT("Chunk (%d,%d,%d) dirty collision queued for regeneration"),
-				Data.ChunkCoord.X, Data.ChunkCoord.Y, Data.ChunkCoord.Z);
+			// Requested again every tick the chunk waits, with its priority now: at VeryVerbose. The chunk's turning dirty is
+			// logged once, with why, where it is marked (G313: at Log here a dedicated server process whose cooks lag its
+			// window wrote tens of thousands of these lines a session).
+			UE_LOG(LogVoxelCollision, VeryVerbose, TEXT("Chunk (%d,%d,%d) dirty collision requested (priority=%.1f)"),
+				Data.ChunkCoord.X, Data.ChunkCoord.Y, Data.ChunkCoord.Z, Priority);
 		}
 	}
 }
@@ -693,12 +696,22 @@ void UVoxelCollisionManager::MarkChunkDirty(const FIntVector& ChunkCoord)
 {
 	if (FChunkCollisionData* Data = CollisionData.Find(ChunkCoord))
 	{
+		// Logged once when the chunk turns dirty for an edit (G313); marked again before its re-cook launches, at Verbose.
+		const bool bTurnsDirty = !Data->bNeedsUpdate || Data->bNeighborRecookOnly;
 		Data->bNeedsUpdate = true;
 		// An edit's re-cook keeps the edit priority, even when a neighbour's arrival marked the chunk first.
 		Data->bNeighborRecookOnly = false;
 
-		UE_LOG(LogVoxelCollision, Verbose, TEXT("Chunk (%d,%d,%d) collision marked dirty"),
-			ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+		if (bTurnsDirty)
+		{
+			UE_LOG(LogVoxelCollision, Log, TEXT("Chunk (%d,%d,%d) dirty collision queued for regeneration (an edit)"),
+				ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+		}
+		else
+		{
+			UE_LOG(LogVoxelCollision, Verbose, TEXT("Chunk (%d,%d,%d) collision marked dirty"),
+				ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+		}
 	}
 }
 
@@ -1082,6 +1095,12 @@ int32 UVoxelCollisionManager::MarkNeighborsDirtyForEdit(const FIntVector& Edited
 				continue;
 			}
 		}
+		if (!Data->bNeedsUpdate || Data->bNeighborRecookOnly)
+		{
+			// Once when it turns dirty for the edit (G313), as MarkChunkDirty logs the edited chunk and its face neighbours.
+			UE_LOG(LogVoxelCollision, Log, TEXT("Chunk (%d,%d,%d) dirty collision queued for regeneration (an edit's edge or corner neighbour)"),
+				NeighborCoord.X, NeighborCoord.Y, NeighborCoord.Z);
+		}
 		Data->bNeedsUpdate = true;
 		Data->bNeighborRecookOnly = false;
 		++Marked;
@@ -1128,6 +1147,9 @@ void UVoxelCollisionManager::ProcessNeighborRecooks()
 			Data->bNeedsUpdate = true;
 			Data->bNeighborRecookOnly = true;
 			++TotalNeighborRecooks;
+			// Once when it turns dirty (G313); ProcessDirtyChunks requests it again each tick it waits, at VeryVerbose.
+			UE_LOG(LogVoxelCollision, Log, TEXT("Chunk (%d,%d,%d) dirty collision queued for regeneration (a neighbour's voxels arrived)"),
+				It->X, It->Y, It->Z);
 		}
 		It.RemoveCurrent();
 	}
