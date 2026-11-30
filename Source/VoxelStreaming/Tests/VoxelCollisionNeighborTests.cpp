@@ -24,7 +24,7 @@
 //   load. Down-traces along each such face (inside the chunk's last voxel cell, at every voxel along the face) are
 //   compared with the same traces after re-cooking those chunks from scratch: identical, the re-cooks having come from
 //   neighbour arrivals (before the fix they differed).
-// - Collision.NeighborArrival.Shortcuts (G310): the same pass with voxel.Collision.ArrivalShortcuts 0 and 1, the far
+// - Collision.ArrivalShortcuts (G310): the same pass with voxel.Collision.ArrivalShortcuts 0 and 1, the far
 //   compression let down to the nearest band after two idle frames so cooked chunks are far-compressed when their
 //   neighbours arrive. With 1 an arrival's check takes a uniform chunk's slab from its value and reads the others (and a
 //   compressed neighbour's decode) on a worker, applied in the collision manager's update of the same tick; with 0 every
@@ -245,7 +245,7 @@ bool FVoxelCollisionNeighborArrivalTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCollisionArrivalShortcutsTest, "VoxelWorlds.Collision.NeighborArrival.Shortcuts",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCollisionArrivalShortcutsTest, "VoxelWorlds.Collision.ArrivalShortcuts",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
 bool FVoxelCollisionArrivalShortcutsTest::RunTest(const FString& Parameters)

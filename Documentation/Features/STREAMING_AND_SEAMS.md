@@ -351,7 +351,7 @@ are read by one worker task an arrival (`VoxelWorker_CollisionArrival`, after th
 collision manager applies first in its `Update` of the same tick (`ApplyArrivalChecks`, waiting for a task not done):
 the same arrivals skipped, the same re-cooks requested in the same tick, before anything in the update reads them. A
 neighbour with edits is read on the game thread as before (its snapshot would be an edit-merged copy). `voxel.Collision.ArrivalShortcuts 0`
-is the old path; test `Collision.NeighborArrival.Shortcuts`.
+is the old path; test `Collision.ArrivalShortcuts`.
 
 **A chunk with no surface is not meshed** (G283). A cook that would read no surface, the chunk's voxels and every plane
 it reads of its 26 neighbours on one side, is ready-empty without the mesher: on the game thread when the chunk and its
