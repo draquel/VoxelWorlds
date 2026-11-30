@@ -217,6 +217,27 @@ chunk meshes alone, a figure no buffer had: records older than G119 read low aga
   79. A teleport's frame P95 and a walk's P95 and P99 did not move beyond their spread: walking the scans were about
   0.06 ms a frame (200 to 220 ms a minute), 1.4 to 2.2 % of the frames at or over P99. The parent project's
   `Scripts/qa/water_pulls.py` splits a trace's pulls into the submits' and the second pulls'.
+- **The generation's apply was the collision manager's arrival check** (G310, closed 2026-11-30). Walking, the chunk
+  manager's longest ticks held an apply stage of 5 to 7.6 ms (`ProcessCompletedAsyncGenerations`), outside the tick
+  budget. The probe's apply columns and a trace's scopes split it: each such stage was a full drain of eight ordinary
+  applies, the store, the uniform collapse and the face summaries' install next to nothing, the meshing queue's insert and
+  the seam registry about 0.4 ms each, and 3 to 4.8 ms the collision manager's check of the cooked neighbours that had
+  read the arriving chunk as air (`OnChunkVoxelDataAvailable`): their slabs read voxel by voxel and a far-compressed
+  neighbour's snapshot decoded on the game thread (the meshing queue's prefetch launched that decode a moment before and
+  the wait ran it inline). Those checks now take a uniform chunk's slab from its value and read the rest on a worker
+  task an arrival, applied first in the collision manager's update of the same tick (`STREAMING_AND_SEAMS.md`,
+  "Collision cooking"; `voxel.Collision.ArrivalShortcuts 0` is the old path): the same skips and re-cooks in the same
+  tick, the update waiting for a task in 0 to 3 ticks of a run (1.4 ms at most). Alternated in one editor, the longest
+  apply stage walking on VoxelDemo 1.9 to 2.5 ms against 6.6 to 6.9 (two walks of 200 s a side), the block world
+  (`Review_Cubic`) 2.3 to 2.4 against 6.4 to 6.7 and the review planet 2.9 against 6.2 to 6.4 (two walks of 150 s a side),
+  no apply stage of 4 ms or more against 1.2 to 2.4 a minute, VoxelDemo's ticks of 8 ms or more 0 to 0.3 a minute against
+  1.8 to 2.4, its longest 8.0 to 8.2 ms against 9.5 to 10.4. After a teleport the applies were already short (a stage at
+  most 1.2 to 2.5 ms; 0.4 to 0.9 now). The frame did not move: walking, of the frames at or over P95 0 or 1 in 590 held an
+  apply stage of 4 ms or more and none over P99, so the long ticks fit in the frame's slack (P50 16.7 ms, P95 17.8 to
+  18.7, P99 21.2 to 23.8 either way). The ground after a teleport (0.21 to 0.39 s), the last cook, a chunk's time from
+  its generation to its first mesh submit (16 to 22 ms) and the window's completion did not move beyond the runs'
+  drift, and `voxel.Collision.AuditNeighbors` found no stale cook on either side. `voxel.Stream.Probe` records the apply
+  stage's parts and the parent project's `Scripts/qa/apply_ticks.py` tables them per phase.
 
 ---
 
