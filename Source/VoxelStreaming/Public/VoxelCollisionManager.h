@@ -916,7 +916,9 @@ protected:
 	};
 
 	/**
-	 * Process dirty chunks that need collision regeneration (from edits).
+	 * Request again, at its priority now, every dirty chunk that is not cooking (an edit, an edit's edge or corner
+	 * neighbour, a neighbour's arrival). Each request is logged at VeryVerbose only: the chunk's turning dirty is logged
+	 * once, with why, where it is marked (G313).
 	 */
 	void ProcessDirtyChunks(const FVector& ViewerPosition);
 
