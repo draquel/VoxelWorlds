@@ -649,6 +649,24 @@ above the density isosurface that smooth meshing draws. The game systems use the
 
 Cubic forces LOD off (`IsLODEnabled()`, D7) and meshes interiors plus face seams only.
 
+The cubic chunk pass (`FVoxelCPUCubicMesher`: a mesh job's Interior domain and a collision cook's WholeChunk) builds a
+face mask for each slice of each of the six face directions and merges it greedily (or, with `bUseGreedyMeshing` off,
+emits a quad per face). Since G311 the masks come from two bit rows per row of the chunk along X, made once from the
+voxel array in its own order: which voxels are solid, and which are solid and occlude (not a non-occluding material such
+as leaves). A face shows where a solid voxel's neighbour across it is not an occluding solid while the voxel itself
+occludes (`ShouldRenderFace`), so a row of 64 is tested at once: across an X face by shifting the row, across a Y or Z
+face against the next row. The WholeChunk domain reads its six neighbour planes once into rows of their own for the
+boundary slices (a missing plane, or one of another size, is air). A slice with no face is skipped, and the merge skips
+the mask's rows with no face. The mesh is the same, array for array, as reading every voxel and its neighbour for each
+of the 6 x 64 slices, which `voxel.Mesh.CubicRowMasks 0` still does (tests `VoxelWorlds.Meshing.Cubic.RowMasksSame`,
+`VoxelWorlds.Streaming.Cubic.RowMasks`; `voxel.Mesh.CubicRowMasksCheck 1` compares every pass in play). On
+`Review_Cubic` a 64-voxel mesh job's pass is 1.2 to 1.5 ms against 24 to 28 (`voxel.Mesh.CubicStats` with
+`voxel.Mesh.CubicStageTimes 1`: the rows 0.34 ms, the masks 0.26, the merge 0.73 of which the quads' attributes 0.39;
+the voxel reads were 20.8 ms of masks, the ±X faces' the dearest, and 6.4 of a merge that scanned all 378 slices), a
+cook's 1.8 to 2.7 against 28 to 36. About a third of a teleport's mesh jobs are of chunks with no solid voxel and a tenth
+of chunks all solid; such a pass costs 0.4 ms against 11 (all air) and 29 (all stone) on the voxel path (the bench `VoxelWorlds.Meshing.Cubic.RowMasksBench`, which also meshes a 64-voxel terrain chunk of 24,000 quads in 5.8 ms against 25). The face seams read their two planes voxel by voxel
+(0.4 ms a seam job).
+
 ---
 
 ## Valleys
