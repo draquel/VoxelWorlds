@@ -511,4 +511,154 @@ bool FVoxelCubicStreamingTwoWorldsOwnAtlasesTest::RunTest(const FString& Paramet
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCubicStreamingRowMasksTest,
+	"VoxelWorlds.Streaming.Cubic.RowMasks",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCubicStreamingRowMasksTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCubicStreamingTestUtils;
+
+	// The cubic chunk pass's row masks against its voxel masks (G311) on the chunks a real chunk manager generated: a
+	// block world of 32-voxel chunks with caves and a sea (water air), each loaded chunk meshed both ways in the Interior
+	// domain (a mesh job) and the WholeChunk domain with its loaded neighbours' planes (a collision cook; a neighbour not
+	// loaded is missing), and again with every plane missing, then the same after an edit (a dug sphere and placed
+	// leaves); greedy and simple, the world's material table. The meshes must be the same array for array.
+	VoxelTesting::FTestChunkWorld Test;
+	Test.Create(TEXT("VoxelCubicRowMasksTestWorld"));
+	UVoxelWorldConfiguration* Config = Test.Config;
+	Config->WorldMode = EWorldMode::InfinitePlane;
+	Config->MeshingMode = EMeshingMode::Cubic;
+	Config->bUseGreedyMeshing = true;
+	Config->bCalculateAO = true;
+	Config->ChunkSize = 32;
+	Config->VoxelSize = 100.0f;
+	Config->ViewDistance = 6000.0f;
+	Config->bUseGPUGeneration = false;
+	Config->bGenerateCollision = false;
+	Config->bEnableScatter = false;
+	Config->bEnableWaterLevel = true;
+	Config->bEnableCaves = true;
+	Config->NoiseParams.Seed = 9311;
+	Config->NoiseParams.Frequency = 0.003f;
+	Config->NoiseParams.Octaves = 4;
+	Test.ClampLODBandsToViewDistance();
+	Test.StartManager();
+	const float SurfaceZ = Test.Manager->GetGeneratedSurfacePoint(FVector(0.0f, 0.0f, 0.0)).Z;
+	Test.SetViewer(FVector(0.0, 0.0, SurfaceZ + 200.0));
+	TestTrue(TEXT("The pipeline settled"), Test.Settle(90.0));
+
+	UVoxelChunkManager* Manager = Test.Manager;
+	TArray<FIntVector> Loaded;
+	Manager->GetLoadedChunks(Loaded);
+	const TSet<FIntVector> LoadedSet(Loaded);
+	const int32 N = Config->ChunkSize;
+	TestTrue(TEXT("A neighbourhood streamed in"), Loaded.Num() >= 27);
+
+	int32 Compared = 0;
+	int32 Different = 0;
+	int32 WithFaces = 0;
+	int32 Edited = 0;
+	for (int32 Greedy = 1; Greedy >= 0; --Greedy)
+	{
+		FVoxelCPUCubicMesher Mesher;
+		Mesher.Initialize();
+		FVoxelMeshingConfig MeshConfig = Manager->GetMesherPtr()->GetConfig();
+		MeshConfig.bUseGreedyMeshing = Greedy != 0;
+		Mesher.SetConfig(MeshConfig);
+		const auto Compare = [this, &Mesher, &Compared, &Different, &WithFaces](const FVoxelMeshingRequest& Request, const TCHAR* What)
+		{
+			FChunkMeshData Voxels, Rows;
+			FVoxelMeshingStats VoxelStats, RowStats;
+			Mesher.GenerateMeshCPUWithPath(Request, Voxels, VoxelStats, FVoxelCPUCubicMesher::EMaskPath::Voxels);
+			Mesher.GenerateMeshCPUWithPath(Request, Rows, RowStats, FVoxelCPUCubicMesher::EMaskPath::Rows);
+			const bool bSame = FVoxelCPUCubicMesher::AreMeshesIdentical(Voxels, Rows) && VoxelStats.FaceCount == RowStats.FaceCount
+				&& VoxelStats.SolidVoxelCount == RowStats.SolidVoxelCount && VoxelStats.CulledFaceCount == RowStats.CulledFaceCount;
+			++Compared;
+			WithFaces += Voxels.Positions.Num() > 0 ? 1 : 0;
+			if (!bSame)
+			{
+				++Different;
+				AddError(FString::Printf(TEXT("Chunk %s, %s: the row masks mesh differently (%d against %d vertices)"),
+					*Request.ChunkCoord.ToString(), What, Rows.Positions.Num(), Voxels.Positions.Num()));
+			}
+		};
+		for (const FIntVector& Coord : Loaded)
+		{
+			TSharedPtr<const TArray<FVoxelData>> Own = Manager->GetVoxelSnapshot(Coord);
+			if (!Own.IsValid() || Own->Num() != N * N * N)
+			{
+				continue;
+			}
+			FVoxelMeshingRequest Request;
+			Request.ChunkCoord = Coord;
+			Request.ChunkSize = N;
+			Request.VoxelSize = Config->VoxelSize;
+			Request.VoxelData = *Own;
+			for (int32 Edit = 0; Edit < 2; ++Edit)
+			{
+				if (Edit == 1)
+				{
+					// An edited chunk: a sphere dug at the chunk's middle and a row of leaves placed across it.
+					bool bChanged = false;
+					for (int32 Z = 0; Z < N; ++Z)
+					for (int32 Y = 0; Y < N; ++Y)
+					for (int32 X = 0; X < N; ++X)
+					{
+						FVoxelData& V = Request.VoxelData[X + Y * N + Z * N * N];
+						if (FVector::DistSquared(FVector(X, Y, Z), FVector(N * 0.5)) < FMath::Square(N / 4.0))
+						{
+							bChanged |= !V.IsAir();
+							V = FVoxelData::Air();
+						}
+						else if (Y == N / 2 && Z == N / 2 + N / 4 + 1)
+						{
+							V = FVoxelData::Solid(EVoxelMaterial::Leaves);
+							bChanged = true;
+						}
+					}
+					Edited += bChanged ? 1 : 0;
+				}
+				Request.MeshCellDomain = EVoxelMeshCellDomain::Interior;
+				Compare(Request, Edit ? TEXT("interior, edited") : TEXT("interior"));
+				Request.MeshCellDomain = EVoxelMeshCellDomain::WholeChunk;
+				TArray<FVoxelData>* Target[6] = { &Request.NeighborXPos, &Request.NeighborXNeg, &Request.NeighborYPos,
+					&Request.NeighborYNeg, &Request.NeighborZPos, &Request.NeighborZNeg };
+				for (int32 Face = 0; Face < 6; ++Face)
+				{
+					Target[Face]->Reset();
+				}
+				Compare(Request, Edit ? TEXT("whole chunk, no neighbour, edited") : TEXT("whole chunk, no neighbour"));
+				for (int32 Axis = 0; Axis < 3; ++Axis)
+				{
+					for (int32 Side = 0; Side < 2; ++Side)
+					{
+						FIntVector NCoord = Coord;
+						NCoord[Axis] += (Side == 0) ? 1 : -1;
+						TSharedPtr<const TArray<FVoxelData>> Neighbor;
+						if (LoadedSet.Contains(NCoord))
+						{
+							Neighbor = Manager->GetVoxelSnapshot(NCoord);
+						}
+						if (Neighbor.IsValid() && Neighbor->Num() == N * N * N)
+						{
+							*Target[Axis * 2 + Side] = FaceSlice(*Neighbor, N, Axis, (Side == 0) ? 0 : N - 1);
+						}
+					}
+				}
+				Compare(Request, Edit ? TEXT("whole chunk, loaded neighbours, edited") : TEXT("whole chunk, loaded neighbours"));
+			}
+		}
+		Mesher.Shutdown();
+	}
+	AddInfo(FString::Printf(TEXT("%d chunks loaded; %d meshes compared both ways (%d with faces, %d chunks edited), %d different"),
+		Loaded.Num(), Compared, WithFaces, Edited, Different));
+	TestTrue(TEXT("The chunks make faces"), WithFaces > 0);
+	TestTrue(TEXT("The edits changed chunks"), Edited > 0);
+	TestEqual(TEXT("Every mesh the same both ways"), Different, 0);
+
+	Test.Stop();
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS
