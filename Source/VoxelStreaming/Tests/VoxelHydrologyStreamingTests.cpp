@@ -6,6 +6,8 @@
 #include "Testing/VoxelTestChunkWorld.h"
 #include "VoxelChunkManager.h"
 #include "VoxelHydrologyNetwork.h"
+#include "VoxelPolyline.h"
+#include "VoxelValleyNetwork.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
 
@@ -476,6 +478,195 @@ bool FVoxelHydrologyWorldTest::RunTest(const FString& Parameters)
 
 	W.Stop();
 	Hydrology->RemoveFromRoot();
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Streaming.Hydrology.BuildOnce (G312): a build that waits makes the same hydrology however it is run. A world's start
+// warms its disc in one parallel build; until G312 every thread worked out the lakes, river systems and valley river
+// pieces it missed, and the first stored was kept. With voxel.Water.Hydrology.WarmUpOnce each is worked out once (a
+// thread that wants one another is working out waits for it), and voxel.Water.Hydrology.WarmUpBatchSquares sets the
+// descents' squares a batch (0: spread over the workers). The network warmed every way (today's, once-only, spread,
+// a square a batch, on one thread) keeps the same tiles, descents, lakes, systems and valley river pieces, field for
+// field (FVoxelHydrologyNetwork::ComputeDigest), on a plane, on a plane with valleys and on a planet; regions prepared
+// together (PrepareWaterBodies) the same with and without once-only; and once-only works nothing out twice.
+// ---------------------------------------------------------------------------
+
+namespace VoxelHydrologyBuildOnceTest
+{
+	/** One way of running a build that waits */
+	struct FWay
+	{
+		const TCHAR* Name;
+		int32 Once;
+		int32 SquaresPerBatch; // 0: spread over the workers
+		bool bSingleThread;
+	};
+
+	const FWay Ways[] = {
+		{ TEXT("16 a batch, each thread its own (until G312)"), 0, 16, false },
+		{ TEXT("once-only, 16 a batch"), 1, 16, false },
+		{ TEXT("once-only, spread"), 1, 0, false },
+		{ TEXT("once-only, a square a batch"), 1, 1, false },
+		{ TEXT("once-only on one thread"), 1, 16, true },
+		{ TEXT("each its own on one thread"), 0, 16, true },
+	};
+
+	FVoxelHydrologySettings MakeSettings()
+	{
+		FVoxelHydrologySettings Settings;
+		Settings.SpringSpacingCells = 8;
+		Settings.MinSpringHeight = 300.0f;
+		Settings.MinRiverLength = 6000.0f;
+		Settings.MaxRiverLength = 24000.0f;
+		Settings.MaxMeanGrade = 0.3f;
+		Settings.MinLakeArea = 2.0e5f;
+		return Settings;
+	}
+
+	double Hills(double X, double Y)
+	{
+		return 6000.0 - 0.01 * FMath::Abs(X) + 3000.0 * FMath::Sin(X / 80000.0) * FMath::Cos(Y / 65000.0) + 1500.0 * FMath::Sin((X - Y) / 31000.0)
+			+ 260.0 * FMath::Sin(X / 2900.0 + 1.7) * FMath::Sin(Y / 3300.0 + 0.3);
+	}
+
+	/** Hills with valleys carved in them, as a world with valleys reads its natural ground */
+	FVoxelHydrologyGround MakeValleyGround()
+	{
+		FVoxelValleyGround ValleyGround;
+		ValleyGround.Height = &Hills;
+		ValleyGround.bSea = true;
+		ValleyGround.SeaLevel = 0.0;
+		ValleyGround.Seed = 1234;
+		const TSharedPtr<FVoxelValleyNetwork> Valleys = MakeShared<FVoxelValleyNetwork>(FVoxelValleySettings(), ValleyGround);
+		FVoxelHydrologyGround Ground;
+		Ground.Height = [Valleys](double X, double Y) { return Valleys->ApplyToHeight(X, Y, Hills(X, Y)); };
+		Ground.bSea = true;
+		Ground.SeaLevel = 0.0;
+		Ground.VoxelSize = 75.0;
+		Ground.ChunkWorldSize = 2400.0;
+		Ground.Seed = 1234;
+		Ground.Valleys = Valleys;
+		return Ground;
+	}
+
+	constexpr double PlanetRadius = 60000.0;
+
+	/** The planet's hollow: inside a face, in a stretch of high ground of its own */
+	FVector Hollow() { return FVector(0.45, 1.0, -0.2).GetSafeNormal(); }
+
+	/** A small planet (Generation.Hydrology.Planet's): hills over a sea at the datum, and a hollow on a plateau */
+	FVoxelHydrologyGround MakePlanet()
+	{
+		FVoxelHydrologyGround Ground;
+		Ground.bRadial = true;
+		Ground.PlanetCenter = FVector(1000.0, -2000.0, 500.0);
+		Ground.PlanetRadius = PlanetRadius;
+		Ground.Altitude = [](const FVector& Direction)
+		{
+			const FVector P = Direction * PlanetRadius;
+			const double Arc = PlanetRadius * FVoxelPolylineBounds::AngleBetween(Direction, Hollow());
+			const double Hills = 500.0 + 1500.0 * FMath::Sin(P.X / 9000.0) * FMath::Cos(P.Y / 7300.0) + 800.0 * FMath::Sin((P.X + P.Z) / 5100.0) * FMath::Cos((P.Y - P.Z) / 6100.0)
+				+ 160.0 * FMath::Sin(P.Z / 2100.0 + 1.7) * FMath::Sin(P.X / 2300.0 + 0.3);
+			return FMath::Lerp(Hills, 1400.0, FMath::Exp(-(Arc * Arc) / (7000.0 * 7000.0))) - 900.0 * FMath::Exp(-(Arc * Arc) / (2200.0 * 2200.0));
+		};
+		Ground.bSea = true;
+		Ground.SeaLevel = 0.0;
+		Ground.VoxelSize = 100.0;
+		Ground.ChunkWorldSize = 3200.0;
+		Ground.Seed = 4242;
+		return Ground;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHydrologyBuildOnceTest,
+	"VoxelWorlds.Streaming.Hydrology.BuildOnce",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelHydrologyBuildOnceTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelHydrologyBuildOnceTest;
+	const FVoxelHydrologySettings Settings = MakeSettings();
+
+	struct FWorld
+	{
+		const TCHAR* Name;
+		FVoxelHydrologyGround Ground;
+		FVector Place;
+		double Radius;
+		bool bValleys;
+	};
+	const FWorld Worlds[] = {
+		{ TEXT("a plane"), VoxelHydrologyStreamingTest::MakeRollingGround(), FVector(6000.0, -3000.0, 0.0), 40000.0, false },
+		{ TEXT("a plane with valleys"), MakeValleyGround(), FVector(0.0, 0.0, 0.0), 30000.0, true },
+		{ TEXT("a planet"), MakePlanet(), Hollow(), 25000.0, false },
+	};
+
+	for (const FWorld& World : Worlds)
+	{
+		FVoxelHydrologyNetwork::FDigest First;
+		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Ways); ++Index)
+		{
+			const FWay& Way = Ways[Index];
+			const TSharedRef<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = MakeShared<FVoxelHydrologyNetwork, ESPMode::ThreadSafe>(World.Ground, Settings, 10000.0);
+			Network->SetWaitedBuildForTest(Way.Once, Way.SquaresPerBatch, Way.bSingleThread);
+			const FVector Places[] = { World.Place };
+			const double Start = FPlatformTime::Seconds();
+			const int32 Warmed = Network->WarmUpAround(Places, World.Radius, /*bWait=*/true);
+			const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0;
+			const FVoxelHydrologyNetwork::FDigest Digest = Network->ComputeDigest();
+			const FVoxelHydrologyStats Stats = Network->GetStats();
+			AddInfo(FString::Printf(TEXT("%s, %s: %d tile(s) in %.0f ms; %s"), World.Name, Way.Name, Warmed, Ms, *Digest.ToString()));
+			if (Index == 0)
+			{
+				First = Digest;
+				TestTrue(FString::Printf(TEXT("%s: the warm-up makes hollows, river systems with reaches and bodies in its tiles (the fixture)"), World.Name),
+					Warmed > 0 && Digest.Lakes > 0 && Digest.Systems > 0 && Digest.Bodies > 0 && Digest.Beds > 0 && Stats.Reaches > 0);
+				if (World.bValleys)
+				{
+					TestTrue(FString::Printf(TEXT("%s: ... and valley river pieces"), World.Name), Digest.ValleyRivers > 0);
+				}
+				else
+				{
+					TestTrue(FString::Printf(TEXT("%s: ... and lakes kept as bodies"), World.Name), Stats.KeptLakes > 0);
+				}
+				continue;
+			}
+			TestTrue(FString::Printf(TEXT("%s, %s: the same hydrology as %s, field for field (%s against %s)"), World.Name, Way.Name, Ways[0].Name, *Digest.ToString(), *First.ToString()),
+				Digest == First);
+			if (Way.Once != 0)
+			{
+				TestTrue(FString::Printf(TEXT("%s, %s: nothing worked out twice"), World.Name, Way.Name),
+					Stats.LakesAgain == 0 && Stats.SystemsAgain == 0 && Stats.ValleyRiversAgain == 0 && Stats.TracesAgain == 0 && Stats.LastWaitedBuild.bOnce);
+			}
+		}
+
+		// Regions prepared together (the road warm-up's, G297) on a heightmap world: the same with and without once-only.
+		if (!World.Ground.bRadial)
+		{
+			TArray<FBox2D> Boxes;
+			for (int32 Box = 0; Box < 6; ++Box)
+			{
+				const FVector2D At = FVector2D(World.Place) + FVector2D(9000.0 * (Box - 3), 7000.0 * ((Box % 3) - 1));
+				Boxes.Add(FBox2D(At - FVector2D(2000.0), At + FVector2D(2000.0)));
+			}
+			FVoxelHydrologyNetwork::FDigest Prepared[2];
+			for (int32 Once = 0; Once < 2; ++Once)
+			{
+				const TSharedRef<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = MakeShared<FVoxelHydrologyNetwork, ESPMode::ThreadSafe>(World.Ground, Settings, 10000.0);
+				Network->SetWaitedBuildForTest(Once, 0, false);
+				TestTrue(FString::Printf(TEXT("%s: regions prepared together work their tiles out"), World.Name), Network->PrepareWaterBodies(Boxes) > 0);
+				Prepared[Once] = Network->ComputeDigest();
+				if (Once == 1)
+				{
+					const FVoxelHydrologyStats Stats = Network->GetStats();
+					TestTrue(FString::Printf(TEXT("%s: prepared once-only, nothing worked out twice"), World.Name), Stats.LakesAgain == 0 && Stats.SystemsAgain == 0 && Stats.ValleyRiversAgain == 0);
+				}
+			}
+			TestTrue(FString::Printf(TEXT("%s: regions prepared once-only keep the same hydrology (%s against %s)"), World.Name, *Prepared[1].ToString(), *Prepared[0].ToString()),
+				Prepared[1] == Prepared[0]);
+		}
+	}
 	return true;
 }
 

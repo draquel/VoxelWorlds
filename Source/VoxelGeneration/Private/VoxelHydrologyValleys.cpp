@@ -8,6 +8,7 @@
 #include "VoxelHydrology.h"
 #include "VoxelHash.h"
 #include "VoxelValleyNetwork.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 uint32 FVoxelHydrology::MakeValleyReachId(int32 Seed, const FIntPoint& Link)
 {
@@ -26,6 +27,7 @@ int64 FVoxelHydrology::MakeValleyBedLineId(const FIntPoint& Link)
 
 TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildValleyRiver(const FVoxelHydrologySettings& InSettings, const FVoxelHydrologyGround& Ground, const FIntPoint& Link)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_BuildValleyRiver);
 	TSharedRef<FVoxelHydrologySystem> System = MakeShared<FVoxelHydrologySystem>();
 	System->Mouth = Link;
 	System->bValleyRiver = true;
@@ -487,6 +489,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildValleyRiver(const 
 void FVoxelHydrology::GatherValleyRivers(const FVoxelHydrologySettings& Settings, const FVoxelHydrologyGround& Ground, const FVoxelConditioningRegion& Region,
 	IVoxelHydrologyCache* Cache, TArray<TSharedRef<const FVoxelHydrologySystem>>& Out)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_GatherValleyRivers);
 	if (!Ground.Valleys.IsValid() || Ground.Valleys->IsRadial() != Ground.bRadial || Region.bEverywhere || Region.bCap != Ground.bRadial
 		|| (!Region.bCap && !Region.Box.bIsValid))
 	{
