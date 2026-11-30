@@ -294,9 +294,10 @@ public:
 
 	/**
 	 * Whether a tick's instance adds, HISM writes and trim pass share one allowance (G309, voxel.Scatter.FlushAllowance 1):
-	 * voxel.Scatter.HISMWriteBudgetMs from the tick's start, the tick's first piece of work always done, so a tick is the
-	 * allowance and one piece; 0 = the adds by their instance count alone and the writes and the trim within their own
-	 * budget after them (before G309).
+	 * voxel.Scatter.HISMWriteBudgetMs from the tick's start, the adds first and the writes in what is left (the writes first
+	 * after a tick that left them all waiting), the tick's first piece of work always done, so a tick is the allowance and
+	 * one piece; 0 = the adds by their instance count alone and the writes and the trim within their own budget after them
+	 * (before G309).
 	 *
 	 * @return The cvar's setting
 	 */
@@ -331,7 +332,7 @@ public:
 		int32 BatchesLeft = 0;            // due batches left for a later tick
 		int32 UnseenReleasesHeld = 0;     // release batches held because no viewer sees their HISM (G309)
 		bool bAddsCut = false;            // whether the shared allowance left queued adds that were ready (G309)
-		bool bAddsFirst = false;          // whether the adds went before the writes
+		bool bWritesFirst = false;        // whether the writes went before the adds (the last tick left them all waiting)
 		float NearestPlacedDistance = -1.0f; // the nearest a viewer came to a HISM written with placements (-1: none this tick)
 	};
 
@@ -1027,8 +1028,8 @@ protected:
 	};
 	FFlushAllowance Allowance;
 
-	/** Whether the next tick's adds go before its writes: the adds were cut short with nothing done in the last (G309) */
-	bool bAddsFirstNextTick = false;
+	/** Whether the next tick's writes go before its adds: the last tick's adds left every due batch waiting (G309) */
+	bool bWritesFirstNextTick = false;
 
 	/** GetTotalUnseenReleasesHeld (G309) */
 	int64 TotalUnseenReleasesHeld = 0;

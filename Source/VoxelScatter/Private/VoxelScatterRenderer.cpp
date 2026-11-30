@@ -78,10 +78,11 @@ static TAutoConsoleVariable<int32> CVarVoxelScatterHISMPoolTrim(
 static TAutoConsoleVariable<int32> CVarVoxelScatterFlushAllowance(
 	TEXT("voxel.Scatter.FlushAllowance"),
 	1,
-	TEXT("The scatter renderer's tick (G309). 1 = its HISM writes, its trim pass and its queued instance adds share one allowance,\n")
-	TEXT("voxel.Scatter.HISMWriteBudgetMs from the tick's start: the writes first (the overdue, then the nearest a viewer), then the\n")
-	TEXT("adds in what is left, the adds first in the tick after one that left them all waiting; the tick's first piece of work is\n")
-	TEXT("always done, so a tick is the allowance and one piece. With it, voxel.Scatter.HoldUnseenReleases. 0 = before G309: the\n")
+	TEXT("The scatter renderer's tick (G309). 1 = its queued instance adds, its HISM writes and its trim pass share one allowance,\n")
+	TEXT("voxel.Scatter.HISMWriteBudgetMs from the tick's start: the adds first (nearest first, as the applies queue them), then the\n")
+	TEXT("writes in what is left (the overdue, then the nearest a viewer), the writes first in the tick after one that left them all\n")
+	TEXT("waiting; the tick's first piece of work is always done, so a tick is the allowance and one piece. With it,\n")
+	TEXT("voxel.Scatter.HoldUnseenReleases. 0 = before G309: the\n")
 	TEXT("adds bounded by their instance count alone (MaxInstanceAddsPerFrame), then the writes and the trim pass within their own\n")
 	TEXT("budget, so a tick could be both. No effect with HISMWriteBudgetMs 0."),
 	ECVF_Default);
@@ -246,7 +247,8 @@ void UVoxelScatterRenderer::Tick(const FVector& ViewerPosition, float /*DeltaTim
 		LastTickStats.AddsMs += static_cast<float>(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - Start));
 	};
 	// The HISMs whose batch is due take their held writes (world modes review G42); the trim pass's own time is counted
-	// inside (TrimMs), the writes are the rest
+	// inside (TrimMs), the writes are the rest. Without the allowance (or with no budget) the adds by their instance count,
+	// then the writes within their own budget, as before G309.
 	auto Writes = [this]()
 	{
 		const uint64 Start = FPlatformTime::Cycles64();
@@ -256,28 +258,24 @@ void UVoxelScatterRenderer::Tick(const FVector& ViewerPosition, float /*DeltaTim
 			- (LastTickStats.TrimMs - TrimBefore));
 	};
 
-	if (!Allowance.bActive)
+	if (Allowance.bActive && bWritesFirstNextTick)
 	{
-		// Before G309 (or no budget): the adds by their instance count, then the writes within their own budget
-		Adds();
+		// The last tick's adds took the allowance and left every due batch waiting: the writes go first, so the adds and the
+		// writes both move at least every other tick
+		LastTickStats.bWritesFirst = true;
 		Writes();
-	}
-	else if (bAddsFirstNextTick)
-	{
-		// The last tick's writes took the allowance and left the adds waiting with nothing done: they go first, so the
-		// adds and the writes both move at least every other tick
-		LastTickStats.bAddsFirst = true;
 		Adds();
-		Writes();
 	}
 	else
 	{
-		// The writes first: the overdue, then the nearest a viewer, the instances the earlier adds placed made visible;
-		// then the adds in what the writes and the trim pass left
-		Writes();
+		// The adds first (as before G309): the nearest chunks' instances, queued nearest first by the applies (G295), into
+		// their HISMs' held writes, which the writes then make visible in the same tick (a new HISM's first batch is due at
+		// once); measured against the writes first on VoxelDemo, the first instances near the player came a tick sooner
+		// (0.26 to 0.27 s after a teleport against 0.29 to 0.31). Under the allowance the writes take what the adds left.
 		Adds();
+		Writes();
 	}
-	bAddsFirstNextTick = Allowance.bActive && LastTickStats.bAddsCut && LastTickStats.InstancesQueued == 0;
+	bWritesFirstNextTick = Allowance.bActive && LastTickStats.BatchesLeft > 0 && LastTickStats.Batches == 0;
 	TotalAddTicksCut += LastTickStats.bAddsCut ? 1 : 0;
 	Allowance = FFlushAllowance();
 }
