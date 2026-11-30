@@ -292,6 +292,31 @@ public:
 	/** @return HISMs whose pool grew since the trim pass last looked at them (G303), for tests and the stats */
 	int32 GetTrimCandidateCount() const { return TrimCandidates.Num(); }
 
+	/**
+	 * Whether a tick's instance adds, HISM writes and trim pass share one allowance (G309, voxel.Scatter.FlushAllowance 1):
+	 * voxel.Scatter.HISMWriteBudgetMs from the tick's start, the tick's first piece of work always done, so a tick is the
+	 * allowance and one piece; 0 = the adds by their instance count alone and the writes and the trim within their own
+	 * budget after them (before G309).
+	 *
+	 * @return The cvar's setting
+	 */
+	static bool IsUsingFlushAllowance();
+
+	/**
+	 * Whether a batch of releases alone on a HISM no viewer sees (every viewer beyond its type's CullDistance from its
+	 * bounds) waits until the HISM is emptied (then cleared whole), a placement joins it, a viewer comes within the cull
+	 * distance or the trim pass compacts it (G309, voxel.Scatter.HoldUnseenReleases 1, with the flush allowance on).
+	 *
+	 * @return Whether held
+	 */
+	static bool IsHoldingUnseenReleases();
+
+	/** @return Release batches that waited because no viewer saw their HISM, counted once a tick each (G309) */
+	int64 GetTotalUnseenReleasesHeld() const { return TotalUnseenReleasesHeld; }
+
+	/** @return Ticks whose instance adds the shared allowance cut short (G309) */
+	int64 GetTotalAddTicksCut() const { return TotalAddTicksCut; }
+
 	/** What the last Tick did and what each of its parts took (G309), for the stream probe and the tests */
 	struct FTickStats
 	{
@@ -299,10 +324,14 @@ public:
 		float WritesMs = 0.0f;            // ApplyPendingHISMWrites' batches
 		float TrimMs = 0.0f;              // its trim pass (TrimHISMPools, G303)
 		int32 InstancesQueued = 0;        // instances the adds took from the queue
+		int32 AddEntries = 0;             // queued (chunk, type) entries the adds took instances from
 		int32 HISMsMade = 0;              // HISM components the adds created
 		int32 Batches = 0;                // batches written (emptied HISMs cleared and compactions included)
 		int32 ReleaseBatches = 0;         // of them, batches of releases alone (zero scales, no placement, no new instance)
 		int32 BatchesLeft = 0;            // due batches left for a later tick
+		int32 UnseenReleasesHeld = 0;     // release batches held because no viewer sees their HISM (G309)
+		bool bAddsCut = false;            // whether the shared allowance left queued adds that were ready (G309)
+		bool bAddsFirst = false;          // whether the adds went before the writes
 		float NearestPlacedDistance = -1.0f; // the nearest a viewer came to a HISM written with placements (-1: none this tick)
 	};
 
@@ -977,6 +1006,46 @@ protected:
 
 	/** What the last Tick did (GetLastTickStats, G309) */
 	FTickStats LastTickStats;
+
+	/**
+	 * A tick's one allowance for its adds, writes and trim pass (G309, IsUsingFlushAllowance): the milliseconds from the
+	 * tick's start, and whether a piece of work was done already (the tick's first piece is always done, the later ones
+	 * while time is left). Inactive outside Tick and with the flag off: each part keeps its own rule.
+	 */
+	struct FFlushAllowance
+	{
+		bool bActive = false;
+		uint64 StartCycles = 0;
+		double Ms = 0.0;
+		bool bPieceDone = false;
+
+		/** @return Milliseconds since the tick's start */
+		double SpentMs() const { return FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - StartCycles); }
+
+		/** @return Whether a piece may go on: the tick's first always, the others while time is left (always when inactive) */
+		bool MayContinue() const { return !bActive || !bPieceDone || SpentMs() < Ms; }
+	};
+	FFlushAllowance Allowance;
+
+	/** Whether the next tick's adds go before its writes: the adds were cut short with nothing done in the last (G309) */
+	bool bAddsFirstNextTick = false;
+
+	/** GetTotalUnseenReleasesHeld (G309) */
+	int64 TotalUnseenReleasesHeld = 0;
+
+	/** GetTotalAddTicksCut (G309) */
+	int64 TotalAddTicksCut = 0;
+
+	/**
+	 * Whether no viewer sees any of a HISM's instances: every viewer beyond its type's CullDistance (> 0) from its bounds
+	 * (which hold its pooled instances too, so never farther than the live ones). G303's trim pass compacts by the same rule.
+	 *
+	 * @param Key The HISM's key
+	 * @param HISM The HISM
+	 * @param OutDistance The nearest a viewer comes to its bounds
+	 * @return True when nothing of it is drawn
+	 */
+	bool IsUnseen(const FVoxelScatterHISMKey& Key, const UHierarchicalInstancedStaticMeshComponent* HISM, float& OutDistance) const;
 
 	// ==================== References ====================
 
