@@ -2,10 +2,12 @@
 
 #include "VoxelHydrologyNetwork.h"
 #include "VoxelStreaming.h"
+#include "Async/Async.h"
 #include "Async/ParallelFor.h"
 #include "Async/TaskGraphInterfaces.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformTime.h"
+#include "Misc/App.h"
 #include "Misc/AssertionMacros.h"
 #include "Misc/ScopeLock.h"
 #include "Templates/UnrealTemplate.h"
@@ -21,10 +23,27 @@ static TAutoConsoleVariable<int32> CVarHydrologyTraceSync(
 // G312: a build that waits (the world's start's and the game layer's warm-ups, prepared regions) works each lake, river
 // system and valley river piece out once, rather than once a thread that misses it.
 static TAutoConsoleVariable<int32> CVarHydrologyWarmUpOnce(
-	TEXT("voxel.Water.Hydrology.WarmUpOnce"), 0,
+	TEXT("voxel.Water.Hydrology.WarmUpOnce"), 1,
 	TEXT("1: a build that waits (the world's start's and the game layer's warm-ups, the road warm-up's prepared regions) works each lake, river system and valley river ")
 	TEXT("piece out once: the thread that misses one first works it out, and the others that want it wait for it (G312). 0: each thread works out what it misses ")
 	TEXT("and the first stored is kept (until G312). The same hydrology either way. A/B."),
+	ECVF_Default);
+
+// G312: a waited build's tiles read the descents it traced from a copy, without the network's lock.
+static TAutoConsoleVariable<int32> CVarHydrologyWarmUpTilesUnlocked(
+	TEXT("voxel.Water.Hydrology.WarmUpTilesUnlocked"), 1,
+	TEXT("1: a build that waits (warm-ups, prepared regions) has its tiles find the descents they read in a copy of those the build needs, taken once the descents ")
+	TEXT("are traced, without the network's lock (G312: a block world's start took 2.9 s of the threads in 2,644 tiles' lookups under one lock). ")
+	TEXT("0: every lookup under the lock (until G312). The same hydrology either way. A/B."),
+	ECVF_Default);
+
+// G312, D203: a dedicated server's builds that wait on threads of their own. A Windows server process has 4 task workers
+// (the engine's FWindowsPlatformMisc::NumberOfWorkerThreadsToSpawn), which a start's warm-up keeps busy for seconds.
+static TAutoConsoleVariable<int32> CVarHydrologyWarmUpServerThreads(
+	TEXT("voxel.Water.Hydrology.WarmUpServerThreads"), 0,
+	TEXT("On a dedicated server process: a build that waits (the start's warm-ups, prepared regions) runs on this many threads of its own beside the calling thread, ")
+	TEXT("made for the build and ended with it, instead of the task workers (a dedicated server runs ParallelFor on its game thread alone, FApp::ShouldUseThreadingForPerformance; G312, D203: the user's decision). 0: as the engine runs it, on a dedicated server the calling thread alone (until G312). ")
+	TEXT("The same hydrology either way."),
 	ECVF_Default);
 
 // G312: a warm-up's squares a batch of descents.
@@ -57,6 +76,37 @@ namespace VoxelHydrologyNetworkPrivate
 
 	/** Set on a thread while it runs a piece of a build that works each lake, system and valley river piece out once (G312) */
 	thread_local bool GClaimMakes = false;
+
+	/**
+	 * The cache a waited build's tiles read through (G312): the descents the build's tiles need, copied once they are all
+	 * traced and read without a lock, and the network for the rest. A descent is the same record in the copy and in the
+	 * network (the first stored is kept, and never replaced), so a tile finds what it would have found there.
+	 */
+	class FTracedCache final : public IVoxelHydrologyCache
+	{
+	public:
+		FTracedCache(IVoxelHydrologyCache& InNetwork, const TMap<FIntPoint, TSharedRef<const FVoxelHydrologyTrace>>& InTraced)
+			: Network(InNetwork), Traced(InTraced)
+		{
+		}
+
+		virtual TSharedPtr<const FVoxelHydrologyTrace> FindTrace(const FIntPoint& Square) override
+		{
+			const TSharedRef<const FVoxelHydrologyTrace>* Found = Traced.Find(Square);
+			return Found ? Found->ToSharedPtr() : Network.FindTrace(Square);
+		}
+		virtual TSharedRef<const FVoxelHydrologyTrace> StoreTrace(const TSharedRef<const FVoxelHydrologyTrace>& Trace) override { return Network.StoreTrace(Trace); }
+		virtual TSharedPtr<const FVoxelHydrologyLake> FindLake(const FIntPoint& Pit) override { return Network.FindLake(Pit); }
+		virtual TSharedRef<const FVoxelHydrologyLake> StoreLake(const TSharedRef<const FVoxelHydrologyLake>& Lake) override { return Network.StoreLake(Lake); }
+		virtual TSharedPtr<const FVoxelHydrologySystem> FindSystem(const FIntPoint& Mouth) override { return Network.FindSystem(Mouth); }
+		virtual TSharedRef<const FVoxelHydrologySystem> StoreSystem(const TSharedRef<const FVoxelHydrologySystem>& System) override { return Network.StoreSystem(System); }
+		virtual TSharedPtr<const FVoxelHydrologySystem> FindValleyRiver(const FIntPoint& Link) override { return Network.FindValleyRiver(Link); }
+		virtual TSharedRef<const FVoxelHydrologySystem> StoreValleyRiver(const TSharedRef<const FVoxelHydrologySystem>& River) override { return Network.StoreValleyRiver(River); }
+
+	private:
+		IVoxelHydrologyCache& Network;
+		const TMap<FIntPoint, TSharedRef<const FVoxelHydrologyTrace>>& Traced;
+	};
 }
 
 FVoxelHydrologyNetwork::FVoxelHydrologyNetwork(const FVoxelHydrologyGround& InGround, const FVoxelHydrologySettings& InSettings, double InViewDistance)
@@ -321,7 +371,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrologyNetwork::StoreValleyRiver
 // ==================== Working tiles out ====================
 
 double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild Who, bool bParallel, bool bSpread, FVoxelHydrologyBuildRecord* OutRecord,
-	bool bOnce, int32 WarmSquaresPerBatch)
+	bool bOnce, int32 WarmSquaresPerBatch, bool bTilesUnlocked, int32 OwnThreads)
 {
 	using namespace VoxelHydrologyNetworkPrivate;
 	if (InTiles.Num() == 0)
@@ -330,6 +380,35 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 	}
 	const double Start = FPlatformTime::Seconds();
 	const EParallelForFlags Flags = bParallel ? EParallelForFlags::None : EParallelForFlags::ForceSingleThread;
+	// The two passes run on the task workers (ParallelFor), or on threads of the build's own (a dedicated server's, D203):
+	// each thread takes the next index until none is left, the calling thread among them.
+	const int32 ExtraThreads = bParallel ? FMath::Max(OwnThreads, 0) : 0;
+	const auto RunAll = [ExtraThreads](int32 Num, TFunctionRef<void(int32)> Body, EParallelForFlags RunFlags)
+	{
+		if (ExtraThreads == 0 || Num <= 1)
+		{
+			ParallelFor(Num, Body, RunFlags);
+			return;
+		}
+		std::atomic<int32> Next{ 0 };
+		const auto Loop = [&Next, Num, &Body]()
+		{
+			for (int32 Index = Next.fetch_add(1); Index < Num; Index = Next.fetch_add(1))
+			{
+				Body(Index);
+			}
+		};
+		TArray<TFuture<void>> Threads;
+		for (int32 Thread = 0; Thread < FMath::Min(ExtraThreads, Num - 1); ++Thread)
+		{
+			Threads.Add(Async(EAsyncExecution::Thread, [&Loop]() { Loop(); }));
+		}
+		Loop();
+		for (TFuture<void>& Thread : Threads)
+		{
+			Thread.Wait();
+		}
+	};
 	// The counters before the build: the record's lakes, systems and waits are what moved during it.
 	FVoxelHydrologyStats Before;
 	if (OutRecord)
@@ -341,8 +420,8 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 	// The descents first: every lattice square the tiles depend on that is not kept, each traced once, in batches that
 	// share the ground heights they read. The tiles' regions then find them all kept.
 	TArray<FIntPoint> Squares;
+	TSet<FIntPoint> Seen;
 	{
-		TSet<FIntPoint> Seen;
 		TArray<FIntPoint> OfTile;
 		for (const FIntPoint& Tile : InTiles)
 		{
@@ -377,7 +456,7 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 	BatchCosts.SetNum(NumBatches);
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_BuildDescents);
-		ParallelFor(NumBatches, [this, &Squares, PerBatch, &BatchCosts, bOnce](int32 Batch)
+		RunAll(NumBatches, [this, &Squares, PerBatch, &BatchCosts, bOnce](int32 Batch)
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_DescentBatch);
 			TGuardValue<bool> Claim(GClaimMakes, bOnce);
@@ -402,6 +481,24 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 	}
 	const double DescentsEnd = FPlatformTime::Seconds();
 
+	// The descents every tile reads, copied once they are traced: the tiles then find them without the lock.
+	TMap<FIntPoint, TSharedRef<const FVoxelHydrologyTrace>> Traced;
+	if (bTilesUnlocked)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_CopyTraced);
+		Traced.Reserve(Seen.Num());
+		FScopeLock Scope(&Lock);
+		for (const FIntPoint& Square : Seen)
+		{
+			if (const TSharedRef<const FVoxelHydrologyTrace>* Found = Traces.Find(Square))
+			{
+				Traced.Add(Square, *Found);
+			}
+		}
+	}
+	FTracedCache TracedCache(*this, Traced);
+	IVoxelHydrologyCache* TileCache = bTilesUnlocked ? static_cast<IVoxelHydrologyCache*>(&TracedCache) : static_cast<IVoxelHydrologyCache*>(this);
+
 	TArray<TSharedPtr<FTile, ESPMode::ThreadSafe>> Made;
 	Made.SetNum(InTiles.Num());
 	struct FTileCost
@@ -413,13 +510,13 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 	TArray<FTileCost> TileCosts;
 	TileCosts.SetNum(InTiles.Num());
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_BuildTiles);
-	ParallelFor(InTiles.Num(), [this, &InTiles, &Made, &TileCosts, bOnce](int32 Index)
+	RunAll(InTiles.Num(), [this, &InTiles, &Made, &TileCosts, bOnce, TileCache](int32 Index)
 	{
 		TGuardValue<bool> Claim(GClaimMakes, bOnce);
 		const double TileStart = FPlatformTime::Seconds();
 		const FVoxelConditioningRegion Box = RegionOfTile(InTiles[Index]);
 		FVoxelHydrologyRegion Region;
-		FVoxelHydrology::BuildRegion(Settings, Ground, Box, this, Region);
+		FVoxelHydrology::BuildRegion(Settings, Ground, Box, TileCache, Region);
 		TileCosts[Index].SystemsBuilt = Region.NumSystemsBuilt;
 		TileCosts[Index].Samples = Region.NumSamples;
 		TSharedPtr<FTile, ESPMode::ThreadSafe> Tile = MakeShared<FTile, ESPMode::ThreadSafe>();
@@ -469,7 +566,11 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 		Record.Batches = NumBatches;
 		Record.SquaresPerBatch = PerBatch;
 		Record.bOnce = bOnce;
-		Record.Workers = bParallel ? Workers : 0;
+		Record.bTilesUnlocked = bTilesUnlocked;
+		// The threads the passes ran on: ParallelFor runs on the calling thread alone where the engine does not thread for
+		// performance (a dedicated server process: FApp::ShouldUseThreadingForPerformance), whatever the workers.
+		Record.Workers = !bParallel ? 0 : (ExtraThreads > 0 ? ExtraThreads + 1 : (FApp::ShouldUseThreadingForPerformance() ? Workers : 0));
+		Record.OwnThreads = ExtraThreads;
 		Record.WallMs = Ms;
 		Record.DescentsMs = (DescentsEnd - Start) * 1000.0;
 		for (const FBatchCost& Cost : BatchCosts)
@@ -946,7 +1047,8 @@ int32 FVoxelHydrologyNetwork::PrepareWaterBodies(TConstArrayView<FBox2D> Regions
 		// of descents). A few squares a batch spreads them over the workers (160 and 420 ms; the slowest square alone is
 		// about 380); a descent is the same whichever batch traces it.
 		FVoxelHydrologyBuildRecord Record;
-		Self.BuildNow(Missing, EBuild::Gather, /*bParallel=*/!bWaitedSingleThreadForTest, /*bSpread=*/true, &Record, Self.IsWaitedOnce());
+		Self.BuildNow(Missing, EBuild::Gather, /*bParallel=*/!bWaitedSingleThreadForTest, /*bSpread=*/true, &Record, Self.IsWaitedOnce(), 0, Self.IsWaitedTilesUnlocked(),
+			Self.GetWaitedOwnThreads());
 		Self.NoteWaitedBuild(TEXT("prepared regions"), Record, Missing);
 	}
 	return Missing.Num();
@@ -1174,7 +1276,8 @@ int32 FVoxelHydrologyNetwork::WarmUpAround(TConstArrayView<FVector> Centres, dou
 	// The descents a few squares a batch when there are few of them (the start's small disc: 16 batches of 16 for 19
 	// workers), else 16 (0, spread), or as many as the cvar says.
 	const int32 WarmBatch = GetWarmSquaresPerBatch();
-	BuildNow(Missing, EBuild::Warm, /*bParallel=*/!bWaitedSingleThreadForTest, /*bSpread=*/WarmBatch == 0, &Record, IsWaitedOnce(), WarmBatch);
+	BuildNow(Missing, EBuild::Warm, /*bParallel=*/!bWaitedSingleThreadForTest, /*bSpread=*/WarmBatch == 0, &Record, IsWaitedOnce(), WarmBatch, IsWaitedTilesUnlocked(),
+		GetWaitedOwnThreads());
 	NoteWaitedBuild(TEXT("a warm-up"), Record, Missing);
 	{
 		// Every tile of these discs is kept now: a region inside one is answered at once (Holds).
@@ -1278,8 +1381,8 @@ FVoxelHydrologyStats FVoxelHydrologyNetwork::GetStats() const
 
 FString FVoxelHydrologyBuildRecord::ToString() const
 {
-	return FString::Printf(TEXT("%d tile(s) in %.1f ms: %d descent(s) in %d batch(es) of %d (once %d, %d worker(s)) %.1f ms, the slowest batch %.1f ms, the slowest descent %.1f ms (square %d,%d), %.0f ms on the threads, %lld ground height(s) read (the most one batch kept %lld); the tiles %.1f ms, %.0f ms on the threads, the slowest %.1f ms, %d system(s) built, %lld ground height(s) read; lakes %lld stored %lld again, systems %lld stored %lld again, valley river pieces %lld stored %lld again, %lld wait(s) %.0f ms"),
-		Tiles, WallMs, Squares, Batches, SquaresPerBatch, bOnce ? 1 : 0, Workers, DescentsMs, SlowestBatchMs, SlowestDescentMs, SlowestSquare.X, SlowestSquare.Y,
+	return FString::Printf(TEXT("%d tile(s) in %.1f ms: %d descent(s) in %d batch(es) of %d (once %d, unlocked tiles %d, %d worker(s), %d own thread(s)) %.1f ms, the slowest batch %.1f ms, the slowest descent %.1f ms (square %d,%d), %.0f ms on the threads, %lld ground height(s) read (the most one batch kept %lld); the tiles %.1f ms, %.0f ms on the threads, the slowest %.1f ms, %d system(s) built, %lld ground height(s) read; lakes %lld stored %lld again, systems %lld stored %lld again, valley river pieces %lld stored %lld again, %lld wait(s) %.0f ms"),
+		Tiles, WallMs, Squares, Batches, SquaresPerBatch, bOnce ? 1 : 0, bTilesUnlocked ? 1 : 0, Workers, OwnThreads, DescentsMs, SlowestBatchMs, SlowestDescentMs, SlowestSquare.X, SlowestSquare.Y,
 		DescentThreadMs, GroundSamples, MostKeptHeights, TilesMs, TileThreadMs, SlowestTileMs, SystemsBuilt, TileGroundSamples,
 		LakesMade, LakesAgain, SystemsMade, SystemsAgain, ValleyRiversMade, ValleyRiversAgain, Waits, WaitMs);
 }
@@ -1307,13 +1410,29 @@ bool FVoxelHydrologyNetwork::IsWaitedOnce() const
 	return (WaitedOnceForTest >= 0 ? WaitedOnceForTest : CVarHydrologyWarmUpOnce.GetValueOnAnyThread()) != 0;
 }
 
+int32 FVoxelHydrologyNetwork::GetWaitedOwnThreads() const
+{
+	if (WaitedOwnThreadsForTest >= 0)
+	{
+		return FMath::Min(WaitedOwnThreadsForTest, 64);
+	}
+	return IsRunningDedicatedServer() ? FMath::Clamp(CVarHydrologyWarmUpServerThreads.GetValueOnAnyThread(), 0, 64) : 0;
+}
+
+bool FVoxelHydrologyNetwork::IsWaitedTilesUnlocked() const
+{
+	return (WaitedTilesUnlockedForTest >= 0 ? WaitedTilesUnlockedForTest : CVarHydrologyWarmUpTilesUnlocked.GetValueOnAnyThread()) != 0;
+}
+
 int32 FVoxelHydrologyNetwork::GetWarmSquaresPerBatch() const
 {
 	return FMath::Clamp(WarmSquaresPerBatchForTest >= 0 ? WarmSquaresPerBatchForTest : CVarHydrologyWarmUpBatchSquares.GetValueOnAnyThread(), 0, 64);
 }
 
-void FVoxelHydrologyNetwork::SetWaitedBuildForTest(int32 Once, int32 InSquaresPerBatch, bool bSingleThread)
+void FVoxelHydrologyNetwork::SetWaitedBuildForTest(int32 Once, int32 InSquaresPerBatch, bool bSingleThread, int32 TilesUnlocked, int32 OwnThreads)
 {
+	WaitedOwnThreadsForTest = OwnThreads;
+	WaitedTilesUnlockedForTest = TilesUnlocked;
 	WaitedOnceForTest = Once;
 	WarmSquaresPerBatchForTest = InSquaresPerBatch;
 	bWaitedSingleThreadForTest = bSingleThread;

@@ -452,6 +452,7 @@ namespace VoxelHydrologyPrivate
 	 */
 	void MakeLakeBody(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, FVoxelHydrologyLake& Lake)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_MakeLakeBody);
 		const FVoxelHydrologyGround& Ground = Heights.GetGround();
 		const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
 		const double CellSize = Heights.GetCellSize();
@@ -760,6 +761,7 @@ namespace VoxelHydrologyPrivate
 /** One flood from a cell, as MakeLake describes; the lake's body is not made here. */
 static TSharedRef<FVoxelHydrologyLake> FloodFromPit(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_FloodFromPit);
 	using namespace VoxelHydrologyPrivate;
 	const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
 	const double DepthCap = Settings.MaxLakeDepth;

@@ -485,9 +485,11 @@ bool FVoxelHydrologyWorldTest::RunTest(const FString& Parameters)
 // Streaming.Hydrology.BuildOnce (G312): a build that waits makes the same hydrology however it is run. A world's start
 // warms its disc in one parallel build; until G312 every thread worked out the lakes, river systems and valley river
 // pieces it missed, and the first stored was kept. With voxel.Water.Hydrology.WarmUpOnce each is worked out once (a
-// thread that wants one another is working out waits for it), and voxel.Water.Hydrology.WarmUpBatchSquares sets the
-// descents' squares a batch (0: spread over the workers). The network warmed every way (today's, once-only, spread,
-// a square a batch, on one thread) keeps the same tiles, descents, lakes, systems and valley river pieces, field for
+// thread that wants one another is working out waits for it), with voxel.Water.Hydrology.WarmUpTilesUnlocked the tiles
+// read the descents from a copy without the network's lock, and voxel.Water.Hydrology.WarmUpBatchSquares sets the
+// descents' squares a batch (0: spread over the workers); voxel.Water.Hydrology.WarmUpServerThreads runs a dedicated
+// server's on threads of their own (D203). The network warmed every way (today's, once-only, unlocked, spread, a square
+// a batch, on threads of its own, on one thread) keeps the same tiles, descents, lakes, systems and valley river pieces, field for
 // field (FVoxelHydrologyNetwork::ComputeDigest), on a plane, on a plane with valleys and on a planet; regions prepared
 // together (PrepareWaterBodies) the same with and without once-only; and once-only works nothing out twice.
 // ---------------------------------------------------------------------------
@@ -501,15 +503,22 @@ namespace VoxelHydrologyBuildOnceTest
 		int32 Once;
 		int32 SquaresPerBatch; // 0: spread over the workers
 		bool bSingleThread;
+		int32 TilesUnlocked;
+		int32 OwnThreads; // threads of the build's own (a dedicated server's, D203); 0: the task workers
 	};
 
 	const FWay Ways[] = {
-		{ TEXT("16 a batch, each thread its own (until G312)"), 0, 16, false },
-		{ TEXT("once-only, 16 a batch"), 1, 16, false },
-		{ TEXT("once-only, spread"), 1, 0, false },
-		{ TEXT("once-only, a square a batch"), 1, 1, false },
-		{ TEXT("once-only on one thread"), 1, 16, true },
-		{ TEXT("each its own on one thread"), 0, 16, true },
+		{ TEXT("16 a batch, each thread its own, the tiles under the lock (until G312)"), 0, 16, false, 0, 0 },
+		{ TEXT("once-only, 16 a batch"), 1, 16, false, 0, 0 },
+		{ TEXT("the tiles unlocked"), 0, 16, false, 1, 0 },
+		{ TEXT("once-only, the tiles unlocked"), 1, 16, false, 1, 0 },
+		{ TEXT("once-only, spread, the tiles unlocked"), 1, 0, false, 1, 0 },
+		{ TEXT("once-only, a square a batch"), 1, 1, false, 0, 0 },
+		{ TEXT("once-only, the tiles unlocked, on 3 threads of its own"), 1, 16, false, 1, 3 },
+		{ TEXT("once-only, the tiles unlocked, on 24 threads of its own"), 1, 16, false, 1, 24 },
+		{ TEXT("each its own on 24 threads of its own"), 0, 16, false, 0, 24 },
+		{ TEXT("once-only and the tiles unlocked on one thread"), 1, 16, true, 1, 0 },
+		{ TEXT("each its own on one thread"), 0, 16, true, 0, 0 },
 	};
 
 	FVoxelHydrologySettings MakeSettings()
@@ -609,7 +618,7 @@ bool FVoxelHydrologyBuildOnceTest::RunTest(const FString& Parameters)
 		{
 			const FWay& Way = Ways[Index];
 			const TSharedRef<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = MakeShared<FVoxelHydrologyNetwork, ESPMode::ThreadSafe>(World.Ground, Settings, 10000.0);
-			Network->SetWaitedBuildForTest(Way.Once, Way.SquaresPerBatch, Way.bSingleThread);
+			Network->SetWaitedBuildForTest(Way.Once, Way.SquaresPerBatch, Way.bSingleThread, Way.TilesUnlocked, Way.OwnThreads);
 			const FVector Places[] = { World.Place };
 			const double Start = FPlatformTime::Seconds();
 			const int32 Warmed = Network->WarmUpAround(Places, World.Radius, /*bWait=*/true);
@@ -641,7 +650,7 @@ bool FVoxelHydrologyBuildOnceTest::RunTest(const FString& Parameters)
 			}
 		}
 
-		// Regions prepared together (the road warm-up's, G297) on a heightmap world: the same with and without once-only.
+		// Regions prepared together (the road warm-up's, G297) on a heightmap world: the same with and without once-only and the tiles unlocked.
 		if (!World.Ground.bRadial)
 		{
 			TArray<FBox2D> Boxes;
@@ -654,7 +663,7 @@ bool FVoxelHydrologyBuildOnceTest::RunTest(const FString& Parameters)
 			for (int32 Once = 0; Once < 2; ++Once)
 			{
 				const TSharedRef<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = MakeShared<FVoxelHydrologyNetwork, ESPMode::ThreadSafe>(World.Ground, Settings, 10000.0);
-				Network->SetWaitedBuildForTest(Once, 0, false);
+				Network->SetWaitedBuildForTest(Once, 0, false, Once);
 				TestTrue(FString::Printf(TEXT("%s: regions prepared together work their tiles out"), World.Name), Network->PrepareWaterBodies(Boxes) > 0);
 				Prepared[Once] = Network->ComputeDigest();
 				if (Once == 1)

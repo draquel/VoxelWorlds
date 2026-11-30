@@ -27,6 +27,12 @@ struct FVoxelHydrologyBuildRecord
 	bool bOnce = false;
 	int32 Workers = 0;
 
+	/** Whether the tiles read the descents from a copy, without the network's lock (voxel.Water.Hydrology.WarmUpTilesUnlocked) */
+	bool bTilesUnlocked = false;
+
+	/** Threads of the build's own beside the calling thread (a dedicated server's, voxel.Water.Hydrology.WarmUpServerThreads); 0: the task workers */
+	int32 OwnThreads = 0;
+
 	/** The whole build, the descents' part and the slowest batch, wall time */
 	double WallMs = 0.0;
 	double DescentsMs = 0.0;
@@ -241,8 +247,11 @@ public:
 	 * @param Places The viewers' places: world (X, Y, 0) on a heightmap world, the unit direction from the planet's
 	 *               centre on a planet (GetPlaceOf)
 	 * @param Radius The distance, along the surface on a planet (GetWarmUpRadius, GetFarRadius)
-	 * @param bWait True: in parallel on the task threads, returning when all are kept (the world's start). False: queued
-	 *              for the worker, the nearest first
+	 * @param bWait True: in parallel on the task threads, returning when all are kept (the world's start): each lake,
+	 *              river system and valley river piece worked out once, the tiles reading the build's descents without
+	 *              the lock (G312; voxel.Water.Hydrology.WarmUpOnce, WarmUpTilesUnlocked), on a dedicated server on the
+	 *              calling thread or threads of the build's own (WarmUpServerThreads, D203). False: queued for the
+	 *              worker, the nearest first
 	 * @return How many tiles were worked out or queued
 	 */
 	int32 WarmUpAround(TConstArrayView<FVector> Places, double Radius, bool bWait);
@@ -353,8 +362,12 @@ public:
 	 * @param SquaresPerBatch A warm-up's lattice squares a batch of descents (16 until G312); 0: spread over the workers; -1: the cvar
 	 *                        voxel.Water.Hydrology.WarmUpBatchSquares
 	 * @param bSingleThread The builds that wait on the calling thread alone (one worker's worth)
+	 * @param TilesUnlocked 1: the tiles read the descents from a copy, without the lock; 0: under the lock (until G312); -1: the
+	 *                      cvar voxel.Water.Hydrology.WarmUpTilesUnlocked
+	 * @param OwnThreads Threads of the build's own beside the calling thread, in place of the task workers (any process, for the
+	 *                   test); -1: the cvar voxel.Water.Hydrology.WarmUpServerThreads on a dedicated server, none elsewhere
 	 */
-	void SetWaitedBuildForTest(int32 Once, int32 SquaresPerBatch, bool bSingleThread);
+	void SetWaitedBuildForTest(int32 Once, int32 SquaresPerBatch, bool bSingleThread, int32 TilesUnlocked = -1, int32 OwnThreads = -1);
 
 	/** Zero the counters (the cache stays). */
 	void ResetStats();
@@ -427,16 +440,23 @@ private:
 	 * @param bOnce Each lake, river system and valley river piece worked out once (G312): the threads of this build claim
 	 *              what they work out, and wait for what another has claimed
 	 * @param WarmSquaresPerBatch Unless bSpread: the descents' squares a batch (0: SquaresPerBatch, 16)
+	 * @param bTilesUnlocked The tiles read the descents the build needs from a copy taken once they are traced, without the lock (G312)
+	 * @param OwnThreads With bParallel: the passes on this many threads of the build's own beside the calling thread, made for it
+	 *                   (a dedicated server's, D203); 0: on the task workers
 	 * @return The wall time, in milliseconds
 	 */
 	double BuildNow(const TArray<FIntPoint>& Tiles, EBuild Who, bool bParallel, bool bSpread = false, FVoxelHydrologyBuildRecord* OutRecord = nullptr,
-		bool bOnce = false, int32 WarmSquaresPerBatch = 0);
+		bool bOnce = false, int32 WarmSquaresPerBatch = 0, bool bTilesUnlocked = false, int32 OwnThreads = 0);
 
 	/** Keep a waited build's record in the counters and log it (G312). Lock not held. */
 	void NoteWaitedBuild(const TCHAR* What, const FVoxelHydrologyBuildRecord& Record, TConstArrayView<FIntPoint> Built);
 
 	/** Whether a build that waits works each out once, and a warm-up's squares a batch (0: spread), now (the test's override, else the cvars) */
 	bool IsWaitedOnce() const;
+	bool IsWaitedTilesUnlocked() const;
+	int32 WaitedTilesUnlockedForTest = -1;
+	int32 GetWaitedOwnThreads() const;
+	int32 WaitedOwnThreadsForTest = -1;
 	int32 GetWarmSquaresPerBatch() const;
 	bool bWaitedSingleThreadForTest = false;
 	int32 WaitedOnceForTest = -1;
