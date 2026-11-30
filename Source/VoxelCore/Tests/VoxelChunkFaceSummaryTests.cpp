@@ -159,6 +159,25 @@ bool FVoxelChunkFaceSummaryMatchesVoxelsTest::RunTest(const FString& Parameters)
 		TestEqual(*FString::Printf(TEXT("size %d sea: +X water as bits"), CS), static_cast<int32>(SeaS->GetKind(0, FVoxelChunkFaceSummary::Water)), static_cast<int32>(FVoxelChunkFaceSummary::EMaskKind::Bits));
 		TestEqual(*FString::Printf(TEXT("size %d sea: no dry air anywhere"), CS), static_cast<int32>(SeaS->GetKind(1, FVoxelChunkFaceSummary::Dry)), static_cast<int32>(FVoxelChunkFaceSummary::EMaskKind::None));
 	}
+
+	// What a build costs (information only): 64 distinct 64^3 chunks of mixed voxels, each built once, so most of the six
+	// faces' cache lines come from memory as a chunk's readback's do.
+	{
+		const int32 CS = 64;
+		TArray<TArray<FVoxelData>> Chunks;
+		for (int32 I = 0; I < 64; ++I)
+		{
+			Chunks.Add(MakeMixed(CS, 5000 + I));
+		}
+		const double T0 = FPlatformTime::Seconds();
+		int64 Bytes = 0;
+		for (const TArray<FVoxelData>& Chunk : Chunks)
+		{
+			Bytes += static_cast<int64>(FVoxelChunkFaceSummary::Build(Chunk, CS)->GetAllocatedSize());
+		}
+		AddInfo(FString::Printf(TEXT("a 64^3 chunk's summary built in %.1f us on average (64 chunks, %lld B each)"),
+			(FPlatformTime::Seconds() - T0) * 1e6 / Chunks.Num(), Bytes / Chunks.Num()));
+	}
 	return true;
 }
 

@@ -955,6 +955,7 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	Timing.GenPollMs = VoxelTickTiming::MsBetween(SubStart, SubEnd);
 	SubStart = SubEnd;
 	ProcessCompletedAsyncGenerations(Timing);
+	ProcessCompletedFaceSummaries();
 	SubEnd = FPlatformTime::Seconds();
 	Timing.GenApplyMs = VoxelTickTiming::MsBetween(SubStart, SubEnd);
 	Timing.GenerationMs = VoxelTickTiming::MsBetween(SectionStart, SubEnd);
@@ -1827,6 +1828,11 @@ void UVoxelChunkManager::Shutdown()
 	{
 		FAsyncGenerationResult DiscardedGenResult;
 		while (CompletedGenerationQueue.Dequeue(DiscardedGenResult)) {}
+	}
+	{
+		FFaceSummaryBuildResult DiscardedSummary;
+		while (CompletedFaceSummaries.Dequeue(DiscardedSummary)) {}
+		FaceSummaryBuildsInFlight.Empty();
 	}
 
 	// Clear async meshing state
@@ -5651,6 +5657,11 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 				{
 					++UniformAtGenerationCount;
 				}
+				// The water pull's face summary (G307), where the generation did not build it (a GPU readback's voxels).
+				if (!State->Descriptor.FaceSummary.IsValid() && CVarWaterFaceSummary.GetValueOnGameThread() != 0)
+				{
+					LaunchFaceSummaryBuild(Result.ChunkCoord, *State);
+				}
 				double T1 = FPlatformTime::Seconds();
 				OnChunkGenerationComplete(Result.ChunkCoord);
 				NotifySeconds += FPlatformTime::Seconds() - T1;
@@ -5704,7 +5715,6 @@ void UVoxelChunkManager::ProcessPendingGPUReadbacks()
 		uint32 DispatchSerial = 0;
 		bool bUniform = false;
 		FVoxelData UniformValue;
-		TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary;
 	};
 	TArray<FReadyReadback> Ready;
 	for (TPair<FIntVector, FPendingGPUGeneration>& Pair : PendingGPUReadbacks)
@@ -5753,25 +5763,20 @@ void UVoxelChunkManager::ProcessPendingGPUReadbacks()
 	// worker hop held the slot for another tick and slowed generation). The chunks that landed together are scanned across
 	// workers, so the game thread waits for about the slowest one, not their sum: a fully uniform chunk reads its whole
 	// megabyte, a chunk with any surface stops at its first block that differs. The tree injector scans after injecting.
-	// The water pull's face summary (G307) is built in the same pass: six faces' voxels, a cache line a voxel on the X faces.
+	// The water pull's face summary (G307) is not built here, where the game thread waits: about 0.2 ms a 64-voxel chunk from
+	// memory (the X faces read a cache line a voxel), so a worker builds it once the voxels are stored (LaunchFaceSummaryBuild).
 	if (Ready.Num() > 0 && !WillInjectTreesAfterReadback())
 	{
-		const bool bBuildFaceSummary = CVarWaterFaceSummary.GetValueOnGameThread() != 0;
-		ParallelFor(Ready.Num(), [&Ready, bBuildFaceSummary](int32 Index)
+		ParallelFor(Ready.Num(), [&Ready](int32 Index)
 		{
 			FReadyReadback& Landed = Ready[Index];
 			Landed.bUniform = FChunkDescriptor::ComputeUniformValue(Landed.VoxelData, Landed.UniformValue);
-			if (bBuildFaceSummary)
-			{
-				Landed.FaceSummary = VoxelChunkManagerFaceSummary::BuildGenerated(Landed.VoxelData, Landed.GenRequest.ChunkSize,
-					Landed.bUniform, Landed.UniformValue);
-			}
 		});
 	}
 	for (FReadyReadback& Landed : Ready)
 	{
 		LaunchPostReadbackProcessing(Landed.Coord, MoveTemp(Landed.GenRequest), MoveTemp(Landed.VoxelData), Landed.DispatchSerial,
-			Landed.bUniform, Landed.UniformValue, MoveTemp(Landed.FaceSummary));
+			Landed.bUniform, Landed.UniformValue);
 	}
 }
 
@@ -5787,7 +5792,7 @@ bool UVoxelChunkManager::WillInjectTreesAfterReadback() const
 }
 
 void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest GenRequest, TArray<FVoxelData> VoxelData, uint32 DispatchSerial,
-	bool bUniform, const FVoxelData& UniformValue, TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary)
+	bool bUniform, const FVoxelData& UniformValue)
 {
 	// The water/underground post-passes already ran on the GPU (AddVoxelPostPassDispatches), so the
 	// readback data is finished except for cubic-mode voxel-tree injection. Without trees there is
@@ -5797,10 +5802,10 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 		FAsyncGenerationResult Result;
 		Result.ChunkCoord = ChunkCoord;
 		Result.bSuccess = true;
-		// Uniform (G67) and the face summary (G307): built as the readbacks landed (ProcessPendingGPUReadbacks).
+		// Uniform (G67): scanned as the readbacks landed (ProcessPendingGPUReadbacks). The face summary (G307) is built on a
+		// worker once the voxels are stored (LaunchFaceSummaryBuild).
 		Result.bUniform = bUniform;
 		Result.UniformValue = UniformValue;
-		Result.FaceSummary = MoveTemp(FaceSummary);
 		Result.VoxelData = MoveTemp(VoxelData);
 		Result.DispatchSerial = DispatchSerial;
 		CompletedGenerationQueue.Enqueue(MoveTemp(Result));
@@ -8894,6 +8899,10 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 		else
 		{
 			++WaterPullStats.VoxelFaces;
+			if (bUseSummaries)
+			{
+				++WaterPullStats.SummaryPendingFaces;
+			}
 			TSharedPtr<const TArray<FVoxelData>> NeighborHold;
 			WaterPullStats.LevelTests += VoxelWaterPullFaces::ScanFace(GetOwnVoxels(), ReadVoxels(NeighborCoord, *NeighborState, NeighborHold),
 				CS, F, MaxB, bStridedScans, IsBelowSea, Found);
@@ -9039,6 +9048,11 @@ TSharedPtr<const FVoxelChunkFaceSummary> UVoxelChunkManager::GetOrBuildFaceSumma
 	{
 		return nullptr;
 	}
+	// On its way from a worker (LaunchFaceSummaryBuild): the pull scans this chunk's faces meanwhile.
+	if (FaceSummaryBuildsInFlight.Contains(ChunkCoord))
+	{
+		return nullptr;
+	}
 	// The voxels the pull reads (G65): a far-compressed chunk without edits through its snapshot, else its own array (the
 	// generated voxels either way; the summary describes them, and the descriptor keeps it until a write).
 	TSharedPtr<const FVoxelChunkFaceSummary> Built;
@@ -9063,6 +9077,77 @@ TSharedPtr<const FVoxelChunkFaceSummary> UVoxelChunkManager::GetOrBuildFaceSumma
 		State.Descriptor.SetFaceSummary(Built);
 	}
 	return Built;
+}
+
+void UVoxelChunkManager::LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State)
+{
+	FChunkDescriptor& D = State.Descriptor;
+	const int32 CS = D.ChunkSize;
+	if (!FVoxelChunkFaceSummary::SupportsChunkSize(CS))
+	{
+		return;
+	}
+	// A uniform chunk's summary reads no voxel.
+	if (D.Residency == EVoxelDataResidency::Uniform && D.bUniformValueValid)
+	{
+		D.SetFaceSummary(FVoxelChunkFaceSummary::BuildUniform(D.UniformValue, CS));
+		return;
+	}
+	if (!D.IsVoxelDataResident())
+	{
+		return; // a compact chunk: built when a pull needs it (GetOrBuildFaceSummary)
+	}
+	// The worker holds the resident array (shared copy-on-write, G71): a write before its summary is installed clones the
+	// array, so the summary is installed only while the chunk's array is still the one it read.
+	const TSharedPtr<const TArray<FVoxelData>> Shared = D.ShareVoxelData();
+	if (!Shared.IsValid())
+	{
+		return;
+	}
+	++FaceSummaryBuildsInFlight.FindOrAdd(ChunkCoord);
+	++WaterPullStats.SummariesLaunched;
+	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
+	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, CS, Shared]()
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_FaceSummary);
+		FFaceSummaryBuildResult Result;
+		Result.ChunkCoord = ChunkCoord;
+		Result.Voxels = Shared;
+		Result.Summary = FVoxelChunkFaceSummary::Build(*Shared, CS);
+		if (UVoxelChunkManager* This = WeakThis.Get())
+		{
+			This->CompletedFaceSummaries.Enqueue(MoveTemp(Result));
+		}
+	});
+}
+
+void UVoxelChunkManager::ProcessCompletedFaceSummaries()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessFaceSummaries);
+	FFaceSummaryBuildResult Result;
+	while (CompletedFaceSummaries.Dequeue(Result))
+	{
+		if (int32* InFlight = FaceSummaryBuildsInFlight.Find(Result.ChunkCoord))
+		{
+			if (--*InFlight <= 0)
+			{
+				FaceSummaryBuildsInFlight.Remove(Result.ChunkCoord);
+			}
+		}
+		// Installed only on the array it was built from: a write since cloned the array (the result holds it), a new
+		// generation or a residency change replaced it. A summary already there (the flood's) is kept.
+		FVoxelChunkState* State = ChunkStates.Find(Result.ChunkCoord);
+		if (State && Result.Summary.IsValid() && !State->Descriptor.FaceSummary.IsValid()
+			&& State->Descriptor.SharesVoxelArray(Result.Voxels.Get()))
+		{
+			State->Descriptor.SetFaceSummary(MoveTemp(Result.Summary));
+			++WaterPullStats.SummariesInstalled;
+		}
+		else
+		{
+			++WaterPullStats.SummariesDiscarded;
+		}
+	}
 }
 
 UVoxelChunkManager::FFaceSummaryMemory UVoxelChunkManager::GetFaceSummaryMemory() const

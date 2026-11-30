@@ -64,16 +64,30 @@ TSharedPtr<const FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::Build(const TAr
 	{
 		uint64* DryBits = Full.GetData() + (Face * 2 + EMask::Dry) * Out->WordsPerFace;
 		uint64* WetBits = Full.GetData() + (Face * 2 + EMask::Water) * Out->WordsPerFace;
-		// B outer and A inner: the face's bit order, and a row in memory on the Y and Z faces.
+		// The face's voxel (A, B) is Data[Base + A * StepA + B * StepB] (FaceVoxelIndex without its switch a voxel). B
+		// outer and A inner: the face's bit order, a row in memory on the Y and Z faces, a row apart a step on the X faces.
+		const int32 Base = FaceVoxelIndex(Face, 0, 0, CS);
+		const int32 StepA = FaceVoxelIndex(Face, 1, 0, CS) - Base;
+		const int32 StepB = FaceVoxelIndex(Face, 0, 1, CS) - Base;
+		uint64 Dry = 0;
+		uint64 Wet = 0;
+		int32 Bit = 0;
 		for (int32 B = 0; B < CS; ++B)
 		{
-			for (int32 A = 0; A < CS; ++A)
+			const FVoxelData* Row = Data + Base + B * StepB;
+			for (int32 A = 0; A < CS; ++A, ++Bit)
 			{
 				bool bDry, bWater;
-				VoxelChunkFaceSummaryPrivate::Classify(Data[FaceVoxelIndex(Face, A, B, CS)], bDry, bWater);
-				const int32 Bit = A + B * CS;
-				DryBits[Bit >> 6] |= static_cast<uint64>(bDry) << (Bit & 63);
-				WetBits[Bit >> 6] |= static_cast<uint64>(bWater) << (Bit & 63);
+				VoxelChunkFaceSummaryPrivate::Classify(Row[A * StepA], bDry, bWater);
+				Dry |= static_cast<uint64>(bDry) << (Bit & 63);
+				Wet |= static_cast<uint64>(bWater) << (Bit & 63);
+				if ((Bit & 63) == 63)
+				{
+					DryBits[Bit >> 6] = Dry;
+					WetBits[Bit >> 6] = Wet;
+					Dry = 0;
+					Wet = 0;
+				}
 			}
 		}
 	}

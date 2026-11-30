@@ -144,9 +144,10 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelWaterStatsCmd(
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the pull's second passes (G70): %lld queued, %lld run, %lld flooded (%lld voxels), %lld skipped, %d pending"),
 				*TargetWorld->GetName(), R.Queued, R.Run, R.Flooded, R.FloodedVoxels, R.Skipped, R.Pending);
 			const UVoxelChunkManager::FWaterPullStats& P = CM->GetWaterPullStats();
-			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the pull's face scans (G307): %lld pulls (%lld second), %lld scanned; %lld faces: %lld by the summaries (%lld with no dry air here or no water across), %lld by the voxels; %lld level tests; %lld seeds on %lld faces in %lld pulls; %lld summaries built on the game thread; verified %lld, %lld differed; census: %lld faces with dry air under the water, %lld with water across, %lld both"),
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the pull's face scans (G307): %lld pulls (%lld second), %lld scanned; %lld faces: %lld by the summaries (%lld with no dry air here or no water across), %lld by the voxels; %lld level tests; %lld seeds on %lld faces in %lld pulls; %lld summaries built on the game thread, %lld on workers after the install (%lld installed, %lld discarded; %lld faces scanned while one was on its way); verified %lld, %lld differed; census: %lld faces with dry air under the water, %lld with water across, %lld both"),
 				*TargetWorld->GetName(), P.Calls, P.RepullCalls, P.Scanned, P.Faces, P.SummaryFaces, P.SummaryFacesEmpty, P.VoxelFaces,
-				P.LevelTests, P.Seeds, P.SeedFaces, P.SeededPulls, P.SummariesBuilt, P.Verified, P.VerifyMismatches,
+				P.LevelTests, P.Seeds, P.SeedFaces, P.SeededPulls, P.SummariesBuilt, P.SummariesLaunched, P.SummariesInstalled,
+				P.SummariesDiscarded, P.SummaryPendingFaces, P.Verified, P.VerifyMismatches,
 				P.CensusDryUnderFaces, P.CensusWaterFaces, P.CensusBothFaces);
 			const UVoxelChunkManager::FFaceSummaryMemory M = CM->GetFaceSummaryMemory();
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the face summaries (G307): %d of %d chunks with voxels hold one, %.2f MB (%.0f B a chunk); masks %lld none, %lld all, %lld bits"),

@@ -1605,6 +1605,14 @@ public:
 		int64 SeededPulls = 0;
 		/** Summaries built on the game thread (a chunk without one: generated with the summary off, or a test's chunk). */
 		int64 SummariesBuilt = 0;
+		/**
+		 * Summaries of a GPU readback's voxels built on a worker after the install (LaunchFaceSummaryBuild): launched,
+		 * installed, and discarded (the chunk's array changed or went first), and the faces scanned because one was on its way.
+		 */
+		int64 SummariesLaunched = 0;
+		int64 SummariesInstalled = 0;
+		int64 SummariesDiscarded = 0;
+		int64 SummaryPendingFaces = 0;
 		/** voxel.Water.FaceSummaryVerify: pulls whose summary seeds were compared with the scan's, and how many differed. */
 		int64 Verified = 0;
 		int64 VerifyMismatches = 0;
@@ -3135,6 +3143,32 @@ private:
 	 */
 	TSharedPtr<const FVoxelChunkFaceSummary> GetOrBuildFaceSummary(const FIntVector& ChunkCoord, FVoxelChunkState& State);
 
+	/** A face summary built on a worker for voxels that came without one (G307: a GPU readback's), and the array it read. */
+	struct FFaceSummaryBuildResult
+	{
+		FIntVector ChunkCoord;
+		TSharedPtr<const TArray<FVoxelData>> Voxels;
+		TSharedPtr<const FVoxelChunkFaceSummary> Summary;
+	};
+
+	/** Summaries built on workers, waiting for the game thread (ProcessCompletedFaceSummaries). */
+	TQueue<FFaceSummaryBuildResult, EQueueMode::Mpsc> CompletedFaceSummaries;
+
+	/** Chunks whose summary a worker is building, and how many builds (a pull scans their faces meanwhile). */
+	TMap<FIntVector, int32> FaceSummaryBuildsInFlight;
+
+	/**
+	 * Build a stored chunk's face summary on a worker (G307): a GPU readback's voxels, whose summary the game thread would
+	 * otherwise wait for in the readbacks' pass (about 0.2 ms a 64-voxel chunk). A uniform chunk's is set at once.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param State Its state, its voxels just stored
+	 */
+	void LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State);
+
+	/** Install the summaries the workers built, each only on the array it was built from (G307). */
+	void ProcessCompletedFaceSummaries();
+
 	/** Chunks a system or editor edit changed since the last ProcessEditScatterReaders (their scatter re-extracts with their re-mesh). */
 	TSet<FIntVector> EditScatterEditedChunks;
 
@@ -3450,11 +3484,11 @@ private:
 	 * post-passes already ran on the GPU inside the generation graph (AddVoxelPostPassDispatches),
 	 * so this only runs cubic-mode voxel-tree injection — on a thread-pool worker, never the game
 	 * thread (per-chunk volume work there caused multi-chunk frame spikes; readbacks arrive in
-	 * batches). Without tree injection the result is enqueued directly, with the face summary built as the readback landed
-	 * (G307); the injector's worker builds its own after injecting.
+	 * batches). Without tree injection the result is enqueued directly, and its face summary is built on a worker once it is
+	 * stored (G307: LaunchFaceSummaryBuild); the injector's worker builds its own after injecting.
 	 */
 	void LaunchPostReadbackProcessing(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest GenRequest, TArray<FVoxelData> VoxelData, uint32 DispatchSerial,
-		bool bUniform = false, const FVoxelData& UniformValue = FVoxelData(), TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary = nullptr);
+		bool bUniform = false, const FVoxelData& UniformValue = FVoxelData());
 
 	/** Whether GPU-generated chunks get voxel trees injected after the readback (cubic heightmap worlds with tree templates). */
 	bool WillInjectTreesAfterReadback() const;
