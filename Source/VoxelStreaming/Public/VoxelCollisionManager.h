@@ -6,6 +6,7 @@
 #include "VoxelCoreTypes.h"
 #include "VoxelFaceSlabs.h"
 #include "Containers/Queue.h"
+#include "Tasks/Task.h"
 #include "Components/PrimitiveComponent.h"
 #include "Chaos/TriangleMeshImplicitObject.h"
 #include "VoxelCollisionManager.generated.h"
@@ -105,6 +106,12 @@ struct FChunkCollisionData
 	 * missing neighbour is still being generated, so the arrivals around a chunk fold into one re-cook.
 	 */
 	uint32 ArrivedNeighborMask = 0;
+
+	/**
+	 * The neighbours of MissingNeighborMask that have arrived and whose check is being read on a worker (G310): applied at
+	 * the top of the collision manager's Update in the same tick (UVoxelCollisionManager::ApplyArrivalChecks).
+	 */
+	uint32 PendingArrivalMask = 0;
 
 	/**
 	 * bNeedsUpdate was set by a neighbour's arrival alone (no edit since): the re-cook queues below every first cook, so
@@ -494,10 +501,64 @@ public:
 	 * (ProcessNeighborRecooks), and below every first cook in the queue; the old body stays live until it is replaced.
 	 * Called by the chunk manager.
 	 *
+	 * With voxel.Collision.ArrivalShortcuts 1 (G310) the check takes a uniform chunk's slab from its value, and the slabs
+	 * it must read (and a far-compressed neighbour's decode) are read on a worker while the tick goes on; the outcomes are
+	 * applied at the top of this manager's Update in the same tick (ApplyArrivalChecks): the same arrivals skipped and the
+	 * same re-cooks requested in the same tick.
+	 *
 	 * @param ChunkCoord The chunk whose voxel data arrived
-	 * @return The number of cooked neighbours that read this chunk as air
+	 * @return The number of cooked neighbours that read this chunk as air and await a re-cook, of those known here (the
+	 *         ones read on a worker are not counted)
 	 */
 	int32 OnChunkVoxelDataAvailable(const FIntVector& ChunkCoord);
+
+	/** The checks of one arrival whose slabs are read on a worker (G310: OnChunkVoxelDataAvailable, ApplyArrivalChecks). */
+	struct FArrivalChecks
+	{
+		/** One cooked neighbour that read the arrived chunk as air. */
+		struct FPair
+		{
+			/** The cooked chunk */
+			FIntVector NeighborCoord = FIntVector::ZeroValue;
+			/** The arrived chunk's offset from it */
+			FIntVector Offset = FIntVector::ZeroValue;
+			/** Its neighbour bit (GetNeighborBit(Offset)) */
+			uint32 Bit = 0;
+			/** The arrived chunk's slab facing it when known without reading it: 0 air, 1 solid, 2 mixed; -1 to read */
+			int8 Other = -1;
+			/** The cooked chunk's slab facing the arrived chunk, the same way */
+			int8 Own = -1;
+			/** The cooked chunk's snapshot (filled once its decode, a prerequisite of the task, is done) */
+			TSharedPtr<const TArray<FVoxelData>> OwnVoxels;
+			/** The outcome, written by the task: 0 skipped (air on both sides), 1 skipped (solid on both sides), 2 a re-cook */
+			uint8 Outcome = 2;
+		};
+		/** The pairs to read */
+		TArray<FPair> Pairs;
+		/** The arrived chunk's snapshot */
+		TSharedPtr<const TArray<FVoxelData>> Arrived;
+		/** Voxels per chunk axis */
+		int32 ChunkSize = 0;
+		/** The planes read of the arrived chunk's slab */
+		int32 OtherDepth = 0;
+		/** The planes read of the cooked chunk's slab */
+		int32 OwnDepth = 0;
+	};
+
+	/** @return Arrival checks being read on a worker, to be applied in this tick's Update (G310) */
+	int32 GetPendingArrivalCheckCount() const;
+
+	/** @return Slabs an arrival check took from a uniform chunk's value instead of its voxels, this session (G310) */
+	int64 GetTotalArrivalUniformSlabs() const { return TotalArrivalUniformSlabs; }
+
+	/** @return Arrival checks read on a worker, this session (G310) */
+	int64 GetTotalArrivalChecksOnWorkers() const { return TotalArrivalChecksOnWorkers; }
+
+	/** @return Times Update waited for an arrival check's worker, this session (G310) */
+	int64 GetTotalArrivalWaits() const { return TotalArrivalWaits; }
+
+	/** Milliseconds the last Update waited for the arrival checks' workers (G310; voxel.Stream.Probe's CollArrivalWaitMs) */
+	float LastArrivalWaitMs = 0.0f;
 
 	/**
 	 * The chunk manager submitted a chunk's mesh (G296's measure): a cook launched while that mesh was coming counts the
@@ -828,6 +889,33 @@ protected:
 	void ProcessNeighborRecooks();
 
 	/**
+	 * Apply the outcomes of the arrival checks read on workers since the last Update (G310), in the arrivals' order,
+	 * waiting for a task not done yet: each skips the arrival or marks it arrived for ProcessNeighborRecooks, as
+	 * OnChunkVoxelDataAvailable would have. A pair whose chunk lost its collision data meanwhile is dropped.
+	 */
+	void ApplyArrivalChecks();
+
+	/**
+	 * One arrival's outcome for a cooked neighbour: counted as skipped, or marked arrived for ProcessNeighborRecooks.
+	 *
+	 * @param Data The neighbour's collision data
+	 * @param NeighborCoord The neighbour
+	 * @param Bit The arrived chunk's neighbour bit
+	 * @param Outcome 0 skipped with air on both sides, 1 skipped with solid on both sides, 2 a re-cook
+	 * @return True when it awaits a re-cook
+	 */
+	bool ApplyArrivalOutcome(FChunkCollisionData& Data, const FIntVector& NeighborCoord, uint32 Bit, uint8 Outcome);
+
+	/** One arrival's checks on a worker (G310). */
+	struct FPendingArrivalChecks
+	{
+		/** Shared with the task, which writes the outcomes */
+		TSharedPtr<FArrivalChecks> Checks;
+		/** The task (its prerequisites are the decodes it reads) */
+		UE::Tasks::FTask Task;
+	};
+
+	/**
 	 * Process dirty chunks that need collision regeneration (from edits).
 	 */
 	void ProcessDirtyChunks(const FVector& ViewerPosition);
@@ -1084,6 +1172,18 @@ protected:
 
 	/** Chunks with neighbours arrived since their cook (FChunkCollisionData::ArrivedNeighborMask), awaiting ProcessNeighborRecooks */
 	TSet<FIntVector> PendingNeighborRecooks;
+
+	/** The arrival checks being read on workers, applied at the top of the next Update (G310; ApplyArrivalChecks) */
+	TArray<FPendingArrivalChecks> PendingArrivalChecks;
+
+	/** Slabs an arrival check took from a uniform chunk's value, this session (G310) */
+	int64 TotalArrivalUniformSlabs = 0;
+
+	/** Arrival checks read on a worker, this session (G310) */
+	int64 TotalArrivalChecksOnWorkers = 0;
+
+	/** Times Update waited for an arrival check's worker, this session (G310) */
+	int64 TotalArrivalWaits = 0;
 
 	/** Chunks marked ready-empty without a cook (TrySkipCookAtLaunch), this session */
 	int64 TotalSkippedAtLaunch = 0;

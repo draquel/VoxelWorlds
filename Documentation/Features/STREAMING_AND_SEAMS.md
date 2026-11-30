@@ -342,6 +342,17 @@ would ("Neighbour re-cooks on a server process", below, D201); the old body stay
 `Collision.{NeighborArrival,EditNeighbors}`). `voxel.Collision.AuditNeighbors`
 lists cooks that read a neighbour as air and are stale.
 
+**The arrival check off the generation's apply** (G310). The check runs in `OnChunkGenerationComplete`, inside the
+chunk manager's apply of completed generations, once for every cooked neighbour that read the arrived chunk as air: it
+read the arrived chunk's slab and the neighbour's, and a far-compressed neighbour's snapshot was decoded for it on the
+game thread (the meshing queue's prefetch had launched that decode a moment before). Walking on VoxelDemo that was 3 to
+4.5 ms of the longest apply stages, eight applies a tick. Now a uniform chunk's slab is its value, and the slabs to read
+are read by one worker task an arrival (`VoxelWorker_CollisionArrival`, after the decodes it reads), whose outcomes the
+collision manager applies first in its `Update` of the same tick (`ApplyArrivalChecks`, waiting for a task not done):
+the same arrivals skipped, the same re-cooks requested in the same tick, before anything in the update reads them. A
+neighbour with edits is read on the game thread as before (its snapshot would be an edit-merged copy). `voxel.Collision.ArrivalShortcuts 0`
+is the old path; test `Collision.ArrivalShortcuts`.
+
 **A chunk with no surface is not meshed** (G283). A cook that would read no surface, the chunk's voxels and every plane
 it reads of its 26 neighbours on one side, is ready-empty without the mesher: on the game thread when the chunk and its
 neighbours are held uniform with no edits (`TrySkipCookAtLaunch`), else on the cook's worker before the voxel copy

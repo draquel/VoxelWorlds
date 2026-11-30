@@ -5,6 +5,7 @@
 #include "VoxelBoundedDrain.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelChunkManager.h"
+#include "VoxelEditManager.h"
 #include "VoxelWorkerJobGuard.h"
 #include "VoxelCoordinates.h"
 #include "ChunkRenderData.h"
@@ -102,6 +103,16 @@ static TAutoConsoleVariable<int32> CVarCollisionSkipNoSurface(
 	TEXT("all solid) is ready-empty without the mesher: on the game thread when it and its neighbours are held uniform, else on ")
 	TEXT("the cook's worker before the copy; 0 = every such chunk is meshed, as before. The project's value is ")
 	TEXT("UVoxelWorldsSettings::bCollisionSkipNoSurface; the cvar overrides it once set."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCollisionArrivalShortcuts(
+	TEXT("voxel.Collision.ArrivalShortcuts"),
+	1,
+	TEXT("G310 (A/B): 1 = when a chunk's voxels arrive, the check of each cooked neighbour that read it as air takes a uniform ")
+	TEXT("chunk's slab from its value, and the slabs it must read (and a far-compressed neighbour's decode) are read on a worker ")
+	TEXT("while the tick goes on; the outcomes are applied at the top of the collision manager's update in the same tick: the ")
+	TEXT("same arrivals skipped and the same re-cooks requested. 0 = every slab read and every decode waited for in the ")
+	TEXT("generation's apply, as before."),
 	ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarCollisionCookAudit(
@@ -288,7 +299,11 @@ void UVoxelCollisionManager::Initialize(UVoxelWorldConfiguration* Config, UVoxel
 	TotalNeighborArrivalsSkipped = 0;
 	TotalNeighborArrivalsSkippedSolid = 0;
 	TotalSkippedAtLaunch = 0;
+	TotalArrivalUniformSlabs = 0;
+	TotalArrivalChecksOnWorkers = 0;
+	TotalArrivalWaits = 0;
 	PendingNeighborRecooks.Empty();
+	PendingArrivalChecks.Empty();
 	ResetCookStats();
 
 	bIsInitialized = true;
@@ -309,6 +324,7 @@ void UVoxelCollisionManager::Shutdown()
 	CookingQueueSet.Empty();
 	AsyncCollisionInProgress.Empty();
 	PendingNeighborRecooks.Empty();
+	PendingArrivalChecks.Empty(); // their tasks hold only the snapshots they read
 	FurtherFoci.Reset();
 	LastSweepFurtherFoci.Reset();
 
@@ -360,6 +376,10 @@ void UVoxelCollisionManager::Update(const FVector& ViewerPosition, float DeltaTi
 	{
 		return;
 	}
+
+	// The arrival checks read on workers since the last update (G310), first: their outcomes land in the tick their arrivals
+	// did, before anything below reads the neighbours' masks.
+	ApplyArrivalChecks();
 
 	// Reset per-tick sub-phase attribution (accumulated by cook launches + result applies below).
 	LastPrepMs = 0.0f;
@@ -460,7 +480,7 @@ void UVoxelCollisionManager::Update(const FVector& ViewerPosition, float DeltaTi
 		ForcePathCoverage(Focus.Position, Focus.Velocity);
 	}
 
-	// 3. Process dirty chunks (from edits, and neighbours that arrived after a cook: G32) — just queues requests, lightweight
+	// 3. Process dirty chunks (from edits, and neighbours that arrived after a cook: G32) — just queues requests, lightweight.
 	ProcessNeighborRecooks();
 	ProcessDirtyChunks(FocusPosition);
 
@@ -775,6 +795,30 @@ namespace VoxelCollisionNeighbors
 	}
 }
 
+namespace VoxelCollisionNeighbors
+{
+	/**
+	 * What an arrival means for one cooked neighbour that read the arrived chunk as air (G32): skipped with air on both sides
+	 * of the boundary (0), skipped with solid on both sides (1), or a re-cook (2). A slab given as known (0 air, 1 solid,
+	 * 2 mixed; -1 not known) is not read; the cooked chunk's slab is read only when the arrived one is not mixed.
+	 * Any thread: the snapshots are immutable (G310: the arrival checks' worker).
+	 */
+	uint8 DecideArrival(const UVoxelCollisionManager::FArrivalChecks& Checks, const UVoxelCollisionManager::FArrivalChecks::FPair& Pair)
+	{
+		const ESlab Other = Pair.Other >= 0 ? static_cast<ESlab>(Pair.Other)
+			: Checks.Arrived.IsValid() ? ClassifySlab(*Checks.Arrived, Checks.ChunkSize, FIntVector::ZeroValue - Pair.Offset, Checks.OtherDepth)
+			: ESlab::Mixed;
+		if (Other == ESlab::Mixed)
+		{
+			return 2;
+		}
+		const ESlab Own = Pair.Own >= 0 ? static_cast<ESlab>(Pair.Own)
+			: Pair.OwnVoxels.IsValid() ? ClassifySlab(*Pair.OwnVoxels, Checks.ChunkSize, Pair.Offset, Checks.OwnDepth)
+			: ESlab::Mixed;
+		return Own == Other ? (Own == ESlab::Air ? 0 : 1) : 2;
+	}
+}
+
 int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkCoord)
 {
 	const VoxelResidencyStats::FReadScope ResidencyReadScope(TEXT("collision neighbour arrival"));
@@ -782,9 +826,9 @@ int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkC
 	{
 		return 0;
 	}
+	using VoxelCollisionNeighbors::ESlab;
 
 	// The arriving chunk's voxels, fetched only if some cooked neighbour read it as air.
-	TSharedPtr<const TArray<FVoxelData>> Arrived;
 	bool bFetchedArrived = false;
 	const int32 ChunkSize = Configuration->ChunkSize;
 	// How deep a cook's results depend on the voxels across a face at its stride. The neighbour's planes go stride + 1
@@ -794,6 +838,18 @@ int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkC
 	const int32 Stride = 1 << FMath::Clamp(CollisionLODLevel, 0, 7);
 	const int32 OwnDepth = FMath::Min(2 * Stride, ChunkSize);
 	const int32 OtherDepth = FMath::Min(Stride <= 1 ? 1 : 2 * Stride, ChunkSize);
+
+	// The checks of this arrival (G310): a uniform chunk's slab is its value, known here; the slabs to read are read on a
+	// worker while the tick goes on, and the outcomes are applied at the top of this manager's Update in the same tick
+	// (ApplyArrivalChecks), before anything there reads them. Off: every slab read here, as before.
+	const bool bShortcuts = CVarCollisionArrivalShortcuts.GetValueOnGameThread() != 0;
+	const UVoxelEditManager* Edits = ChunkManager->GetEditManager();
+	TSharedRef<FArrivalChecks> Checks = MakeShared<FArrivalChecks>();
+	Checks->ChunkSize = ChunkSize;
+	Checks->OtherDepth = OtherDepth;
+	Checks->OwnDepth = OwnDepth;
+	int8 ArrivedKnown = -1;
+	TArray<UE::Tasks::FTask> Decodes;
 
 	int32 Noted = 0;
 	for (int32 DZ = -1; DZ <= 1; ++DZ)
@@ -824,30 +880,98 @@ int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkC
 		//   that opens the rock there re-cooks the chunk (MarkNeighborsDirtyForEdit), so a buried wall is never exposed.
 		if (!bFetchedArrived)
 		{
-			Arrived = ChunkManager->GetVoxelSnapshot(ChunkCoord);
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_SnapshotArrived);
+			// A uniform chunk with no edits (G310): its every slab is its value (the snapshot a reader gets is that value
+			// everywhere, which ClassifySlab would read so).
+			FVoxelData Uniform;
+			if (bShortcuts && ChunkManager->GetUniformVoxel(ChunkCoord, Uniform))
+			{
+				ArrivedKnown = Uniform.IsAir() ? 0 : 1;
+			}
+			Checks->Arrived = ChunkManager->GetVoxelSnapshot(ChunkCoord);
 			bFetchedArrived = true;
 		}
-		if (Arrived.IsValid())
+
+		FArrivalChecks::FPair Pair;
+		Pair.NeighborCoord = NeighborCoord;
+		Pair.Offset = Offset;
+		Pair.Bit = Bit;
+		Pair.Other = Checks->Arrived.IsValid() ? ArrivedKnown : static_cast<int8>(ESlab::Mixed);
+		if (Pair.Other >= 0)
 		{
-			using VoxelCollisionNeighbors::ESlab;
-			const ESlab Other = VoxelCollisionNeighbors::ClassifySlab(*Arrived, ChunkSize, FIntVector::ZeroValue - Offset, OtherDepth);
-			if (Other != ESlab::Mixed)
-			{
-				const TSharedPtr<const TArray<FVoxelData>> OwnVoxels = ChunkManager->GetVoxelSnapshot(NeighborCoord);
-				const ESlab Own = OwnVoxels.IsValid() ? VoxelCollisionNeighbors::ClassifySlab(*OwnVoxels, ChunkSize, Offset, OwnDepth) : ESlab::Mixed;
-				if (Own == Other)
-				{
-					++(Own == ESlab::Air ? TotalNeighborArrivalsSkipped : TotalNeighborArrivalsSkippedSolid);
-					continue;
-				}
-			}
+			TotalArrivalUniformSlabs += Pair.Other != static_cast<int8>(ESlab::Mixed) ? 1 : 0;
+		}
+		FVoxelData OwnUniform;
+		if (bShortcuts && Pair.Other != static_cast<int8>(ESlab::Mixed) && ChunkManager->GetUniformVoxel(NeighborCoord, OwnUniform))
+		{
+			Pair.Own = OwnUniform.IsAir() ? 0 : 1;
+			++TotalArrivalUniformSlabs;
 		}
 
-		// Moved from missing to arrived; ProcessNeighborRecooks requests the re-cook once no other missing neighbour is
-		// still being generated. A cook in flight read the air too: the request after it applies re-cooks it.
-		Data->ArrivedNeighborMask |= Bit;
-		PendingNeighborRecooks.Add(NeighborCoord);
-		++Noted;
+		uint8 Outcome = 2;
+		if (Pair.Other == static_cast<int8>(ESlab::Mixed) || (Pair.Other >= 0 && Pair.Own >= 0))
+		{
+			// Known here.
+			Outcome = VoxelCollisionNeighbors::DecideArrival(*Checks, Pair);
+		}
+		else if (bShortcuts && !(Edits && Edits->ChunkHasEdits(NeighborCoord)))
+		{
+			// Read on a worker. The cooked chunk's snapshot shares its array (or is decoding: the meshing queue's prefetch of
+			// this arrival's neighbours launched it), so taking it here costs nothing; a chunk with edits would be merged into
+			// a copy here, so it stays on the path below, where the copy is made only when the arrived slab asks for it.
+			if (Pair.Own < 0)
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_SnapshotOwn);
+				UE::Tasks::FTask Ready;
+				Pair.OwnVoxels = ChunkManager->GetVoxelSnapshotNoWait(NeighborCoord, Ready);
+				if (Ready.IsValid())
+				{
+					Decodes.Add(Ready);
+				}
+			}
+			Data->PendingArrivalMask |= Bit;
+			Checks->Pairs.Add(MoveTemp(Pair));
+			continue;
+		}
+		else
+		{
+			// As before G310: the slabs read here, the cooked chunk's snapshot taken only when the arrived slab is one solidity.
+			ESlab Other;
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_ClassifyArrived);
+				Other = Pair.Other >= 0 ? static_cast<ESlab>(Pair.Other)
+					: VoxelCollisionNeighbors::ClassifySlab(*Checks->Arrived, ChunkSize, FIntVector::ZeroValue - Offset, OtherDepth);
+			}
+			Pair.Other = static_cast<int8>(Other);
+			if (Other != ESlab::Mixed && Pair.Own < 0)
+			{
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_SnapshotOwn);
+					Pair.OwnVoxels = ChunkManager->GetVoxelSnapshot(NeighborCoord);
+				}
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_ClassifyOwn);
+				Pair.Own = static_cast<int8>(Pair.OwnVoxels.IsValid()
+					? VoxelCollisionNeighbors::ClassifySlab(*Pair.OwnVoxels, ChunkSize, Offset, OwnDepth) : ESlab::Mixed);
+			}
+			Outcome = VoxelCollisionNeighbors::DecideArrival(*Checks, Pair);
+		}
+		Noted += ApplyArrivalOutcome(*Data, NeighborCoord, Bit, Outcome) ? 1 : 0;
+	}
+
+	if (Checks->Pairs.Num() > 0)
+	{
+		// One task for the arrival's slabs, after the decodes it reads.
+		TotalArrivalChecksOnWorkers += Checks->Pairs.Num();
+		FPendingArrivalChecks& Pending = PendingArrivalChecks.AddDefaulted_GetRef();
+		Pending.Checks = Checks;
+		Pending.Task = UE::Tasks::Launch(UE_SOURCE_LOCATION, [Checks]()
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_CollisionArrival);
+			for (FArrivalChecks::FPair& Pair : Checks->Pairs)
+			{
+				Pair.Outcome = VoxelCollisionNeighbors::DecideArrival(*Checks, Pair);
+			}
+		}, Decodes, UE::Tasks::ETaskPriority::BackgroundHigh);
 	}
 	if (Noted > 0)
 	{
@@ -855,6 +979,63 @@ int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkC
 			ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, Noted);
 	}
 	return Noted;
+}
+
+bool UVoxelCollisionManager::ApplyArrivalOutcome(FChunkCollisionData& Data, const FIntVector& NeighborCoord, uint32 Bit, uint8 Outcome)
+{
+	if (Outcome < 2)
+	{
+		++(Outcome == 0 ? TotalNeighborArrivalsSkipped : TotalNeighborArrivalsSkippedSolid);
+		return false;
+	}
+	// Moved from missing to arrived; ProcessNeighborRecooks requests the re-cook once no other missing neighbour is
+	// still being generated. A cook in flight read the air too: the request after it applies re-cooks it.
+	Data.ArrivedNeighborMask |= Bit;
+	PendingNeighborRecooks.Add(NeighborCoord);
+	return true;
+}
+
+int32 UVoxelCollisionManager::GetPendingArrivalCheckCount() const
+{
+	int32 Count = 0;
+	for (const FPendingArrivalChecks& Pending : PendingArrivalChecks)
+	{
+		Count += Pending.Checks.IsValid() ? Pending.Checks->Pairs.Num() : 0;
+	}
+	return Count;
+}
+
+void UVoxelCollisionManager::ApplyArrivalChecks()
+{
+	LastArrivalWaitMs = 0.0f;
+	if (PendingArrivalChecks.Num() == 0)
+	{
+		return;
+	}
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Collision_ApplyArrivalChecks);
+	// In the arrivals' order, all of them: the outcomes land in the tick the arrivals did, as when they were read in the
+	// apply. A task not done yet is waited for (the tick's other sections usually gave it the time).
+	for (FPendingArrivalChecks& Pending : PendingArrivalChecks)
+	{
+		if (!Pending.Task.IsCompleted())
+		{
+			const double WaitStart = FPlatformTime::Seconds();
+			Pending.Task.Wait();
+			LastArrivalWaitMs += static_cast<float>((FPlatformTime::Seconds() - WaitStart) * 1000.0);
+			++TotalArrivalWaits;
+		}
+		for (const FArrivalChecks::FPair& Pair : Pending.Checks->Pairs)
+		{
+			FChunkCollisionData* Data = CollisionData.Find(Pair.NeighborCoord);
+			if (!Data || (Data->PendingArrivalMask & Pair.Bit) == 0)
+			{
+				continue; // its collision left meanwhile
+			}
+			Data->PendingArrivalMask &= ~Pair.Bit;
+			ApplyArrivalOutcome(*Data, Pair.NeighborCoord, Pair.Bit, Pair.Outcome);
+		}
+	}
+	PendingArrivalChecks.Reset();
 }
 
 void UVoxelCollisionManager::NoteChunkMeshSubmitted(const FIntVector& ChunkCoord, int32 LODLevel)
@@ -925,8 +1106,9 @@ void UVoxelCollisionManager::ProcessNeighborRecooks()
 			continue;
 		}
 		// Wait while another missing neighbour is on its way, so the arrivals around the chunk fold into one re-cook. A
-		// neighbour that is not tracked (outside the window) does not hold it.
-		bool bWaiting = false;
+		// neighbour that is not tracked (outside the window) does not hold it. An arrival whose check is still on a worker
+		// holds it too (G310; ApplyArrivalChecks runs first in the update, so none is).
+		bool bWaiting = Data->PendingArrivalMask != 0;
 		for (int32 Index = 0; Index < 27 && !bWaiting; ++Index)
 		{
 			if ((Data->MissingNeighborMask & (1u << Index)) != 0)
@@ -1204,12 +1386,12 @@ void UVoxelCollisionManager::AuditNeighborCooks(int32& OutCooked, int32& OutWith
 			continue;
 		}
 		++OutCooked;
-		const bool bAwaiting = (Data.bNeedsUpdate && !Data.bIsCooking) || Data.ArrivedNeighborMask != 0;
+		const bool bAwaiting = (Data.bNeedsUpdate && !Data.bIsCooking) || Data.ArrivedNeighborMask != 0 || Data.PendingArrivalMask != 0;
 		if (bAwaiting)
 		{
 			++OutAwaiting;
 		}
-		if (Data.MissingNeighborMask == 0 && Data.ArrivedNeighborMask == 0)
+		if (Data.MissingNeighborMask == 0 && Data.ArrivedNeighborMask == 0 && Data.PendingArrivalMask == 0)
 		{
 			continue;
 		}
@@ -1306,6 +1488,8 @@ FString UVoxelCollisionManager::GetDebugStats() const
 	Stats += FString::Printf(TEXT("Total Removed: %lld\n"), TotalCollisionsRemoved);
 	Stats += FString::Printf(TEXT("Neighbour Re-cooks: %lld (arrivals with no re-cook: %lld air on both sides, %lld solid on both sides)\n"),
 		TotalNeighborRecooks, TotalNeighborArrivalsSkipped, TotalNeighborArrivalsSkippedSolid);
+	Stats += FString::Printf(TEXT("Arrival checks (G310): %lld slabs taken from a uniform value, %lld read on a worker (waited for %lld times), %d pending\n"),
+		TotalArrivalUniformSlabs, TotalArrivalChecksOnWorkers, TotalArrivalWaits, GetPendingArrivalCheckCount());
 
 	return Stats;
 }
@@ -1579,8 +1763,10 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 	Data.bIsCooking = true;
 	Data.bNeedsUpdate = false;
 	Data.bNeighborRecookOnly = false;
-	// This cook reads every neighbour that has arrived; ProcessNeighborRecooks drops the chunk.
+	// This cook reads every neighbour that has arrived; ProcessNeighborRecooks drops the chunk. The arrivals whose checks are
+	// on a worker too (G310; applied before any launch in the update, so there are none).
 	Data.ArrivedNeighborMask = 0;
+	Data.PendingArrivalMask = 0;
 
 	AsyncCollisionInProgress.Add(Request.ChunkCoord);
 
