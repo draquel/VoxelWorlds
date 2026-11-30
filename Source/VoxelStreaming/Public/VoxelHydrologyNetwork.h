@@ -3,14 +3,82 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/Event.h"
 #include "Tasks/Task.h"
 #include "VoxelHydrology.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelWaterLevels.h"
 
+/**
+ * How one build that waited divided its time (G312): the world's start's and the game layer's warm-ups, and regions
+ * prepared together. A build traces the springs' descents first, in batches that each keep the ground heights they read,
+ * then works out each tile's region; it returns when the last of either is done. Logged once a build (LogVoxelStreaming,
+ * "Hydrology: a build that waited") and kept as FVoxelHydrologyStats::LastWaitedBuild.
+ */
+struct FVoxelHydrologyBuildRecord
+{
+	/** The tiles worked out, the descents traced for them (squares not kept before), the batches and the squares a batch */
+	int32 Tiles = 0;
+	int32 Squares = 0;
+	int32 Batches = 0;
+	int32 SquaresPerBatch = 0;
+
+	/** Whether each lake, river system and valley river piece was worked out once (voxel.Water.Hydrology.WarmUpOnce), and the task workers there were (0: on the calling thread alone) */
+	bool bOnce = false;
+	int32 Workers = 0;
+
+	/** Whether the tiles read the descents from a copy, without the network's lock (voxel.Water.Hydrology.WarmUpTilesUnlocked) */
+	bool bTilesUnlocked = false;
+
+	/** Threads of the build's own beside the calling thread (a dedicated server's, voxel.Water.Hydrology.WarmUpServerThreads); 0: the task workers */
+	int32 OwnThreads = 0;
+
+	/** The whole build, the descents' part and the slowest batch, wall time */
+	double WallMs = 0.0;
+	double DescentsMs = 0.0;
+	double SlowestBatchMs = 0.0;
+
+	/** The slowest single descent and its square: the floor of the descents' wall time whatever the batching */
+	double SlowestDescentMs = 0.0;
+	FIntPoint SlowestSquare = FIntPoint::ZeroValue;
+
+	/** The descents' time summed over the threads, the ground heights they read (not kept values), and the most one set of kept heights held */
+	double DescentThreadMs = 0.0;
+	int64 GroundSamples = 0;
+	int64 MostKeptHeights = 0;
+
+	/** The tiles' part, wall time and summed over the threads, the slowest tile, the river systems built inside it and the ground heights it read */
+	double TilesMs = 0.0;
+	double TileThreadMs = 0.0;
+	double SlowestTileMs = 0.0;
+	int32 SystemsBuilt = 0;
+	int64 TileGroundSamples = 0;
+
+	/**
+	 * Lakes, river systems and valley river pieces stored during the build, and those worked out again by a thread that
+	 * found another's already stored (the waste a once-only build removes); the waits for another thread's one, and
+	 * their time summed over the threads
+	 */
+	int64 LakesMade = 0;
+	int64 LakesAgain = 0;
+	int64 SystemsMade = 0;
+	int64 SystemsAgain = 0;
+	int64 ValleyRiversMade = 0;
+	int64 ValleyRiversAgain = 0;
+	int64 Waits = 0;
+	double WaitMs = 0.0;
+
+	/** @return The record as one line */
+	FString ToString() const;
+};
+
 /** What the hydrology network has done since it was made (voxel.Water.Stats; the gate's "no river worked out inside a gather"). */
 struct FVoxelHydrologyStats
 {
+	/** The builds that waited (warm-ups that waited, prepared regions) and the last one's record (G312) */
+	int64 WaitedBuilds = 0;
+	FVoxelHydrologyBuildRecord LastWaitedBuild;
+
 	/** Gathers by need */
 	int64 CompleteGathers = 0;
 	int64 ReadyGathers = 0;
@@ -55,10 +123,21 @@ struct FVoxelHydrologyStats
 	/** Tiles the worker queued for regions RequestRegion asked for (G232) */
 	int64 RequestedTiles = 0;
 
-	/** Descents and lakes worked out, and ground samples the lattice squares' descents read */
+	/** Descents, lakes, river systems and valley river pieces worked out and stored */
 	int64 TracesMade = 0;
 	int64 LakesMade = 0;
 	int64 SystemsMade = 0;
+	int64 ValleyRiversMade = 0;
+
+	/** The same worked out again by a thread that found another's stored first (G312) */
+	int64 TracesAgain = 0;
+	int64 LakesAgain = 0;
+	int64 SystemsAgain = 0;
+	int64 ValleyRiversAgain = 0;
+
+	/** In a build that works each out once: the waits for one another thread was working out, and their time summed over the threads (G312) */
+	int64 MakeWaits = 0;
+	double MakeWaitMs = 0.0;
 
 	/** The cache now */
 	int32 Tiles = 0;
@@ -168,8 +247,11 @@ public:
 	 * @param Places The viewers' places: world (X, Y, 0) on a heightmap world, the unit direction from the planet's
 	 *               centre on a planet (GetPlaceOf)
 	 * @param Radius The distance, along the surface on a planet (GetWarmUpRadius, GetFarRadius)
-	 * @param bWait True: in parallel on the task threads, returning when all are kept (the world's start). False: queued
-	 *              for the worker, the nearest first
+	 * @param bWait True: in parallel on the task threads, returning when all are kept (the world's start): each lake,
+	 *              river system and valley river piece worked out once, the tiles reading the build's descents without
+	 *              the lock (G312; voxel.Water.Hydrology.WarmUpOnce, WarmUpTilesUnlocked), on a dedicated server on the
+	 *              calling thread or threads of the build's own (WarmUpServerThreads, D203). False: queued for the
+	 *              worker, the nearest first
 	 * @return How many tiles were worked out or queued
 	 */
 	int32 WarmUpAround(TConstArrayView<FVector> Places, double Radius, bool bWait);
@@ -232,6 +314,60 @@ public:
 
 	/** @return The counters and the cache's sizes now */
 	FVoxelHydrologyStats GetStats() const;
+
+	/** What the network keeps, as a digest of every field (voxel.Water.Hydrology.Digest; G312's tests): two networks that keep the same hydrology give the same */
+	struct FDigest
+	{
+		int32 Tiles = 0;
+		int32 Traces = 0;
+		int32 Lakes = 0;
+		int32 Systems = 0;
+		int32 ValleyRivers = 0;
+		int32 Bodies = 0;
+		int32 Beds = 0;
+
+		/** Each map's own digest (its entries by key), and all of them */
+		uint32 TileDigest = 0;
+		uint32 TraceDigest = 0;
+		uint32 LakeDigest = 0;
+		uint32 SystemDigest = 0;
+		uint32 ValleyRiverDigest = 0;
+		uint32 All = 0;
+
+		bool operator==(const FDigest& Other) const
+		{
+			return Tiles == Other.Tiles && Traces == Other.Traces && Lakes == Other.Lakes && Systems == Other.Systems && ValleyRivers == Other.ValleyRivers
+				&& Bodies == Other.Bodies && Beds == Other.Beds && TileDigest == Other.TileDigest && TraceDigest == Other.TraceDigest
+				&& LakeDigest == Other.LakeDigest && SystemDigest == Other.SystemDigest && ValleyRiverDigest == Other.ValleyRiverDigest && All == Other.All;
+		}
+
+		/** @return The digest as one line */
+		FString ToString() const;
+	};
+
+	/**
+	 * A digest of what the network keeps: every kept tile's bodies and beds, every descent, lake, river system and valley
+	 * river piece, each by its key, every field that decides the water (levels, bounds, a reach's vertices, a lake's cells,
+	 * a bed's vertices and parameters). Walks the whole cache under the lock: a diagnostic, not for a frame.
+	 * @param OnlyTiles When not empty, the tiles digested are these alone (the rest of the cache is digested whole)
+	 * @return The digest
+	 */
+	FDigest ComputeDigest(TConstArrayView<FIntPoint> OnlyTiles = {}) const;
+
+	/**
+	 * How this network's builds that wait work, in place of the cvars (tests: the same hydrology either way).
+	 * @param Once 1: each lake, river system and valley river piece worked out once, a thread that wants one another is
+	 *             working out waiting for it; 0: each thread works out what it misses (until G312); -1: the cvar
+	 *             voxel.Water.Hydrology.WarmUpOnce
+	 * @param SquaresPerBatch A warm-up's lattice squares a batch of descents (16 until G312); 0: spread over the workers; -1: the cvar
+	 *                        voxel.Water.Hydrology.WarmUpBatchSquares
+	 * @param bSingleThread The builds that wait on the calling thread alone (one worker's worth)
+	 * @param TilesUnlocked 1: the tiles read the descents from a copy, without the lock; 0: under the lock (until G312); -1: the
+	 *                      cvar voxel.Water.Hydrology.WarmUpTilesUnlocked
+	 * @param OwnThreads Threads of the build's own beside the calling thread, in place of the task workers (any process, for the
+	 *                   test); -1: the cvar voxel.Water.Hydrology.WarmUpServerThreads on a dedicated server, none elsewhere
+	 */
+	void SetWaitedBuildForTest(int32 Once, int32 SquaresPerBatch, bool bSingleThread, int32 TilesUnlocked = -1, int32 OwnThreads = -1);
 
 	/** Zero the counters (the cache stays). */
 	void ResetStats();
@@ -300,9 +436,57 @@ private:
 	 * @param bSpread The descents in batches small enough to spread over every worker (fewer squares a batch, down to
 	 *                one; G297), rather than SquaresPerBatch a batch sharing one set of kept ground heights: a build's
 	 *                wait is its slowest batch's, and a small build's few batches leave the workers idle
+	 * @param OutRecord When given, how the build's time divided (G312)
+	 * @param bOnce Each lake, river system and valley river piece worked out once (G312): the threads of this build claim
+	 *              what they work out, and wait for what another has claimed
+	 * @param WarmSquaresPerBatch Unless bSpread: the descents' squares a batch (0: SquaresPerBatch, 16)
+	 * @param bTilesUnlocked The tiles read the descents the build needs from a copy taken once they are traced, without the lock (G312)
+	 * @param OwnThreads With bParallel: the passes on this many threads of the build's own beside the calling thread, made for it
+	 *                   (a dedicated server's, D203); 0: on the task workers
 	 * @return The wall time, in milliseconds
 	 */
-	double BuildNow(const TArray<FIntPoint>& Tiles, EBuild Who, bool bParallel, bool bSpread = false);
+	double BuildNow(const TArray<FIntPoint>& Tiles, EBuild Who, bool bParallel, bool bSpread = false, FVoxelHydrologyBuildRecord* OutRecord = nullptr,
+		bool bOnce = false, int32 WarmSquaresPerBatch = 0, bool bTilesUnlocked = false, int32 OwnThreads = 0);
+
+	/** Keep a waited build's record in the counters and log it (G312). Lock not held. */
+	void NoteWaitedBuild(const TCHAR* What, const FVoxelHydrologyBuildRecord& Record, TConstArrayView<FIntPoint> Built);
+
+	/** Whether a build that waits works each out once, and a warm-up's squares a batch (0: spread), now (the test's override, else the cvars) */
+	bool IsWaitedOnce() const;
+	bool IsWaitedTilesUnlocked() const;
+	int32 WaitedTilesUnlockedForTest = -1;
+	int32 GetWaitedOwnThreads() const;
+	int32 WaitedOwnThreadsForTest = -1;
+	int32 GetWarmSquaresPerBatch() const;
+	bool bWaitedSingleThreadForTest = false;
+	int32 WaitedOnceForTest = -1;
+	int32 WarmSquaresPerBatchForTest = -1;
+
+	/**
+	 * Something a thread of a build that works each out once is working out (G312): the others that want it wait for it.
+	 * Released by the store (any thread's); a thread never waits for another while it holds one.
+	 */
+	struct FPendingMake
+	{
+		FEventRef Done{ EEventMode::ManualReset };
+	};
+	using FPendingMap = TMap<FIntPoint, TSharedRef<FPendingMake, ESPMode::ThreadSafe>>;
+	FPendingMap PendingLakes;
+	FPendingMap PendingSystems;
+	FPendingMap PendingValleyRivers;
+
+	/**
+	 * The find of the cache's three kinds a once-only build claims: what is kept, else (on a thread of such a build) wait
+	 * for the thread working it out, or claim it. Lock not held.
+	 * @return The kept one, or null: the caller works it out and stores it
+	 */
+	template <typename RecordType>
+	TSharedPtr<const RecordType> FindOrClaim(const TMap<FIntPoint, TSharedRef<const RecordType>>& Kept, FPendingMap& Pending, const FIntPoint& Key);
+
+	/** The store of the cache's three kinds: the first stored is kept, a claim on it released. Lock not held. */
+	template <typename RecordType>
+	TSharedRef<const RecordType> StoreAndRelease(TMap<FIntPoint, TSharedRef<const RecordType>>& Kept, FPendingMap& Pending, const FIntPoint& Key,
+		const TSharedRef<const RecordType>& Made, int64& MadeCount, int64& AgainCount);
 
 	/** Queue a tile for the worker unless it is kept or queued, and start the worker. Lock held. @return Whether it was queued */
 	bool Enqueue(const FIntPoint& Tile);

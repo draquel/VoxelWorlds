@@ -746,6 +746,7 @@ world that names none has no generator, no source and no term in its fingerprint
   tiles in batches of 16 squares left most workers idle). On VoxelDemo's start the 88 tiles the sites need cost 1.8 s
   worked out a site's gather at a time on the game thread, about 0.6 s so; the slowest single descent is about 0.38 s.
   The default for another source is a complete gather over each region in turn. Regions on a planet are not taken.
+  Such a build is a build that waits, as the start's warm-up is, and works the same way (below, "What it costs").
   On a planet (H8) a tile is a cell of a cube sphere grid of its own, about `TileCells` cells wide, and its region
   the cap round it; the gathers, the warm-up, the announcements and `HoldsWaterBodiesOnSphere` take caps. What costs
   nothing on a plane (the tiles of a box are a rectangle) is a flood through the tiles' neighbours there, so three
@@ -772,9 +773,40 @@ world that names none has no generator, no source and no term in its fingerprint
 - **What it costs.** On the demo at the default lattice a tile (0.15 km2) takes about 0.3 ms of one core to work
   out (the descents, the floods, the systems' profiles), four times that at a spring every 24 cells; the bodies of a
   region depend on the ground 1.6 km round it at the default longest river. A world's start works out the tiles
-  round it and, for the game layer's placement, those within 11 km in parallel: about half a second with the roads'
-  warm-up, which reads the bodies of its searches' boxes. `voxel.Water.Stats` reports the network (tiles, springs, rivers, systems, lakes, who worked the tiles
-  out); `voxel.Water.Hydrology.Survey` works a window out, reads every river reach back against the plan's rules and
+  round it (32 on the demo, the chunk manager's warm-up) and, for the game layer's placement, those within 11 km
+  (2,644, the POI layer's), each in one build that waits, before the roads' warm-up, which reads the bodies of its
+  searches' boxes (prepared regions, above). A build that waits traces the springs' descents first, 16 lattice
+  squares a batch on the task workers, each batch keeping the ground heights it reads, then works out each tile's
+  region, which builds the river systems of the mouths near it; it returns when the last of either is done.
+  *The start's build (G312).* Until G312 every thread that missed a lake, a river system or a valley river piece
+  worked it out and the first stored was kept: the demo's start built its 408 river systems 728 to 769 times (8.2 to
+  11.0 s of the threads in its tiles' pass), and every tile looked its few hundred descents up under the network's
+  one lock (a block world's 2,644 tiles spent 2.9 s of the threads in those lookups, an island's 3.0 s). Now a build
+  that waits works each lake, system and valley river piece out once (the first thread that misses one claims it and
+  the others that want it wait for its store; working one out reads nothing kept, so no thread waits while it holds
+  a claim; `voxel.Water.Hydrology.WarmUpOnce`), and its tiles read the descents it traced from a copy taken when the
+  descents are done, without the lock (`WarmUpTilesUnlocked`, `FTracedCache`). Each record is a pure function of its
+  key and the first stored was always the one kept, so the network is the same, field for field
+  (`voxel.Water.Hydrology.Digest`; `Streaming.Hydrology.BuildOnce`: a plane, a plane with valleys and a planet warmed
+  eleven ways, from 16 a batch on every thread to a square a batch and one thread). With both switches at 0 and 1 by
+  turns in one editor (`Scripts/qa/warmup_ab.py`, fresh worlds): the demo's warm-up 1,275 to 1,451 ms against 1,117 to
+  1,153 (its tiles' pass 450 to 555 against 235 to 248), the pawn standing 2.87 s against 2.60 (medians of five); the
+  review block world's 420 to 460 against 287 to 295, standing 1.26 s against 1.09; the review island's 175 to 181
+  against 19; the review planet's 100 to 105 against 80 to 81 (its first build 89 to 93 against 80 to 89; standing 1.25 s against 1.21). What is left is the descents': on the demo
+  0.8 to 0.9 s, 12.7 to 14.6 s of the threads, of which each lake's second flood on the fine grid (`MakeLakeBody`, a
+  ground height every two voxels) is 10.7 s, and the slowest single descent 0.3 to 0.45 s (G318). Smaller batches do
+  not help: 4 squares a batch cost 13 % more of the threads and were slower, and spreading them
+  (`voxel.Water.Hydrology.WarmUpBatchSquares 0`, as prepared regions are) leaves the demo's 2,644 tiles at 16 a batch
+  and gave its small first build nothing (its time is one descent's chain of lakes). A dedicated server process runs
+  every build that waits on its game thread alone: the engine threads no `ParallelFor` in a dedicated server
+  (`FApp::ShouldUseThreadingForPerformance`), so once-only and the copy change nothing there (the demo's server: the
+  start's warm-up 5.7 s, its four builds that wait 8.4 to 8.5 s). `voxel.Water.Hydrology.WarmUpServerThreads` runs
+  them on threads of the build's own (D203, open, 0 by default: 4 threads 2.65 to 2.72 s for 11.1 to 11.4 s of the
+  threads, 16 threads 2.13 s for 23.2 to 23.6 s; the same digests). Each build that waits logs how its time divided
+  ("Hydrology: a build that waited": the descents, the slowest batch and descent, the tiles, the systems built, what
+  was worked out again, the waits), and `voxel.Water.Hydrology.BuildDigest 1` adds the digests of its tiles and of the
+  cache. `voxel.Water.Stats` reports the network (tiles, springs, rivers, systems, lakes, who worked the tiles
+  out, what was worked out twice); `voxel.Water.Hydrology.Survey` works a window out, reads every river reach back against the plan's rules and
   logs a digest two machines compare; `voxel.Water.Hydrology.TraceSync 1` logs who had a tile worked out on the game
   thread.
 
@@ -783,7 +815,9 @@ into a lower one, the depth, width and span caps, a dip too shallow; no column o
 `.Regions` (rolling ground with a sea: two regions that overlap, a region round both and a run with a cache another
 region filled give each body with the same record; every river reach against the rules; a cap no bed keeps refuses
 every system whole), `.Fingerprint`; `Streaming.Hydrology.Network` (the gathers by need, the worker, the
-announcements, the warm-up, the counters), `.World` (a streamed plane: the network there at the registration, a
+announcements, the warm-up, the counters), `.BuildOnce` (G312: a build that waits makes the same network whatever its
+batching, its threads and its switches, on a plane, a plane with valleys and a planet, and prepared regions the same;
+once-only works nothing out twice), `.World` (a streamed plane: the network there at the registration, a
 generated lake's and a river reach's voxels flagged and sampled, no tile worked out on the game thread along a walk);
 in the POI layer `POI.WaterBodies.Source`. For H8: `Core.CubeSphere.AdjacentCells` (every cell's neighbour has the cell
 among its own, eight of them but seven round a cube's corner; the cap gather against a count of all cells);

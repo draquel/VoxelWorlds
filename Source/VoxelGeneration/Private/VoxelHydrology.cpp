@@ -10,6 +10,7 @@
 #include "SphericalPlanetWorldMode.h"
 #include "VoxelPolyline.h"
 #include "VoxelValleyNetwork.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include <limits>
 
 namespace VoxelHydrologyPrivate
@@ -451,6 +452,7 @@ namespace VoxelHydrologyPrivate
 	 */
 	void MakeLakeBody(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, FVoxelHydrologyLake& Lake)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_MakeLakeBody);
 		const FVoxelHydrologyGround& Ground = Heights.GetGround();
 		const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
 		const double CellSize = Heights.GetCellSize();
@@ -759,6 +761,7 @@ namespace VoxelHydrologyPrivate
 /** One flood from a cell, as MakeLake describes; the lake's body is not made here. */
 static TSharedRef<FVoxelHydrologyLake> FloodFromPit(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_FloodFromPit);
 	using namespace VoxelHydrologyPrivate;
 	const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
 	const double DepthCap = Settings.MaxLakeDepth;
@@ -988,6 +991,7 @@ static TSharedRef<FVoxelHydrologyLake> FloodFromPit(const FVoxelHydrologySetting
 
 TSharedRef<const FVoxelHydrologyLake> FVoxelHydrology::MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_MakeLake);
 	// A closed lake is the one the flood from its own lowest cell finds (G233). A hollow wider than a lake may be is
 	// closed where the flood found it too wide, and that depends on the pit it started from: two pits of one wide hollow
 	// gave two lakes with their own levels, which overlapped. The flood from the lowest cell of what the first flood found
@@ -1011,6 +1015,7 @@ TSharedRef<const FVoxelHydrologyLake> FVoxelHydrology::MakeLake(const FVoxelHydr
 TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Square,
 	IVoxelHydrologyCache* Cache)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_TraceSpring);
 	using namespace VoxelHydrologyPrivate;
 	const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
 	TSharedRef<FVoxelHydrologyTrace> Trace = MakeShared<FVoxelHydrologyTrace>();
@@ -1457,6 +1462,7 @@ namespace VoxelHydrologyPrivate
 TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Mouth,
 	TConstArrayView<TSharedRef<const FVoxelHydrologyTrace>> Rivers)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_BuildSystem);
 	using namespace VoxelHydrologyPrivate;
 	using FShape = FVoxelConditioningLineShape;
 	const FVoxelHydrologyGround& Ground = Heights.GetGround();
@@ -2023,6 +2029,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 void FVoxelHydrology::BuildRegion(const FVoxelHydrologySettings& InSettings, const FVoxelHydrologyGround& Ground, const FVoxelConditioningRegion& Region,
 	IVoxelHydrologyCache* Cache, FVoxelHydrologyRegion& Out)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_BuildRegion);
 	using namespace VoxelHydrologyPrivate;
 	Out = FVoxelHydrologyRegion();
 	// A region of the world's own kind: a cap on a planet, a box on a heightmap world.

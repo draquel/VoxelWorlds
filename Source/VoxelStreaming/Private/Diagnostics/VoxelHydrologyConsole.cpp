@@ -523,4 +523,37 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelHydrologySurveyCmd(
 		}
 	}));
 
+// Console: voxel.Water.Hydrology.Digest
+static FAutoConsoleCommandWithWorldAndArgs GVoxelHydrologyDigestCmd(
+	TEXT("voxel.Water.Hydrology.Digest"),
+	TEXT("A digest of what the hydrology network of every play world keeps (G312): every kept tile's bodies and beds, every descent, lake, river system and valley river piece, ")
+	TEXT("each field that decides the water, and the last build that waited (voxel.Water.Stats' counters). Two networks that keep the same hydrology log the same; ")
+	TEXT("the worker adds tiles as the viewers move, so compare at the same moment of a start (or voxel.Water.Hydrology.BuildDigest 1: each waited build's own). Diagnostic."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		int32 Done = 0;
+		for (TObjectIterator<UVoxelChunkManager> It; It; ++It)
+		{
+			const UWorld* PlayWorld = It->GetWorld();
+			if (!PlayWorld || !PlayWorld->IsGameWorld())
+			{
+				continue;
+			}
+			if (const TSharedPtr<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = It->GetHydrologyNetwork())
+			{
+				const double Start = FPlatformTime::Seconds();
+				const FVoxelHydrologyNetwork::FDigest Digest = Network->ComputeDigest();
+				const FVoxelHydrologyStats Stats = Network->GetStats();
+				UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Water.Hydrology.Digest [%s]: net=%s: %s (%.1f ms); %lld build(s) waited, the last: %s"),
+					*PlayWorld->GetName(), VoxelHydrologyConsole::NetName(PlayWorld), *Digest.ToString(), (FPlatformTime::Seconds() - Start) * 1000.0,
+					Stats.WaitedBuilds, *Stats.LastWaitedBuild.ToString());
+				++Done;
+			}
+		}
+		if (Done == 0)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Hydrology.Digest: no play world generates hydrology"));
+		}
+	}));
+
 #endif // !UE_BUILD_SHIPPING

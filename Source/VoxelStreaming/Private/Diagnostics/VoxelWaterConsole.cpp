@@ -110,6 +110,12 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelWaterStatsCmd(
 							TEXT("voxel.Water.Stats [%s]: net=%s: hydrology tiles worked out: SyncTiles=%lld inside a gather on the game thread (%.1f ms, the dearest gather %.1f), %lld inside a gather on another thread (%.1f ms), %lld by the worker (%.1f ms), %lld at the start (%.1f ms) and %lld more inside gathers before the first tick (%.1f ms); gathers: %lld complete (%lld too wide), %lld ready (%lld tile(s) missed, %lld too wide to queue); %lld tile(s) announced; %lld warm-up(s) round a viewer that had moved (%.1f ms, the dearest %.2f); %lld tile(s) queued for regions asked for (G232)"),
 							*PlayWorld->GetName(), Net, H.SyncTiles, H.SyncMs, H.WorstSyncMs, H.OffThreadTiles, H.OffThreadMs, H.WorkerTiles, H.WorkerMs, H.WarmTiles, H.WarmMs, H.StartSyncTiles, H.StartSyncMs,
 							H.CompleteGathers, H.CompleteTooWide, H.ReadyGathers, H.ReadyMisses, H.ReadyTooWide, H.Announced, H.WarmUpAsks, H.WarmUpMs, H.WorstWarmUpMs, H.RequestedTiles);
+						// What was worked out twice (two threads missing the same one at once: the first stored is kept) and, in a
+						// build that works each out once, the waits for another thread's (G312).
+						UE_LOG(LogVoxelStreaming, Warning,
+							TEXT("voxel.Water.Stats [%s]: net=%s: hydrology worked out: %lld descent(s) (%lld again), %lld lake(s) (%lld again), %lld system(s) (%lld again), %lld valley river piece(s) (%lld again); %lld wait(s) for another thread's (%.0f ms); %lld build(s) waited, the last: %s"),
+							*PlayWorld->GetName(), Net, H.TracesMade, H.TracesAgain, H.LakesMade, H.LakesAgain, H.SystemsMade, H.SystemsAgain, H.ValleyRiversMade, H.ValleyRiversAgain,
+							H.MakeWaits, H.MakeWaitMs, H.WaitedBuilds, *H.LastWaitedBuild.ToString());
 					}
 				}
 			}
