@@ -191,7 +191,20 @@ chunk meshes alone, a figure no buffer had: records older than G119 read low aga
   3.69, with the same submits a frame and the same cooks. `voxel.Stream.Probe` records
   the submit section's parts (`SubRendererMs`, `SubScatterMs`, `SubWaterMs`) and the parent project's `Scripts/qa/stream_probe.py`
   tables them per phase; its `Scripts/qa/scope_table.py` tables a trace's scopes (`play_trace.py --scopes`) by count, total and
-  percentiles. What is left: the pull's face scan, 0.2 ms a pull about 1,300 times a teleport (G307).
+  percentiles. What it left, the pull's face scan, is the next entry (G307).
+- **The water pull's face scan read about 4,500 faces a teleport to seed nothing** (G307, closed 2026-11-29). After G294
+  the scan was 0.2 ms a pull on VoxelDemo and 0.33 on a planet, about 1,300 and 2,300 pulls a teleport (the mesh
+  submits' and the second pulls', `ProcessWaterRepulls` about 0.75 and 1.05 ms a tick for eight to ten seconds), and
+  none seeded: since G129 and G132 the sea comes with generation, and of a VoxelDemo teleport's 4,467 faces 2,017 held
+  dry air under the water's level on the pulling side (caves, air below the sea's height under land) and 32 water across.
+  Each chunk's descriptor now holds a summary of its faces (a bit a voxel of dry air and of water, 1.2 to 1.6 KB a
+  chunk), built off the game thread, and the pull ANDs two faces' bits: the same seeds in the same order
+  (`WATER_SYSTEM.md`, "What the water costs a mesh submit"; `voxel.Water.FaceSummary 0` scans). Alternated in one
+  editor, three traced teleports a side: VoxelDemo's face scans 155 to 161 ms against 4.3 to 5.3, `ProcessWaterRepulls`
+  511 to 532 µs a tick against 19 to 21; the planet's 510 to 518 ms against 35 to 42, 971 to 999 µs a tick against 70 to
+  79. A teleport's frame P95 and a walk's P95 and P99 did not move beyond their spread: walking the scans were about
+  0.06 ms a frame (200 to 220 ms a minute), 1.4 to 2.2 % of the frames at or over P99. The parent project's
+  `Scripts/qa/water_pulls.py` splits a trace's pulls into the submits' and the second pulls'.
 
 ---
 
