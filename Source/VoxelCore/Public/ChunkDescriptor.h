@@ -6,6 +6,7 @@
 #include "VoxelCoreTypes.h"
 #include "VoxelData.h"
 #include "VoxelChunkCodec.h"
+#include "VoxelChunkFaceSummary.h"
 #include "VoxelResidencyStats.h"
 #include "HAL/PlatformTime.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
@@ -202,6 +203,16 @@ struct VOXELCORE_API FChunkDescriptor
 	 */
 	uint32 AsyncCompactTicket = 0;
 
+	/**
+	 * What the array's six faces hold for the water pull (G307: a bit a voxel of dry air and of water-flagged voxels a
+	 * face), or null when not built. It describes this array's voxels exactly: every write drops it (AllocateVoxelData,
+	 * SetResidentVoxelData unless given the new array's, ClearVoxelData, SetVoxel, SetVoxelByIndex, DetachVoxelArray and so
+	 * GetVoxelDataMutable), and only a residency change (compression, a uniform collapse, EnsureResident: the same voxels)
+	 * keeps it. A writer that knows what it changed installs the new one after the write (SetFaceSummary). Shared and
+	 * immutable, like the array's snapshots; a copy of the descriptor shares it. Transient, not serialized.
+	 */
+	TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary;
+
 	/** Default constructor */
 	FChunkDescriptor() = default;
 
@@ -225,11 +236,17 @@ struct VOXELCORE_API FChunkDescriptor
 		bCompressionEvaluated = false;
 		CompressedVoxelData.Empty();
 		AsyncCompactTicket = 0;
+		FaceSummary.Reset();
 		++ContentVersion;
 	}
 
-	/** Install a freshly generated resident voxel array (the sole population point). */
-	void SetResidentVoxelData(TArray<FVoxelData>&& InData)
+	/**
+	 * Install a freshly generated resident voxel array (the sole population point).
+	 *
+	 * @param InData The chunk's voxels
+	 * @param InFaceSummary The summary of InData's faces when the generation built it (FVoxelChunkFaceSummary), else null
+	 */
+	void SetResidentVoxelData(TArray<FVoxelData>&& InData, TSharedPtr<const FVoxelChunkFaceSummary> InFaceSummary = nullptr)
 	{
 		// A new array: a reader of the old one keeps it.
 		VoxelArray = MakeShared<TArray<FVoxelData>>(MoveTemp(InData));
@@ -239,6 +256,7 @@ struct VOXELCORE_API FChunkDescriptor
 		bCompressionEvaluated = false;
 		CompressedVoxelData.Empty();
 		AsyncCompactTicket = 0;
+		FaceSummary = MoveTemp(InFaceSummary);
 		++ContentVersion;
 	}
 
@@ -252,6 +270,7 @@ struct VOXELCORE_API FChunkDescriptor
 		bCompressionEvaluated = false;
 		CompressedVoxelData.Empty();
 		AsyncCompactTicket = 0;
+		FaceSummary.Reset();
 		// NOTE: no ContentVersion bump — clearing is a memory teardown, not a logical content change.
 		// Boundary revalidation ignores a neighbour that no longer has data (re-meshing against a
 		// gone neighbour would only clamp), so a version bump here would cause pointless remeshes.
@@ -311,6 +330,7 @@ struct VOXELCORE_API FChunkDescriptor
 			bCompressionEvaluated = false;
 			CompressedVoxelData.Empty();
 			AsyncCompactTicket = 0;
+			FaceSummary.Reset();
 			++ContentVersion;
 		}
 	}
@@ -347,6 +367,7 @@ struct VOXELCORE_API FChunkDescriptor
 			bCompressionEvaluated = false;
 			CompressedVoxelData.Empty();
 			AsyncCompactTicket = 0;
+			FaceSummary.Reset();
 			++ContentVersion;
 		}
 	}
@@ -445,6 +466,8 @@ struct VOXELCORE_API FChunkDescriptor
 	 */
 	TArray<FVoxelData>& DetachVoxelArray()
 	{
+		// The caller writes the array: its face summary no longer holds (G307).
+		FaceSummary.Reset();
 		if (!VoxelArray.IsValid())
 		{
 			VoxelArray = MakeShared<TArray<FVoxelData>>();
@@ -741,6 +764,7 @@ struct VOXELCORE_API FChunkDescriptor
 		bCompressionEvaluated = false;
 		CompressedVoxelData.Empty();
 		AsyncCompactTicket = 0;
+		FaceSummary.Reset();
 		// NOTE: deliberately no ContentVersion bump here. The only streaming caller is water-flag
 		// propagation, which (a) is a material change, not the density change that causes geometric
 		// boundary seams, and (b) calls this unconditionally on every coastal mesh submit — bumping
@@ -748,6 +772,17 @@ struct VOXELCORE_API FChunkDescriptor
 		// generation + explicit voxel edits (the geometry that boundary meshing depends on). If a future
 		// caller mutates density through this accessor, bump ContentVersion at that call site.
 		return Data;
+	}
+
+	/**
+	 * Install the face summary of the array as it is now (G307): after a write that dropped it, by the writer that knows
+	 * what it changed (the water pull's flood: FVoxelChunkFaceSummary::WithWaterAdded), or one built from the voxels.
+	 *
+	 * @param InFaceSummary The summary of the current array's faces, or null to drop it
+	 */
+	void SetFaceSummary(TSharedPtr<const FVoxelChunkFaceSummary> InFaceSummary)
+	{
+		FaceSummary = MoveTemp(InFaceSummary);
 	}
 
 	/** Point-query accessor: guarantees residency (lazy-decompresses), then returns one voxel. */

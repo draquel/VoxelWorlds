@@ -112,6 +112,17 @@ static FVoxelData Water();        // Create water voxel (air + water flag)
 - Solid voxels never have water flags — they represent terrain under water
 - The `VOXEL_FLAG_UNDERGROUND` flag distinguishes cave interiors where water may not propagate
 - GPU generation runs the CPU fill pass's phases as compute shaders (`WaterColumnSeedCS`, `WaterLineSeedCS` on a planet, `WaterFloodSweepCS` / `WaterFloodSweepRadialCS`; `Shaders/Private/VoxelPostPasses.usf`), so both generators flag the same voxels
+- A chunk's descriptor holds, beside its generated voxels, a summary of its six faces for the pull across them (G307:
+  `FVoxelChunkFaceSummary`, `VoxelCore/Public/VoxelChunkFaceSummary.h`): per face a bit a voxel of its dry air (air
+  without the flag) and of its water-flagged voxels, each mask held as none, all or its bits. It describes the voxels
+  only, never the water's level. Generation builds it off the game thread (the CPU generation's worker, the tree
+  injector's, and for a GPU readback a worker once the voxels are stored: `LaunchFaceSummaryBuild`, installed only on the
+  array it read). Every write of the array drops it (`FChunkDescriptor::GetVoxelDataMutable`, `SetVoxel`,
+  `SetVoxelByIndex`, `DetachVoxelArray`, `SetResidentVoxelData` without one, `AllocateVoxelData`, `ClearVoxelData`), and the
+  pull's own flood installs it again with the voxels it flagged (`WithWaterAdded`). The residency changes (a uniform
+  collapse, far compression, their expansions) keep it, since the voxels stay the same. Edits, a save's edits and an
+  edit-driven flood live in the edit layer, which neither the pull nor the summary reads. A chunk without one (generated
+  with `voxel.Water.FaceSummary 0`) gets it built on the game thread at its first pull
 
 ---
 
@@ -147,6 +158,11 @@ Called at each mesh submit of a chunk, before its water tile update. Ensures con
 2. Check boundary voxels: if our voxel is dry air below water level AND neighbor has water flag
 3. Seed the voxel and BFS flood fill within the chunk
 4. Returns true if any propagation occurred (the faces it flooded and the voxels, on request)
+
+Step 2 reads no voxel since G307: the face's dry air on this side (the chunk's face summary, "Key Semantics" above) is
+ANDed with the water on the neighbour's, and only the bits left are tested against the water's level
+(`VoxelWaterPullFaces::SummaryFace`; reading the voxels is `ScanFace`, the same seeds in the same order: the bit order is
+the scan's, B outer and A inner). A chunk whose summary is still on its way from a worker has its faces scanned.
 
 "Below water level" is the sea's test at the voxel, or, in a chunk a lake or a river reach may reach, the voxel
 against the level over its own column (`UVoxelChunkManager::IsVoxelUnderWater`, "A chunk's water columns" below), so
@@ -184,10 +200,46 @@ and 496,112 flags each, none different); `voxel.Water.StridedScans 1` walks as b
 editor, three teleports a side: the submits 350 to 366 ms against 583 to 619 (a submit 376 to 393 µs against 627 to
 665), the mask 206 to 222 µs against 763 to 823, the same 931 submits and 393 masks. The face scan gained less (202 to
 205 µs a pull against 235 to 249): its X faces read a cache line a voxel in either order, and it runs about 1,300 times a
-teleport, the submits' pulls and the second pulls' (G307). A planet has no water tiles, and its pull costs more (319 to
-337 µs a pull against 406 to 431 before, 2,200 to 2,300 pulls a teleport on `Review_Planet`: its sea is a sphere, so the
+teleport, the submits' pulls and the second pulls' (G307, below). A planet has no water tiles, and its pull costs more (319
+to 337 µs a pull against 406 to 431 before, 2,200 to 2,300 pulls a teleport on `Review_Planet`: its sea is a sphere, so the
 Z clamp of the faces does not apply); a block world's mask and pull as the plane's (`Review_Cubic`: the mask 157 to 166
 µs against 685).
+
+**The faces' summaries (G307, 2026-11-29).** None of those pulls seeded: since G129 and G132 the sea comes with
+generation, so the face scan read about 4,500 faces a VoxelDemo teleport to find nothing. Counted
+(`voxel.Water.PullCensus`): of the 4,467 faces its 1,309 pulls tested, 2,017 held dry air under the water's level on the
+chunk's side (dry caves, and air below the sea's height under land, which the level test cannot tell from the sea's own),
+32 held water across, 7 both, and 75 voxels were tested against the level; on `Review_Planet` 9,363 faces, 4,672, 1,692
+and 876, 20,238 level tests; at a lake 4.5 km out on VoxelDemo (level 6,886, 4.95 ha) 2,939 faces, 1,052, 441, 264; at a
+valley river 5.7 km out one second pull seeded, 14 voxels on one face, a flood of 197. Queueing a second pull only across
+a face whose water changed would have read the face all the same. So the pull now reads no voxel to find its seeds: it
+ANDs the chunk's face summary of dry air with the neighbour's of water ("Key Semantics" above) and tests the level at
+the bits left (`VoxelWaterPullFaces::SummaryFace`), the same seeds in the same order as the scan (`ScanFace`); the flood is
+unchanged. The summaries are 1.06 to 1.56 MB for the 914 to 1,144 chunks VoxelDemo's and the planet's sessions held, 1.2
+to 1.6 KB a chunk (a mask a face held as none, all or its bits; 512 B a mask of bits on a 64-voxel chunk). A build reads
+the six faces, about 0.2 ms a 64-voxel chunk from memory (the X faces a cache line a voxel), on the generation's worker,
+or for a GPU readback on a worker after the install; the game thread waits for none (built in the readbacks' uniformity
+pass, the game thread waited for it there: 95 ms more of that pass a VoxelDemo teleport). A chunk whose summary is still
+on its way has its faces scanned: about 2 % of the faces a teleport (190 of 10,334 on VoxelDemo, 272 of 16,599 on the
+planet). `voxel.Water.FaceSummary 0` scans as before and builds none; `voxel.Water.FaceSummaryVerify 1` compares every pull's
+seeds with the scan's (0 of 3,016 and of 4,099 pulls differed in a teleport, 0 at the lake and the river). The two
+alternated in one editor, three traced teleports a side (`play_trace.py`, `Scripts/qa/water_pulls.py`): on VoxelDemo the
+face scans 155 to 161 ms a teleport (118 to 124 µs a pull) against 4.3 to 5.3 (3.3 to 4.0 µs), `ProcessWaterRepulls` 511 to
+532 µs a tick for about 8 s against 19 to 21, the submits' water 141 to 145 ms against 118 to 120; on the planet 510 to 518
+ms (221 to 224 µs) against 35 to 42 (15 to 18 µs: the faces scanned while a summary was on its way), the second pulls 971
+to 999 µs a tick for about 10 s against 70 to 79, the submits' water 159 to 163 ms against 59 to 65. The readbacks' pass
+the same (18 to 31 ms a teleport either way), the same 931 and 1,053 submits, the same pulls; the frame's P95 over the
+teleport's first ten seconds within the spread (22.2 to 24.6 ms against 22.0 to 25.0). At the lake the face scans 117 to 122 ms
+against 4.6 to 4.7. Walking, a player gains little: on VoxelDemo the scans were 199 to 222 ms a minute (about 0.06 ms
+a frame) and 1.4 to 2.2 % of the frames at or over P99, against 6.4 to 6.9 ms and 0.06 to 0.2 %; on the planet 191 to 198
+against 11; the walk's frame P95 and P99 within their spread either way. Before the change, in a session of
+its own, the scan was 210 to 218 µs a pull on VoxelDemo and 320 to 333 on the planet: its loop now lives in `ScanFace` and
+runs faster in the same reads (118 to 124 and 221 to 224 µs), which the A/B's 0 side measures. The flags are the same
+voxel for voxel (`Streaming.Water.PullOrder.FaceSummarySame`: the plane's sea with a dig that opens the seabed across a
+chunk face, a fill, a sealed basin and the edits' save and load; a sea over caves, whose pulls seed 14,594 voxels; a lake,
+a block world's sea, the planet's sea and a lake on it), and the summaries' seeds the scan's
+(`Streaming.Water.PullFaces.SummaryMatchesScan`: no water across, all water, a waterline, a body above the sea, random
+voxels; `Core.FaceSummary.*`: the bits against the voxels, the flood's update, every write of the descriptor).
 
 ### Edit-Triggered Propagation
 

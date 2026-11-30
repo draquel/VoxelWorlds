@@ -143,6 +143,16 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelWaterStatsCmd(
 			const UVoxelChunkManager::FWaterRepullStats R = CM->GetWaterRepullStats();
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the pull's second passes (G70): %lld queued, %lld run, %lld flooded (%lld voxels), %lld skipped, %d pending"),
 				*TargetWorld->GetName(), R.Queued, R.Run, R.Flooded, R.FloodedVoxels, R.Skipped, R.Pending);
+			const UVoxelChunkManager::FWaterPullStats& P = CM->GetWaterPullStats();
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the pull's face scans (G307): %lld pulls (%lld second), %lld scanned; %lld faces: %lld by the summaries (%lld with no dry air here or no water across), %lld by the voxels; %lld level tests; %lld seeds on %lld faces in %lld pulls; %lld summaries built on the game thread, %lld on workers after the install (%lld installed, %lld discarded; %lld faces scanned while one was on its way); verified %lld, %lld differed; census: %lld faces with dry air under the water, %lld with water across, %lld both"),
+				*TargetWorld->GetName(), P.Calls, P.RepullCalls, P.Scanned, P.Faces, P.SummaryFaces, P.SummaryFacesEmpty, P.VoxelFaces,
+				P.LevelTests, P.Seeds, P.SeedFaces, P.SeededPulls, P.SummariesBuilt, P.SummariesLaunched, P.SummariesInstalled,
+				P.SummariesDiscarded, P.SummaryPendingFaces, P.Verified, P.VerifyMismatches,
+				P.CensusDryUnderFaces, P.CensusWaterFaces, P.CensusBothFaces);
+			const UVoxelChunkManager::FFaceSummaryMemory M = CM->GetFaceSummaryMemory();
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the face summaries (G307): %d of %d chunks with voxels hold one, %.2f MB (%.0f B a chunk); masks %lld none, %lld all, %lld bits"),
+				*TargetWorld->GetName(), M.ChunksWithSummary, M.ChunksWithData, M.Bytes / (1024.0 * 1024.0),
+				M.ChunksWithSummary > 0 ? static_cast<double>(M.Bytes) / M.ChunksWithSummary : 0.0, M.MasksNone, M.MasksAll, M.MasksBits);
 			if (bColumn)
 			{
 				TArray<int32> WetLayers;
