@@ -1128,6 +1128,27 @@ bool FCubicMeshingRowMasksBenchTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("The same mesh both ways"), FVoxelCPUCubicMesher::AreMeshesIdentical(Meshes[0], Meshes[1]));
 		TestTrue(TEXT("The chunk has faces"), Meshes[1].Positions.Num() > 0);
 	}
+	// The uniform chunks a block world's mesh jobs also reach (about a third all air, a tenth all stone on Review_Cubic).
+	for (int32 Uniform = 0; Uniform < 2; ++Uniform)
+	{
+		FVoxelMeshingRequest Flat = MakeRequest(N, [Uniform](int32, int32, int32) { return Uniform ? SolidVoxel(EVoxelMaterial::Stone) : FVoxelData::Air(); });
+		SetNeighbors(Flat, ENeighbors::Interior, Seed);
+		double Best[2] = { 1e9, 1e9 };
+		for (int32 Run = 0; Run < Runs; ++Run)
+		{
+			for (int32 Path = 0; Path < 2; ++Path)
+			{
+				FChunkMeshData Mesh;
+				FVoxelMeshingStats Stats;
+				const double T0 = FPlatformTime::Seconds();
+				Mesher.GenerateMeshCPUWithPath(Flat, Mesh, Stats, Path == 0 ? FVoxelCPUCubicMesher::EMaskPath::Voxels : FVoxelCPUCubicMesher::EMaskPath::Rows);
+				Best[Path] = FMath::Min(Best[Path], (FPlatformTime::Seconds() - T0) * 1000.0);
+				TestEqual(TEXT("A uniform chunk's Interior pass has no face"), Mesh.Positions.Num(), 0);
+			}
+		}
+		AddInfo(FString::Printf(TEXT("64^3 %s, interior: voxel masks %.2f ms, row masks %.2f ms (best of %d)"),
+			Uniform ? TEXT("all stone") : TEXT("all air"), Best[0], Best[1], Runs));
+	}
 	Mesher.Shutdown();
 	return true;
 }
