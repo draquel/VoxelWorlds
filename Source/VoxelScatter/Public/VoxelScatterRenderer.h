@@ -292,6 +292,29 @@ public:
 	/** @return HISMs whose pool grew since the trim pass last looked at them (G303), for tests and the stats */
 	int32 GetTrimCandidateCount() const { return TrimCandidates.Num(); }
 
+	/** What the last Tick did and what each of its parts took (G309), for the stream probe and the tests */
+	struct FTickStats
+	{
+		float AddsMs = 0.0f;              // FlushPendingInstanceAdds: queued instances into held writes (or skinned components)
+		float WritesMs = 0.0f;            // ApplyPendingHISMWrites' batches
+		float TrimMs = 0.0f;              // its trim pass (TrimHISMPools, G303)
+		int32 InstancesQueued = 0;        // instances the adds took from the queue
+		int32 HISMsMade = 0;              // HISM components the adds created
+		int32 Batches = 0;                // batches written (emptied HISMs cleared and compactions included)
+		int32 ReleaseBatches = 0;         // of them, batches of releases alone (zero scales, no placement, no new instance)
+		int32 BatchesLeft = 0;            // due batches left for a later tick
+		float NearestPlacedDistance = -1.0f; // the nearest a viewer came to a HISM written with placements (-1: none this tick)
+	};
+
+	/** @return What the last Tick did (G309) */
+	const FTickStats& GetLastTickStats() const { return LastTickStats; }
+
+	/** @return HISMs whose held writes place or add an instance (G309: the scatter is drawn once none is left and no add waits) */
+	int32 GetHeldPlacementHISMCount() const;
+
+	/** @return The instances the queued adds hold (G309) */
+	int32 GetPendingInstanceAddInstanceCount() const;
+
 	// ==================== HISM Management ====================
 
 	/**
@@ -797,6 +820,8 @@ protected:
 		TMap<int32, FTransform> Updates;
 		/** New instances (local to the HISM), indices from the HISM's instance count when they were queued */
 		TArray<FTransform> Grows;
+		/** Whether a placement (a recycled index's new transform) or a new instance was held here (G309; a later release of it leaves it set) */
+		bool bPlaces = false;
 	};
 
 	/** Writes held per HISM */
@@ -949,6 +974,9 @@ protected:
 
 	/** The viewer Tick was last given: the due batches are written nearest it first (G281) */
 	FVector LastViewerPosition = FVector::ZeroVector;
+
+	/** What the last Tick did (GetLastTickStats, G309) */
+	FTickStats LastTickStats;
 
 	// ==================== References ====================
 
