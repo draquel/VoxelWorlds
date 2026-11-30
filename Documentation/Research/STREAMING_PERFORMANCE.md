@@ -174,7 +174,19 @@ chunk meshes alone, a figure no buffer had: records older than G119 read low aga
   the longest chunk manager tick after a block world's teleport 9.8 to 12.1 ms against 25.5 to 34.8, the scatter complete
   around the player after the same 6 to 7 s and the same applies, launches and submits. The submit's hand-off to scatter
   (G294's 77 to 80 ms a teleport) was a copy of each chunk's voxels; it gives the chunk's shared snapshot now: 9 ms a
-  teleport. What is left is the renderer's flush, its instance adds and its HISM writes in one tick (G309).
+  teleport. What was left was the renderer's flush, its instance adds and its HISM writes in one tick (G309).
+- **The scatter renderer's tick after a teleport** (G309, closed 2026-11-29). The renderer's flush had two allowances, the
+  adds' 2,000 instances (up to 2 ms where they make a type's first HISM in a region) and the writes' 2 ms budget, and a
+  batch of releases alone was estimated at nothing (on the block world the place left's zero scales, up to 3.7 ms for one
+  HISM). The adds, the writes and the trim pass now share the write budget from the tick's start, the adds first, the
+  tick's first piece always done, and releases on a HISM no viewer sees wait for its last chunk and one clear
+  (`SCATTER_SYSTEM.md`, "Batched HISM writes", "One allowance a tick"). The flush stays inside the scatter section and
+  outside the chunk manager's tick budget: a teleport's frames at or over their P95 came after a flush of 2 ms or more
+  in 0 to 8 of 27 to 30 before (the block world's the most), so the flush was never what made them, and holding the scatter
+  to what the tick's budget left would have delayed its first instances for no frame (D203 not opened). The longest flush
+  after a teleport 1.97 to 2.12 ms on VoxelDemo, the block world and the review planet against 2.4 to 4.0, its ticks of 2
+  ms or more 0 to 4 a teleport against 1 to 23, the scatter complete when the scatter manager's own work is (its
+  extractions; the renderer's queues drain seconds before) and the first instances near the player as soon.
 - **A mesh submit's cost was the water's, not the renderer's** (G294, closed 2026-11-26). After G282 the submits of a
   teleport onto fresh ground were most of the tick for ten seconds, about 0.6 ms each, and taken to be the renderer's.
   With a scope on each part of a submit (`VoxelSubmit_*`, `VoxelWater_*`; `RENDERING_SYSTEM.md`, "What a submit costs

@@ -630,6 +630,31 @@ scene (frames up to 51 ms). Writes are now batched per HISM:
   start), and one whose estimate would overrun the budget waits for a later tick, where it is first; a batch of releases
   alone (zero scales in place, no build) is estimated at nothing. A tick is then the budget or one HISM's write, not the
   budget and one more write.
+- **One allowance a tick (G309).** Until G309 the renderer's tick had two allowances: its queued instance adds were
+  bounded by their count alone (`MaxInstanceAddsPerFrame`, 2,000; with a type's first HISM in a region, its component
+  made then, up to 2 ms), then the writes and the trim pass took their own budget, so a tick after a teleport could be
+  both, and a batch of releases alone was estimated at nothing and written whatever it cost (a block world's place left:
+  7,000 to 10,000 zero scales in place, 3.7 ms for one HISM). With `voxel.Scatter.FlushAllowance` 1 (0 = before G309)
+  the adds, the writes and the trim pass share one allowance, `HISMWriteBudgetMs` from the tick's start: the adds first
+  (the nearest chunks' instances, queued nearest first by the applies, G295, into their HISMs' held writes, which the
+  writes in the same tick make visible: a new HISM's first batch is due at once), then the writes in what is left, and
+  the tick's first piece of work (a queued add or a batch) is always done, so a tick is the allowance and one piece. A
+  piece after the first waits once the allowance is spent: an add entry and the entries behind it, a batch as G281's
+  budget leaves one (a compaction only as the tick's first piece). After a tick whose adds left every due batch
+  waiting, the writes go first, so neither waits two ticks running (`FTickStats::bWritesFirst`). The writes first in
+  every tick was measured and not kept: the first instances near the player came a tick later (0.29 to 0.31 s after a
+  teleport against 0.26 to 0.28). With it, `voxel.Scatter.HoldUnseenReleases` 1 (0 = such a batch written when due): a
+  batch of releases alone (no placement, no new instance held: `FPendingHISMWrites::bPlaces`) on a HISM no viewer sees
+  (every viewer beyond its type's `CullDistance` from its bounds, the trim pass's rule) is not due; it waits for the
+  HISM's last chunk to go (its batch then clears it whole, G303's `ClearEmptiedHISM`, no zero scale written), a
+  placement, a viewer within the cull distance, or the trim pass, which may now compact a HISM whose held writes are
+  releases alone (the compaction lands them). A distance release is beyond its type's `SpawnDistance`, which
+  `ValidateScatterDistances` keeps beyond its `CullDistance`, so a walk's releases are held too. Nothing drawn changes:
+  the held zero scales are instances nothing draws, and a type with collision keeps those instances' bodies until the
+  clear or the write, away from every viewer (a server's further viewers counted, `GetViewerDistance`) by more than
+  the type's cull distance. `voxel.Scatter.Stats` counts the ticks' adds cut short and the release batches held; the stream probe has the
+  flush's parts (`ScatAddsMs`, `ScatWritesMs`, `ScatTrimMs`, `ScatBatches`, `ScatReleaseBatches`, `ScatHISMsMade`, ...;
+  `UVoxelScatterRenderer::GetLastTickStats`).
 - **One tree build a batch (G292).** The HISM's own `UpdateInstanceTransform` starts its tree build at the batch's first
   placement, and every later change of the batch throws that build away (`bConcurrentChanges`), which copies every instance
   again when it lands, in a later frame. `WriteHISMBatch` writes the in-place changes (a release's zero scale) through the
@@ -776,6 +801,49 @@ pass's compactions of HISMs still partly live). The spawn's view (`scatter_view.
 HISMs, draw calls 2,230.5 against 2,228.5, the GPU 5.8 against 5.9 ms. The scatter digests are the same with the trim and
 without it (`VoxelDemo` 176 of 176 as its record, the review planet 195 of 195, the block world 188 of 188), and the
 chord bench's counters the same (two benches a side twice, alternated), its scatter memory peak 185 against 190 MB.
+
+**The tick's adds and writes together (G309, 2026-11-29).** Measured with `Scripts/qa/stream_probe.py` and
+`scatter_ticks.py` (the probe's flush columns split each tick into the adds, the writes, the trim pass and the rest), a
+fresh world each run, the weather locked, teleports onto fresh ground 25 s apart along a line of sites 89 km apart. On
+`dev` (G303 merged) the flush's longest after a teleport was 2.1 to 2.8 ms on `VoxelDemo` (1 to 3 ticks of 2 ms or more)
+and 2.9 to 7.2 on the block world (`Review_Cubic`, 10 to 24 ticks): mostly the writes alone, a tick's budget and one
+more batch, the longest of them on the block world batches of releases alone (the place left's: 7,000 to 10,000 zero
+scales of a HISM, 3.7 ms, estimated at nothing); the adds 1.3 to 1.9 ms where a teleport made a type's first HISMs in a
+region (90 to 97 components a teleport), 0.1 to 0.3 where the HISMs were there; the trim pass 0.01 ms; both in one tick
+in 0 to 8 of a teleport's long ticks. `voxel.Scatter.FlushAllowance` 1 and 0 alternated in one editor (0, 1, 1, 0, ...;
+three or four teleports a side on each world): the longest flush 2.01 to 2.12 ms against 2.38 to 3.96 on `VoxelDemo`, 1.97 to
+2.11 against 3.02 to 3.92 on the block world, 2.01 to 2.12 against 2.44 to 3.90 on the review planet (`PlanetTest` with
+`Review_Planet`, `vox.TPLatLon`); its ticks of 2 ms or more 1 to 4 against 1 to 7, 0 to 2 against 10 to 23, 1 to 4
+against 1 to 6; batches of releases alone 0 against 59 to 126, 0 against 73 to 128, 0 against 64 to 137; the flush's
+total a teleport 43 to 51 ms against 47 to 75, 69 to 109 against 90 to 225, 48 to 64 against 45 to 65. The scatter
+complete (nothing extracted, queued or held to place) after 5.9 to 7.0 s against 5.5 to 7.2, 5.6 to 6.2 against 5.8
+to 5.9, 6.7 to 9.4 against 6.1 to 7.3: on every teleport the last of it was the scatter manager's own work (its
+extractions), the renderer's adds and placements done seconds before it on `VoxelDemo` and the planet and within 0.15 s
+of it on the block world on both sides; the planet's slow sites were slow for the terrain too (its last collision cook 10.3 and 8.8 s after the teleport
+against 6.5 to 7.8). The first instances placed within 20 m of the player 0.26 to 0.27 s after the teleport against
+0.26 to 0.28 on `VoxelDemo` (with the writes first in every tick 0.29 to 0.31: not kept), 0.20 to 0.34 against 0.21 to
+0.27 on the block world, 0.23 to 0.34 against 0.25 to 0.35 on the planet, about when the pawn's landing hold is released
+(0.22 to 0.37 s). The frame over a teleport's first ten seconds the same (P95 23.5 to 24.1 ms against 23.3 to 24.5 on
+`VoxelDemo`, 20.6 to 21.3 against 20.8 to 21.3 on the block world, 23.2 to 27.4 against 23.1 to 24.8 on the planet,
+the planet's spread its sites'); of the 26 to 30 frames at or over that P95 a teleport, 0 to 1 came after a flush of 2
+ms or more against 0 to 8 (the block world's 2 to 8): the flush was a few of a teleport's slow frames, never most. The
+instances drawn are the same: on a fresh world, 45 s after a teleport and frozen, every HISM instance within 150 m of
+the player (`Scripts/qa/scatter_same.py`, the cvar 0, 1, 1, 0) 10,595 of 10,595 on `VoxelDemo` and 44,137 of 44,137 on
+the block world, the same transforms in all four runs; at the spawn after 60 s every instance of the world, 30,720 of
+30,720 (`scatter_view.py`'s count from the pools, 30,747 with the cvar 0, takes in 27 slots the cvar 0 left holding a
+zero scale). A walk (`scatter_writes.py`, two a side) the same a metre walked: 692 to 711 instances copied and 1.75 to
+1.79 tree builds, its longest tick 2.00 and 2.47 ms against 2.10 and 1.79, none of 3 ms; the pools after three minutes
+out (`scatter_pool.py`) 18 to 20 % pooled at the turn against 15 to 18 on `VoxelDemo` (HISM memory 8.2 to 8.4 MB
+against 7.4 to 8.2), 23 against 22 % on the block world (9.8 against 9.7 MB), the instances copied a minute the same;
+the standing view (`scatter_view.py`) the same frame, GPU and draw calls (2,230.0 against 2,230.5); the chord bench the
+same counters (two a side, alternated), its frame P95 19.7 and 20.0 ms against 20.3 and 21.2, its scatter memory peak
+188 MB on both sides. Tests `VoxelWorlds.Scatter.HISMBatch.FlushAllowance` (an
+allowance so small a tick does one piece, twelve HISMs and twelve queued adds by ticks alone: no tick takes a batch and
+an add, nor two of either, neither waits two ticks running, both drain, the instances written at once; with the cvar 0
+two ticks take both) and `.UnseenReleases` (the viewer beyond the grass's and the rocks' cull distances, within the
+trees': a chunk of the region unloaded, its grass and rocks releases held and the HISM unchanged, the trees' written;
+the region emptied, the grass HISM cleared with no batch of releases written; with the hold off two batches of
+releases; back near, a fresh world's instances), both headless.
 
 ### Dynamic materials (the foliage and bolt plan's D67)
 

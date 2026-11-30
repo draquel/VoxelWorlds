@@ -1963,6 +1963,17 @@ public:
 		int32 ScatterOutstanding = 0;   // the scatter manager's outstanding work (GetOutstandingWorkCount, G295)
 		int32 ScatterAddsPending = 0;   // the scatter renderer's queued instance adds (G295)
 		int32 ScatterWritesPending = 0; // the scatter renderer's held HISM writes, instances (G295)
+		// The renderer's flush split (G309; UVoxelScatterRenderer::FTickStats): its instance adds, its HISM writes, its trim pass
+		float ScatterAddsMs = 0.0f;
+		float ScatterWritesMs = 0.0f;
+		float ScatterTrimMs = 0.0f;
+		int32 ScatterAdded = 0;           // instances the adds took from the queue
+		int32 ScatterHISMsMade = 0;       // HISM components the adds created
+		int32 ScatterBatches = 0;         // HISM batches written
+		int32 ScatterReleaseBatches = 0;  // of them, releases alone
+		int32 ScatterBatchesLeft = 0;     // due batches left for a later tick
+		int32 ScatterPlacesHeld = 0;      // HISMs whose held writes place or add an instance, after the tick
+		float ScatterNearestPlaced = -1.0f; // the nearest a viewer came to a HISM written with placements (uu; -1 none)
 		int32 ScatterLaunched = 0;      // extractions launched this tick
 		float LODMs = 0.0f;
 		float LODUpdateMs = 0.0f;   // LOD strategy Update (balanced-LOD cache rebuild), before the streaming section

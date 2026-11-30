@@ -174,13 +174,14 @@ namespace
 			TEXT("FarSelectMs,FarApplyMs,FarCoveredTests,FarCoveredLookups,TickBudgetMs,FarLaunchesHeld,WaterBodiesPending,CollDestroysPending,")
 			TEXT("FarSkipped,FarCoveredKept,FarPatches,FarDrawn,FarComponents,FarCheckDiffs,SubRendererMs,SubScatterMs,SubWaterMs,")
 			TEXT("ScatEditMs,ScatApplyMs,ScatLaunchMs,ScatDistMs,ScatFlushMs,ScatLaunched,ScatApplyHeld,ScatDistHeld,ScatReleased,")
-			TEXT("ScatOutstanding,ScatAddsPending,ScatWritesPending\n");
+			TEXT("ScatOutstanding,ScatAddsPending,ScatWritesPending,ScatAddsMs,ScatWritesMs,ScatTrimMs,ScatAdded,ScatHISMsMade,ScatBatches,")
+			TEXT("ScatReleaseBatches,ScatBatchesLeft,ScatPlacesHeld,ScatNearestPlaced\n");
 		for (const FProbeRow& Row : GProbe.Rows)
 		{
 			const UVoxelChunkManager::FVoxelTimingStats& T = Row.Timing;
 			Csv += FString::Printf(TEXT("%.4f,%.3f,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,")
 				TEXT("%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.3f,%.3f,%d,%d,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%lld,%.3f,%.3f,%.3f,")
-				TEXT("%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d\n"),
+				TEXT("%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%.0f\n"),
 				Row.Time, Row.FrameSeconds * 1000.0, Row.FrameCycles * CyclesToMs, Row.TickSeconds * 1000.0, Row.TickCycles * CyclesToMs,
 				Row.ComputeSeconds * 1e6, Row.ComputeCycles * CyclesToMs * 1000.0, Row.MemorySeconds * 1e6, Row.MemoryCycles * CyclesToMs * 1000.0,
 				Row.AllocSeconds * 1e6, Row.ParallelSeconds * 1e6, Row.Processor, Row.ProcessorAfter, Row.JobsInFlight, Row.LoadJobs,
@@ -193,7 +194,8 @@ namespace
 				T.RenderSubRendererMs, T.RenderSubScatterMs, T.RenderSubWaterMs,
 				T.ScatterEditMs, T.ScatterApplyMs, T.ScatterLaunchMs, T.ScatterDistanceMs, T.ScatterFlushMs, T.ScatterLaunched,
 				T.ScatterApplyHeld, T.ScatterDistanceHeld, T.ScatterReleased, T.ScatterOutstanding, T.ScatterAddsPending,
-				T.ScatterWritesPending);
+				T.ScatterWritesPending, T.ScatterAddsMs, T.ScatterWritesMs, T.ScatterTrimMs, T.ScatterAdded, T.ScatterHISMsMade,
+				T.ScatterBatches, T.ScatterReleaseBatches, T.ScatterBatchesLeft, T.ScatterPlacesHeld, T.ScatterNearestPlaced);
 		}
 		const FString Path = FPaths::ProjectSavedDir() / TEXT("VoxelBench") / (GProbe.Tag + TEXT("_probe.csv"));
 		const bool bSaved = FFileHelper::SaveStringToFile(Csv, *Path);

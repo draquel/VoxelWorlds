@@ -75,6 +75,28 @@ static TAutoConsoleVariable<int32> CVarVoxelScatterHISMPoolTrim(
 	TEXT("HISM the viewer left keeps its pool for the session. Off with HISMCompactMinPooled 0 too (pools only grow)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarVoxelScatterFlushAllowance(
+	TEXT("voxel.Scatter.FlushAllowance"),
+	1,
+	TEXT("The scatter renderer's tick (G309). 1 = its queued instance adds, its HISM writes and its trim pass share one allowance,\n")
+	TEXT("voxel.Scatter.HISMWriteBudgetMs from the tick's start: the adds first (nearest first, as the applies queue them), then the\n")
+	TEXT("writes in what is left (the overdue, then the nearest a viewer), the writes first in the tick after one that left them all\n")
+	TEXT("waiting; the tick's first piece of work is always done, so a tick is the allowance and one piece. With it,\n")
+	TEXT("voxel.Scatter.HoldUnseenReleases. 0 = before G309: the\n")
+	TEXT("adds bounded by their instance count alone (MaxInstanceAddsPerFrame), then the writes and the trim pass within their own\n")
+	TEXT("budget, so a tick could be both. No effect with HISMWriteBudgetMs 0."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarVoxelScatterHoldUnseenReleases(
+	TEXT("voxel.Scatter.HoldUnseenReleases"),
+	1,
+	TEXT("Scatter HISM writes (G309, with voxel.Scatter.FlushAllowance 1). 1 = a batch of releases alone (zero scales, no\n")
+	TEXT("placement, no new instance) on a HISM no viewer sees (every viewer beyond its type's cull distance from its bounds) waits:\n")
+	TEXT("until its HISM's chunks have all gone (then it is cleared whole, G303), a placement joins it, a viewer comes within the\n")
+	TEXT("cull distance, or the trim pass compacts the HISM; the place a teleport left takes its releases as one clear a HISM instead\n")
+	TEXT("of a batch each time its chunks leave. 0 = such a batch is written when due."),
+	ECVF_Default);
+
 static TAutoConsoleVariable<float> CVarVoxelScatterLogSlowApplyMs(
 	TEXT("voxel.Scatter.LogSlowApplyMs"),
 	0.0f,
@@ -200,15 +222,105 @@ void UVoxelScatterRenderer::Tick(const FVector& ViewerPosition, float /*DeltaTim
 	// When each definition's assets came in, for the log (the add queue asks the handles themselves)
 	UpdateDefinitionLoads();
 
+	LastTickStats = FTickStats();
+
+	// One allowance for the tick's adds, writes and trim pass (G309): the write budget, from now
+	Allowance = FFlushAllowance();
+	const float AllowanceMs = IsUsingFlushAllowance()
+		? VoxelSettings::Resolve(CVarVoxelScatterHISMWriteBudgetMs, UVoxelWorldsSettings::Get().ScatterHISMWriteBudgetMs) : 0.0f;
+	if (AllowanceMs > 0.0f && IsBatchingHISMWrites())
+	{
+		Allowance.bActive = true;
+		Allowance.StartCycles = FPlatformTime::Cycles64();
+		Allowance.Ms = AllowanceMs;
+	}
+
 	// Flush deferred instance additions within the per-frame budget. Every scatter update —
 	// new chunks, supplemental streaming, edits, and per-chunk regen — flows through this one
 	// budgeted path. There are no deferred whole-type rebuilds, so nothing needs to be gated on
 	// viewer movement or a quiet generation pipeline (which is what used to make queued rebuilds
 	// all fire at once when the player stopped — the refresh flash).
-	FlushPendingInstanceAdds();
+	auto Adds = [this]()
+	{
+		const uint64 Start = FPlatformTime::Cycles64();
+		FlushPendingInstanceAdds();
+		LastTickStats.AddsMs += static_cast<float>(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - Start));
+	};
+	// The HISMs whose batch is due take their held writes (world modes review G42); the trim pass's own time is counted
+	// inside (TrimMs), the writes are the rest. Without the allowance (or with no budget) the adds by their instance count,
+	// then the writes within their own budget, as before G309.
+	auto Writes = [this]()
+	{
+		const uint64 Start = FPlatformTime::Cycles64();
+		const float TrimBefore = LastTickStats.TrimMs;
+		ApplyPendingHISMWrites(/*bAll=*/false);
+		LastTickStats.WritesMs += FMath::Max(0.0f, static_cast<float>(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - Start))
+			- (LastTickStats.TrimMs - TrimBefore));
+	};
 
-	// The HISMs whose batch is due take their held writes (world modes review G42)
-	ApplyPendingHISMWrites(/*bAll=*/false);
+	if (Allowance.bActive && bWritesFirstNextTick)
+	{
+		// The last tick's adds took the allowance and left every due batch waiting: the writes go first, so the adds and the
+		// writes both move at least every other tick
+		LastTickStats.bWritesFirst = true;
+		Writes();
+		Adds();
+	}
+	else
+	{
+		// The adds first (as before G309): the nearest chunks' instances, queued nearest first by the applies (G295), into
+		// their HISMs' held writes, which the writes then make visible in the same tick (a new HISM's first batch is due at
+		// once); measured against the writes first on VoxelDemo, the first instances near the player came a tick sooner
+		// (0.26 to 0.27 s after a teleport against 0.29 to 0.31). Under the allowance the writes take what the adds left.
+		Adds();
+		Writes();
+	}
+	bWritesFirstNextTick = Allowance.bActive && LastTickStats.BatchesLeft > 0 && LastTickStats.Batches == 0;
+	TotalAddTicksCut += LastTickStats.bAddsCut ? 1 : 0;
+	Allowance = FFlushAllowance();
+}
+
+bool UVoxelScatterRenderer::IsUsingFlushAllowance()
+{
+	return CVarVoxelScatterFlushAllowance.GetValueOnGameThread() != 0;
+}
+
+bool UVoxelScatterRenderer::IsHoldingUnseenReleases()
+{
+	return IsUsingFlushAllowance() && CVarVoxelScatterHoldUnseenReleases.GetValueOnGameThread() != 0;
+}
+
+bool UVoxelScatterRenderer::IsUnseen(const FVoxelScatterHISMKey& Key, const UHierarchicalInstancedStaticMeshComponent* HISM, float& OutDistance) const
+{
+	OutDistance = 0.0f;
+	const FScatterDefinition* Definition = ScatterManager ? ScatterManager->GetScatterDefinition(Key.ScatterTypeID) : nullptr;
+	if (!HISM || !Definition || Definition->CullDistance <= 0.0f || HISM->GetInstanceCount() == 0)
+	{
+		return false;
+	}
+	const FVector Point = HISM->Bounds.GetBox().GetClosestPointTo(LastViewerPosition);
+	OutDistance = ScatterManager->GetViewerDistance(Point);
+	return OutDistance > Definition->CullDistance;
+}
+
+int32 UVoxelScatterRenderer::GetHeldPlacementHISMCount() const
+{
+	int32 Count = 0;
+	for (const auto& Pair : PendingHISMWrites)
+	{
+		Count += (Pair.Value.bPlaces || Pair.Value.Grows.Num() > 0) ? 1 : 0;
+	}
+	return Count;
+}
+
+int32 UVoxelScatterRenderer::GetPendingInstanceAddInstanceCount() const
+{
+	int32 Count = 0;
+	for (const FPendingInstanceAdd& Add : PendingInstanceAdds)
+	{
+		Count += Add.Transforms.Num();
+	}
+	return Count;
 }
 
 void UVoxelScatterRenderer::Shutdown()
@@ -715,6 +827,7 @@ UHierarchicalInstancedStaticMeshComponent* UVoxelScatterRenderer::GetOrCreateHIS
 	{
 		HISMComponents.Add(Key, HISM);
 		AllHISMComponents.Add(HISM);
+		++LastTickStats.HISMsMade;
 	}
 
 	return HISM;
@@ -1004,6 +1117,13 @@ void UVoxelScatterRenderer::ApplyPendingHISMWrites(bool bAll)
 	const double MaxHold = FMath::Max(Interval, static_cast<double>(CVarVoxelScatterHISMMaxHoldSeconds.GetValueOnGameThread()));
 	const float BudgetMs = bAll ? 0.0f : VoxelSettings::Resolve(CVarVoxelScatterHISMWriteBudgetMs, UVoxelWorldsSettings::Get().ScatterHISMWriteBudgetMs);
 	const bool bBudgeted = BudgetMs > 0.0f;
+	// Under the tick's one allowance (G309) the time counts from the tick's start, and when the adds went first and did a
+	// piece of work this call's first batch is no longer the tick's first: it is held to the allowance like the others
+	const bool bShared = !bAll && Allowance.bActive;
+	const uint64 BudgetStartCycles = bShared ? Allowance.StartCycles : StartCycles;
+	const bool bPrior = bShared && Allowance.bPieceDone;
+	const bool bHoldUnseen = !bAll && IsHoldingUnseenReleases();
+	ON_SCOPE_EXIT { Allowance.bPieceDone |= bShared && LogWritten > 0; };
 
 	// The HISMs whose batch is due: at most once per interval, and not while the last batch's tree builds (a change during
 	// the build would throw it away and start another), unless the writes have waited too long.
@@ -1032,6 +1152,19 @@ void UVoxelScatterRenderer::ApplyPendingHISMWrites(bool bAll)
 		if (!bAll && (Since < Interval || (HISM->IsAsyncBuilding() && Since < MaxHold)))
 		{
 			continue;
+		}
+		if (bHoldUnseen && !It.Value().bPlaces && It.Value().Grows.Num() == 0)
+		{
+			// Releases alone on a HISM no viewer sees (G309): nothing they change is drawn. They wait for the HISM's last
+			// chunk to go (its batch then clears it whole), a placement, a viewer within the cull distance, or the trim pass.
+			const FHISMInstancePool* Pool = InstancePools.Find(It.Key());
+			float Distance = 0.0f;
+			if (Pool && Pool->ChunkInstanceIndices.Num() > 0 && IsUnseen(It.Key(), HISM, Distance))
+			{
+				++LastTickStats.UnseenReleasesHeld;
+				++TotalUnseenReleasesHeld;
+				continue;
+			}
 		}
 		FDue& Entry = Due.AddDefaulted_GetRef();
 		Entry.Key = It.Key();
@@ -1080,11 +1213,13 @@ void UVoxelScatterRenderer::ApplyPendingHISMWrites(bool bAll)
 		// A HISM whose pool outweighs its live instances is rewritten with the live ones, which lands its writes too. A
 		// budgeted tick makes one at most, as its first write (G281: two in one frame took 9.6 ms); the others take their
 		// batch as it is and are rewritten at a later batch.
-		const bool bCompact = !bEmptied && (!bBudgeted || CostlyWritten == 0) && IsDueCompaction(Entry.Key, HISM, Pool);
-		if (bBudgeted && LogWritten > 0 && (bEmptied || CostlyWritten > 0))
+		// Under the one allowance (G309) a compaction is the tick's first piece only: after the adds' work it waits for a
+		// later batch, as a second one in a tick does
+		const bool bCompact = !bEmptied && (!bBudgeted || (CostlyWritten == 0 && !bPrior)) && IsDueCompaction(Entry.Key, HISM, Pool);
+		if (bBudgeted && (LogWritten > 0 || bPrior) && (bEmptied || CostlyWritten > 0 || bPrior))
 		{
 			// The budget spent: the batches left wait, held, for the next tick. The first batch of a tick is always written.
-			const double SpentMs = FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - StartCycles);
+			const double SpentMs = FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - BudgetStartCycles);
 			if (SpentMs >= BudgetMs)
 			{
 				LogLeft += Due.Num() - DueIndex;
@@ -1140,11 +1275,13 @@ void UVoxelScatterRenderer::ApplyPendingHISMWrites(bool bAll)
 			++LogCleared;
 			ClearEmptiedHISM(Entry.Key, HISM, *Pool, Now);
 			++TotalHISMWriteBatches;
+			++LastTickStats.Batches;
 			continue;
 		}
 		if (bCompact)
 		{
 			++LogCompacted;
+			++LastTickStats.Batches;
 			// Cleared and refilled with the live ones: one tree build on either path (G292 measured a rewrite in place, the live
 			// instances moved into the free indices and the rest removed from the end, at twice to three times this: each
 			// removal costs more than an add)
@@ -1157,6 +1294,27 @@ void UVoxelScatterRenderer::ApplyPendingHISMWrites(bool bAll)
 		}
 		LogUpdates += Writes->Updates.Num();
 		LogGrows += Writes->Grows.Num();
+		++LastTickStats.Batches;
+		if (!Writes->bPlaces && Writes->Grows.Num() == 0)
+		{
+			++LastTickStats.ReleaseBatches;
+		}
+		else
+		{
+			// The nearest a viewer comes to the instances this batch places (G309): its region's box, the HISM's bounds when
+			// the type has one region
+			const FVoxelRenderRegions& TypeRegions = GetTypeRegions(Entry.Key.ScatterTypeID);
+			FBox Box = HISM->Bounds.GetBox();
+			if (TypeRegions.IsSplit() && TypeRegions.ChunkWorldSize > 0.0)
+			{
+				const double Edge = TypeRegions.RegionChunks * TypeRegions.ChunkWorldSize;
+				const FVector Min = TypeRegions.WorldOrigin + FVector(Entry.Key.Region) * Edge;
+				Box = FBox(Min, Min + FVector(Edge));
+			}
+			const FVector Point = Box.GetClosestPointTo(LastViewerPosition);
+			const float Distance = ScatterManager ? ScatterManager->GetViewerDistance(Point) : static_cast<float>(FVector::Dist(Point, LastViewerPosition));
+			LastTickStats.NearestPlacedDistance = LastTickStats.NearestPlacedDistance < 0.0f ? Distance : FMath::Min(LastTickStats.NearestPlacedDistance, Distance);
+		}
 		if (bG292)
 		{
 			bStartedBuild = WriteHISMBatch(HISM, *Writes);
@@ -1183,10 +1341,16 @@ void UVoxelScatterRenderer::ApplyPendingHISMWrites(bool bAll)
 
 	// The HISMs no batch came for (G303): what the tick's budget leaves trims their pools. Not on a flush (bAll), which
 	// lands held writes for callers that read the HISMs, and not in a tick whose budget the batches left due already spent.
+	LastTickStats.BatchesLeft += LogLeft;
 	if (bTrim && !bAll && LogLeft == 0)
 	{
 		const bool bCompacted = LogCompacted > 0;
-		TrimHISMPools(StartCycles, bBudgeted ? BudgetMs : 0.0f, CostlyWritten, bCompacted, MinPooled, Now, Interval, LogTrimCleared, LogTrimCompacted);
+		const uint64 TrimStart = FPlatformTime::Cycles64();
+		// Under the one allowance (G309) from the tick's start, the adds' earlier work counted as a costly write
+		TrimHISMPools(BudgetStartCycles, bBudgeted ? BudgetMs : 0.0f, CostlyWritten + (bPrior ? 1 : 0), bCompacted, MinPooled, Now, Interval,
+			LogTrimCleared, LogTrimCompacted);
+		Allowance.bPieceDone |= bShared && LogTrimCleared + LogTrimCompacted > 0;
+		LastTickStats.TrimMs += static_cast<float>(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - TrimStart));
 	}
 }
 
@@ -1242,9 +1406,14 @@ void UVoxelScatterRenderer::TrimHISMPools(uint64 StartCycles, float BudgetMs, in
 			It.RemoveCurrent();
 			continue;
 		}
-		if (PendingHISMWrites.Contains(Key))
+		if (const FPendingHISMWrites* Held = PendingHISMWrites.Find(Key))
 		{
-			continue; // its batch comes first, and clears or compacts it when due
+			// Its batch comes first, and clears or compacts it when due; but releases alone on a HISM no viewer sees wait for
+			// no batch (G309, HoldUnseenReleases), so this pass may clear or compact it, its held zero scales landed by that
+			if (!IsHoldingUnseenReleases() || Held->bPlaces || Held->Grows.Num() > 0)
+			{
+				continue;
+			}
 		}
 		const int32 Pooled = Pool->FreeIndices.Num();
 		const int32 Live = HISM->GetInstanceCount() - Pooled;
@@ -1310,6 +1479,8 @@ void UVoxelScatterRenderer::TrimHISMPools(uint64 StartCycles, float BudgetMs, in
 		}
 		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_TrimCompactHISM);
 		CompactHISM(Candidate.Key, Candidate.HISM, *Pool);
+		// A HISM's held releases (G309: held while no viewer sees it) are in what the compaction wrote
+		PendingHISMWrites.Remove(Candidate.Key);
 		TotalHISMTreeBuilds += (IsUsingG292WritePath() && Candidate.HISM->GetInstanceCount() > 0) ? 1 : 0;
 		LastHISMWriteSeconds.Add(Candidate.Key, Now);
 		TrimCandidates.Remove(Candidate.Key);
@@ -1644,7 +1815,7 @@ FString UVoxelScatterRenderer::GetDebugStats() const
 	const int32 ActiveInstances = TotalAllocated - TotalPooled;
 	const float Utilization = TotalAllocated > 0 ? (static_cast<float>(ActiveInstances) / TotalAllocated * 100.0f) : 0.0f;
 
-	return FString::Printf(TEXT("ScatterRenderer: %d HISM, %d instances (Active: %d, Pooled: %d, Util: %.0f%%), %d skinned (%d instances, %d capsules), %d chunks, Pending: %d adds; %lld HISM batches (%lld compactions, %lld left for a later tick by the write budget, %lld tree builds started, path %d, %.0f ns an instance a build); asset loads %d of %d pending (%lld add waits); pool trim %d: %lld emptied HISMs cleared, %lld compacted by the trim pass, %d candidates"),
+	return FString::Printf(TEXT("ScatterRenderer: %d HISM, %d instances (Active: %d, Pooled: %d, Util: %.0f%%), %d skinned (%d instances, %d capsules), %d chunks, Pending: %d adds; %lld HISM batches (%lld compactions, %lld left for a later tick by the write budget, %lld tree builds started, path %d, %.0f ns an instance a build); asset loads %d of %d pending (%lld add waits); pool trim %d: %lld emptied HISMs cleared, %lld compacted by the trim pass, %d candidates; flush allowance %d (unseen releases held %d): %lld ticks' adds cut short, %lld release batches held unseen (a HISM a tick)"),
 		HISMComponents.Num(),
 		TotalAllocated,
 		ActiveInstances,
@@ -1667,7 +1838,11 @@ FString UVoxelScatterRenderer::GetDebugStats() const
 		IsTrimmingHISMPools() ? 1 : 0,
 		TotalHISMClears,
 		TotalHISMTrimCompactions,
-		TrimCandidates.Num());
+		TrimCandidates.Num(),
+		IsUsingFlushAllowance() ? 1 : 0,
+		IsHoldingUnseenReleases() ? 1 : 0,
+		TotalAddTicksCut,
+		TotalUnseenReleasesHeld);
 }
 
 // ==================== Internal Methods ====================
@@ -2403,6 +2578,15 @@ void UVoxelScatterRenderer::FlushPendingInstanceAdds()
 			continue;
 		}
 
+		// The tick's one allowance (G309): an entry that would do work waits once the tick's writes, trim pass and earlier
+		// entries have spent it (the tick's first piece of work always goes); the entries behind it wait too, in order
+		if (!Allowance.MayContinue())
+		{
+			LastTickStats.bAddsCut = true;
+			break;
+		}
+		ON_SCOPE_EXIT { Allowance.bPieceDone |= Allowance.bActive; };
+
 		// A skeletal definition (D68): into its region's skinned component by id, under the same budget
 		if (Definition && Definition->IsSkeletal())
 		{
@@ -2415,6 +2599,8 @@ void UVoxelScatterRenderer::FlushPendingInstanceAdds()
 			}
 			TotalInstancesAdded += ToAdd;
 			InstanceBudget -= ToAdd;
+			LastTickStats.InstancesQueued += ToAdd;
+			LastTickStats.AddEntries += 1;
 			if (ToAdd >= PendingAdd.Transforms.Num())
 			{
 				Done[i] = true;
@@ -2451,6 +2637,7 @@ void UVoxelScatterRenderer::FlushPendingInstanceAdds()
 			FPendingHISMWrites& Writes = PendingHISMWrites.FindOrAdd(FVoxelScatterHISMKey{ PendingAdd.ScatterTypeID, Region });
 			const FTransform& ComponentTransform = HISM->GetComponentTransform();
 			const int32 Applied = HISM->GetInstanceCount();
+			Writes.bPlaces |= ToProcess > 0;
 			for (int32 j = 0; j < ToRecycle; ++j)
 			{
 				const int32 RecycledIndex = Pool.FreeIndices.Pop(EAllowShrinking::No);
@@ -2505,6 +2692,8 @@ void UVoxelScatterRenderer::FlushPendingInstanceAdds()
 
 		TotalInstancesAdded += ToProcess;
 		InstanceBudget -= ToProcess;
+		LastTickStats.InstancesQueued += ToProcess;
+		LastTickStats.AddEntries += 1;
 
 		if (ToProcess >= TotalNeeded)
 		{

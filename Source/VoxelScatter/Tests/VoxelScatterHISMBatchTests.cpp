@@ -1598,4 +1598,253 @@ bool FVoxelScatterHISMBatchPoolTrimCompactionTest::RunTest(const FString& Parame
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// G309: the renderer's tick under one allowance (voxel.Scatter.FlushAllowance) and the releases no viewer sees.
+// - FlushAllowance: with an allowance so small that a tick does one piece of work (voxel.Scatter.HISMWriteBudgetMs) and
+//   regions of one chunk (twelve HISMs, twelve queued adds), the four chunks pumped by ticks alone: on, no tick takes
+//   both a HISM batch and a queued add, nor two of either, and neither queue waits two ticks running while the other
+//   works; both drain; the instances drawn at the end are the ones written at once. Off (before G309), the same
+//   scenario has ticks that take adds and a batch together.
+// - UnseenReleases: the viewer far beyond the grass's and the rocks' cull distances (not the trees'), one chunk of the
+//   region unloaded: on, its grass and rocks releases are held, the HISMs unchanged, the trees' (seen) written; the
+//   region's other chunks unloaded, the grass HISM is cleared whole with no batch of releases written; back near, a fresh
+//   world's instances. Off, the releases are written as their batches come due.
+// Both headless: they read the HISMs' instances, no GPU.
+// ---------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterHISMBatchFlushAllowanceTest,
+	"VoxelWorlds.Scatter.HISMBatch.FlushAllowance",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterHISMBatchFlushAllowanceTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelScatterHISMBatchTestUtils;
+
+	const TArray<FIntVector> Coords = { FIntVector(0, 0, 0), FIntVector(1, 0, 0), FIntVector(0, 1, 0), FIntVector(1, 1, 0) };
+	const FVector Near = ChunkCenter(FIntVector(1, 1, 0));
+
+	// The instances written at once, the reference
+	TArray<FString> Reference;
+	{
+		FScopedCVars CVars;
+		CVars.Set(TEXT("voxel.Scatter.RegionChunks"), TEXT("1"));
+		CVars.Set(TEXT("voxel.Scatter.HISMBatchSeconds"), TEXT("0"));
+		FHarness Harness(TEXT("VoxelScatterHISMBatchTestWorld"));
+		for (const FIntVector& Coord : Coords)
+		{
+			Harness.Submit(Coord);
+		}
+		Harness.Settle(Near);
+		Reference = Harness.Drawn();
+	}
+
+	struct FResult
+	{
+		int32 Ticks = 0;            // ticks until both queues were empty
+		int32 BothTicks = 0;        // ticks that took a batch and a queued add
+		int32 ManyTicks = 0;        // ticks that took two batches, or adds from two entries
+		int32 LongestAddWait = 0;   // the most ticks running the adds were cut short with nothing done
+		int32 LongestWriteWait = 0; // the most ticks running due batches were all left
+		int32 Batches = 0;
+		int32 Entries = 0;
+		bool bDrained = false;
+		TArray<FString> Drawn;
+	};
+	auto Run = [&](const TCHAR* Allowance) -> FResult
+	{
+		FScopedCVars CVars;
+		CVars.Set(TEXT("voxel.Scatter.RegionChunks"), TEXT("1"));
+		CVars.Set(TEXT("voxel.Scatter.HISMBatchSeconds"), TEXT("0.1"));
+		CVars.Set(TEXT("voxel.Scatter.HISMWriteBudgetMs"), TEXT("0.0001"));
+		CVars.Set(TEXT("voxel.Scatter.FlushAllowance"), Allowance);
+		FResult Out;
+		FHarness Harness(TEXT("VoxelScatterHISMBatchTestWorld"));
+		Harness.Viewer = Near;
+		UVoxelScatterRenderer* R = Harness.Renderer();
+		for (const FIntVector& Coord : Coords)
+		{
+			Harness.Submit(Coord);
+		}
+		int32 AddWait = 0, WriteWait = 0;
+		const double Start = FPlatformTime::Seconds();
+		while (FPlatformTime::Seconds() < Start + 30.0)
+		{
+			Harness.Update();
+			const UVoxelScatterRenderer::FTickStats& S = R->GetLastTickStats();
+			++Out.Ticks;
+			Out.Batches += S.Batches;
+			Out.Entries += S.AddEntries;
+			Out.BothTicks += (S.Batches > 0 && S.AddEntries > 0) ? 1 : 0;
+			Out.ManyTicks += (S.Batches > 1 || S.AddEntries > 1) ? 1 : 0;
+			AddWait = (S.bAddsCut && S.AddEntries == 0) ? AddWait + 1 : 0;
+			WriteWait = (S.BatchesLeft > 0 && S.Batches == 0) ? WriteWait + 1 : 0;
+			Out.LongestAddWait = FMath::Max(Out.LongestAddWait, AddWait);
+			Out.LongestWriteWait = FMath::Max(Out.LongestWriteWait, WriteWait);
+			if (Harness.Manager->GetPendingGenerationCount() == 0 && R->GetPendingInstanceAddCount() == 0 && R->GetPendingHISMWriteCount() == 0
+				&& FPlatformTime::Seconds() >= Start + 1.0)
+			{
+				Out.bDrained = true;
+				break;
+			}
+			FPlatformProcess::Sleep(0.005f);
+		}
+		Out.Drawn = Harness.Drawn();
+		return Out;
+	};
+	const FResult On = Run(TEXT("1"));
+	const FResult Off = Run(TEXT("0"));
+	for (const FResult* Res : { &On, &Off })
+	{
+		AddInfo(FString::Printf(TEXT("allowance %d: %d ticks, %d batches, %d add entries; %d ticks with both, %d with two of one; the longest waits %d (adds) and %d (writes) ticks; %d drawn against %d written at once"),
+			Res == &On ? 1 : 0, Res->Ticks, Res->Batches, Res->Entries, Res->BothTicks, Res->ManyTicks, Res->LongestAddWait, Res->LongestWriteWait,
+			Res->Drawn.Num(), Reference.Num()));
+	}
+	TestTrue(TEXT("Scenario: instances drawn"), Reference.Num() > 0);
+	TestTrue(TEXT("Scenario: the adds came in several entries and the writes in several batches"), On.Entries > 2 && On.Batches > 2);
+	TestEqual(TEXT("Allowance on: no tick takes a batch and an add"), On.BothTicks, 0);
+	TestEqual(TEXT("Allowance on: no tick takes two batches or two adds"), On.ManyTicks, 0);
+	TestTrue(TEXT("Allowance on: the adds never wait two ticks running"), On.LongestAddWait <= 1);
+	TestTrue(TEXT("Allowance on: the due batches never wait two ticks running"), On.LongestWriteWait <= 1);
+	TestTrue(TEXT("Allowance on: both queues drain"), On.bDrained);
+	TestTrue(TEXT("Allowance off (before G309): ticks take adds and a batch together"), Off.BothTicks > 0);
+	TestTrue(TEXT("Allowance off: both queues drain"), Off.bDrained);
+	TestTrue(TEXT("Allowance on: the instances written at once"), On.Drawn == Reference);
+	TestTrue(TEXT("Allowance off: the instances written at once"), Off.Drawn == Reference);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterHISMBatchUnseenReleasesTest,
+	"VoxelWorlds.Scatter.HISMBatch.UnseenReleases",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterHISMBatchUnseenReleasesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelScatterHISMBatchTestUtils;
+
+	const TArray<FIntVector> Coords = { FIntVector(0, 0, 0), FIntVector(1, 0, 0), FIntVector(0, 1, 0), FIntVector(1, 1, 0) };
+	const FVector Near = ChunkCenter(FIntVector(1, 1, 0));
+	// Beyond the grass's (8,000) and the rocks' (20,000) cull distances, within the trees' (50,000)
+	const FVector Far = Near + FVector(40000.0, 0.0, 0.0);
+
+	TArray<FString> Fresh;
+	{
+		FHarness Harness(TEXT("VoxelScatterHISMBatchTestWorld"));
+		for (const FIntVector& Coord : Coords)
+		{
+			Harness.Submit(Coord);
+		}
+		Harness.Settle(Near);
+		Fresh = Harness.Drawn();
+	}
+
+	struct FResult
+	{
+		int32 GrassBefore = 0, GrassAfterOne = 0, GrassZeroAfterOne = 0, GrassAfterAll = 0;
+		int32 HeldAfterOne = 0;
+		int64 UnseenHeld = 0, ReleaseBatches = 0, Clears = 0;
+		int32 TreesDrawnFar = 0;
+		TArray<FString> Back;
+	};
+	auto CountGrass = [](UVoxelScatterRenderer* R, int32& OutZero)
+	{
+		OutZero = 0;
+		int32 Count = 0;
+		TArray<TPair<FIntVector, UHierarchicalInstancedStaticMeshComponent*>> HISMs;
+		R->GetTypeHISMs(0, HISMs);
+		for (const TPair<FIntVector, UHierarchicalInstancedStaticMeshComponent*>& Pair : HISMs)
+		{
+			Count += Pair.Value->GetInstanceCount();
+			for (int32 i = 0; i < Pair.Value->GetInstanceCount(); ++i)
+			{
+				FTransform Xf;
+				OutZero += (Pair.Value->GetInstanceTransform(i, Xf, /*bWorldSpace=*/false) && Xf.GetScale3D().IsNearlyZero()) ? 1 : 0;
+			}
+		}
+		return Count;
+	};
+	auto Pump = [](FHarness& Harness, int64* OutReleaseBatches)
+	{
+		for (int32 i = 0; i < 80; ++i)
+		{
+			Harness.Update();
+			if (OutReleaseBatches)
+			{
+				*OutReleaseBatches += Harness.Renderer()->GetLastTickStats().ReleaseBatches;
+			}
+			FPlatformProcess::Sleep(0.005f);
+		}
+	};
+	auto Run = [&](const TCHAR* Hold) -> FResult
+	{
+		FScopedCVars CVars;
+		CVars.Set(TEXT("voxel.Scatter.HoldUnseenReleases"), Hold);
+		FResult Out;
+		FHarness Harness(TEXT("VoxelScatterHISMBatchTestWorld"));
+		UVoxelScatterRenderer* R = Harness.Renderer();
+		for (const FIntVector& Coord : Coords)
+		{
+			Harness.Submit(Coord);
+		}
+		Harness.Settle(Near);
+		int32 Zero = 0;
+		Out.GrassBefore = CountGrass(R, Zero);
+		// Far: the trees' distance releases, seen, are written by ticks
+		Harness.Viewer = Far;
+		Pump(Harness, nullptr);
+		TMap<int32, int32> PerType;
+		Harness.Drawn(&PerType);
+		Out.TreesDrawnFar = PerType.FindRef(TreeID);
+		const int64 HeldBefore = R->GetTotalUnseenReleasesHeld();
+		const int64 ClearsBefore = R->GetTotalHISMClears();
+		// One chunk of the region unloaded: its grass and rocks released where no viewer sees them
+		Harness.Manager->OnChunkUnloaded(FIntVector(1, 0, 0));
+		Pump(Harness, &Out.ReleaseBatches);
+		Out.GrassAfterOne = CountGrass(R, Out.GrassZeroAfterOne);
+		Out.HeldAfterOne = R->GetPendingHISMWriteCount();
+		// The others: the region emptied
+		for (const FIntVector& Coord : Coords)
+		{
+			if (Coord != FIntVector(1, 0, 0))
+			{
+				Harness.Manager->OnChunkUnloaded(Coord);
+			}
+		}
+		Pump(Harness, &Out.ReleaseBatches);
+		Out.GrassAfterAll = CountGrass(R, Zero);
+		Out.UnseenHeld = R->GetTotalUnseenReleasesHeld() - HeldBefore;
+		Out.Clears = R->GetTotalHISMClears() - ClearsBefore;
+		// Back near, the chunks again
+		for (const FIntVector& Coord : Coords)
+		{
+			Harness.Submit(Coord);
+		}
+		Harness.Settle(Near);
+		Out.Back = Harness.Drawn();
+		return Out;
+	};
+	const FResult On = Run(TEXT("1"));
+	const FResult Off = Run(TEXT("0"));
+	for (const FResult* Res : { &On, &Off })
+	{
+		AddInfo(FString::Printf(TEXT("hold %d: grass %d; far, trees drawn %d; one chunk unloaded: grass %d (%d zero-scaled), %d writes held; all unloaded: grass %d; %lld release batches written, %lld held unseen (a HISM a tick), %lld HISMs cleared; back %d drawn against a fresh world's %d"),
+			Res == &On ? 1 : 0, Res->GrassBefore, Res->TreesDrawnFar, Res->GrassAfterOne, Res->GrassZeroAfterOne, Res->HeldAfterOne, Res->GrassAfterAll,
+			Res->ReleaseBatches, Res->UnseenHeld, Res->Clears, Res->Back.Num(), Fresh.Num()));
+	}
+	TestTrue(TEXT("Scenario: grass drawn"), On.GrassBefore > 0);
+	TestEqual(TEXT("Hold on: the trees' releases, seen, written far"), On.TreesDrawnFar, 0);
+	TestEqual(TEXT("Hold on: one chunk unloaded, the grass HISM unchanged"), On.GrassAfterOne, On.GrassBefore);
+	TestEqual(TEXT("Hold on: and nothing in it zero-scaled"), On.GrassZeroAfterOne, 0);
+	TestTrue(TEXT("Hold on: its releases held"), On.HeldAfterOne > 0 && On.UnseenHeld > 0);
+	TestEqual(TEXT("Hold on: no batch of releases alone written"), On.ReleaseBatches, 0LL);
+	TestEqual(TEXT("Hold on: the region emptied, its grass HISM cleared whole"), On.GrassAfterAll, 0);
+	TestTrue(TEXT("Hold on: by clears"), On.Clears > 0);
+	TestEqual(TEXT("Hold off: the trees' releases written far"), Off.TreesDrawnFar, 0);
+	TestTrue(TEXT("Hold off: one chunk unloaded, its grass zero-scaled"), Off.GrassZeroAfterOne > 0);
+	TestTrue(TEXT("Hold off: by a batch of releases"), Off.ReleaseBatches > 0);
+	TestEqual(TEXT("Hold off: the region emptied, its grass HISM cleared"), Off.GrassAfterAll, 0);
+	TestTrue(TEXT("Hold on: back near, a fresh world's instances"), On.Back == Fresh);
+	TestTrue(TEXT("Hold off: back near, a fresh world's instances"), Off.Back == Fresh);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

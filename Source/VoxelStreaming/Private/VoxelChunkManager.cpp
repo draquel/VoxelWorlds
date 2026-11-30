@@ -1161,6 +1161,17 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 		{
 			Timing.ScatterAddsPending = ScatterRendererForStats->GetPendingInstanceAddCount();
 			Timing.ScatterWritesPending = ScatterRendererForStats->GetPendingHISMWriteCount();
+			const UVoxelScatterRenderer::FTickStats& Flush = ScatterRendererForStats->GetLastTickStats();
+			Timing.ScatterAddsMs = Flush.AddsMs;
+			Timing.ScatterWritesMs = Flush.WritesMs;
+			Timing.ScatterTrimMs = Flush.TrimMs;
+			Timing.ScatterAdded = Flush.InstancesQueued;
+			Timing.ScatterHISMsMade = Flush.HISMsMade;
+			Timing.ScatterBatches = Flush.Batches;
+			Timing.ScatterReleaseBatches = Flush.ReleaseBatches;
+			Timing.ScatterBatchesLeft = Flush.BatchesLeft;
+			Timing.ScatterPlacesHeld = ScatterRendererForStats->GetHeldPlacementHISMCount();
+			Timing.ScatterNearestPlaced = Flush.NearestPlacedDistance;
 		}
 
 		if (Configuration->bScatterDebugVisualization)
