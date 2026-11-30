@@ -232,7 +232,7 @@ chunk meshes alone, a figure no buffer had: records older than G119 read low aga
   (`Review_Cubic`) 2.3 to 2.4 against 6.4 to 6.7 and the review planet 2.9 against 6.2 to 6.4 (two walks of 150 s a side),
   no apply stage of 4 ms or more against 1.2 to 2.4 a minute, VoxelDemo's ticks of 8 ms or more 0 to 0.3 a minute against
   1.8 to 2.4, its longest 8.0 to 8.2 ms against 9.5 to 10.4. After a teleport the applies were already short (a stage at
-  most 1.2 to 2.5 ms; 0.4 to 0.9 now). The frame did not move: walking, of the frames at or over P95 0 or 1 in 590 held an
+  most 1.2 to 2.5 ms; 0.4 to 1.4 now). The frame did not move: walking, of the frames at or over P95 0 or 1 in 590 held an
   apply stage of 4 ms or more and none over P99, so the long ticks fit in the frame's slack (P50 16.7 ms, P95 17.8 to
   18.7, P99 21.2 to 23.8 either way). The ground after a teleport (0.21 to 0.39 s), the last cook, a chunk's time from
   its generation to its first mesh submit (16 to 22 ms) and the window's completion did not move beyond the runs'
