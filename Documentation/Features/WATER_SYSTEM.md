@@ -797,12 +797,19 @@ world that names none has no generator, no source and no term in its fingerprint
   ground height every two voxels) is 10.7 s, and the slowest single descent 0.3 to 0.45 s (G318). Smaller batches do
   not help: 4 squares a batch cost 13 % more of the threads and were slower, and spreading them
   (`voxel.Water.Hydrology.WarmUpBatchSquares 0`, as prepared regions are) leaves the demo's 2,644 tiles at 16 a batch
-  and gave its small first build nothing (its time is one descent's chain of lakes). A dedicated server process runs
-  every build that waits on its game thread alone: the engine threads no `ParallelFor` in a dedicated server
-  (`FApp::ShouldUseThreadingForPerformance`), so once-only and the copy change nothing there (the demo's server: the
-  start's warm-up 5.7 s, its four builds that wait 8.4 to 8.5 s). `voxel.Water.Hydrology.WarmUpServerThreads` runs
-  them on threads of the build's own (D203, open, 0 by default: 4 threads 2.65 to 2.72 s for 11.1 to 11.4 s of the
-  threads, 16 threads 2.13 s for 23.2 to 23.6 s; the same digests). Each build that waits logs how its time divided
+  and gave its small first build nothing (its time is one descent's chain of lakes). A dedicated server process
+  threads no `ParallelFor` (`FApp::ShouldUseThreadingForPerformance`: its task workers stay idle), so it runs its
+  builds that wait on 4 threads of the build's own beside its game thread, made for the build and ended with it
+  (`voxel.Water.Hydrology.WarmUpServerThreads`, 4 since D203; read only in a dedicated server process: PIE, a listen
+  server, a `-game` client and the headless suite build on the task workers whatever it says). The demo's server
+  process (`Scripts/qa/server_process.py`, the default and 0 alternated): its four builds that wait 2.63 to 2.71 s of
+  its start (the warm-up 1.58 to 1.64 s) for 11.0 to 11.3 s of the threads, against 8.37 to 8.45 s (5.66 to 5.73 s)
+  on its game thread alone; its map loaded in 3.47 to 3.57 s against 9.21 to 9.34, so its first player joins 5.7 to
+  5.8 s sooner; the process holds about 40 threads before the build and after it, 4 more while it runs; the same digests
+  of every build and the same survey on the server and its client. 0 gives the serial build back and a deployment
+  sets its own number, both on the server's command line
+  (`-ini:Engine:[ConsoleVariables]:voxel.Water.Hydrology.WarmUpServerThreads=<n>`; 16 threads 2.13 s for 23.2 to
+  23.6 s of the threads, worth it only on a machine that hosts one server). Each build that waits logs how its time divided
   ("Hydrology: a build that waited": the descents, the slowest batch and descent, the tiles, the systems built, what
   was worked out again, the waits), and `voxel.Water.Hydrology.BuildDigest 1` adds the digests of its tiles and of the
   cache. `voxel.Water.Stats` reports the network (tiles, springs, rivers, systems, lakes, who worked the tiles
