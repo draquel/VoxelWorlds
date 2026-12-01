@@ -249,9 +249,9 @@ public:
 	 * @param Radius The distance, along the surface on a planet (GetWarmUpRadius, GetFarRadius)
 	 * @param bWait True: in parallel on the task threads, returning when all are kept (the world's start): each lake,
 	 *              river system and valley river piece worked out once, the tiles reading the build's descents without
-	 *              the lock (G312; voxel.Water.Hydrology.WarmUpOnce, WarmUpTilesUnlocked), on a dedicated server on the
-	 *              calling thread or threads of the build's own (WarmUpServerThreads, D203). False: queued for the
-	 *              worker, the nearest first
+	 *              the lock (G312; voxel.Water.Hydrology.WarmUpOnce, WarmUpTilesUnlocked), on a dedicated server on 4
+	 *              threads of the build's own beside the calling thread (WarmUpServerThreads, D203; 0: the calling thread
+	 *              alone). False: queued for the worker, the nearest first
 	 * @return How many tiles were worked out or queued
 	 */
 	int32 WarmUpAround(TConstArrayView<FVector> Places, double Radius, bool bWait);
