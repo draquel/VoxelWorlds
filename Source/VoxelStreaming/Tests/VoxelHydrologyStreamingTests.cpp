@@ -3,6 +3,8 @@
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
 #include "Async/Async.h"
+#include "HAL/RunnableThread.h"
+#include "HAL/ThreadManager.h"
 #include "Testing/VoxelTestChunkWorld.h"
 #include "VoxelChunkManager.h"
 #include "VoxelHydrologyNetwork.h"
@@ -488,10 +490,11 @@ bool FVoxelHydrologyWorldTest::RunTest(const FString& Parameters)
 // thread that wants one another is working out waits for it), with voxel.Water.Hydrology.WarmUpTilesUnlocked the tiles
 // read the descents from a copy without the network's lock, and voxel.Water.Hydrology.WarmUpBatchSquares sets the
 // descents' squares a batch (0: spread over the workers); voxel.Water.Hydrology.WarmUpServerThreads runs a dedicated
-// server's on threads of their own (D203). The network warmed every way (today's, once-only, unlocked, spread, a square
+// server's on threads of their own (D203: 4 by default). The network warmed every way (today's, once-only, unlocked, spread, a square
 // a batch, on threads of its own, on one thread) keeps the same tiles, descents, lakes, systems and valley river pieces, field for
 // field (FVoxelHydrologyNetwork::ComputeDigest), on a plane, on a plane with valleys and on a planet; regions prepared
-// together (PrepareWaterBodies) the same with and without once-only; and once-only works nothing out twice.
+// together (PrepareWaterBodies) the same with and without once-only and on a server's 4 threads of their own; once-only
+// works nothing out twice; and a build on threads of its own leaves none of them running once it returns.
 // ---------------------------------------------------------------------------
 
 namespace VoxelHydrologyBuildOnceTest
@@ -515,6 +518,7 @@ namespace VoxelHydrologyBuildOnceTest
 		{ TEXT("once-only, spread, the tiles unlocked"), 1, 0, false, 1, 0 },
 		{ TEXT("once-only, a square a batch"), 1, 1, false, 0, 0 },
 		{ TEXT("once-only, the tiles unlocked, on 3 threads of its own"), 1, 16, false, 1, 3 },
+		{ TEXT("once-only, the tiles unlocked, on 4 threads of its own (a dedicated server's default, D203)"), 1, 16, false, 1, 4 },
 		{ TEXT("once-only, the tiles unlocked, on 24 threads of its own"), 1, 16, false, 1, 24 },
 		{ TEXT("each its own on 24 threads of its own"), 0, 16, false, 0, 24 },
 		{ TEXT("once-only and the tiles unlocked on one thread"), 1, 16, true, 1, 0 },
@@ -557,6 +561,33 @@ namespace VoxelHydrologyBuildOnceTest
 		Ground.Seed = 1234;
 		Ground.Valleys = Valleys;
 		return Ground;
+	}
+
+	/** The threads Async(EAsyncExecution::Thread) made that are still running (a build's threads of its own are named so) */
+	int32 CountAsyncThreads()
+	{
+		int32 Count = 0;
+		FThreadManager::Get().ForEachThread([&Count](uint32, FRunnableThread* Thread)
+		{
+			Count += Thread && Thread->GetThreadName().StartsWith(TEXT("TAsync ")) ? 1 : 0;
+		});
+		return Count;
+	}
+
+	/**
+	 * Whether the threads a build made for itself are gone: an Async thread sets its future and then has its deletion
+	 * queued on the task graph, so it ends a moment after the build returns
+	 * @param Before The count before the build
+	 * @return True when the count is back to at most Before within a few seconds
+	 */
+	bool AsyncThreadsEnded(int32 Before)
+	{
+		const double Until = FPlatformTime::Seconds() + 5.0;
+		while (CountAsyncThreads() > Before && FPlatformTime::Seconds() < Until)
+		{
+			FPlatformProcess::Sleep(0.01f);
+		}
+		return CountAsyncThreads() <= Before;
 	}
 
 	constexpr double PlanetRadius = 60000.0;
@@ -620,9 +651,14 @@ bool FVoxelHydrologyBuildOnceTest::RunTest(const FString& Parameters)
 			const TSharedRef<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = MakeShared<FVoxelHydrologyNetwork, ESPMode::ThreadSafe>(World.Ground, Settings, 10000.0);
 			Network->SetWaitedBuildForTest(Way.Once, Way.SquaresPerBatch, Way.bSingleThread, Way.TilesUnlocked, Way.OwnThreads);
 			const FVector Places[] = { World.Place };
+			const int32 ThreadsBefore = CountAsyncThreads();
 			const double Start = FPlatformTime::Seconds();
 			const int32 Warmed = Network->WarmUpAround(Places, World.Radius, /*bWait=*/true);
 			const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0;
+			if (Way.OwnThreads > 0)
+			{
+				TestTrue(FString::Printf(TEXT("%s, %s: the build's threads of its own end with it"), World.Name, Way.Name), AsyncThreadsEnded(ThreadsBefore));
+			}
 			const FVoxelHydrologyNetwork::FDigest Digest = Network->ComputeDigest();
 			const FVoxelHydrologyStats Stats = Network->GetStats();
 			AddInfo(FString::Printf(TEXT("%s, %s: %d tile(s) in %.0f ms; %s"), World.Name, Way.Name, Warmed, Ms, *Digest.ToString()));
@@ -650,7 +686,8 @@ bool FVoxelHydrologyBuildOnceTest::RunTest(const FString& Parameters)
 			}
 		}
 
-		// Regions prepared together (the road warm-up's, G297) on a heightmap world: the same with and without once-only and the tiles unlocked.
+		// Regions prepared together (the road warm-up's, G297) on a heightmap world: the same with and without once-only and the
+		// tiles unlocked, and on 4 threads of their own (a dedicated server's road warm-up, D203).
 		if (!World.Ground.bRadial)
 		{
 			TArray<FBox2D> Boxes;
@@ -659,13 +696,20 @@ bool FVoxelHydrologyBuildOnceTest::RunTest(const FString& Parameters)
 				const FVector2D At = FVector2D(World.Place) + FVector2D(9000.0 * (Box - 3), 7000.0 * ((Box % 3) - 1));
 				Boxes.Add(FBox2D(At - FVector2D(2000.0), At + FVector2D(2000.0)));
 			}
-			FVoxelHydrologyNetwork::FDigest Prepared[2];
-			for (int32 Once = 0; Once < 2; ++Once)
+			FVoxelHydrologyNetwork::FDigest Prepared[3];
+			for (int32 Run = 0; Run < 3; ++Run)
 			{
+				const int32 Once = Run > 0 ? 1 : 0;
+				const int32 OwnThreads = Run == 2 ? 4 : 0;
 				const TSharedRef<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = MakeShared<FVoxelHydrologyNetwork, ESPMode::ThreadSafe>(World.Ground, Settings, 10000.0);
-				Network->SetWaitedBuildForTest(Once, 0, false, Once);
+				Network->SetWaitedBuildForTest(Once, 0, false, Once, OwnThreads);
+				const int32 ThreadsBefore = CountAsyncThreads();
 				TestTrue(FString::Printf(TEXT("%s: regions prepared together work their tiles out"), World.Name), Network->PrepareWaterBodies(Boxes) > 0);
-				Prepared[Once] = Network->ComputeDigest();
+				Prepared[Run] = Network->ComputeDigest();
+				if (OwnThreads > 0)
+				{
+					TestTrue(FString::Printf(TEXT("%s: regions prepared on 4 threads of their own, the threads end with the build"), World.Name), AsyncThreadsEnded(ThreadsBefore));
+				}
 				if (Once == 1)
 				{
 					const FVoxelHydrologyStats Stats = Network->GetStats();
@@ -674,6 +718,8 @@ bool FVoxelHydrologyBuildOnceTest::RunTest(const FString& Parameters)
 			}
 			TestTrue(FString::Printf(TEXT("%s: regions prepared once-only keep the same hydrology (%s against %s)"), World.Name, *Prepared[1].ToString(), *Prepared[0].ToString()),
 				Prepared[1] == Prepared[0]);
+			TestTrue(FString::Printf(TEXT("%s: regions prepared on 4 threads of their own keep the same hydrology (%s against %s)"), World.Name, *Prepared[2].ToString(), *Prepared[0].ToString()),
+				Prepared[2] == Prepared[0]);
 		}
 	}
 	return true;

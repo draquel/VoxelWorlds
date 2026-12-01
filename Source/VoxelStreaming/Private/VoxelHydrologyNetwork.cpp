@@ -37,13 +37,16 @@ static TAutoConsoleVariable<int32> CVarHydrologyWarmUpTilesUnlocked(
 	TEXT("0: every lookup under the lock (until G312). The same hydrology either way. A/B."),
 	ECVF_Default);
 
-// G312, D203: a dedicated server's builds that wait on threads of their own. A Windows server process has 4 task workers
-// (the engine's FWindowsPlatformMisc::NumberOfWorkerThreadsToSpawn), which a start's warm-up keeps busy for seconds.
+// G312, D203: a dedicated server's builds that wait on threads of their own. A dedicated server process runs ParallelFor on
+// its game thread alone, so its start's builds that wait were serial while its clients waited to join (VoxelDemo's four
+// 8.4 to 8.5 s); 4 threads of their own beside it, as many as the task workers the engine gives a Windows server process
+// (FWindowsPlatformMisc::NumberOfWorkerThreadsToSpawn), the user's decision (D203 (b), 2026-11-30).
 static TAutoConsoleVariable<int32> CVarHydrologyWarmUpServerThreads(
-	TEXT("voxel.Water.Hydrology.WarmUpServerThreads"), 0,
+	TEXT("voxel.Water.Hydrology.WarmUpServerThreads"), 4,
 	TEXT("On a dedicated server process: a build that waits (the start's warm-ups, prepared regions) runs on this many threads of its own beside the calling thread, ")
-	TEXT("made for the build and ended with it, instead of the task workers (a dedicated server runs ParallelFor on its game thread alone, FApp::ShouldUseThreadingForPerformance; G312, D203: the user's decision). 0: as the engine runs it, on a dedicated server the calling thread alone (until G312). ")
-	TEXT("The same hydrology either way."),
+	TEXT("made for the build and ended with it, instead of the task workers (a dedicated server runs ParallelFor on its game thread alone, FApp::ShouldUseThreadingForPerformance). ")
+	TEXT("4 by default (D203, the user's decision); 0: as the engine runs it, the server's calling thread alone (until D203); 0 to 64. ")
+	TEXT("No effect in any other process. The same hydrology at any value. Set from the start with -ini:Engine:[ConsoleVariables]:voxel.Water.Hydrology.WarmUpServerThreads=<n>."),
 	ECVF_Default);
 
 // G312: a warm-up's squares a batch of descents.
