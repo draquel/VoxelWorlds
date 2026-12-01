@@ -700,7 +700,9 @@ also generates hydrology has a river on every valley's floor (`WATER_SYSTEM.md`,
   coast does not read as flooded where the far field draws its sea; a coast's floor lies as far under it, so a valley
   comes down to a drowned mouth and not to a flat at the sea's very level, which the sea does not cover (V3). The plane's and the island's `GetTerrainHeightAt` apply it after continentalness and the
   island's falloff (`FVoxelValleyNetwork::ApplyToHeight`, from the segments that reach the point's tile, bucketed and
-  kept), so every reader of the natural surface (`GetSurfaceOnUpLine`, the far field, the map, the surface queries, the
+  kept; a thread keeps the tile it read last and reads it again with no lock and no reference count, `FindReach`,
+  `voxel.World.Valleys.ReachPerThread`: with every worker reading the ground at once the reaches' lock and the shared
+  reach's count made the carve 2.3 µs a read against 0.05 µs alone, G318), so every reader of the natural surface (`GetSurfaceOnUpLine`, the far field, the map, the surface queries, the
   hydrology's ground, the navigation) gets the valleys; the CPU generator per column (`FVoxelChunkValleyColumns`) and
   the GPU from the same chunk list (`GPU_PIPELINE.md`), both before the conditioning lines and zones, so a road or a pad
   conditions the valley's ground as any other. A column's surface range (`GetSurfaceRange`, the LOD window's slab)

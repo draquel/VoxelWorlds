@@ -669,7 +669,11 @@ world that names none has no generator, no source and no term in its fingerprint
     hollow's surroundings crosses (never over the hollow's own rim); the footprint is the cells it took under the
     level and one fine cell round them; the level is `LakeLevelMarginVoxels` under the rim and under every ground on
     the footprint's edge, read a voxel apart. Off a block world the footprint carries the natural ground at its
-    cells' corners and centres, for the sheet to be cut to the shore (G229, "Lakes and river reaches drawn"). A lake
+    cells' corners and centres, for the sheet to be cut to the shore (G229, "Lakes and river reaches drawn"). On a
+    heightmap world the fine flood keeps the lake's cells in arrays over the box of the hollow's surroundings and reads
+    the ground once a place: the shore's centres are the flood's cells and its corners the edge's points, a height taken
+    again only where the place's coordinates are the same bits (`MakeFineBody`, G318, "What it costs"); a planet's fine
+    grid lies on a tangent plane and its flood keeps hash maps. A lake
     is a body when its water is `MinLakeDepthVoxels` deep and covers
     `MinLakeArea`. A lake is found by any descent that comes to its pit, a river's or not.
   - *River systems* (`BuildSystem`, a `FVoxelHydrologySystem`): the rivers that end at one mouth form a tree, and a
@@ -744,7 +748,8 @@ world that names none has no generator, no source and no term in its fingerprint
   its blocks' sites will ask for): every region's missing tiles, each once, in one parallel build, the springs'
   descents in batches small enough to spread over every worker (a build waits for its slowest batch, and a few dozen
   tiles in batches of 16 squares left most workers idle). On VoxelDemo's start the 88 tiles the sites need cost 1.8 s
-  worked out a site's gather at a time on the game thread, about 0.6 s so; the slowest single descent is about 0.38 s.
+  worked out a site's gather at a time on the game thread, about 0.6 s so, and 0.33 to 0.35 s since G318 (the slowest
+  single descent 0.38 s then, 0.09 to 0.10 s now).
   The default for another source is a complete gather over each region in turn. Regions on a planet are not taken.
   Such a build is a build that waits, as the start's warm-up is, and works the same way (below, "What it costs").
   On a planet (H8) a tile is a cell of a cube sphere grid of its own, about `TileCells` cells wide, and its region
@@ -792,9 +797,9 @@ world that names none has no generator, no source and no term in its fingerprint
   turns in one editor (`Scripts/qa/warmup_ab.py`, fresh worlds): the demo's warm-up 1,275 to 1,451 ms against 1,117 to
   1,153 (its tiles' pass 450 to 555 against 235 to 248), the pawn standing 2.87 s against 2.60 (medians of five); the
   review block world's 420 to 460 against 287 to 295, standing 1.26 s against 1.09; the review island's 175 to 181
-  against 19; the review planet's 100 to 105 against 80 to 81 (its first build 89 to 93 against 80 to 89; standing 1.25 s against 1.21). What is left is the descents': on the demo
+  against 19; the review planet's 100 to 105 against 80 to 81 (its first build 89 to 93 against 80 to 89; standing 1.25 s against 1.21). What was left was the descents': on the demo
   0.8 to 0.9 s, 12.7 to 14.6 s of the threads, of which each lake's second flood on the fine grid (`MakeLakeBody`, a
-  ground height every two voxels) is 10.7 s, and the slowest single descent 0.3 to 0.45 s (G318). Smaller batches do
+  ground height every two voxels) was 10.7 s, and the slowest single descent 0.3 to 0.45 s (G318, below). Smaller batches do
   not help: 4 squares a batch cost 13 % more of the threads and were slower, and spreading them
   (`voxel.Water.Hydrology.WarmUpBatchSquares 0`, as prepared regions are) leaves the demo's 2,644 tiles at 16 a batch
   and gave its small first build nothing (its time is one descent's chain of lakes). A dedicated server process
@@ -809,10 +814,46 @@ world that names none has no generator, no source and no term in its fingerprint
   of every build and the same survey on the server and its client. 0 gives the serial build back and a deployment
   sets its own number, both on the server's command line
   (`-ini:Engine:[ConsoleVariables]:voxel.Water.Hydrology.WarmUpServerThreads=<n>`; 16 threads 2.13 s for 23.2 to
-  23.6 s of the threads, worth it only on a machine that hosts one server). Each build that waits logs how its time divided
+  23.6 s of the threads, worth it only on a machine that hosts one server).
+  *A lake's second flood (G318).* The demo's start warm-up made 980 lakes, 408 of them deep and wide enough on the
+  generator's grid for the fine flood (192 kept as bodies, the others dropped after it), and the fine floods were 10.4
+  to 11.7 s of the descents' 12.5 to 13.9 s of the threads; the floods on the generator's grid 0.9 s. Counted inside
+  them (`voxel.Water.Hydrology.LakeBench`, below): 85 % ground reads, 5.6 million of them (2.3 million the flood's, 0.4
+  million the edge's, 2.9 million the shore's), each 1.5 µs on the warm-up's 18 workers against 0.4 µs on one thread
+  alone; the rest the flood's hash maps and the footprint's set. Two causes, two changes, neither changing a body. (1)
+  Every ground read of a world with valleys looks up the valleys' reach of its tile (`FVoxelValleyNetwork::ApplyToHeight`),
+  under one read lock and with a reference counted on the shared reach: alone the carve is 0.05 µs a read, with 18
+  workers reading 2.3 µs, the lock's and the count's cache line passed from core to core. A thread now keeps the tile
+  it read last and reads it again with neither (`voxel.World.Valleys.ReachPerThread`; `WORLD_MODES.md`, "Valleys"):
+  0.03 µs with every worker reading, a whole ground read 0.45 µs against 0.9, the same heights to the bit. It speeds
+  every reader of the ground on the workers, the tiles' river systems too. (2) On a heightmap world the fine flood keeps
+  its cells in arrays and reads each place once (`voxel.Water.Hydrology.LakeFineGrid`; above, "A lake's water"): the
+  shore's reads 1.4 million against 2.9, the edge's 0.25 against 0.38, no cell out of its box; a lake holds 9 bytes a
+  cell of its box while it is made (12,900 cells, 116 KB, a lake of the demo's start on average; the largest of a played demo world's 3,138 lakes 249,000 cells, 2.2 MB), nothing
+  after. With both switches at 0 and 1 by turns in one editor (`Scripts/qa/warmup_ab.py`, fresh worlds, four starts a
+  side): the warm-up 1,031 to 1,131 ms against 439 to 470, its descents 807 to 898 ms against 301 to 322 (12.5 to 13.9
+  s of the threads against 4.3 to 4.5; the fine floods 10.4 to 11.7 s against 3.0 to 3.1, the slowest single descent
+  368 to 397 ms against 90 to 99), its tiles' pass 224 to 246 ms against 136 to 148 (3.9 to 4.3 s of the threads
+  against 2.3 to 2.5), the road warm-up's second round of prepared regions 478 to 500 ms against 225 to 240 (its
+  slowest descent 233 to 251 ms against 93 to 101), the roads' warm-up 748 to 783 ms against 410 to 432, and the pawn
+  standing 2.56 s against 1.44 (medians; the PIE start 2.28 s against 1.17). The editor's first start, not counted, stood
+  at 11.2 s on the old path and 9.9 s on the new, its warm-up 1,158 ms against 444. A dedicated server process (`Scripts/qa/server_process.py`, the sides alternated, alone and with a client): its four
+  builds that wait 1.59 to 1.60 s of its start against 2.71 to 2.75 (the warm-up 967 to 971 ms against 1,633 to 1,655,
+  3.1 s of the threads against 5.9 to 6.0), its map loaded in 2.35 to 2.36 s against 3.46 to 3.51. The same
+  network either way: every build's digest at each switch's value, the surveys `AFC8A5F5`, `42F283BE` and `F7C71A2F`,
+  and every lake of the network made again on both paths compared field for field (`LakeBench compare`: VoxelDemo's
+  3,138, the review block world's 1,446, the review planet's 99; `Generation.Hydrology.FineGridBodies`
+  over a plane, a plane with valleys, an island, a block world and a planet, three seeds each).
+  `FVoxelHydrology::Version` stays 2. What is left in the descents is the ground the fine flood must read, 2.3 million
+  places on the demo's start (1.3 s of the threads), and the lakes made again from another pit of one hollow (lakes are
+  kept by pit: 43 of the 2,332 a played demo world's network held, 12 % of their fine floods' time).
+  Each build that waits logs how its time divided
   ("Hydrology: a build that waited": the descents, the slowest batch and descent, the tiles, the systems built, what
-  was worked out again, the waits), and `voxel.Water.Hydrology.BuildDigest 1` adds the digests of its tiles and of the
-  cache. `voxel.Water.Stats` reports the network (tiles, springs, rivers, systems, lakes, who worked the tiles
+  was worked out again, the waits) and what its lakes cost ("... its lakes": the floods, the fine floods and their ground
+  reads, outside shipping builds), and `voxel.Water.Hydrology.BuildDigest 1` adds the digests of its tiles and of the
+  cache; `voxel.Water.Hydrology.LakeBench` makes every lake a network keeps again from its pit (`compare`: both fine
+  floods, each field for field with the network's; `probe`: what one ground read costs alone and with every worker
+  reading; `Scripts/qa/lake_bench.py`). `voxel.Water.Stats` reports the network (tiles, springs, rivers, systems, lakes, who worked the tiles
   out, what was worked out twice); `voxel.Water.Hydrology.Survey` works a window out, reads every river reach back against the plan's rules and
   logs a digest two machines compare; `voxel.Water.Hydrology.TraceSync 1` logs who had a tile worked out on the game
   thread.
