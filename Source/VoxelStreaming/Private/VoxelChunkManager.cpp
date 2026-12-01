@@ -855,11 +855,11 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	}
 	LastViewerPosForSpeed = CurrentViewerPosition;
 
-	// Debug: Log viewer position periodically
-	static int32 ViewerLogCounter = 0;
-	if (++ViewerLogCounter % 120 == 0)
+	// The viewer's position every 120th tick of this manager, at Verbose (G319: at Log, behind one counter every manager
+	// shared, a line every two seconds of every play session); nothing is counted while the line is off.
+	if (UE_LOG_ACTIVE(LogVoxelStreaming, Verbose) && ++ViewerLogTicks % 120 == 0)
 	{
-		UE_LOG(LogVoxelStreaming, Log, TEXT("Viewer position: (%.0f, %.0f, %.0f)"),
+		UE_LOG(LogVoxelStreaming, Verbose, TEXT("Viewer position: (%.0f, %.0f, %.0f)"),
 			Context.ViewerPosition.X, Context.ViewerPosition.Y, Context.ViewerPosition.Z);
 	}
 
@@ -6675,9 +6675,10 @@ int32 UVoxelChunkManager::EvaluateLODLevelChanges(const FLODQueryContext& Contex
 	// used to run HERE, at the LOD decision, before the chunk had re-meshed — so neighbours
 	// re-meshed against the stale rendered LOD and were redone post-mesh anyway. That premature
 	// cascade was pure churn (~the bulk of the LOD-transition thrash) and is removed.
+	// A line a frame that queues one, at Verbose (G319); the same counts are the bench's LODCand and LODQueued columns.
 	if (QueuedThisFrame > 0)
 	{
-		UE_LOG(LogVoxelStreaming, Log, TEXT("LOD level changes: %d candidates, queued %d/%d this frame"),
+		UE_LOG(LogVoxelStreaming, Verbose, TEXT("LOD level changes: %d candidates, queued %d/%d this frame"),
 			RemeshCandidates.Num(), QueuedThisFrame, MaxLODRemeshThisFrame);
 	}
 

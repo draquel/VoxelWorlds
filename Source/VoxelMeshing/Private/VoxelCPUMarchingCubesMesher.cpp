@@ -120,7 +120,8 @@ bool FVoxelCPUMarchingCubesMesher::GenerateMeshCPU(
 	// Number of cubes to process at this LOD level
 	const int32 LODChunkSize = ChunkSize / Stride;
 
-	UE_LOG(LogVoxelMeshing, Log, TEXT("MarchingCubes meshing chunk (%d,%d,%d) at LOD %d (stride %d, cubes %d^3)"),
+	// Every chunk meshed: Verbose, as the completion line (G319, the Dual Contouring mesher's twin).
+	UE_LOG(LogVoxelMeshing, Verbose, TEXT("MarchingCubes meshing chunk (%d,%d,%d) at LOD %d (stride %d, cubes %d^3)"),
 		Request.ChunkCoord.X, Request.ChunkCoord.Y, Request.ChunkCoord.Z,
 		LODLevel, Stride, LODChunkSize);
 

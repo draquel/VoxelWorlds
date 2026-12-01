@@ -702,6 +702,9 @@ private:
 	mutable FVector LastRelevanceViewOrigin = FVector::ZeroVector;
 	mutable bool bLastRelevanceFrustumHit = false;
 
+	/** GetDynamicMeshElements' calls counted while LogVoxelRendering is at Verbose: its counts line every 60th (G319; ChunkDataLock). */
+	mutable uint32 CountsLogCalls = 0;
+
 	/** Per-tile water vertex buffers */
 	TMap<FIntVector2, TSharedPtr<FVoxelLocalVertexBuffer>> WaterTileVertexBuffers;
 
