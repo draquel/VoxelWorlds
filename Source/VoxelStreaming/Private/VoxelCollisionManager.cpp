@@ -469,13 +469,13 @@ void UVoxelCollisionManager::OnPreGarbageCollect()
 			{
 				(IsValid(Object) ? LiveComponents : WaitingComponents) += 1;
 			}
-		}, /*bIncludeNestedObjects=*/false);
+		}, EGetObjectsFlags::None);
 	}
 	int64 WaitingBodySetups = 0;
 	ForEachObjectWithOuter(this, [&WaitingBodySetups](UObject* Object)
 	{
 		WaitingBodySetups += (Object->IsA<UBodySetup>() && !IsValid(Object)) ? 1 : 0;
-	}, /*bIncludeNestedObjects=*/false);
+	}, EGetObjectsFlags::None);
 
 	++CreationStats.Collections;
 	CreationStats.WaitingComponentsSum += WaitingComponents;
