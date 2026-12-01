@@ -246,6 +246,18 @@ chunk meshes alone, a figure no buffer had: records older than G119 read low aga
   its generation to its first mesh submit (16 to 22 ms) and the window's completion did not move beyond the runs'
   drift, and `voxel.Collision.AuditNeighbors` found no stale cook on either side. `voxel.Stream.Probe` records the apply
   stage's parts and the parent project's `Scripts/qa/apply_ticks.py` tables them per phase.
+- **A re-cook waited for the render thread** (G320, closed 2026-12-01). A re-cooked chunk's collision component was made
+  under the name of the one it replaced, destroyed a moment before, so the engine destroyed the old object in place and
+  the game thread waited for the render thread to pass its detach fence (`STREAMING_AND_SEAMS.md`, "Collision cooking").
+  On `Scripts/qa/server_process.py`'s `-game` client (its frame about 10 ms, uncapped) 77 to 83 waits a session, median
+  8.6 to 9.0 ms, longest 16.7 to 19.0, 567 to 651 ms a session; the frame after a wait took 19.2 ms at the median, and
+  of a session's frames over 20 ms (about 34 in 10,300) 24 came within three frames of one. Alternated with
+  `voxel.Collision.FreeNames` in three sessions a side (CSV profiles, about 30,700 frames a side): frames over 20 ms 101
+  against 33, P99.9 23.1 against 20.2 ms, P99 16.3 against 15.7, frames over 33.3 ms 12 against 9 (none of them at a
+  wait: the wait made frames of 19 to 26 ms, not the drops under 30 fps). In the editor's PIE (capped near 60 fps) a
+  teleport's 70 to 121 waits were 0.1 to 1.5 ms at the median and up to 8, inside the frame's slack: the phases' P95
+  18.5 to 19.4 ms either way. `Scripts/qa/recook_waits.py` reads a session's hitch lines, the collision manager's
+  counters and the CSV's `VoxelCollision` columns.
 
 ---
 

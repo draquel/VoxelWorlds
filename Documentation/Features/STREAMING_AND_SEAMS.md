@@ -487,6 +487,27 @@ the static root, at its chunk's corner and no dynamic base, across a re-cook) an
 `VoxelEngine.Replication.TerrainBase` (a dedicated server and a client on `VoxelDemo`: the client walks, the server
 moves and teleports its pawn, the client follows).
 
+**A re-cook's component frees its name first** (G320). Every component a chunk has is named after it,
+`VoxelCollision_X_Y_Z`, in the container, and its body setup likewise in the manager. A re-cook destroys the chunk's
+component and makes the new one at once, so the destroyed one still held the name: `NewObject` then made the new
+component over it, and the engine destroys an object it overwrites in place, waiting for its cleanup
+(`StaticAllocateObject`: for a primitive component, the render thread's pass of the detach fence its `BeginDestroy`
+queued). The game thread waited for the render thread to catch up: on `Scripts/qa/server_process.py`'s `-game` client 77
+to 83 times a session, one a neighbour re-cook, a median 8.6 to 9.0 ms and up to 19 (the engine logs `Gamethread hitch
+waiting for resource cleanup` only outside the editor); in the editor's PIE, capped near 60 fps with its render thread
+seldom a frame behind, 70 to 121 a teleport at a median 0.1 to 1.5 ms and up to 8, and in a listen session 206 to 217 a
+world, up to 15.5 ms; a dedicated server process has no render thread to wait for. The same for a body setup made again
+after its chunk left the shell before a collection (no fence: no wait). Now `MakeRoomForName` renames an object still
+holding the name out of the way (`<name>_Replaced_N`, in the same outer, 0.03 ms) before the new one is made: the live
+component keeps the chunk's name, the same body, triangles, settings, owner and attachment in the same tick, and the old
+one is collected by the next garbage collection like a stream-out's (no reference holds it: two collections in a row
+after a teleport found 192 waiting, then none). A `-game` client's collection finds about 95 destroyed components
+waiting against 15, a listen session's 210 to 240 against 135 to 140, one collection a minute. Nothing reads the name to
+find a component: no reference to the terrain goes over the network (G221) and the scripts take the container's name;
+the name is what a log or `vc.Net.TraceMoves` (`floor=`) shows. `voxel.Collision.FreeNames 0` makes the new object over
+the old one, as before (the A/B switch); `voxel.Collision.NameStats` counts both ways, and a CSV profile has the
+`VoxelCollision` columns per frame. Tests `Collision.ReplacedName.FreeNames`, `.OldPath` and `.LiveName`.
+
 ## Further viewers and their ground windows
 
 The streaming has one **streaming viewer**: the camera of the world's first player controller

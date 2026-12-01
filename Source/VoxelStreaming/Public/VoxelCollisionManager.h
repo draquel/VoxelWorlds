@@ -363,6 +363,53 @@ struct FVoxelCollisionCookStats
 };
 
 /**
+ * What one kind of the collision manager's objects (a chunk's collision component, or its body setup) met when it was made,
+ * this session (G320; voxel.Collision.NameStats). Each is made under its chunk's name, VoxelCollision_X_Y_Z, in one outer (the
+ * container actor, the manager). An object that still held the name (the component a re-cook replaces, destroyed but not
+ * yet collected) is either renamed out of the way first (voxel.Collision.FreeNames 1) or, as before, made over: the engine
+ * destroys it in place, and for a component waits for the render thread to pass the component's detach fence.
+ */
+struct FVoxelCollisionCreationKindStats
+{
+	/** Objects made */
+	int64 Made = 0;
+	/** Made where an object of the name still was: the engine destroyed that one in place (StaticAllocateObject) */
+	int64 MadeOverOld = 0;
+	/** An object of the name renamed out of the way before the new one was made */
+	int64 NamesFreed = 0;
+	/** The creation's time (NewObject alone), for the ones made over an old object and for the others */
+	double OverOldMs = 0.0;
+	double OverOldMaxMs = 0.0;
+	double FreshMs = 0.0;
+	double FreshMaxMs = 0.0;
+	/** The renames' time */
+	double FreeMs = 0.0;
+	double FreeMaxMs = 0.0;
+	/** Each creation made over an old object, in milliseconds (the first MaxSamples), for the median and P90 */
+	static constexpr int32 MaxSamples = 4096;
+	TArray<float> OverOldSamples;
+};
+
+/**
+ * The collision manager's creations (G320) and, at each garbage collection, its objects the collection found waiting:
+ * destroyed components and body setups still in their outers (what a re-cook leaves to the collector once it no longer
+ * makes the new object over the old one; G277's ground).
+ */
+struct FVoxelCollisionCreationStats
+{
+	FVoxelCollisionCreationKindStats Components;
+	FVoxelCollisionCreationKindStats BodySetups;
+	/** Garbage collections seen since the reset */
+	int64 Collections = 0;
+	/** Per collection: the garbage components and body setups of this manager it found (sum and most), and the live ones */
+	int64 WaitingComponentsSum = 0;
+	int64 WaitingComponentsMax = 0;
+	int64 WaitingBodySetupsSum = 0;
+	int64 WaitingBodySetupsMax = 0;
+	int64 LiveComponentsLast = 0;
+};
+
+/**
  * Voxel Collision Manager.
  *
  * Manages distance-based collision generation for voxel terrain.
@@ -583,6 +630,24 @@ public:
 	/** The cooks' cost per stage since the last reset. */
 	const FVoxelCollisionCookStats& GetCookStats() const { return CookStats; }
 	void ResetCookStats() { CookStats = FVoxelCollisionCookStats(); CookStats.ResetSeconds = FPlatformTime::Seconds(); NeighborWaitHeld.Reset(); CookedBeforeMesh.Reset(); }
+
+	/** The components and body setups made this session and what each found under its name (G320), and the collections' counts. */
+	const FVoxelCollisionCreationStats& GetCreationStats() const { return CreationStats; }
+	void ResetCreationStats() { CreationStats = FVoxelCollisionCreationStats(); }
+
+	/**
+	 * The creation stats as one log line (voxel.Collision.NameStats and the manager's shutdown).
+	 *
+	 * @return The line's text, without a prefix
+	 */
+	FString DescribeCreationStats() const;
+
+	/**
+	 * Whether a new chunk object frees its name first (G320): voxel.Collision.FreeNames, 1 by default.
+	 *
+	 * @return True to rename an object that still holds the name out of the way; false to make the new one over it, as before
+	 */
+	static bool ShouldFreeNames();
 
 	// ==================== No surface (G283) ====================
 
@@ -1024,6 +1089,29 @@ protected:
 	UPrimitiveComponent* CreateCollisionComponent(const FIntVector& ChunkCoord, UBodySetup* BodySetup);
 
 	/**
+	 * Make the room for a new object of a chunk under its name (G320). An object that still holds the name in the outer (a
+	 * component a re-cook replaced, destroyed but not yet collected; a body setup marked as garbage) is counted and, with
+	 * voxel.Collision.FreeNames on, renamed out of the way, so NewObject makes the new one in fresh memory instead of
+	 * destroying the old one in place: for a component that destruction waits for the render thread to pass the
+	 * component's detach fence. The renamed object is collected like any destroyed one.
+	 *
+	 * @param Outer The outer the new object is made in
+	 * @param Name The new object's name
+	 * @param Stats The kind's stats
+	 * @return True when the new object will be made over an old one (the name held and not freed: the cvar at 0)
+	 */
+	bool MakeRoomForName(UObject* Outer, FName Name, FVoxelCollisionCreationKindStats& Stats);
+
+	/** Note a creation's time in its kind's stats (G320). */
+	static void NoteCreation(FVoxelCollisionCreationKindStats& Stats, bool bOverOld, double Ms);
+
+	/** At each garbage collection, count this manager's objects it finds waiting (G320, G277's ground). */
+	void OnPreGarbageCollect();
+
+	/** The pre-collection hook's handle */
+	FDelegateHandle PreGarbageCollectHandle;
+
+	/**
 	 * Destroy a chunk's collision component.
 	 *
 	 * @param ChunkCoord Chunk coordinate
@@ -1156,6 +1244,9 @@ protected:
 
 	/** Summed from each completed cook's result on the game thread. */
 	FVoxelCollisionCookStats CookStats;
+
+	/** The components and body setups made and what each found under its name; the collections' counts (G320) */
+	FVoxelCollisionCreationStats CreationStats;
 
 	/** Cooks launched while the chunk's mesh at the cook's LOD was coming: the launch's FPlatformTime::Seconds (G296's measure) */
 	TMap<FIntVector, double> CookedBeforeMesh;

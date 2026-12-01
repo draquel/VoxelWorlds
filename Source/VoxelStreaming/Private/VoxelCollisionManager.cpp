@@ -25,6 +25,9 @@
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
 #include "HAL/IConsoleManager.h"
+#include "UObject/UObjectHash.h"
+#include "UObject/UObjectGlobals.h"
+#include "ProfilingDebugging/CsvProfiler.h"
 
 // Chaos physics includes (UE5 always uses Chaos)
 #include "Chaos/TriangleMeshImplicitObject.h"
@@ -34,6 +37,9 @@
 #include "Hash/CityHash.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVoxelCollision, Log, All);
+
+// A CSV profile's columns of a frame's collision component creations (G320): their time, and those made over an object of their name.
+CSV_DEFINE_CATEGORY(VoxelCollision, true);
 
 // ==================== Tier 0 pawn-centred, speed-aware collision cvars (see UVoxelCollisionManager::Update) ====================
 
@@ -155,6 +161,17 @@ static TAutoConsoleVariable<float> CVarCollisionNeighborWaitMaxSeconds(
 	3.0f,
 	TEXT("G283, D196: with voxel.Collision.NeighborWait 1, the longest a chunk's first cook waits for its neighbours, from when it ")
 	TEXT("was queued, in seconds. The project's value is UVoxelWorldsSettings::CollisionNeighborWaitMaxSeconds."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCollisionFreeNames(
+	TEXT("voxel.Collision.FreeNames"),
+	1,
+	TEXT("G320 (A/B): 1 = before a chunk's collision component or body setup is made under its chunk's name (VoxelCollision_X_Y_Z),\n")
+	TEXT("an object still holding that name (the component a re-cook replaces, destroyed but not yet collected) is renamed out of\n")
+	TEXT("the way, so the new one is made in fresh memory and the old one is collected like any destroyed component; 0 = the new one\n")
+	TEXT("is made over the old object, as before: the engine destroys it in place, and for a component the game thread waits for\n")
+	TEXT("the render thread to pass the old component's detach fence (8 to 20 ms a re-cook on a -game client). voxel.Collision.NameStats\n")
+	TEXT("counts both."),
 	ECVF_Default);
 
 namespace VoxelCollisionNoSurface
@@ -305,6 +322,12 @@ void UVoxelCollisionManager::Initialize(UVoxelWorldConfiguration* Config, UVoxel
 	PendingNeighborRecooks.Empty();
 	PendingArrivalChecks.Empty();
 	ResetCookStats();
+	ResetCreationStats();
+
+#if !UE_BUILD_SHIPPING
+	// What each garbage collection finds of this manager's destroyed objects (G320, G277's ground): a diagnostic count.
+	PreGarbageCollectHandle = FCoreUObjectDelegates::GetPreGarbageCollectDelegate().AddUObject(this, &UVoxelCollisionManager::OnPreGarbageCollect);
+#endif
 
 	bIsInitialized = true;
 
@@ -365,6 +388,125 @@ void UVoxelCollisionManager::Shutdown()
 
 	UE_LOG(LogVoxelCollision, Log, TEXT("VoxelCollisionManager shutdown. Stats: Generated=%lld, Removed=%lld, NeighborRecooks=%lld"),
 		TotalCollisionsGenerated, TotalCollisionsRemoved, TotalNeighborRecooks);
+
+#if !UE_BUILD_SHIPPING
+	FCoreUObjectDelegates::GetPreGarbageCollectDelegate().Remove(PreGarbageCollectHandle);
+	PreGarbageCollectHandle.Reset();
+	UE_LOG(LogVoxelCollision, Log, TEXT("VoxelCollisionManager shutdown. Names (G320): %s"), *DescribeCreationStats());
+#endif
+}
+
+// ==================== The names of a chunk's objects (G320) ====================
+
+bool UVoxelCollisionManager::ShouldFreeNames()
+{
+	return CVarCollisionFreeNames.GetValueOnGameThread() != 0;
+}
+
+bool UVoxelCollisionManager::MakeRoomForName(UObject* Outer, FName Name, FVoxelCollisionCreationKindStats& Stats)
+{
+	// The lookup NewObject's StaticAllocateObject makes: an object of the name in the outer, in any state. A destroyed
+	// component and a body setup marked as garbage stay in the hash until a collection takes them.
+	UObject* Holder = Outer ? StaticFindObjectFastInternal(nullptr, Outer, Name, EFindObjectFlags::ExactClass) : nullptr;
+	if (!Holder)
+	{
+		return false;
+	}
+	if (!ShouldFreeNames())
+	{
+		return true; // made over it, as before
+	}
+
+#if !UE_BUILD_SHIPPING
+	const double T0 = FPlatformTime::Seconds();
+#endif
+	// Renamed within its outer (its owner, attachment and registration are untouched): it keeps what it was and goes as
+	// it would have, at the next collection. Not transactional and dirtying nothing: these are transient runtime objects.
+	const FName Freed = MakeUniqueObjectName(Outer, Holder->GetClass(), FName(*(Name.ToString() + TEXT("_Replaced"))));
+	Holder->Rename(*Freed.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
+#if !UE_BUILD_SHIPPING
+	const double Ms = (FPlatformTime::Seconds() - T0) * 1000.0;
+	++Stats.NamesFreed;
+	Stats.FreeMs += Ms;
+	Stats.FreeMaxMs = FMath::Max(Stats.FreeMaxMs, Ms);
+#endif
+	return false;
+}
+
+void UVoxelCollisionManager::NoteCreation(FVoxelCollisionCreationKindStats& Stats, bool bOverOld, double Ms)
+{
+	++Stats.Made;
+	if (bOverOld)
+	{
+		++Stats.MadeOverOld;
+		Stats.OverOldMs += Ms;
+		Stats.OverOldMaxMs = FMath::Max(Stats.OverOldMaxMs, Ms);
+		if (Stats.OverOldSamples.Num() < FVoxelCollisionCreationKindStats::MaxSamples)
+		{
+			Stats.OverOldSamples.Add(static_cast<float>(Ms));
+		}
+	}
+	else
+	{
+		Stats.FreshMs += Ms;
+		Stats.FreshMaxMs = FMath::Max(Stats.FreshMaxMs, Ms);
+	}
+}
+
+void UVoxelCollisionManager::OnPreGarbageCollect()
+{
+	if (!bIsInitialized)
+	{
+		return;
+	}
+	int64 WaitingComponents = 0;
+	int64 LiveComponents = 0;
+	if (CollisionContainerActor)
+	{
+		ForEachObjectWithOuter(CollisionContainerActor, [&WaitingComponents, &LiveComponents](UObject* Object)
+		{
+			if (Object->IsA<UVoxelCollisionComponent>())
+			{
+				(IsValid(Object) ? LiveComponents : WaitingComponents) += 1;
+			}
+		}, EGetObjectsFlags::None);
+	}
+	int64 WaitingBodySetups = 0;
+	ForEachObjectWithOuter(this, [&WaitingBodySetups](UObject* Object)
+	{
+		WaitingBodySetups += (Object->IsA<UBodySetup>() && !IsValid(Object)) ? 1 : 0;
+	}, EGetObjectsFlags::None);
+
+	++CreationStats.Collections;
+	CreationStats.WaitingComponentsSum += WaitingComponents;
+	CreationStats.WaitingComponentsMax = FMath::Max(CreationStats.WaitingComponentsMax, WaitingComponents);
+	CreationStats.WaitingBodySetupsSum += WaitingBodySetups;
+	CreationStats.WaitingBodySetupsMax = FMath::Max(CreationStats.WaitingBodySetupsMax, WaitingBodySetups);
+	CreationStats.LiveComponentsLast = LiveComponents;
+}
+
+FString UVoxelCollisionManager::DescribeCreationStats() const
+{
+	auto Kind = [](const TCHAR* Label, const FVoxelCollisionCreationKindStats& S)
+	{
+		TArray<float> Sorted = S.OverOldSamples;
+		Sorted.Sort();
+		auto At = [&Sorted](double Fraction)
+		{
+			return Sorted.Num() > 0 ? Sorted[FMath::Clamp(FMath::FloorToInt32(Fraction * (Sorted.Num() - 1) + 0.5), 0, Sorted.Num() - 1)] : 0.0f;
+		};
+		const int64 Fresh = S.Made - S.MadeOverOld;
+		return FString::Printf(TEXT("%s %lld made, %lld over an object of their name (%.2f ms median, %.2f P90, %.2f most, %.1f in all), %lld names freed first (%.3f ms each, %.2f most), %lld fresh (%.3f ms each, %.2f most)"),
+			Label, S.Made, S.MadeOverOld, At(0.5), At(0.9), S.OverOldMaxMs, S.OverOldMs, S.NamesFreed,
+			S.NamesFreed > 0 ? S.FreeMs / static_cast<double>(S.NamesFreed) : 0.0, S.FreeMaxMs, Fresh,
+			Fresh > 0 ? S.FreshMs / static_cast<double>(Fresh) : 0.0, S.FreshMaxMs);
+	};
+	const FVoxelCollisionCreationStats& C = CreationStats;
+	const double PerCollection = C.Collections > 0 ? 1.0 / static_cast<double>(C.Collections) : 0.0;
+	return FString::Printf(TEXT("free names %d; %s; %s; %lld collections found waiting %.1f components (%lld most) and %.1f body setups (%lld most), %lld components live at the last"),
+		ShouldFreeNames() ? 1 : 0, *Kind(TEXT("components"), C.Components), *Kind(TEXT("body setups"), C.BodySetups), C.Collections,
+		C.WaitingComponentsSum * PerCollection, C.WaitingComponentsMax, C.WaitingBodySetupsSum * PerCollection, C.WaitingBodySetupsMax,
+		C.LiveComponentsLast);
 }
 
 // ==================== Per-Frame Update ====================
@@ -2456,11 +2598,18 @@ static UPhysicalMaterial* GetSharedVoxelPhysicalMaterial()
 
 UBodySetup* UVoxelCollisionManager::CreateBodySetup(const FIntVector& ChunkCoord)
 {
-	// Create body setup with unique name
-	FString BodySetupName = FString::Printf(TEXT("VoxelCollision_%d_%d_%d"),
-		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+	// The chunk's name. A body setup is kept across re-cooks; one is made again after the chunk was cooked empty or left the
+	// shell, when the one it had may still hold the name (marked as garbage, not yet collected): freed first (G320).
+	const FName BodySetupName(*FString::Printf(TEXT("VoxelCollision_%d_%d_%d"), ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z));
+	const bool bOverOld = MakeRoomForName(this, BodySetupName, CreationStats.BodySetups);
 
-	UBodySetup* NewBodySetup = NewObject<UBodySetup>(this, FName(*BodySetupName));
+#if !UE_BUILD_SHIPPING
+	const double T0 = FPlatformTime::Seconds();
+#endif
+	UBodySetup* NewBodySetup = NewObject<UBodySetup>(this, BodySetupName);
+#if !UE_BUILD_SHIPPING
+	NoteCreation(CreationStats.BodySetups, bOverOld, (FPlatformTime::Seconds() - T0) * 1000.0);
+#endif
 	if (!NewBodySetup)
 	{
 		return nullptr;
@@ -2489,15 +2638,23 @@ UPrimitiveComponent* UVoxelCollisionManager::CreateCollisionComponent(const FInt
 	const float ChunkWorldSize = Configuration->GetChunkWorldSize();
 	const FVector ChunkWorldPos = Configuration->WorldOrigin + FVector(ChunkCoord) * ChunkWorldSize;
 
-	// Create a unique name for this collision component
-	FString ComponentName = FString::Printf(TEXT("VoxelCollision_%d_%d_%d"),
-		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+	// The chunk's name, the same for every component the chunk has had. The component a re-cook replaces was destroyed just
+	// before and still holds it until a collection: made over, the engine destroys it in place and the game thread waits
+	// for the render thread to pass the old component's detach fence (8 to 20 ms on a -game client). Freed first (G320).
+	const FName ComponentName(*FString::Printf(TEXT("VoxelCollision_%d_%d_%d"), ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z));
+	const bool bOverOld = MakeRoomForName(CollisionContainerActor, ComponentName, CreationStats.Components);
 
 	// Create our custom collision component that properly exposes the BodySetup
-	UVoxelCollisionComponent* CollisionComp = NewObject<UVoxelCollisionComponent>(
-		CollisionContainerActor,
-		FName(*ComponentName)
-	);
+#if !UE_BUILD_SHIPPING
+	const double T0 = FPlatformTime::Seconds();
+#endif
+	UVoxelCollisionComponent* CollisionComp = NewObject<UVoxelCollisionComponent>(CollisionContainerActor, ComponentName);
+#if !UE_BUILD_SHIPPING
+	const double CreateMs = (FPlatformTime::Seconds() - T0) * 1000.0;
+	NoteCreation(CreationStats.Components, bOverOld, CreateMs);
+	CSV_CUSTOM_STAT(VoxelCollision, ComponentCreateMs, static_cast<float>(CreateMs), ECsvCustomStatOp::Accumulate);
+	CSV_CUSTOM_STAT(VoxelCollision, ComponentsOverOld, bOverOld ? 1 : 0, ECsvCustomStatOp::Accumulate);
+#endif
 
 	if (!CollisionComp)
 	{
