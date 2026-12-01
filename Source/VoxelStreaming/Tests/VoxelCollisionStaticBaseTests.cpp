@@ -149,8 +149,9 @@ namespace VoxelCollisionStaticBaseTest
 		Test.TestEqual(FString::Printf(TEXT("%s: every component is registered with a physics body"), Name), First.NoBody, 0);
 		Test.TestEqual(FString::Printf(TEXT("%s: every component is at its chunk's corner"), Name), First.Misplaced, 0);
 
-		// A re-cook, as an edit makes: the chunk's component is destroyed and made again from the new cook (under the same
-		// name, so the engine may build the new object where the old one was: the pointer says nothing), never moved.
+		// A re-cook, as an edit makes: the chunk's component is destroyed and made again from the new cook under the same
+		// name (the old one renamed out of the way first, G320; with voxel.Collision.FreeNames 0 the engine builds the new
+		// object where the old one was: the pointer says nothing), never moved.
 		if (First.Sample.IsValid())
 		{
 			int32 Recooks = 0;

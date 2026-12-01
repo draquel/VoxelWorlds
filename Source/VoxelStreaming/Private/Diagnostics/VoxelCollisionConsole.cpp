@@ -1,6 +1,6 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
-// The collision cooks' console audit (voxel.Collision.AuditNeighbors).
+// The collision cooks' console audit (voxel.Collision.AuditNeighbors, CookStats) and the names of a chunk's objects (NameStats, G320).
 
 #include "VoxelChunkManager.h"
 #include "VoxelStreaming.h"
@@ -97,6 +97,32 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCollisionCookStatsCmd(
 			if (!bKeep)
 			{
 				Collision->ResetCookStats();
+			}
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelCollisionNameStatsCmd(
+	TEXT("voxel.Collision.NameStats"),
+	TEXT("G320: log, per game world, the chunk collision components and body setups made since the session's start (or the last "
+	     "reset) and what each found under its name (VoxelCollision_X_Y_Z): how many were made over an object of their name (the "
+	     "engine destroyed that one in place, and for a component the game thread waited for the render thread: the median, P90, "
+	     "longest and total time of those creations), how many freed the name first (voxel.Collision.FreeNames 1: the old one "
+	     "renamed out of the way) and what the rest took; and what each garbage collection found of the manager's destroyed "
+	     "components and body setups waiting for it. `voxel.Collision.NameStats reset` logs, then resets."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld*)
+	{
+		const bool bReset = Args.Num() > 0 && Args[0] == TEXT("reset");
+		for (TObjectIterator<UVoxelChunkManager> It; It; ++It)
+		{
+			UVoxelCollisionManager* Collision = It->GetCollisionManager();
+			if (!It->GetWorld() || !It->GetWorld()->IsGameWorld() || !Collision || !Collision->IsInitialized())
+			{
+				continue;
+			}
+			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Collision.NameStats %s: %s"), *It->GetWorld()->GetName(), *Collision->DescribeCreationStats());
+			if (bReset)
+			{
+				Collision->ResetCreationStats();
 			}
 		}
 	}));
