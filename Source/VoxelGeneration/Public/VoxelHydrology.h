@@ -163,6 +163,75 @@ private:
 };
 
 /**
+ * What the lakes made with one set of heights cost (G318): the floods on the generator's grid, and each lake's second
+ * flood on the fine grid with its ground reads. Counted outside shipping builds only (all zero in one). A build that
+ * waits sums its batches' ("Hydrology: a build that waited (...): its lakes"); voxel.Water.Hydrology.LakeBench reports
+ * them over a network's lakes.
+ */
+struct VOXELGENERATION_API FVoxelHydrologyLakeCost
+{
+	/** Lakes made (MakeLake), floods on the generator's grid (FloodFromPit, a closed lake's floods again included) */
+	int64 Lakes = 0;
+	int64 Floods = 0;
+
+	/** Lakes whose fine flood ran (deep and wide enough on the generator's grid), and of those the ones kept as bodies */
+	int64 FineFloods = 0;
+	int64 KeptLakes = 0;
+
+	/** The fine floods' cells: taken by the flood, whose height was looked at, looked at (a cell may be looked at many times) */
+	int64 FineTaken = 0;
+	int64 FineCells = 0;
+	int64 FineLookups = 0;
+
+	/**
+	 * Heights read from the ground: the fine floods' (their descent to the pit and the flood), the footprint's edge, and
+	 * the footprint's ground at its cells' corners and centres (the shore, FVoxelWaterLake::WithGround); and those found
+	 * already read (the same place read before, in the same lake: G318's shared reads)
+	 */
+	int64 FineReads = 0;
+	int64 EdgeReads = 0;
+	int64 ShoreReads = 0;
+	int64 ReadsShared = 0;
+
+	/** Seconds: the floods on the generator's grid, the bodies (MakeLakeBody whole), those of lakes not kept, and inside the bodies the ground reads of each kind */
+	double FloodSeconds = 0.0;
+	double BodySeconds = 0.0;
+	double DroppedBodySeconds = 0.0;
+	double FineReadSeconds = 0.0;
+	double EdgeReadSeconds = 0.0;
+	double ShoreReadSeconds = 0.0;
+
+	/** The slowest single body */
+	double SlowestBodySeconds = 0.0;
+
+	/**
+	 * The fine floods' phases, reads included: the hollow's surroundings (the domain), the descent to the pit and the
+	 * flood, the footprint, its edge, and the body's shape (its cells, the shore's ground, the record)
+	 */
+	double DomainSeconds = 0.0;
+	double FineFloodSeconds = 0.0;
+	double FootprintSeconds = 0.0;
+	double EdgeSeconds = 0.0;
+	double ShapeSeconds = 0.0;
+
+	/** Fine cells a fine flood on the dense grid kept out of its box (G318: none expected) */
+	int64 CellsOutOfBox = 0;
+
+	/** The dense grid's boxes: their cells summed over the lakes and the largest (each cell 9 bytes while its lake is made) */
+	int64 BoxCells = 0;
+	int64 LargestBox = 0;
+
+	/** When set (voxel.Water.Hydrology.LakeBench), each fine cell whose height a fine flood looked at is added here */
+	TArray<FIntPoint>* FineCellsOut = nullptr;
+
+	/** Adds another's counters (not FineCellsOut) */
+	void Add(const FVoxelHydrologyLakeCost& Other);
+
+	/** @return The counters as one line */
+	FString ToString() const;
+};
+
+/**
  * The natural ground on the generator's grid, kept as it is read. One per piece of work and per thread: not shared.
  */
 class VOXELGENERATION_API FVoxelHydrologyHeights
@@ -201,11 +270,25 @@ public:
 	const FVoxelHydrologyGround& GetGround() const { return Ground; }
 	const FVoxelHydrologyGrid& GetGrid() const { return Grid; }
 
+	/** @return What the lakes made with these heights cost (G318; counted outside shipping builds) */
+	FVoxelHydrologyLakeCost& GetLakeCost() { return LakeCost; }
+	const FVoxelHydrologyLakeCost& GetLakeCost() const { return LakeCost; }
+
+	/**
+	 * Which fine flood the lakes made with these heights run on a heightmap world (G318): 1 the dense grid with its
+	 * reads shared, 0 the hash maps with every place read, -1 (the default) voxel.Water.Hydrology.LakeFineGrid's. The
+	 * same body either way; the tests and voxel.Water.Hydrology.LakeBench set it to compare the two.
+	 */
+	void SetLakeFineGrid(int32 InValue) { LakeFineGrid = InValue; }
+	int32 GetLakeFineGrid() const { return LakeFineGrid; }
+
 private:
 	const FVoxelHydrologyGround& Ground;
 	FVoxelHydrologyGrid Grid;
 	TMap<FIntPoint, double> Kept;
 	int64 NumSamples = 0;
+	FVoxelHydrologyLakeCost LakeCost;
+	int32 LakeFineGrid = -1;
 };
 
 /**
@@ -496,6 +579,14 @@ struct VOXELGENERATION_API FVoxelHydrology
 	 * @return The lake
 	 */
 	static TSharedRef<const FVoxelHydrologyLake> MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit);
+
+	/**
+	 * Two lakes compared field for field (G318: the fine flood's two forms), every number to its bits: the flood's record
+	 * (pit, cells, rim, closure, saddle, ways to it), the water (level, depth, area, wet cells, lowering) and the body
+	 * (id, kind, level, bounds, depth and cave limit, the footprint's grid, cells, frame and ground at every corner and centre).
+	 * @return The first field that differs, empty when none does
+	 */
+	static FString FindLakeDifference(const FVoxelHydrologyLake& A, const FVoxelHydrologyLake& B);
 
 	/**
 	 * A lattice square's descent.

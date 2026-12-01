@@ -10,9 +10,35 @@
 #include "VoxelWaterLevels.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
+#include "HAL/IConsoleManager.h"
+#include <atomic>
 
 namespace VoxelValleyNetworkPrivate
 {
+	static TAutoConsoleVariable<int32> CVarReachPerThread(
+		TEXT("voxel.World.Valleys.ReachPerThread"), 1,
+		TEXT("1: the valleys' point queries (every ground read of a world with valleys) keep the tile's reach a thread asked for last and read it again with no lock ")
+		TEXT("and no reference count (G318: with every worker reading the ground the valleys' carve went from 0.05 us to 2.3 us a read on that lock and count). ")
+		TEXT("0: every query takes the reaches' read lock and a reference, as until G318. The same heights either way. Read when a world's valley network is made. A/B."),
+		ECVF_Default);
+
+	/** The ids of the networks made in the process: never 0, never used twice */
+	std::atomic<uint64> GNextNetworkId{ 1 };
+
+	/** The reach a thread asked for last: its network's id, its tile, the reach (FVoxelValleyNetwork::FReach, kept by that network) */
+	struct FLastReach
+	{
+		uint64 Network = 0;
+		FIntPoint Tile = FIntPoint::ZeroValue;
+		const void* Reach = nullptr;
+	};
+	thread_local FLastReach GLastReach;
+
+#if !UE_BUILD_SHIPPING
+	/** The reach lookups under the lock this thread has made (GetReachLookupsOnThisThread) */
+	thread_local int64 GReachLookups = 0;
+#endif
+
 	/** A hash of a cell and the seed: where the cell's node lies in it. */
 	uint32 HashCell(int32 X, int32 Y, int32 Seed)
 	{
@@ -322,6 +348,8 @@ FVoxelValleyNetwork::FVoxelValleyNetwork(const FVoxelValleySettings& InSettings,
 	: Settings(Sanitize(InSettings))
 	, Ground(MoveTemp(InGround))
 	, Lattice(Settings, Ground)
+	, InstanceId(VoxelValleyNetworkPrivate::GNextNetworkId.fetch_add(1, std::memory_order_relaxed))
+	, bReachPerThread(VoxelValleyNetworkPrivate::CVarReachPerThread.GetValueOnAnyThread() != 0)
 {
 }
 
@@ -820,8 +848,20 @@ int32 FVoxelValleyNetwork::GetNumTiles() const
 	return Tiles.Num();
 }
 
+int64 FVoxelValleyNetwork::GetReachLookupsOnThisThread()
+{
+#if !UE_BUILD_SHIPPING
+	return VoxelValleyNetworkPrivate::GReachLookups;
+#else
+	return 0;
+#endif
+}
+
 TSharedRef<const FVoxelValleyNetwork::FReach> FVoxelValleyNetwork::GetReach(const FIntPoint& TileCoord) const
 {
+#if !UE_BUILD_SHIPPING
+	++VoxelValleyNetworkPrivate::GReachLookups;
+#endif
 	{
 		FReadScopeLock ReadLock(ReachLock);
 		if (const TSharedRef<const FReach>* Found = Reaches.Find(TileCoord))
@@ -946,17 +986,38 @@ double FVoxelValleyNetwork::Evaluate(const FReach& Reach, int32 Bucket, const FV
 	return Cut == 0.0f && Fill == 0.0f ? Natural : static_cast<double>(VoxelValleyCarve::Finish(N, Cut, Fill));
 }
 
+const FVoxelValleyNetwork::FReach& FVoxelValleyNetwork::FindReach(const FIntPoint& Tile) const
+{
+	using namespace VoxelValleyNetworkPrivate;
+	if (!bReachPerThread)
+	{
+		// As until G318: the lock and a reference for each query (the reach is kept by the network either way).
+		const TSharedRef<const FReach> Reach = GetReach(Tile);
+		return Reach.Get();
+	}
+	FLastReach& Last = GLastReach;
+	if (Last.Network == InstanceId && Last.Tile == Tile)
+	{
+		return *static_cast<const FReach*>(Last.Reach);
+	}
+	const TSharedRef<const FReach> Reach = GetReach(Tile);
+	Last.Network = InstanceId;
+	Last.Tile = Tile;
+	Last.Reach = &Reach.Get();
+	return Reach.Get();
+}
+
 double FVoxelValleyNetwork::ApplyToHeight(double X, double Y, double Natural) const
 {
 	if (Ground.bRadial || (Ground.bSea && Natural < Ground.SeaLevel))
 	{
 		return Natural;
 	}
-	const TSharedRef<const FReach> Reach = GetReach(TileOf(CellOf(FVector2D(X, Y))));
-	const FVector2D Local = FVector2D(X, Y) - FVector2D(Reach->Origin.X, Reach->Origin.Y);
-	const int32 BX = FMath::Clamp(FMath::FloorToInt32(Local.X / Reach->BucketSize), 0, Reach->Buckets - 1);
-	const int32 BY = FMath::Clamp(FMath::FloorToInt32(Local.Y / Reach->BucketSize), 0, Reach->Buckets - 1);
-	return Evaluate(*Reach, BY * Reach->Buckets + BX, FVector3f(static_cast<float>(Local.X), static_cast<float>(Local.Y), 0.0f), Natural);
+	const FReach& Reach = FindReach(TileOf(CellOf(FVector2D(X, Y))));
+	const FVector2D Local = FVector2D(X, Y) - FVector2D(Reach.Origin.X, Reach.Origin.Y);
+	const int32 BX = FMath::Clamp(FMath::FloorToInt32(Local.X / Reach.BucketSize), 0, Reach.Buckets - 1);
+	const int32 BY = FMath::Clamp(FMath::FloorToInt32(Local.Y / Reach.BucketSize), 0, Reach.Buckets - 1);
+	return Evaluate(Reach, BY * Reach.Buckets + BX, FVector3f(static_cast<float>(Local.X), static_cast<float>(Local.Y), 0.0f), Natural);
 }
 
 double FVoxelValleyNetwork::ApplyToAltitude(const FVector& Direction, double Natural) const
@@ -967,23 +1028,23 @@ double FVoxelValleyNetwork::ApplyToAltitude(const FVector& Direction, double Nat
 	}
 	const FVector Unit = Direction.GetSafeNormal(UE_DOUBLE_SMALL_NUMBER, FVector::UpVector);
 	const FIntPoint Cell = Lattice.CellOf(Unit);
-	const TSharedRef<const FReach> Reach = GetReach(TileOf(Cell));
-	const FIntPoint Local = Cell - Reach->FirstCell;
-	if (Local.X < 0 || Local.Y < 0 || Local.X >= Reach->Size.X || Local.Y >= Reach->Size.Y)
+	const FReach& Reach = FindReach(TileOf(Cell));
+	const FIntPoint Local = Cell - Reach.FirstCell;
+	if (Local.X < 0 || Local.Y < 0 || Local.X >= Reach.Size.X || Local.Y >= Reach.Size.Y)
 	{
 		return Natural;
 	}
-	return Evaluate(*Reach, Local.Y * Reach->Size.X + Local.X, FVector3f(Unit * Lattice.GetRadius() - Reach->Origin), Natural);
+	return Evaluate(Reach, Local.Y * Reach.Size.X + Local.X, FVector3f(Unit * Lattice.GetRadius() - Reach.Origin), Natural);
 }
 
 bool FVoxelValleyNetwork::FindFloorAt(const FVector& Point, FVoxelValleySegment& OutSegment) const
 {
-	TSharedPtr<const FReach> Reach;
+	const FReach* Reach = nullptr;
 	int32 Bucket = 0;
 	if (Ground.bRadial)
 	{
 		const FIntPoint Cell = Lattice.CellOf(Point);
-		Reach = GetReach(TileOf(Cell));
+		Reach = &FindReach(TileOf(Cell));
 		const FIntPoint Local = Cell - Reach->FirstCell;
 		if (Local.X < 0 || Local.Y < 0 || Local.X >= Reach->Size.X || Local.Y >= Reach->Size.Y)
 		{
@@ -993,7 +1054,7 @@ bool FVoxelValleyNetwork::FindFloorAt(const FVector& Point, FVoxelValleySegment&
 	}
 	else
 	{
-		Reach = GetReach(TileOf(CellOf(FVector2D(Point.X, Point.Y))));
+		Reach = &FindReach(TileOf(CellOf(FVector2D(Point.X, Point.Y))));
 		const FVector2D Local = FVector2D(Point.X, Point.Y) - FVector2D(Reach->Origin.X, Reach->Origin.Y);
 		const int32 BX = FMath::Clamp(FMath::FloorToInt32(Local.X / Reach->BucketSize), 0, Reach->Buckets - 1);
 		const int32 BY = FMath::Clamp(FMath::FloorToInt32(Local.Y / Reach->BucketSize), 0, Reach->Buckets - 1);

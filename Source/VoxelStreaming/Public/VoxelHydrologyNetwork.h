@@ -68,6 +68,9 @@ struct FVoxelHydrologyBuildRecord
 	int64 Waits = 0;
 	double WaitMs = 0.0;
 
+	/** What the descents' lakes cost, summed over the batches (G318; counted outside shipping builds) */
+	FVoxelHydrologyLakeCost LakeCost;
+
 	/** @return The record as one line */
 	FString ToString() const;
 };
@@ -197,6 +200,9 @@ public:
 
 	const FVoxelHydrologySettings& GetSettings() const { return Settings; }
 	const FVoxelHydrologyGround& GetGround() const { return Ground; }
+
+	/** @return Every lake kept, by the pit it was asked for (voxel.Water.Hydrology.LakeBench: the lakes to make again, G318) */
+	TArray<TSharedRef<const FVoxelHydrologyLake>> GetLakes() const;
 
 	// ---- IVoxelWaterBodySource ----
 
