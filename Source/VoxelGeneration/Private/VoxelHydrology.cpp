@@ -266,6 +266,8 @@ bool FVoxelHydrologyHeights::GetDownhill(const FIntPoint& Cell, FIntPoint& OutNe
 void FVoxelHydrologyLakeCost::Add(const FVoxelHydrologyLakeCost& Other)
 {
 	CellsOutOfBox += Other.CellsOutOfBox;
+	BoxCells += Other.BoxCells;
+	LargestBox = FMath::Max(LargestBox, Other.LargestBox);
 	Lakes += Other.Lakes;
 	Floods += Other.Floods;
 	FineFloods += Other.FineFloods;
@@ -297,11 +299,11 @@ FString FVoxelHydrologyLakeCost::ToString() const
 	const double ReadSeconds = FineReadSeconds + EdgeReadSeconds + ShoreReadSeconds;
 	return FString::Printf(TEXT("%lld lake(s), %lld flood(s) %.0f ms; %lld fine flood(s) (%lld kept) %.0f ms, of which the dropped %.0f ms, the slowest %.1f ms; ")
 		TEXT("fine cells %lld taken, %lld looked at %lld time(s); ground reads %lld fine %.0f ms, %lld edge %.0f ms, %lld shore %.0f ms, %lld shared, %.2f us a read; the rest %.0f ms; ")
-		TEXT("phases (reads in them): domain %.0f ms, flood %.0f, footprint %.0f, edge %.0f, shape %.0f; %lld cell(s) out of a box"),
+		TEXT("phases (reads in them): domain %.0f ms, flood %.0f, footprint %.0f, edge %.0f, shape %.0f; %lld cell(s) out of a box; boxes %lld cell(s), the largest %lld"),
 		Lakes, Floods, FloodSeconds * 1000.0, FineFloods, KeptLakes, BodySeconds * 1000.0, DroppedBodySeconds * 1000.0, SlowestBodySeconds * 1000.0,
 		FineTaken, FineCells, FineLookups, FineReads, FineReadSeconds * 1000.0, EdgeReads, EdgeReadSeconds * 1000.0, ShoreReads, ShoreReadSeconds * 1000.0, ReadsShared,
 		Reads > 0 ? ReadSeconds * 1.0e6 / Reads : 0.0, (BodySeconds - ReadSeconds) * 1000.0,
-		DomainSeconds * 1000.0, FineFloodSeconds * 1000.0, FootprintSeconds * 1000.0, EdgeSeconds * 1000.0, ShapeSeconds * 1000.0, CellsOutOfBox);
+		DomainSeconds * 1000.0, FineFloodSeconds * 1000.0, FootprintSeconds * 1000.0, EdgeSeconds * 1000.0, ShapeSeconds * 1000.0, CellsOutOfBox, BoxCells, LargestBox);
 }
 
 // ==================== The setting ====================
@@ -526,9 +528,10 @@ namespace VoxelHydrologyPrivate
 	 *    the edge's reads: on VoxelDemo's start 2.9 million shore reads, half of them places read before. A height is
 	 *    taken again only for a place whose coordinates are the same bits as the place read (the flood's cell's point, or
 	 *    the edge's point itself), so it is the same value the ground gives there; any other place is read.
-	 * Memory: a box cell holds 9 bytes (its height and its flags) for the lake's while; the box is the hollow's span in
-	 * the generator's cells and three more, times the fine cells a generator's cell holds, squared (VoxelDemo: span 128
-	 * at most, 3 fine cells a cell, 1.4 MB at the most, a few tens of KB a typical lake). Nothing is kept after the lake.
+	 * Memory: a box cell holds 9 bytes (its height and its flags) for the lake's while; the box is the hollow's box in
+	 * the generator's cells and two more each way, times the fine cells across a generator's cell, plus five, squared
+	 * (VoxelDemo's start: 12,900 cells a lake on average, 116 KB; the largest of a played world's 3,138 lakes 249,000,
+	 * 2.2 MB, where the hash maps held about 45 bytes for each cell looked at). Nothing is kept after the lake.
 	 */
 	void MakeFineBody(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, FVoxelHydrologyLake& Lake, double Margin, double MinDepth)
 	{
@@ -589,6 +592,10 @@ namespace VoxelHydrologyPrivate
 		constexpr uint8 Read = 1, Seen = 2, Foot = 4;
 		const FIntPoint BoxMin(DomainMin.X * PerCell - PerCell - 2, DomainMin.Y * PerCell - PerCell - 2);
 		const FIntPoint BoxSize((DomainSize.X + 1) * PerCell + 5, (DomainSize.Y + 1) * PerCell + 5);
+#if VOXEL_HYDROLOGY_LAKE_COST
+		Cost.BoxCells += static_cast<int64>(BoxSize.X) * BoxSize.Y;
+		Cost.LargestBox = FMath::Max(Cost.LargestBox, static_cast<int64>(BoxSize.X) * BoxSize.Y);
+#endif
 		TArray<double> BoxHeights;
 		BoxHeights.SetNumUninitialized(BoxSize.X * BoxSize.Y);
 		TArray<uint8> BoxFlags;

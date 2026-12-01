@@ -217,6 +217,10 @@ struct VOXELGENERATION_API FVoxelHydrologyLakeCost
 	/** Fine cells a fine flood on the dense grid kept out of its box (G318: none expected) */
 	int64 CellsOutOfBox = 0;
 
+	/** The dense grid's boxes: their cells summed over the lakes and the largest (each cell 9 bytes while its lake is made) */
+	int64 BoxCells = 0;
+	int64 LargestBox = 0;
+
 	/** When set (voxel.Water.Hydrology.LakeBench), each fine cell whose height a fine flood looked at is added here */
 	TArray<FIntPoint>* FineCellsOut = nullptr;
 
