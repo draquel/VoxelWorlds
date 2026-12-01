@@ -26,10 +26,13 @@ static TAutoConsoleVariable<float> CVarVoxelEditUndoHistoryMB(
 
 static TAutoConsoleVariable<int32> CVarVoxelEditChunkSetWrite(
 	TEXT("voxel.Edit.ChunkSetWrite"),
-	1,
-	TEXT("A/B (G291): 1 = ApplySetVoxelsInChunk writes a chunk's Set voxels in one pass (the layer looked up once and reserved, ")
-	TEXT("one lookup a voxel, the change record dropped where nothing reads it); 0 = through ApplyEdit one voxel at a time, ")
-	TEXT("in the same single operation. The edit layer, the broadcasts and the replication are the same either way."),
+	2,
+	TEXT("A/B (G291, G317): 2 = a chunk's Set voxels prepared off the game thread (PrepareChunkSetVoxels: a dungeon stamp's plan ")
+	TEXT("makes each chunk's layer map on its worker) are moved into the chunk's layer when it is empty, instead of the map ")
+	TEXT("being built there (ApplyPreparedSetVoxelsInChunk); 1 = ApplySetVoxelsInChunk writes them in one pass (the layer ")
+	TEXT("looked up once and reserved, one lookup a voxel, the change record dropped where nothing reads it), and nothing is ")
+	TEXT("prepared; 0 = through ApplyEdit one voxel at a time, in the same single operation. The edit layer, the broadcasts ")
+	TEXT("and the replication are the same at every value."),
 	ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarVoxelEditTrace(
@@ -615,6 +618,114 @@ int32 UVoxelEditManager::ApplySetVoxelsInChunk(const FIntVector& ChunkCoord, TCo
 	LastRejectedEditCount = Rejected;
 	UE_CLOG(Outside > 0, LogVoxelEdit, Warning, TEXT("ApplySetVoxelsInChunk: %d voxel(s) outside chunk %s refused"),
 		Outside, *ChunkCoord.ToString());
+	return Taken;
+}
+
+void UVoxelEditManager::PrepareChunkSetVoxels(int32 ChunkSize, TConstArrayView<FVoxelChunkSetVoxel> Voxels,
+	FVoxelPreparedChunkSet& OutPrepared)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelEdit_PrepareChunkSetVoxels);
+	OutPrepared = FVoxelPreparedChunkSet();
+	if (ChunkSize <= 0)
+	{
+		return;
+	}
+	OutPrepared.ChunkSize = ChunkSize;
+	OutPrepared.Requested = Voxels.Num();
+	// The reserve ApplySetVoxelsInChunk makes in an empty layer (every voxel given, the outside ones too), so the moved map
+	// is the built one to its hash size; then the same inserts in the same order.
+	OutPrepared.Edits.Reserve(Voxels.Num());
+	for (const FVoxelChunkSetVoxel& Voxel : Voxels)
+	{
+		const FIntVector& Local = Voxel.LocalPosition;
+		if (Local.X < 0 || Local.X >= ChunkSize || Local.Y < 0 || Local.Y >= ChunkSize || Local.Z < 0 || Local.Z >= ChunkSize)
+		{
+			++OutPrepared.Outside;
+			continue;
+		}
+		OutPrepared.Edits.Add(Local.X + Local.Y * ChunkSize + Local.Z * ChunkSize * ChunkSize, FVoxelEdit(Local, Voxel.Voxel, EEditMode::Set));
+		OutPrepared.Bounds.Add(Local);
+	}
+}
+
+bool UVoxelEditManager::ShouldPrepareChunkSets()
+{
+	return CVarVoxelEditChunkSetWrite.GetValueOnAnyThread() >= 2;
+}
+
+int32 UVoxelEditManager::ApplyPreparedSetVoxelsInChunk(const FIntVector& ChunkCoord, FVoxelPreparedChunkSet& Prepared,
+	bool bKeepChangeRecord)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelEdit_ApplyPreparedSetVoxelsInChunk);
+	LastRejectedEditCount = 0;
+	if (!bIsInitialized || !Configuration || !Prepared.IsPrepared() || Prepared.Requested == 0)
+	{
+		Prepared = FVoxelPreparedChunkSet();
+		return 0;
+	}
+
+	const bool bAutoOperation = !CurrentOperation.IsValid();
+	if (bAutoOperation)
+	{
+		BeginEditOperation(TEXT("Chunk Set"));
+	}
+	FVoxelEditOperation& Operation = *CurrentOperation;
+	const bool bLocal = Operation.Replication == EVoxelEditReplication::Local;
+	const bool bRecord = bKeepChangeRecord || Operation.bAddToUndoHistory || !bLocal;
+
+	// The move leaves what the one-pass write would only where nothing could tell them apart: no edit and no marked voxel in
+	// the layer (no Before to keep, no Local rule to apply), no record to make, every voxel let through.
+	const FChunkEditLayer* Existing = EditLayers.Find(ChunkCoord);
+	bool bMove = CVarVoxelEditChunkSetWrite.GetValueOnGameThread() >= 2 && !bRecord && Prepared.Edits.Num() > 0
+		&& Prepared.ChunkSize == Configuration->ChunkSize && (!Existing || (Existing->IsEmpty() && !Existing->HasReplicatedVoxels()));
+	if (bMove && EditValidator && !EditValidator->AcceptsEveryEdit(CurrentEditSource))
+	{
+		for (const TPair<int32, FVoxelEdit>& Pair : Prepared.Edits)
+		{
+			if (!EditValidator->CanApplyEdit(LocalToWorldPos(ChunkCoord, Pair.Value.LocalPosition), CurrentEditSource))
+			{
+				bMove = false;
+				break;
+			}
+		}
+	}
+
+	int32 Taken = 0;
+	if (bMove)
+	{
+		FChunkEditLayer* Layer = GetOrCreateEditLayer(ChunkCoord);
+		Layer->Edits = MoveTemp(Prepared.Edits);
+		const int32 Written = Layer->Edits.Num();
+		Taken = Prepared.Requested - Prepared.Outside;
+		Operation.UnrecordedChanges += Written;
+		Operation.AffectedChunks.AddUnique(ChunkCoord);
+		FVoxelEditedVoxelBounds& OperationChunkBounds = OperationBounds.FindOrAdd(ChunkCoord);
+		OperationChunkBounds.Add(Prepared.Bounds.Min);
+		OperationChunkBounds.Add(Prepared.Bounds.Max);
+		UE_CLOG(Prepared.Outside > 0, LogVoxelEdit, Warning, TEXT("ApplySetVoxelsInChunk: %d voxel(s) outside chunk %s refused"),
+			Prepared.Outside, *ChunkCoord.ToString());
+	}
+	else
+	{
+		// The map's voxels in its order through the one-pass write (or the A/B's per-voxel path), as they were given.
+		TArray<FVoxelChunkSetVoxel> Voxels;
+		Voxels.Reserve(Prepared.Edits.Num());
+		for (const TPair<int32, FVoxelEdit>& Pair : Prepared.Edits)
+		{
+			Voxels.Add({ Pair.Value.LocalPosition, Pair.Value.NewData });
+		}
+		Taken = ApplySetVoxelsInChunk(ChunkCoord, Voxels, bKeepChangeRecord);
+		UE_CLOG(Prepared.Outside > 0, LogVoxelEdit, Warning, TEXT("ApplySetVoxelsInChunk: %d voxel(s) outside chunk %s refused"),
+			Prepared.Outside, *ChunkCoord.ToString());
+	}
+	const int32 Rejected = LastRejectedEditCount;
+	Prepared = FVoxelPreparedChunkSet();
+
+	if (bAutoOperation)
+	{
+		EndEditOperation();
+	}
+	LastRejectedEditCount = Rejected;
 	return Taken;
 }
 

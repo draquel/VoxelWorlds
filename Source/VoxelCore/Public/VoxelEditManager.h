@@ -250,6 +250,40 @@ public:
 	 */
 	int32 ApplySetVoxelsInChunk(const FIntVector& ChunkCoord, TConstArrayView<FVoxelChunkSetVoxel> Voxels, bool bKeepChangeRecord = true);
 
+	/**
+	 * Make a chunk's Set voxels into its layer's map ahead of their write (G317): the map ApplySetVoxelsInChunk would build
+	 * in an empty layer from the same voxels, in their order, reserved for their count. Touches no manager: any thread.
+	 *
+	 * @param ChunkSize The world's chunk size (voxels per edge)
+	 * @param Voxels The chunk's voxels, each a Set, each position once (as a planned stamp gives them); a position outside
+	 *        the chunk is left out and counted
+	 * @param OutPrepared The map, its bounds and counts (replaced)
+	 */
+	static void PrepareChunkSetVoxels(int32 ChunkSize, TConstArrayView<FVoxelChunkSetVoxel> Voxels, FVoxelPreparedChunkSet& OutPrepared);
+
+	/**
+	 * Whether a caller should prepare its chunks' maps (voxel.Edit.ChunkSetWrite 2, the default): read on any thread, so a
+	 * planning worker builds them only when the write will move them.
+	 * @return True when ApplyPreparedSetVoxelsInChunk moves a prepared map
+	 */
+	static bool ShouldPrepareChunkSets();
+
+	/**
+	 * Write a chunk's prepared Set voxels (G317), ending as ApplySetVoxelsInChunk on the same voxels in the same order would:
+	 * the same layer, counts, bounds and broadcast. When nothing could tell the two apart, the prepared map is moved into the
+	 * chunk's layer instead of being built there: the chunk's layer absent or empty with no marked voxel, an operation
+	 * outside the history and Local whose caller drops the record (a dungeon's stamp), the prepared chunk size the world's,
+	 * and the validator letting every voxel through (asked per voxel unless IVoxelEditValidator::AcceptsEveryEdit says it
+	 * lets every edit of the source through). Otherwise, or with voxel.Edit.ChunkSetWrite below 2, the map's voxels go
+	 * through ApplySetVoxelsInChunk. Either way the map is spent (Prepared is left unprepared).
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param Prepared The chunk's voxels (PrepareChunkSetVoxels with this world's chunk size)
+	 * @param bKeepChangeRecord As ApplySetVoxelsInChunk's (true keeps the record, and the map is then written voxel by voxel)
+	 * @return The voxels taken, as ApplySetVoxelsInChunk's
+	 */
+	int32 ApplyPreparedSetVoxelsInChunk(const FIntVector& ChunkCoord, FVoxelPreparedChunkSet& Prepared, bool bKeepChangeRecord = true);
+
 	// ==================== Undo/Redo ====================
 
 	/**

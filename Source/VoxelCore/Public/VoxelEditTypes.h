@@ -621,3 +621,31 @@ struct FVoxelEditedVoxelBounds
 	/** Whether any voxel was added. */
 	bool IsValid() const { return Min.X <= Max.X; }
 };
+
+/**
+ * A chunk's Set voxels made into the chunk's edit layer map ahead of their write (G317). UVoxelEditManager::PrepareChunkSetVoxels
+ * makes it on any thread (a dungeon stamp's plan, on its worker); UVoxelEditManager::ApplyPreparedSetVoxelsInChunk moves the
+ * map into the chunk's layer when that layer holds nothing yet, so the game thread does not write the map's memory (about
+ * 44 bytes a voxel: 3 MB for VoxelDemo's densest stamp chunk). The map is the one ApplySetVoxelsInChunk builds from the same
+ * voxels: the same edits in the same order, reserved for the same count.
+ */
+struct VOXELCORE_API FVoxelPreparedChunkSet
+{
+	/** The chunk size the map was made for; 0 = nothing prepared */
+	int32 ChunkSize = 0;
+
+	/** The voxels the map was made from, those outside the chunk among them (the write's reserve and its count) */
+	int32 Requested = 0;
+
+	/** The voxels outside the chunk, left out of the map (the write refuses them with a warning) */
+	int32 Outside = 0;
+
+	/** The layer's map: a voxel's linear index to its Set edit, in the voxels' order */
+	TMap<int32, FVoxelEdit> Edits;
+
+	/** The chunk-local bounds of the map's voxels */
+	FVoxelEditedVoxelBounds Bounds;
+
+	/** @return True when a map was made (PrepareChunkSetVoxels) and not yet written */
+	bool IsPrepared() const { return ChunkSize > 0; }
+};
