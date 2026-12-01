@@ -340,6 +340,18 @@ TSharedRef<const RecordType> FVoxelHydrologyNetwork::StoreAndRelease(TMap<FIntPo
 	return Kept.Add(Key, Made);
 }
 
+TArray<TSharedRef<const FVoxelHydrologyLake>> FVoxelHydrologyNetwork::GetLakes() const
+{
+	TArray<TSharedRef<const FVoxelHydrologyLake>> Out;
+	FScopeLock Scope(&Lock);
+	Out.Reserve(Lakes.Num());
+	for (const TPair<FIntPoint, TSharedRef<const FVoxelHydrologyLake>>& Entry : Lakes)
+	{
+		Out.Add(Entry.Value);
+	}
+	return Out;
+}
+
 TSharedPtr<const FVoxelHydrologyLake> FVoxelHydrologyNetwork::FindLake(const FIntPoint& Pit)
 {
 	return FindOrClaim(Lakes, PendingLakes, Pit);
@@ -454,6 +466,7 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 		double SlowestMs = 0.0;
 		FIntPoint SlowestSquare = FIntPoint::ZeroValue;
 		int64 Samples = 0;
+		FVoxelHydrologyLakeCost Lakes;
 	};
 	TArray<FBatchCost> BatchCosts;
 	BatchCosts.SetNum(NumBatches);
@@ -479,6 +492,7 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 				}
 			}
 			Cost.Samples = Heights.GetNumSamples();
+			Cost.Lakes = Heights.GetLakeCost();
 			Cost.Ms = (FPlatformTime::Seconds() - BatchStart) * 1000.0;
 		}, Flags);
 	}
@@ -587,6 +601,7 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 			Record.DescentThreadMs += Cost.Ms;
 			Record.GroundSamples += Cost.Samples;
 			Record.MostKeptHeights = FMath::Max(Record.MostKeptHeights, Cost.Samples);
+			Record.LakeCost.Add(Cost.Lakes);
 		}
 		Record.TilesMs = (End - DescentsEnd) * 1000.0;
 		for (const FTileCost& Cost : TileCosts)
@@ -1402,6 +1417,10 @@ void FVoxelHydrologyNetwork::NoteWaitedBuild(const TCHAR* What, const FVoxelHydr
 		Stats.LastWaitedBuild = Record;
 	}
 	UE_LOG(LogVoxelStreaming, Log, TEXT("Hydrology: a build that waited (%s): %s"), What, *Record.ToString());
+#if !UE_BUILD_SHIPPING
+	// What its descents' lakes cost (G318): the floods, the fine floods and their ground reads, summed over the threads.
+	UE_LOG(LogVoxelStreaming, Log, TEXT("Hydrology: a build that waited (%s): its lakes: %s"), What, *Record.LakeCost.ToString());
+#endif
 	if (CVarHydrologyBuildDigest.GetValueOnAnyThread() != 0)
 	{
 		UE_LOG(LogVoxelStreaming, Log, TEXT("Hydrology: a build that waited (%s): its tiles: %s; the cache: %s"), What, *ComputeDigest(Built).ToString(), *ComputeDigest().ToString());

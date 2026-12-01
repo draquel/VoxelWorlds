@@ -272,6 +272,15 @@ public:
 	/** @return The settings with every value in its range */
 	static FVoxelValleySettings Sanitize(const FVoxelValleySettings& Settings);
 
+	/** @return Whether the point queries keep the reach a thread asked for last (voxel.World.Valleys.ReachPerThread when the network was made; G318) */
+	bool UsesReachPerThread() const { return bReachPerThread; }
+
+	/**
+	 * @return How many reach lookups under the reaches' lock the calling thread has made, of any network (G318: the
+	 *         point queries' contended part; counted outside shipping builds, else 0)
+	 */
+	static int64 GetReachLookupsOnThisThread();
+
 	/**
 	 * @return How many cells around a tile its build reads: a node's drainage reaches DrainageReach links up, its
 	 *         curve a node beyond either end, a breach's path BreachCells from its sink and the sink's from the node
@@ -397,6 +406,17 @@ private:
 	/** @return The segments that reach a tile, worked out on first use and kept */
 	TSharedRef<const FReach> GetReach(const FIntPoint& Tile) const;
 
+	/**
+	 * The segments that reach a tile, for the point queries (ApplyToHeight, ApplyToAltitude, FindFloorAt), which every
+	 * ground read of a world with valleys makes. A thread keeps the tile it asked for last: asked for it again, it reads
+	 * it with no lock taken and no reference counted, which every worker reading the ground at once otherwise contends
+	 * for (G318: a carve 0.05 us alone, 2.3 us with 18 workers reading). A tile's reach is kept for the network's life,
+	 * never replaced, so the thread's pointer stays good while the network lives; another network never matches it (each
+	 * has an id of its own). The same reach either way, so the same heights (voxel.World.Valleys.ReachPerThread).
+	 * @return The tile's reach, kept by the network
+	 */
+	const FReach& FindReach(const FIntPoint& Tile) const;
+
 	/** @return A planet's tiles a cap of the sphere may draw segments from (its cells' tiles within reach) */
 	void GetTilesNear(const FVector& Point, double Distance, TArray<FIntPoint>& OutTiles) const;
 
@@ -410,4 +430,10 @@ private:
 	mutable TMap<FIntPoint, TSharedRef<const FVoxelValleyTile>> Tiles;
 	mutable FRWLock ReachLock;
 	mutable TMap<FIntPoint, TSharedRef<const FReach>> Reaches;
+
+	/** This network's id among every one made in the process (never 0, never used again): what a thread's last reach is kept for (FindReach) */
+	uint64 InstanceId = 0;
+
+	/** Whether FindReach keeps the last reach per thread (voxel.World.Valleys.ReachPerThread when the network was made) */
+	bool bReachPerThread = true;
 };
