@@ -1,6 +1,7 @@
 # Edit Layer System
 
-> State as of 2026-11-26 (G291, a chunk's Set voxels in one call; G273, edits on network clients). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-12-01 (G317, a chunk's layer map prepared off the game thread; G291, a chunk's Set voxels in one call; G273,
+> edits on network clients). Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelCore (`VoxelEditTypes.h`, `VoxelEditManager.h/.cpp`); the chunk manager (VoxelStreaming) reacts to edits.
 
@@ -13,7 +14,9 @@ history, and saves the edits to a file. The February design specification is arc
 ## How it is built
 
 The edit layer is an **overlay** on the generated voxels:
-- `UVoxelEditManager` keeps one `FChunkEditLayer` per edited chunk, a sparse `TMap<int32, FVoxelEdit>` by voxel index.
+- `UVoxelEditManager` keeps one `FChunkEditLayer` per edited chunk, a sparse `TMap<int32, FVoxelEdit>` by voxel index
+  (about 44 bytes a voxel with its share of the buckets: 3.0 MB for a dungeon chunk of 68,468 voxels, 560 bytes for 7).
+  The map is iterated in the order its voxels went in, which is the edits file's order and every reader's.
 - Edits are never written into the generated data; a reader merges them with `FVoxelEdit::ApplyToProceduralData()`.
 - An edit's mode is `EEditMode` (`Set`, `Add`, `Subtract`, `Paint`). `Add` and `Subtract` are relative (`DensityDelta`),
   `Add` and `Paint` carry `BrushMaterialID`, `Set` carries the whole voxel (`NewData`).
@@ -117,13 +120,45 @@ so it is not empty). A position outside the chunk is refused with a warning, nev
 The caller is a planned dungeon stamp's chunk (`UDungeonVoxelStamper::ApplyPlannedChunks`, G280): every voxel a Set,
 Local, outside the history, never cancelled. Measured before the change (`VoxelWorlds.Edit.ChunkWrite.Cost`, a 32^3 chunk headless): `ApplyEdit` a voxel at a time was 0.115 µs a voxel, the insert into the layer 26 % of it, the change record 21 %, the bounds, the layer lookup and the world-to-chunk conversion about 9 % each; in one call it is 0.025 µs (4.5 times faster; 0.035 µs keeping the record). On `VoxelDemo` in the editor (`Scripts/qa/stamp_ab.py`: one editor, the A/B's cvar 1 and 0 by turns, eight fresh worlds, the dungeon by the spawn and the tiled dungeon 7.7 km away in each) the densest chunk of a stamp, 68,468 and 69,693 voxels, is 2.4 to 5.6 ms (median 2.7) against 11.7 to 15.5 (median 13.6), where `EndEditOperation`'s broadcasts were 0.3 ms of it; the stamp takes 2 ticks instead of 3 or 4; the stamp digests are the same on both paths, in every cycle and as before the change.
 
-`voxel.Edit.ChunkSetWrite 0` puts the voxels through `ApplyEdit` one at a time, in the same operation (the A/B). Tests:
+**Prepared off the game thread (G317).** The one call still built the chunk's new map on the game thread: for
+`VoxelDemo`'s densest stamp chunk, 68,468 voxels, about 3 MB of elements and buckets, 2.4 to 6.2 ms from one fresh world
+to the next. A probe of the call in the editor (the layer's reserve and the inserts timed apart, the thread's cycles
+against the wall clock, the process's page faults, the hash's chains) found the time all in the reserve (0.26 to 0.77 ms)
+and the inserts (1.8 to 4.6 ms) with the thread running 96 to 100 % of it, no page fault in nearly every call, a mean chain
+of 0.2, and inserts no faster after a pass that touched the reserved memory first: a pass bound by memory, whose speed
+follows the memory traffic of the moment. Headless (`VoxelWorlds.Edit.ChunkWrite.Spread`) the same write is 1.2 to 2.0
+ms alone, 4 to 7 ms beside threads faulting fresh pages and 7 to 10 ms beside threads streaming over a large buffer with
+no fault at all. So the map is now made where the voxels are worked out: `UVoxelEditManager::PrepareChunkSetVoxels`
+(any thread: the map `ApplySetVoxelsInChunk` would build in an empty layer, the same voxels in the same order, reserved
+for the same count, in an `FVoxelPreparedChunkSet`), called by a dungeon stamp's plan on its worker for every chunk;
+`ApplyPreparedSetVoxelsInChunk` moves it into the chunk's layer where nothing could tell the two apart: the layer absent
+or empty with no marked voxel, an operation outside the history and Local whose caller drops the record, and the
+validator letting every voxel through (asked per voxel, unless `IVoxelEditValidator::AcceptsEveryEdit` says every edit
+of the source passes: the POI claims' validator does for System edits). Anything else, or `voxel.Edit.ChunkSetWrite`
+below 2, writes the map's voxels through `ApplySetVoxelsInChunk` (a chunk a player dug before its stamp: the Local rule
+needs the marks). The layer, its memory, the edits file, the broadcasts and the counts are the same either way.
+Measured (`Scripts/qa/stamp_ab.py --values=2,1`, one editor, two runs of sixteen fresh worlds by turns, the editor's first
+session apart): the densest chunk's write 0.00 to 0.04 ms against 2.38 to 3.59 (medians 0.01 to 0.03 against 2.46 to
+3.11); a stamp's longest tick 1.6 to 3.7 ms (median 1.9 to 2.2: the entrance stitch's plan is the longest step now)
+against 3.1 to 4.4, none over `poi.Dungeon.StampBudgetMs` against 0 to 1; 1 to 2 ticks against 3 to 4; done 2 to 64 ms
+after the plan arrives (median 11 to 13) against 53 to 184 (median 74 to 79). The plan takes 7 to 9 ms more on its worker
+(median 64 and 82 ms against 58 and 73 for the two dungeons), and holds the maps from the plan's arrival until each chunk
+is written (6.7 MB for the tiled dungeon's 153,638 voxels, for the stamp's 2 to 64 ms; they become the layers). The stamp
+digests are the same at both values and as before, in every world.
+
+`voxel.Edit.ChunkSetWrite` 2 (the default) moves prepared maps; 1 writes in one pass (G291) and nothing is prepared; 0
+puts the voxels through `ApplyEdit` one at a time, in the same operation (the A/B). Tests:
 `VoxelWorlds.Edit.ChunkWrite.SameAsPerVoxel` (the stamp's operation, the same keeping the record, a replicated one in
 and outside the history, and the A/B's path, each against `ApplyEdit` on the same input: the edits file, the counts, the
 broadcasts, the replicated changes, undo and redo), `.Refusals` (an empty call, every voxel refused, a position outside
 the chunk, a chunk far from any layer, an uninitialized manager, no open operation, a cancel with and without the
-record), `.Cost` (the time of each step of `ApplyEdit` and of the call, a log); `Dungeon.Stamp.ChunkWrite` (the stamp end
-to end on both paths on a plane, a planet and a block world).
+record), `.Cost` (the time of each step of `ApplyEdit` and of the call, a log), `.Spread` (the call, the prepared call and the map
+alone into a fresh layer, repeated, alone and beside threads loading memory: a log); `VoxelWorlds.Edit.PreparedChunkSet.SameAsChunkWrite`
+(fourteen cases each way: dense, sparse, a layer emptied, voxels outside the chunk, a validator letting through or asked or
+refusing some, a player's replicated dig first, the record kept, in the history, replicated, no operation open, the
+cvar's other values: the same edits file, counts, broadcasts, replicated changes, layer memory, merge and undo, and which
+moved); `Dungeon.Stamp.ChunkWrite` (the stamp end to end at the three values on a plane, a planet and a block world),
+`Dungeon.Stamp.DenseChunkWrite` (the stamp's write of a dense chunk at most a quarter of the one call's: 0.004).
 
 Other writers of many voxels a call, left as they are: a brush (`ApplyBrushEdit`: relative edits composed with what a
 voxel holds, across chunks, replicated and undoable, so its record stays; the layer lookups and the bounds are what it
