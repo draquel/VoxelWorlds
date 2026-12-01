@@ -3811,6 +3811,9 @@ private:
 	/** Previous-tick viewer position for the speed estimate (FLT_MAX until first tick). */
 	FVector LastViewerPosForSpeed = FVector(FLT_MAX);
 
+	/** Ticks counted while LogVoxelStreaming is at Verbose: the viewer's position is logged every 120th (G319). */
+	uint32 ViewerLogTicks = 0;
+
 	/**
 	 * Smoothed viewer speed (uu/s) that drives the speed-adaptive load budget: horizontal in heightmap worlds, 3D on a
 	 * planet, where motion along any axis (a climb at a pole, a flight north) brings in new chunks (spherical Phase 6).

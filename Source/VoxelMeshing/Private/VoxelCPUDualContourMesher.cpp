@@ -94,7 +94,9 @@ bool FVoxelCPUDualContourMesher::GenerateMeshCPU(
 	const int32 Stride = 1 << LODLevel;
 	const int32 LODChunkSize = ChunkSize / Stride;
 
-	UE_LOG(LogVoxelMeshing, Log, TEXT("DC meshing chunk (%d,%d,%d) at LOD %d (stride %d, cells %d^3)"),
+	// Every chunk meshed, mesh jobs and collision cooks: Verbose, as the completion line below (G319: at Log it was a
+	// quarter of a play session's log, up to 189 lines a second).
+	UE_LOG(LogVoxelMeshing, Verbose, TEXT("DC meshing chunk (%d,%d,%d) at LOD %d (stride %d, cells %d^3)"),
 		Request.ChunkCoord.X, Request.ChunkCoord.Y, Request.ChunkCoord.Z,
 		LODLevel, Stride, LODChunkSize);
 
