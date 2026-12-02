@@ -22,6 +22,9 @@
 //   every place read, the valleys' reach looked up under its lock) and as now (the dense grid with its reads shared,
 //   the reach kept per thread), is the same lake field for field, every number to its bits
 //   (FVoxelHydrology::FindLakeDifference), and the same as the region's own.
+// - Generation.Hydrology.HollowFromAlone (G326): the same pits made one after another with the lakes kept by their hollow
+//   (a later pit of a hollow takes a body, or the whole lake, made before) are field for field the lakes made from each
+//   pit alone; a lake that took a body runs no fine flood, and the rest run the one made alone runs.
 // - Generation.Hydrology.FineGridCost: the dense grid reads the ground at fewer places for the same lakes (the shore's
 //   centres are the flood's cells, its corners the edge's): a count, not a time, so it holds on a loaded machine.
 // - Generation.Valleys.ReachPerThread: the ground of a world with valleys read with the reach kept per thread is the
@@ -248,6 +251,31 @@ namespace VoxelHydrologyFineGridTest
 
 	const EKind Kinds[] = { EKind::Plane, EKind::PlaneValleys, EKind::IslandValleys, EKind::Blocks, EKind::PlanetValleys };
 	const int32 Seeds[] = { 9001, 1234, 777 };
+
+	/** The lakes by their hollow, on one thread (G326; the network's FindHollow and StoreHollow, the first stored kept). */
+	struct FHollowCache : IVoxelHydrologyCache
+	{
+		TMap<FIntPoint, TSharedRef<const FVoxelHydrologyHollow>> Hollows;
+
+		virtual TSharedPtr<const FVoxelHydrologyTrace> FindTrace(const FIntPoint& Square) override { return nullptr; }
+		virtual TSharedRef<const FVoxelHydrologyTrace> StoreTrace(const TSharedRef<const FVoxelHydrologyTrace>& Trace) override { return Trace; }
+		virtual TSharedPtr<const FVoxelHydrologyLake> FindLake(const FIntPoint& Pit) override { return nullptr; }
+		virtual TSharedRef<const FVoxelHydrologyLake> StoreLake(const TSharedRef<const FVoxelHydrologyLake>& Lake) override { return Lake; }
+		virtual TSharedPtr<const FVoxelHydrologySystem> FindSystem(const FIntPoint& Mouth) override { return nullptr; }
+		virtual TSharedRef<const FVoxelHydrologySystem> StoreSystem(const TSharedRef<const FVoxelHydrologySystem>& System) override { return System; }
+		virtual TSharedPtr<const FVoxelHydrologyHollow> FindHollow(const FIntPoint& LowestCell, bool bClaim) override
+		{
+			const TSharedRef<const FVoxelHydrologyHollow>* Found = Hollows.Find(LowestCell);
+			return Found ? Found->ToSharedPtr() : nullptr;
+		}
+		virtual void StoreHollow(const TSharedRef<const FVoxelHydrologyHollow>& Hollow) override
+		{
+			if (!Hollows.Contains(Hollow->Lake->LowestCell))
+			{
+				Hollows.Add(Hollow->Lake->LowestCell, Hollow);
+			}
+		}
+	};
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHydrologyFineGridBodiesTest,
@@ -310,6 +338,72 @@ bool FVoxelHydrologyFineGridBodiesTest::RunTest(const FString& Parameters)
 		AllKept += KindKept;
 	}
 	TestTrue(TEXT("some lakes are kept as bodies (the fixture: the shore and the edge are compared)"), AllKept > 0);
+	Valleys->RemoveFromRoot();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHydrologyHollowFromAloneTest,
+	"VoxelWorlds.Generation.Hydrology.HollowFromAlone",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelHydrologyHollowFromAloneTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelHydrologyFineGridTest;
+	UVoxelValleyConfiguration* Valleys = MakeValleys();
+	int64 AllBodies = 0, AllWhole = 0;
+	for (const EKind Kind : Kinds)
+	{
+		int64 KindLakes = 0, KindBodies = 0, KindWhole = 0, KindFineAlone = 0, KindFineKept = 0;
+		for (const int32 Seed : Seeds)
+		{
+			const FWorld World(Kind, Seed, Valleys);
+			const TArray<FIntPoint> Pits = World.Pits();
+			// Each pit's lake alone, as until G326, over the task workers.
+			TArray<TSharedPtr<const FVoxelHydrologyLake>> Alone;
+			Alone.SetNum(Pits.Num());
+			TArray<FVoxelHydrologyLakeCost> AloneCosts;
+			AloneCosts.SetNum(Pits.Num());
+			ParallelFor(Pits.Num(), [&](int32 Index)
+			{
+				Alone[Index] = MakeLake(World.Settings, World.NewGround, Pits[Index], -1, &AloneCosts[Index]).ToSharedPtr();
+			});
+			// The same pits one after another, the lakes kept by their hollow: the later pits of a hollow take a body made before.
+			FHollowCache Cache;
+			FVoxelHydrologyLakeCost Kept;
+			int32 Differ = 0, FloodsWrong = 0;
+			FString First;
+			for (int32 Index = 0; Index < Pits.Num(); ++Index)
+			{
+				FVoxelHydrologyHeights Heights(World.NewGround, World.Settings);
+				const TSharedRef<const FVoxelHydrologyLake> Lake = FVoxelHydrology::MakeLake(World.Settings, Heights, Pits[Index], &Cache);
+				const FVoxelHydrologyLakeCost& Cost = Heights.GetLakeCost();
+				Kept.Add(Cost);
+				KindFineAlone += AloneCosts[Index].FineFloods;
+				// A lake that took a body ran no fine flood; one that did not ran the fine flood made alone runs.
+				FloodsWrong += (Cost.HollowBodies > 0 ? Cost.FineFloods != 0 : Cost.FineFloods != AloneCosts[Index].FineFloods) ? 1 : 0;
+				const FString Difference = FVoxelHydrology::FindLakeDifference(Lake.Get(), *Alone[Index]);
+				if (!Difference.IsEmpty())
+				{
+					First = First.IsEmpty() ? FString::Printf(TEXT(" (the first: pit %d,%d, %s)"), Pits[Index].X, Pits[Index].Y, *Difference) : First;
+					++Differ;
+				}
+			}
+			TestEqual(*FString::Printf(TEXT("%s: every pit's lake kept by its hollow is the lake made from it alone, field for field%s"), *World.Name(), *First), Differ, 0);
+			TestEqual(*FString::Printf(TEXT("%s: ... no fine flood for a lake that took a body, the one made alone runs for the rest"), *World.Name()), FloodsWrong, 0);
+			KindLakes += Pits.Num();
+			KindBodies += Kept.HollowBodies;
+			KindWhole += Kept.HollowLakes;
+			KindFineKept += Kept.FineFloods;
+		}
+		AddInfo(FString::Printf(TEXT("%s: %lld lake(s); %lld took a body made before (%lld the whole lake); fine floods %lld against %lld made alone"),
+			KindName(Kind), KindLakes, KindBodies, KindWhole, KindFineKept, KindFineAlone));
+		TestTrue(*FString::Printf(TEXT("%s: the fine floods do not rise (%lld against %lld)"), KindName(Kind), KindFineKept, KindFineAlone), KindFineKept <= KindFineAlone);
+		AllBodies += KindBodies;
+		AllWhole += KindWhole;
+	}
+	// The fixture: the worlds' pits share hollows, open and closed.
+	TestTrue(*FString::Printf(TEXT("lakes take a body made before for their hollow (the fixture: %lld)"), AllBodies), AllBodies > 0);
+	TestTrue(*FString::Printf(TEXT("... and some the whole lake (the fixture: %lld)"), AllWhole), AllWhole > 0);
 	Valleys->RemoveFromRoot();
 	return true;
 }

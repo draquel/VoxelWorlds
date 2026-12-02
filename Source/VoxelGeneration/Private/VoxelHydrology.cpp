@@ -291,6 +291,8 @@ void FVoxelHydrologyLakeCost::Add(const FVoxelHydrologyLakeCost& Other)
 	FootprintSeconds += Other.FootprintSeconds;
 	EdgeSeconds += Other.EdgeSeconds;
 	ShapeSeconds += Other.ShapeSeconds;
+	HollowBodies += Other.HollowBodies;
+	HollowLakes += Other.HollowLakes;
 }
 
 FString FVoxelHydrologyLakeCost::ToString() const
@@ -299,11 +301,13 @@ FString FVoxelHydrologyLakeCost::ToString() const
 	const double ReadSeconds = FineReadSeconds + EdgeReadSeconds + ShoreReadSeconds;
 	return FString::Printf(TEXT("%lld lake(s), %lld flood(s) %.0f ms; %lld fine flood(s) (%lld kept) %.0f ms, of which the dropped %.0f ms, the slowest %.1f ms; ")
 		TEXT("fine cells %lld taken, %lld looked at %lld time(s); ground reads %lld fine %.0f ms, %lld edge %.0f ms, %lld shore %.0f ms, %lld shared, %.2f us a read; the rest %.0f ms; ")
-		TEXT("phases (reads in them): domain %.0f ms, flood %.0f, footprint %.0f, edge %.0f, shape %.0f; %lld cell(s) out of a box; boxes %lld cell(s), the largest %lld"),
+		TEXT("phases (reads in them): domain %.0f ms, flood %.0f, footprint %.0f, edge %.0f, shape %.0f; %lld cell(s) out of a box; boxes %lld cell(s), the largest %lld; ")
+		TEXT("%lld took a hollow's body made before (%lld the whole lake)"),
 		Lakes, Floods, FloodSeconds * 1000.0, FineFloods, KeptLakes, BodySeconds * 1000.0, DroppedBodySeconds * 1000.0, SlowestBodySeconds * 1000.0,
 		FineTaken, FineCells, FineLookups, FineReads, FineReadSeconds * 1000.0, EdgeReads, EdgeReadSeconds * 1000.0, ShoreReads, ShoreReadSeconds * 1000.0, ReadsShared,
 		Reads > 0 ? ReadSeconds * 1.0e6 / Reads : 0.0, (BodySeconds - ReadSeconds) * 1000.0,
-		DomainSeconds * 1000.0, FineFloodSeconds * 1000.0, FootprintSeconds * 1000.0, EdgeSeconds * 1000.0, ShapeSeconds * 1000.0, CellsOutOfBox, BoxCells, LargestBox);
+		DomainSeconds * 1000.0, FineFloodSeconds * 1000.0, FootprintSeconds * 1000.0, EdgeSeconds * 1000.0, ShapeSeconds * 1000.0, CellsOutOfBox, BoxCells, LargestBox,
+		HollowBodies, HollowLakes);
 }
 
 // ==================== The setting ====================
@@ -1358,8 +1362,11 @@ static TSharedRef<FVoxelHydrologyLake> FloodFromPit(const FVoxelHydrologySetting
 	const uint64 FloodStart = FPlatformTime::Cycles64();
 	ON_SCOPE_EXIT
 	{
-		Cost.FloodSeconds += FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - FloodStart);
+		const double Seconds = FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - FloodStart);
+		Cost.FloodSeconds += Seconds;
 		++Cost.Floods;
+		Cost.LastFloodFrom = Pit;
+		Cost.LastFloodSeconds = Seconds;
 	};
 #endif
 	const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
@@ -1588,7 +1595,8 @@ static TSharedRef<FVoxelHydrologyLake> FloodFromPit(const FVoxelHydrologySetting
 	return Lake;
 }
 
-TSharedRef<const FVoxelHydrologyLake> FVoxelHydrology::MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit)
+TSharedRef<const FVoxelHydrologyLake> FVoxelHydrology::MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit,
+	IVoxelHydrologyCache* Cache)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_MakeLake);
 	// A closed lake is the one the flood from its own lowest cell finds (G233). A hollow wider than a lake may be is
@@ -1599,17 +1607,92 @@ TSharedRef<const FVoxelHydrologyLake> FVoxelHydrology::MakeLake(const FVoxelHydr
 	// left as its flood found it.
 	constexpr int32 MaxFloods = 4;
 #if VOXEL_HYDROLOGY_LAKE_COST
-	++Heights.GetLakeCost().Lakes;
+	FVoxelHydrologyLakeCost& Cost = Heights.GetLakeCost();
+	++Cost.Lakes;
 #endif
-	TSharedRef<FVoxelHydrologyLake> Lake = FloodFromPit(Settings, Heights, Pit);
-	for (int32 Flood = 1; Flood < MaxFloods && !Lake->IsOpen() && Lake->LowestCell != Lake->Pit; ++Flood)
+	// The lake a flood from a cell makes, when one was made from there before (G326): a hollow's lake whose last flood
+	// started at its own lowest cell. The floods are a function of the cell and the ground alone, and that flood ends
+	// the floods whatever came before it (open, or closed at its own lowest cell), so this pit's lake is that one.
+	const auto MadeFrom = [Cache, &Pit](const FIntPoint& Cell) -> TSharedPtr<FVoxelHydrologyLake>
 	{
-		Lake = FloodFromPit(Settings, Heights, Lake->LowestCell);
+		const TSharedPtr<const FVoxelHydrologyHollow> Hollow = Cache ? Cache->FindHollow(Cell, false) : nullptr;
+		if (!Hollow.IsValid() || !Hollow->IsFloodFrom(Cell))
+		{
+			return nullptr;
+		}
+		// Its own record, by its own pit; the body's shape is shared, not copied (FVoxelWaterBody::Lake).
+		TSharedRef<FVoxelHydrologyLake> Copy = MakeShared<FVoxelHydrologyLake>(*Hollow->Lake);
+		Copy->Pit = Pit;
+		return Copy;
+	};
+	FIntPoint From = Pit;
+	TSharedPtr<FVoxelHydrologyLake> Taken = MadeFrom(From);
+	TSharedPtr<FVoxelHydrologyLake> Flooded = Taken.IsValid() ? nullptr : FloodFromPit(Settings, Heights, From).ToSharedPtr();
+	for (int32 Flood = 1; !Taken.IsValid() && Flood < MaxFloods && !Flooded->IsOpen() && Flooded->LowestCell != From; ++Flood)
+	{
+		From = Flooded->LowestCell;
+		Taken = MadeFrom(From);
+		Flooded = Taken.IsValid() ? Flooded : FloodFromPit(Settings, Heights, From).ToSharedPtr();
 	}
+	if (Taken.IsValid())
+	{
+#if VOXEL_HYDROLOGY_LAKE_COST
+		++Cost.HollowBodies;
+		++Cost.HollowLakes;
+#endif
+		return Taken.ToSharedRef();
+	}
+	const TSharedRef<FVoxelHydrologyLake> Lake = Flooded.ToSharedRef();
 	// Kept by the pit asked for: the cache finds it from there.
 	Lake->Pit = Pit;
+
+	// The body of a lake made before for the same hollow, from another pit of it (G326): the same body, made from the
+	// hollow alone. On a thread of a build that works each out once, the hollow is claimed here, or another thread's
+	// claim on it waited for; no lock is held while a body is made.
+	const TSharedPtr<const FVoxelHydrologyHollow> Hollow = Cache ? Cache->FindHollow(Lake->LowestCell, true) : nullptr;
+	if (Hollow.IsValid() && Hollow->Lake.IsValid() && IsSameHollow(*Hollow->Lake, Lake.Get()))
+	{
+		const FVoxelHydrologyLake& Made = *Hollow->Lake;
+		Lake->WaterLevel = Made.WaterLevel;
+		Lake->Depth = Made.Depth;
+		Lake->Area = Made.Area;
+		Lake->NumWetCells = Made.NumWetCells;
+		Lake->LoweredForEdge = Made.LoweredForEdge;
+		Lake->bKept = Made.bKept;
+		Lake->Body = Made.Body;
+#if VOXEL_HYDROLOGY_LAKE_COST
+		++Cost.HollowBodies;
+#endif
+		return Lake;
+	}
 	VoxelHydrologyPrivate::MakeLakeBody(Settings, Heights, Lake.Get());
+	if (Cache && !Hollow.IsValid())
+	{
+		// Ours to keep (and a claim on it to release): a hollow another lake kept with a different hollow stays as it is.
+		const TSharedRef<FVoxelHydrologyHollow> Made = MakeShared<FVoxelHydrologyHollow>();
+		Made->From = From;
+		Made->Lake = Lake;
+		Cache->StoreHollow(Made);
+	}
 	return Lake;
+}
+
+bool FVoxelHydrology::IsSameHollow(const FVoxelHydrologyLake& A, const FVoxelHydrologyLake& B)
+{
+	const auto Same = [](const auto& X, const auto& Y) { return FMemory::Memcmp(&X, &Y, sizeof(X)) == 0; };
+	if (!Same(A.LowestCell, B.LowestCell) || !Same(A.LowestGround, B.LowestGround) || !Same(A.RimLevel, B.RimLevel) || A.Closed != B.Closed
+		|| A.Cells.Num() != B.Cells.Num())
+	{
+		return false;
+	}
+	for (const FIntPoint& Cell : A.Cells)
+	{
+		if (!B.Cells.Contains(Cell))
+		{
+			return false;
+		}
+	}
+	return true;
 }
 
 FString FVoxelHydrology::FindLakeDifference(const FVoxelHydrologyLake& A, const FVoxelHydrologyLake& B)
@@ -1923,7 +2006,7 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 		TSharedPtr<const FVoxelHydrologyLake> Lake = Cache ? Cache->FindLake(Cell) : nullptr;
 		if (!Lake.IsValid())
 		{
-			const TSharedRef<const FVoxelHydrologyLake> Made = MakeLake(Settings, Heights, Cell);
+			const TSharedRef<const FVoxelHydrologyLake> Made = MakeLake(Settings, Heights, Cell, Cache);
 			Lake = Cache ? Cache->StoreLake(Made).ToSharedPtr() : Made.ToSharedPtr();
 		}
 		const int32 LakeIndex = Trace->Lakes.Add(Lake);

@@ -675,7 +675,15 @@ world that names none has no generator, no source and no term in its fingerprint
     again only where the place's coordinates are the same bits (`MakeFineBody`, G318, "What it costs"); a planet's fine
     grid lies on a tangent plane and its flood keeps hash maps. A lake
     is a body when its water is `MinLakeDepthVoxels` deep and covers
-    `MinLakeArea`. A lake is found by any descent that comes to its pit, a river's or not.
+    `MinLakeArea`. A lake is found by any descent that comes to its pit, a river's or not. A hollow that descents reach
+    at two pits is made once (G326): the network keeps a lake by its pit and the hollow it was made for by its lowest
+    cell (`FVoxelHydrologyHollow`), and a second pit's lake takes the first's: the whole lake when a flood of its
+    chain is to start at a cell a lake's last flood started at, its own lowest cell (the floods are the cell's and
+    the ground's alone, so that flood would find that lake and end the chain), else the body alone once its own floods
+    found the same hollow (`FVoxelHydrology::IsSameHollow`: the lowest cell, its ground, the rim, the closure and every
+    cell; the body reads nothing else), the shape shared, not copied. Every lake is field for field the one its pit
+    makes alone; in a build that works each out once (`voxel.Water.Hydrology.WarmUpOnce`) the hollow is claimed as a
+    lake is by its pit, so two threads make its body once (`voxel.Water.Hydrology.LakeByHollow`, "What it costs").
   - *River systems* (`BuildSystem`, a `FVoxelHydrologySystem`): the rivers that end at one mouth form a tree, and a
     river reach is a chain of it between a spring, a join, a lake and the mouth. A reach's floor is as wide as the
     springs that drain through it (`HalfWidthVoxels`, wider by `HalfWidthGrowth` a doubling, to `MaxHalfWidthVoxels`).
@@ -728,7 +736,8 @@ world that names none has no generator, no source and no term in its fingerprint
     judges the result), and the engine's own check of a line on a block world (`FVoxelConditioningLineLimits::bBlockWorld`)
     refuses a system whose bed still breaks it.
 - **The network** (`FVoxelHydrologyNetwork`, VoxelStreaming) keeps what is worked out: a descent by its spring's
-  square, a lake by its pit, a system by its mouth, and by tile (`TileCells` cells) the bodies and beds that reach it.
+  square, a lake by its pit and its hollow by its lowest cell, a system by its mouth, and by tile (`TileCells` cells)
+  the bodies and beds that reach it.
   It is the world's source of generated bodies (`IVoxelWaterBodySource`) and of their beds (`IVoxelTerrainConditioner`,
   lines only), made by the chunk manager in `Initialize` and registered before `OnInitialized` fires, so a hand-placed
   river meets a generated lake and the game's POI layer reads the generated bodies. A complete gather works a missing
@@ -845,15 +854,35 @@ world that names none has no generator, no source and no term in its fingerprint
   3,138, the review block world's 1,446, the review planet's 99; `Generation.Hydrology.FineGridBodies`
   over a plane, a plane with valleys, an island, a block world and a planet, three seeds each).
   `FVoxelHydrology::Version` stays 2. What is left in the descents is the ground the fine flood must read, 2.3 million
-  places on the demo's start (1.3 s of the threads), and the lakes made again from another pit of one hollow (lakes are
-  kept by pit: 43 of the 2,332 a played demo world's network held, 12 % of their fine floods' time).
+  places on the demo's start (1.3 s of the threads).
+  *A hollow reached at two pits (G326).* Lakes were kept by pit alone, so a hollow that descents reach at two pits was
+  made twice, both floods, the same body both times. A played demo world's network (3,355 lakes, made again by
+  `LakeBench` with the old path's network) held 63 such repeats, their bodies 1,531 ms of the fine floods' 13,041 ms
+  on the workers (12 %, as G318 counted on a smaller one, 43 of 2,332); their floods on the generator's grid 12 ms of
+  2,932. Where a repeat is known: one before any flood (its pit is the cell a lake's last flood started at), three after
+  their first flood (a closed lake's chain comes to such a cell), 59 only after their own floods (an open lake's flood
+  from another pit counts other cells: the body alone is the same), so what there is to save is the body. Now the
+  second pit takes the first's (above, "A lake's water"; `voxel.Water.Hydrology.LakeByHollow`, 0 the old path, read at
+  each lake). On the demo's start the warm-up's 980 lakes hold 15 repeats (408 fine floods become 395, the bodies 2.8
+  s of the threads against 3.0 to 3.1) and the smaller builds' batches lose the body their two pits made one after the
+  other: alternated in one editor on fresh worlds (`Scripts/qa/warmup_ab.py`, four starts a side), the first warm-up
+  99 to 103 ms against 128 to 130, the road warm-up's second round of prepared regions 150 to 160 ms against 228 to
+  239 (its slowest batch 98 to 107 against 179 to 190), the roads' warm-up 305 to 317 ms against 411 to 422 and the
+  pawn standing 1.29 to 1.31 s against 1.44 to 1.46; the big warm-up 441 to 445 ms against 442 to 455, inside its
+  spread. The repeats' shapes (14.9 MB on a played demo world) are shared, not copied. The same lakes: every lake of
+  the networks played on the demo, the review block world and the review planet field for field with the one its pit
+  makes alone (`LakeBench`, 4,289, 1,882 and 99), the surveys `AFC8A5F5`, `42F283BE` and `F7C71A2F`,
+  `Generation.Hydrology.HollowFromAlone` and `Streaming.Hydrology.HollowNetwork`; `Streaming.Hydrology.HollowThreads`
+  asks for a hollow's two pits from two threads at once. The review block world's start has no repeat, its played
+  network 7 (78 ms); the review planet none. `FVoxelHydrology::Version` stays 2.
   Each build that waits logs how its time divided
   ("Hydrology: a build that waited": the descents, the slowest batch and descent, the tiles, the systems built, what
   was worked out again, the waits) and what its lakes cost ("... its lakes": the floods, the fine floods and their ground
   reads, outside shipping builds), and `voxel.Water.Hydrology.BuildDigest 1` adds the digests of its tiles and of the
   cache; `voxel.Water.Hydrology.LakeBench` makes every lake a network keeps again from its pit (`compare`: both fine
   floods, each field for field with the network's; `probe`: what one ground read costs alone and with every worker
-  reading; `Scripts/qa/lake_bench.py`). `voxel.Water.Stats` reports the network (tiles, springs, rivers, systems, lakes, who worked the tiles
+  reading; with each run, the lakes a network that keeps them by their hollow takes from one made before, checked
+  field for field; `Scripts/qa/lake_bench.py`). `voxel.Water.Stats` reports the network (tiles, springs, rivers, systems, lakes, who worked the tiles
   out, what was worked out twice); `voxel.Water.Hydrology.Survey` works a window out, reads every river reach back against the plan's rules and
   logs a digest two machines compare; `voxel.Water.Hydrology.TraceSync 1` logs who had a tile worked out on the game
   thread.
