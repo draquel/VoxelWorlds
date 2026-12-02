@@ -113,8 +113,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelWaterStatsCmd(
 						// What was worked out twice (two threads missing the same one at once: the first stored is kept) and, in a
 						// build that works each out once, the waits for another thread's (G312).
 						UE_LOG(LogVoxelStreaming, Warning,
-							TEXT("voxel.Water.Stats [%s]: net=%s: hydrology worked out: %lld descent(s) (%lld again), %lld lake(s) (%lld again), %lld system(s) (%lld again), %lld valley river piece(s) (%lld again); %lld wait(s) for another thread's (%.0f ms); %lld build(s) waited, the last: %s"),
-							*PlayWorld->GetName(), Net, H.TracesMade, H.TracesAgain, H.LakesMade, H.LakesAgain, H.SystemsMade, H.SystemsAgain, H.ValleyRiversMade, H.ValleyRiversAgain,
+							TEXT("voxel.Water.Stats [%s]: net=%s: hydrology worked out: %lld descent(s) (%lld again), %lld lake(s) (%lld again; %lld kept by their hollow, %lld hollow(s) made again, G326), %lld system(s) (%lld again), %lld valley river piece(s) (%lld again); %lld wait(s) for another thread's (%.0f ms); %lld build(s) waited, the last: %s"),
+							*PlayWorld->GetName(), Net, H.TracesMade, H.TracesAgain, H.LakesMade, H.LakesAgain, H.HollowsMade, H.HollowsAgain, H.SystemsMade, H.SystemsAgain, H.ValleyRiversMade, H.ValleyRiversAgain,
 							H.MakeWaits, H.MakeWaitMs, H.WaitedBuilds, *H.LastWaitedBuild.ToString());
 					}
 				}

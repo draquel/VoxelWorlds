@@ -677,6 +677,25 @@ namespace VoxelHydrologyConsole
 		int32 Repeats = 0;
 		double RepeatSeconds = 0.0;
 		double RepeatBodySeconds = 0.0;
+		// The repeats as a network that keeps lakes by their hollow finds them (G326), the lakes taken in pit order: a lake
+		// whose last flood starts at a hollow's lowest cell that a lake made before started its own last flood at takes
+		// that whole lake (before any flood when that cell is its pit, after its first flood otherwise); a lake whose
+		// floods find a hollow a lake was made for takes that lake's body. Each checked field for field.
+		TMap<FIntPoint, int32> ByLowest;
+		int32 WholeLakes = 0, WholeBeforeFlood = 0, BodiesTaken = 0, TakenDiffer = 0, SameLowestOtherHollow = 0;
+		double SavedFloodSeconds = 0.0, SavedBodySeconds = 0.0, AllFloodSeconds = 0.0, AllBodySeconds = 0.0;
+		int64 SharedShapeBytes = 0;
+		FString FirstTakenDifference;
+		const auto ShapeBytes = [](const FVoxelHydrologyLake& Lake) -> int64
+		{
+			if (!Lake.Body.Lake.IsValid())
+			{
+				return 0;
+			}
+			const FIntPoint Size = Lake.Body.Lake->GetSize();
+			const int64 Cells = static_cast<int64>(Size.X) * Size.Y;
+			return Cells / 8 + (Lake.Body.Lake->HasGround() ? (static_cast<int64>(Size.X + 1) * (Size.Y + 1) + Cells) * sizeof(float) : 0);
+		};
 		TMap<FIntPoint, int32> ReadBy;
 		int64 CellsOnCoarse = 0;
 		const int32 FineVoxels = (!Ground.bBlocks && Settings.CellVoxels >= 4 && Settings.CellVoxels % 2 == 0) ? 2 : 1;
@@ -702,6 +721,57 @@ namespace VoxelHydrologyConsole
 			{
 				SlowestMs = Lake.Cost.BodySeconds * 1000.0;
 				SlowestPit = Lake.Pit;
+			}
+			AllFloodSeconds += Lake.Cost.FloodSeconds;
+			AllBodySeconds += Lake.Cost.BodySeconds;
+			{
+				const FIntPoint From = Lake.Cost.LastFloodFrom;
+				const int32* Whole = ByLowest.Find(From);
+				const int32* Same = ByLowest.Find(Remade.LowestCell);
+				const FVoxelHydrologyLake* WholeLake = Whole ? Made[*Whole].Lake.Get() : nullptr;
+				const bool bWhole = WholeLake && Made[*Whole].Cost.LastFloodFrom == From && WholeLake->LowestCell == From;
+				if (bWhole)
+				{
+					// The whole lake: the copy by this pit, field for field the lake made from it.
+					FVoxelHydrologyLake Copy = *WholeLake;
+					Copy.Pit = Remade.Pit;
+					const FString TakenDifference = FVoxelHydrology::FindLakeDifference(Copy, Remade);
+					FirstTakenDifference = (FirstTakenDifference.IsEmpty() && !TakenDifference.IsEmpty()) ? FString::Printf(TEXT(" (the first: pit %d,%d, the whole lake, %s)"), Lake.Pit.X, Lake.Pit.Y, *TakenDifference) : FirstTakenDifference;
+					TakenDiffer += TakenDifference.IsEmpty() ? 0 : 1;
+					++WholeLakes;
+					const bool bBefore = From == Lake.Pit;
+					WholeBeforeFlood += bBefore ? 1 : 0;
+					SavedFloodSeconds += bBefore ? Lake.Cost.FloodSeconds : Lake.Cost.LastFloodSeconds;
+					SavedBodySeconds += Lake.Cost.BodySeconds;
+					SharedShapeBytes += ShapeBytes(Remade);
+				}
+				else if (Same && FVoxelHydrology::IsSameHollow(*Made[*Same].Lake, Remade))
+				{
+					// The body alone, on this lake's own floods.
+					const FVoxelHydrologyLake& Donor = *Made[*Same].Lake;
+					FVoxelHydrologyLake Copy = Remade;
+					Copy.WaterLevel = Donor.WaterLevel;
+					Copy.Depth = Donor.Depth;
+					Copy.Area = Donor.Area;
+					Copy.NumWetCells = Donor.NumWetCells;
+					Copy.LoweredForEdge = Donor.LoweredForEdge;
+					Copy.bKept = Donor.bKept;
+					Copy.Body = Donor.Body;
+					const FString TakenDifference = FVoxelHydrology::FindLakeDifference(Copy, Remade);
+					FirstTakenDifference = (FirstTakenDifference.IsEmpty() && !TakenDifference.IsEmpty()) ? FString::Printf(TEXT(" (the first: pit %d,%d, the body, %s)"), Lake.Pit.X, Lake.Pit.Y, *TakenDifference) : FirstTakenDifference;
+					TakenDiffer += TakenDifference.IsEmpty() ? 0 : 1;
+					++BodiesTaken;
+					SavedBodySeconds += Lake.Cost.BodySeconds;
+					SharedShapeBytes += ShapeBytes(Remade);
+				}
+				else if (Same)
+				{
+					++SameLowestOtherHollow;
+				}
+				if (!Same)
+				{
+					ByLowest.Add(Remade.LowestCell, Index);
+				}
 			}
 			uint64 RimBits = 0;
 			FMemory::Memcpy(&RimBits, &Remade.RimLevel, sizeof(RimBits));
@@ -739,6 +809,10 @@ namespace VoxelHydrologyConsole
 			TEXT("made again from another pit of the same hollow: %d lake(s), %.0f ms (bodies %.0f ms); fine cells read once a hollow: %d, by more than one hollow: %lld (%lld reads), on the generator's grid: %lld"),
 			*PlayWorld.GetName(), Pct(0.5), Pct(0.9), Pct(0.99), SlowestMs, SlowestPit.X, SlowestPit.Y, Repeats, RepeatSeconds * 1000.0, RepeatBodySeconds * 1000.0,
 			ReadBy.Num(), ReadMore, ReadsOfShared, CellsOnCoarse);
+		UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Water.Hydrology.LakeBench [%s]: kept by the hollow (G326; pit order): %d lake(s) take a lake made before: %d the whole lake (%d before any flood, the rest after their first), ")
+			TEXT("%d its body after their own floods; %d differ field for field%s; %d lowest cell(s) shared by another hollow; saved: floods %.0f ms of %.0f, bodies %.0f ms of %.0f; their shapes %.1f MB shared"),
+			*PlayWorld.GetName(), WholeLakes + BodiesTaken, WholeLakes, WholeBeforeFlood, BodiesTaken, TakenDiffer, *FirstTakenDifference, SameLowestOtherHollow,
+			SavedFloodSeconds * 1000.0, AllFloodSeconds * 1000.0, SavedBodySeconds * 1000.0, AllBodySeconds * 1000.0, SharedShapeBytes / (1024.0 * 1024.0));
 	}
 }
 

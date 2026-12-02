@@ -68,6 +68,10 @@ struct FVoxelHydrologyBuildRecord
 	int64 Waits = 0;
 	double WaitMs = 0.0;
 
+	/** Lakes stored by their hollow (G326), and the hollows whose body was made again by a thread that found another's stored */
+	int64 HollowsMade = 0;
+	int64 HollowsAgain = 0;
+
 	/** What the descents' lakes cost, summed over the batches (G318; counted outside shipping builds) */
 	FVoxelHydrologyLakeCost LakeCost;
 
@@ -142,6 +146,10 @@ struct FVoxelHydrologyStats
 	int64 MakeWaits = 0;
 	double MakeWaitMs = 0.0;
 
+	/** Lakes stored by their hollow, and hollows whose body a thread made again after another's was stored (G326) */
+	int64 HollowsMade = 0;
+	int64 HollowsAgain = 0;
+
 	/** The cache now */
 	int32 Tiles = 0;
 	int32 TilesWithBodies = 0;
@@ -151,6 +159,7 @@ struct FVoxelHydrologyStats
 	int32 Rivers = 0;
 	int32 Lakes = 0;
 	int32 KeptLakes = 0;
+	int32 Hollows = 0;
 	int32 Systems = 0;
 	int32 RefusedSystems = 0;
 	int32 Reaches = 0;
@@ -244,6 +253,23 @@ public:
 	virtual TSharedRef<const FVoxelHydrologySystem> StoreSystem(const TSharedRef<const FVoxelHydrologySystem>& System) override;
 	virtual TSharedPtr<const FVoxelHydrologySystem> FindValleyRiver(const FIntPoint& Link) override;
 	virtual TSharedRef<const FVoxelHydrologySystem> StoreValleyRiver(const TSharedRef<const FVoxelHydrologySystem>& River) override;
+
+	/**
+	 * A lake kept by its hollow's lowest cell (G326; voxel.Water.Hydrology.LakeByHollow, none when it is 0): a pit's lake
+	 * whose floods find a hollow a lake was made for takes that lake's body. The pits' own lakes stay kept by their pits.
+	 */
+	virtual TSharedPtr<const FVoxelHydrologyHollow> FindHollow(const FIntPoint& LowestCell, bool bClaim) override;
+	virtual void StoreHollow(const TSharedRef<const FVoxelHydrologyHollow>& Hollow) override;
+
+	/** @param Value 1: lakes kept by their hollow as well; 0: by their pit alone (until G326); -1: the cvar voxel.Water.Hydrology.LakeByHollow */
+	void SetLakeByHollowForTest(int32 Value);
+
+	/**
+	 * Tests (G326): the calling thread claims what it works out and waits for what another thread claimed, as a thread of
+	 * a build that works each out once does (G312), until set back.
+	 * @param bClaim True: claims, as in such a build; false: none (any other thread's way)
+	 */
+	static void SetClaimingThreadForTest(bool bClaim);
 
 	// ---- The warm-up ----
 
@@ -468,6 +494,10 @@ private:
 	int32 WaitedOnceForTest = -1;
 	int32 WarmSquaresPerBatchForTest = -1;
 
+	/** Whether a lake is kept by its hollow as well (G326): the test's override, else the cvar */
+	bool IsLakeByHollow() const;
+	int32 LakeByHollowForTest = -1;
+
 	/**
 	 * Something a thread of a build that works each out once is working out (G312): the others that want it wait for it.
 	 * Released by the store (any thread's); a thread never waits for another while it holds one.
@@ -478,6 +508,7 @@ private:
 	};
 	using FPendingMap = TMap<FIntPoint, TSharedRef<FPendingMake, ESPMode::ThreadSafe>>;
 	FPendingMap PendingLakes;
+	FPendingMap PendingHollows;
 	FPendingMap PendingSystems;
 	FPendingMap PendingValleyRivers;
 
@@ -521,6 +552,9 @@ private:
 	TMap<FIntPoint, FTileEntry> Tiles;
 	TMap<FIntPoint, TSharedRef<const FVoxelHydrologyTrace>> Traces;
 	TMap<FIntPoint, TSharedRef<const FVoxelHydrologyLake>> Lakes;
+
+	/** The lakes made, by their hollow's lowest cell (G326): each the same record as its pit's in Lakes, not a copy */
+	TMap<FIntPoint, TSharedRef<const FVoxelHydrologyHollow>> Hollows;
 	TMap<FIntPoint, TSharedRef<const FVoxelHydrologySystem>> Systems;
 
 	/** The valley rivers' pieces, by their links' valley cells (the valleys plan's V3) */

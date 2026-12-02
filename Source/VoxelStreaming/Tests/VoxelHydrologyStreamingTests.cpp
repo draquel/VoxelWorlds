@@ -12,6 +12,7 @@
 #include "VoxelValleyNetwork.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
+#include <atomic>
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -722,6 +723,214 @@ bool FVoxelHydrologyBuildOnceTest::RunTest(const FString& Parameters)
 				Prepared[2] == Prepared[0]);
 		}
 	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// A lake kept by its hollow in the network (G326; voxel.Water.Hydrology.LakeByHollow).
+//
+// - Streaming.Hydrology.HollowThreads: two threads ask for the two pits of one hollow at the same moment, each run its
+//   own network, 200 runs a hollow (an open one and one closed for its depth, Generation.Hydrology.HollowSecondPit's):
+//   with the claims of a build that works each out once, the hollow's body is made once (one fine flood between the
+//   two threads, the second lake's shape the first's record) and no hollow is made again; without them both may make
+//   it and the first stored is kept. Either way each thread's lake is field for field the one made from its pit alone,
+//   and neither thread holds a lake without its body.
+// - Streaming.Hydrology.HollowNetwork: the network warmed with lakes kept by their hollow and by their pit alone (as
+//   until G326), on a plane, a plane with valleys and a planet: the same digest, every lake field for field
+//   (FVoxelHydrology::FindLakeDifference over GetLakes), no more fine floods kept by the hollow and none made twice.
+// ---------------------------------------------------------------------------
+
+namespace VoxelHydrologyHollowNetworkTest
+{
+	double Dip(double X, double Y, double CentreX, double CentreY, double Depth, double Width)
+	{
+		return Depth * FMath::Exp(-(FMath::Square(X - CentreX) + FMath::Square(Y - CentreY)) / (Width * Width));
+	}
+
+	/** One wide hollow on a slope with two pits in it (Generation.Hydrology.HollowSecondPit's) */
+	FVoxelHydrologyGround MakeTwoPits()
+	{
+		FVoxelHydrologyGround Ground;
+		Ground.Height = [](double X, double Y)
+		{
+			return 4000.0 - 0.02 * X - Dip(X, Y, 0.0, 0.0, 900.0, 5000.0) - Dip(X, Y, -1800.0, 0.0, 300.0, 1100.0) - Dip(X, Y, 1800.0, 400.0, 420.0, 1100.0);
+		};
+		Ground.bSea = true;
+		Ground.SeaLevel = 0.0;
+		Ground.VoxelSize = 100.0;
+		Ground.ChunkWorldSize = 3200.0;
+		Ground.Seed = 4242;
+		return Ground;
+	}
+
+	FIntPoint PitUnder(FVoxelHydrologyHeights& Heights, double X, double Y)
+	{
+		FIntPoint Cell(FMath::RoundToInt32(X / Heights.GetCellSize()), FMath::RoundToInt32(Y / Heights.GetCellSize()));
+		FIntPoint Next;
+		for (int32 Guard = 0; Guard < 4096 && Heights.GetDownhill(Cell, Next); ++Guard)
+		{
+			Cell = Next;
+		}
+		return Cell;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHydrologyHollowThreadsTest,
+	"VoxelWorlds.Streaming.Hydrology.HollowThreads",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelHydrologyHollowThreadsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelHydrologyHollowNetworkTest;
+	const FVoxelHydrologyGround Ground = MakeTwoPits();
+	constexpr int32 Runs = 200;
+	for (const bool bClosed : { false, true })
+	{
+		FVoxelHydrologySettings Asked;
+		Asked.MinLakeArea = 2.0e5f;
+		Asked.MaxLakeDepth = bClosed ? 600.0f : Asked.MaxLakeDepth;
+		const FVoxelHydrologySettings Settings = FVoxelHydrology::Sanitize(Asked, Ground);
+		const TCHAR* Kind = bClosed ? TEXT("a closed hollow") : TEXT("an open hollow");
+		FVoxelHydrologyHeights Heights(Ground, Settings);
+		const FIntPoint Pits[2] = { PitUnder(Heights, -1800.0, 0.0), PitUnder(Heights, 1800.0, 400.0) };
+		TSharedPtr<const FVoxelHydrologyLake> Alone[2];
+		for (int32 Side = 0; Side < 2; ++Side)
+		{
+			FVoxelHydrologyHeights Own(Ground, Settings);
+			Alone[Side] = FVoxelHydrology::MakeLake(Settings, Own, Pits[Side]).ToSharedPtr();
+		}
+		if (!TestTrue(FString::Printf(TEXT("%s: two pits of one hollow (the fixture)"), Kind),
+			Pits[0] != Pits[1] && FVoxelHydrology::IsSameHollow(*Alone[0], *Alone[1]) && Alone[0]->bKept && Alone[0]->IsOpen() != bClosed))
+		{
+			continue;
+		}
+		for (const bool bClaim : { true, false })
+		{
+			const FString Way = FString::Printf(TEXT("%s, %s"), Kind, bClaim ? TEXT("with the claims of a build that works each out once") : TEXT("without claims"));
+			int32 Differ = 0, TwoBodies = 0, MadeAgain = 0, FineNotOne = 0, Unfinished = 0;
+			FString First;
+			for (int32 Run = 0; Run < Runs; ++Run)
+			{
+				const TSharedRef<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = MakeShared<FVoxelHydrologyNetwork, ESPMode::ThreadSafe>(Ground, Asked, 10000.0);
+				Network->SetLakeByHollowForTest(1);
+				std::atomic<int32> Ready(0);
+				TSharedPtr<const FVoxelHydrologyLake> Made[2];
+				int64 Fine[2] = { 0, 0 };
+				TFuture<void> Threads[2];
+				for (int32 Side = 0; Side < 2; ++Side)
+				{
+					Threads[Side] = Async(EAsyncExecution::Thread, [&, Side]()
+					{
+						FVoxelHydrologyNetwork::SetClaimingThreadForTest(bClaim);
+						FVoxelHydrologyHeights Own(Ground, Network->GetSettings());
+						// Both threads leave the barrier together.
+						++Ready;
+						while (Ready.load() < 2)
+						{
+							FPlatformProcess::Yield();
+						}
+						Made[Side] = FVoxelHydrology::MakeLake(Network->GetSettings(), Own, Pits[(Side + Run) % 2], &Network.Get()).ToSharedPtr();
+						Fine[Side] = Own.GetLakeCost().FineFloods;
+						FVoxelHydrologyNetwork::SetClaimingThreadForTest(false);
+					});
+				}
+				Threads[0].Wait();
+				Threads[1].Wait();
+				for (int32 Side = 0; Side < 2; ++Side)
+				{
+					const int32 PitIndex = (Side + Run) % 2;
+					Unfinished += (!Made[Side].IsValid() || (Made[Side]->bKept && !Made[Side]->Body.Lake.IsValid())) ? 1 : 0;
+					const FString Difference = Made[Side].IsValid() ? FVoxelHydrology::FindLakeDifference(*Made[Side], *Alone[PitIndex]) : FString(TEXT("none made"));
+					if (!Difference.IsEmpty())
+					{
+						First = First.IsEmpty() ? FString::Printf(TEXT(" (the first: run %d, pit %d,%d, %s)"), Run, Pits[PitIndex].X, Pits[PitIndex].Y, *Difference) : First;
+						++Differ;
+					}
+				}
+				TwoBodies += (Made[0].IsValid() && Made[1].IsValid() && Made[0]->Body.Lake != Made[1]->Body.Lake) ? 1 : 0;
+				FineNotOne += Fine[0] + Fine[1] != 1 ? 1 : 0;
+				MadeAgain += Network->GetStats().HollowsAgain > 0 ? 1 : 0;
+			}
+			AddInfo(FString::Printf(TEXT("%s: %d runs; the body made by both threads in %d, a hollow made again in %d"), *Way, Runs, TwoBodies, MadeAgain));
+			TestEqual(FString::Printf(TEXT("%s: every lake is field for field the one made from its pit alone%s"), *Way, *First), Differ, 0);
+			TestEqual(FString::Printf(TEXT("%s: no thread holds a lake without its body"), *Way), Unfinished, 0);
+			if (bClaim)
+			{
+				TestEqual(FString::Printf(TEXT("%s: the body is made once (one fine flood between the two threads, one shape)"), *Way), FineNotOne + TwoBodies, 0);
+				TestEqual(FString::Printf(TEXT("%s: ... and no hollow made again"), *Way), MadeAgain, 0);
+			}
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHydrologyHollowNetworkTest,
+	"VoxelWorlds.Streaming.Hydrology.HollowNetwork",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelHydrologyHollowNetworkTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelHydrologyBuildOnceTest;
+	const FVoxelHydrologySettings Settings = MakeSettings();
+	struct FWorld
+	{
+		const TCHAR* Name;
+		FVoxelHydrologyGround Ground;
+		FVector Place;
+		double Radius;
+	};
+	const FWorld Worlds[] = {
+		{ TEXT("a plane"), VoxelHydrologyStreamingTest::MakeRollingGround(), FVector(6000.0, -3000.0, 0.0), 40000.0 },
+		{ TEXT("a plane with valleys"), MakeValleyGround(), FVector(0.0, 0.0, 0.0), 30000.0 },
+		{ TEXT("a planet"), MakePlanet(), Hollow(), 25000.0 },
+	};
+	int64 AllTaken = 0;
+	for (const FWorld& World : Worlds)
+	{
+		FVoxelHydrologyNetwork::FDigest Digests[2];
+		TArray<TSharedRef<const FVoxelHydrologyLake>> Lakes[2];
+		FVoxelHydrologyStats Stats[2];
+		for (int32 ByHollow = 0; ByHollow < 2; ++ByHollow)
+		{
+			const TSharedRef<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = MakeShared<FVoxelHydrologyNetwork, ESPMode::ThreadSafe>(World.Ground, Settings, 10000.0);
+			Network->SetLakeByHollowForTest(ByHollow);
+			const FVector Places[] = { World.Place };
+			Network->WarmUpAround(Places, World.Radius, /*bWait=*/true);
+			Digests[ByHollow] = Network->ComputeDigest();
+			Stats[ByHollow] = Network->GetStats();
+			Lakes[ByHollow] = Network->GetLakes();
+			Lakes[ByHollow].Sort([](const TSharedRef<const FVoxelHydrologyLake>& A, const TSharedRef<const FVoxelHydrologyLake>& B)
+			{
+				return A->Pit.X != B->Pit.X ? A->Pit.X < B->Pit.X : A->Pit.Y < B->Pit.Y;
+			});
+		}
+		const FVoxelHydrologyLakeCost& Off = Stats[0].LastWaitedBuild.LakeCost;
+		const FVoxelHydrologyLakeCost& On = Stats[1].LastWaitedBuild.LakeCost;
+		AddInfo(FString::Printf(TEXT("%s: %d lake(s), %d hollow(s) kept; fine floods %lld against %lld (by the pit alone), %lld lake(s) took a body made before (%lld the whole lake); %s"),
+			World.Name, Lakes[1].Num(), Stats[1].Hollows, On.FineFloods, Off.FineFloods, On.HollowBodies, On.HollowLakes, *Digests[1].ToString()));
+		TestTrue(FString::Printf(TEXT("%s: the same hydrology kept by the hollow and by the pit alone (%s against %s)"), World.Name, *Digests[1].ToString(), *Digests[0].ToString()),
+			Digests[1] == Digests[0]);
+		int32 Differ = 0;
+		FString First;
+		if (TestEqual(FString::Printf(TEXT("%s: the same lakes by pit"), World.Name), Lakes[1].Num(), Lakes[0].Num()))
+		{
+			for (int32 Index = 0; Index < Lakes[1].Num(); ++Index)
+			{
+				const FString Difference = Lakes[1][Index]->Pit != Lakes[0][Index]->Pit ? FString(TEXT("Pit")) : FVoxelHydrology::FindLakeDifference(*Lakes[1][Index], *Lakes[0][Index]);
+				if (!Difference.IsEmpty())
+				{
+					First = First.IsEmpty() ? FString::Printf(TEXT(" (the first: pit %d,%d, %s)"), Lakes[1][Index]->Pit.X, Lakes[1][Index]->Pit.Y, *Difference) : First;
+					++Differ;
+				}
+			}
+		}
+		TestEqual(FString::Printf(TEXT("%s: every lake field for field%s"), World.Name, *First), Differ, 0);
+		TestTrue(FString::Printf(TEXT("%s: by the pit alone, nothing kept by its hollow"), World.Name), Stats[0].Hollows == 0 && Off.HollowBodies == 0);
+		TestTrue(FString::Printf(TEXT("%s: by the hollow, no more fine floods than by the pit alone, and none made twice"), World.Name),
+			On.FineFloods <= Off.FineFloods && Stats[1].HollowsAgain == 0 && Stats[1].LakesAgain == 0);
+		AllTaken += On.HollowBodies;
+	}
+	TestTrue(FString::Printf(TEXT("some lakes took a body made before (the fixture: %lld)"), AllTaken), AllTaken > 0);
 	return true;
 }
 

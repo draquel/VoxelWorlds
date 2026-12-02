@@ -56,6 +56,14 @@ static TAutoConsoleVariable<int32> CVarHydrologyWarmUpBatchSquares(
 	TEXT("0: spread over the workers, as prepared regions are (a few squares a batch when there are few, 16 when there are many). The same hydrology at any value. A/B."),
 	ECVF_Default);
 
+// G326: a lake kept by its hollow as well as by its pit, so a hollow that descents reach at two pits is made once.
+static TAutoConsoleVariable<int32> CVarHydrologyLakeByHollow(
+	TEXT("voxel.Water.Hydrology.LakeByHollow"), 1,
+	TEXT("1: a lake made is kept by its hollow's lowest cell as well as by its pit (G326): a lake whose floods find a hollow a lake was made for takes that lake's body ")
+	TEXT("instead of its fine flood, and the whole lake where its next flood would start at that lake's own lowest cell; in a build that works each out once a hollow is ")
+	TEXT("claimed, so two threads make its body once. 0: each pit's lake made whole (until G326). The same lakes field for field either way. Read at each lake. A/B."),
+	ECVF_Default);
+
 // G312: a digest of what each build that waited made, logged with its record.
 static TAutoConsoleVariable<int32> CVarHydrologyBuildDigest(
 	TEXT("voxel.Water.Hydrology.BuildDigest"), 0,
@@ -105,6 +113,8 @@ namespace VoxelHydrologyNetworkPrivate
 		virtual TSharedRef<const FVoxelHydrologySystem> StoreSystem(const TSharedRef<const FVoxelHydrologySystem>& System) override { return Network.StoreSystem(System); }
 		virtual TSharedPtr<const FVoxelHydrologySystem> FindValleyRiver(const FIntPoint& Link) override { return Network.FindValleyRiver(Link); }
 		virtual TSharedRef<const FVoxelHydrologySystem> StoreValleyRiver(const TSharedRef<const FVoxelHydrologySystem>& River) override { return Network.StoreValleyRiver(River); }
+		virtual TSharedPtr<const FVoxelHydrologyHollow> FindHollow(const FIntPoint& LowestCell, bool bClaim) override { return Network.FindHollow(LowestCell, bClaim); }
+		virtual void StoreHollow(const TSharedRef<const FVoxelHydrologyHollow>& Hollow) override { Network.StoreHollow(Hollow); }
 
 	private:
 		IVoxelHydrologyCache& Network;
@@ -305,8 +315,10 @@ TSharedPtr<const RecordType> FVoxelHydrologyNetwork::FindOrClaim(const TMap<FInt
 		}
 		else
 		{
-			// Ours to work out: the others that want it wait for its store. Working it out reads nothing kept here
-			// (MakeLake, BuildSystem and BuildValleyRiver take no cache), so a thread holding a claim never waits.
+			// Ours to work out: the others that want it wait for its store. Working a system or a valley river piece out
+			// reads nothing kept here, nor does a lake's body: a thread holding a claim on one of those never waits. A
+			// lake's floods may wait for a hollow's claim (G326, MakeLake) while its pit's claim is held, and the hollow's
+			// holder is making a body, which waits for nothing: no thread waits on a thread that waits.
 			Pending.Add(Key, MakeShared<FPendingMake, ESPMode::ThreadSafe>());
 			return nullptr;
 		}
@@ -360,6 +372,65 @@ TSharedPtr<const FVoxelHydrologyLake> FVoxelHydrologyNetwork::FindLake(const FIn
 TSharedRef<const FVoxelHydrologyLake> FVoxelHydrologyNetwork::StoreLake(const TSharedRef<const FVoxelHydrologyLake>& Lake)
 {
 	return StoreAndRelease(Lakes, PendingLakes, Lake->Pit, Lake, Stats.LakesMade, Stats.LakesAgain);
+}
+
+bool FVoxelHydrologyNetwork::IsLakeByHollow() const
+{
+	return LakeByHollowForTest >= 0 ? LakeByHollowForTest != 0 : CVarHydrologyLakeByHollow.GetValueOnAnyThread() != 0;
+}
+
+void FVoxelHydrologyNetwork::SetLakeByHollowForTest(int32 Value)
+{
+	LakeByHollowForTest = Value;
+}
+
+void FVoxelHydrologyNetwork::SetClaimingThreadForTest(bool bClaim)
+{
+	VoxelHydrologyNetworkPrivate::GClaimMakes = bClaim;
+}
+
+TSharedPtr<const FVoxelHydrologyHollow> FVoxelHydrologyNetwork::FindHollow(const FIntPoint& LowestCell, bool bClaim)
+{
+	if (!IsLakeByHollow())
+	{
+		return nullptr; // as until G326: each pit's lake made whole
+	}
+	if (bClaim)
+	{
+		// Claimed as a lake is by its pit (G312's claims): the body is made once in a build that works each out once.
+		return FindOrClaim(Hollows, PendingHollows, LowestCell);
+	}
+	FScopeLock Scope(&Lock);
+	const TSharedRef<const FVoxelHydrologyHollow>* Found = Hollows.Find(LowestCell);
+	return Found ? Found->ToSharedPtr() : nullptr;
+}
+
+void FVoxelHydrologyNetwork::StoreHollow(const TSharedRef<const FVoxelHydrologyHollow>& Hollow)
+{
+	if (!Hollow->Lake.IsValid())
+	{
+		return;
+	}
+	const FIntPoint Key = Hollow->Lake->LowestCell;
+	FScopeLock Scope(&Lock);
+	if (TSharedRef<FPendingMake, ESPMode::ThreadSafe>* Claimed = PendingHollows.Find(Key))
+	{
+		(*Claimed)->Done->Trigger();
+		PendingHollows.Remove(Key);
+	}
+	if (!IsLakeByHollow())
+	{
+		return;
+	}
+	if (const TSharedRef<const FVoxelHydrologyHollow>* Found = Hollows.Find(Key))
+	{
+		// Made twice (two threads outside a build that works each out once, or a gather and the worker): the first kept.
+		// A different hollow with the same lowest cell is not counted: its lake is its own.
+		Stats.HollowsAgain += FVoxelHydrology::IsSameHollow(*(*Found)->Lake, *Hollow->Lake) ? 1 : 0;
+		return;
+	}
+	++Stats.HollowsMade;
+	Hollows.Add(Key, Hollow);
 }
 
 TSharedPtr<const FVoxelHydrologySystem> FVoxelHydrologyNetwork::FindSystem(const FIntPoint& Mouth)
@@ -618,6 +689,8 @@ double FVoxelHydrologyNetwork::BuildNow(const TArray<FIntPoint>& InTiles, EBuild
 		Record.SystemsAgain = Stats.SystemsAgain - Before.SystemsAgain;
 		Record.ValleyRiversMade = Stats.ValleyRiversMade - Before.ValleyRiversMade;
 		Record.ValleyRiversAgain = Stats.ValleyRiversAgain - Before.ValleyRiversAgain;
+		Record.HollowsMade = Stats.HollowsMade - Before.HollowsMade;
+		Record.HollowsAgain = Stats.HollowsAgain - Before.HollowsAgain;
 		Record.Waits = Stats.MakeWaits - Before.MakeWaits;
 		Record.WaitMs = Stats.MakeWaitMs - Before.MakeWaitMs;
 	}
@@ -710,6 +783,7 @@ void FVoxelHydrologyNetwork::Trim()
 		// tile that needs it (the same descents, the same bodies).
 		Traces.Reset();
 		Lakes.Reset();
+		Hollows.Reset();
 		Systems.Reset();
 		ValleyRivers.Reset();
 	}
@@ -1387,6 +1461,7 @@ FVoxelHydrologyStats FVoxelHydrologyNetwork::GetStats() const
 	{
 		Out.KeptLakes += Entry.Value->bKept ? 1 : 0;
 	}
+	Out.Hollows = Hollows.Num();
 	Out.Systems = Systems.Num();
 	for (const TPair<FIntPoint, TSharedRef<const FVoxelHydrologySystem>>& Entry : Systems)
 	{
@@ -1399,10 +1474,10 @@ FVoxelHydrologyStats FVoxelHydrologyNetwork::GetStats() const
 
 FString FVoxelHydrologyBuildRecord::ToString() const
 {
-	return FString::Printf(TEXT("%d tile(s) in %.1f ms: %d descent(s) in %d batch(es) of %d (once %d, unlocked tiles %d, %d worker(s), %d own thread(s)) %.1f ms, the slowest batch %.1f ms, the slowest descent %.1f ms (square %d,%d), %.0f ms on the threads, %lld ground height(s) read (the most one batch kept %lld); the tiles %.1f ms, %.0f ms on the threads, the slowest %.1f ms, %d system(s) built, %lld ground height(s) read; lakes %lld stored %lld again, systems %lld stored %lld again, valley river pieces %lld stored %lld again, %lld wait(s) %.0f ms"),
+	return FString::Printf(TEXT("%d tile(s) in %.1f ms: %d descent(s) in %d batch(es) of %d (once %d, unlocked tiles %d, %d worker(s), %d own thread(s)) %.1f ms, the slowest batch %.1f ms, the slowest descent %.1f ms (square %d,%d), %.0f ms on the threads, %lld ground height(s) read (the most one batch kept %lld); the tiles %.1f ms, %.0f ms on the threads, the slowest %.1f ms, %d system(s) built, %lld ground height(s) read; lakes %lld stored %lld again, systems %lld stored %lld again, valley river pieces %lld stored %lld again, %lld wait(s) %.0f ms; hollows %lld stored %lld again"),
 		Tiles, WallMs, Squares, Batches, SquaresPerBatch, bOnce ? 1 : 0, bTilesUnlocked ? 1 : 0, Workers, OwnThreads, DescentsMs, SlowestBatchMs, SlowestDescentMs, SlowestSquare.X, SlowestSquare.Y,
 		DescentThreadMs, GroundSamples, MostKeptHeights, TilesMs, TileThreadMs, SlowestTileMs, SystemsBuilt, TileGroundSamples,
-		LakesMade, LakesAgain, SystemsMade, SystemsAgain, ValleyRiversMade, ValleyRiversAgain, Waits, WaitMs);
+		LakesMade, LakesAgain, SystemsMade, SystemsAgain, ValleyRiversMade, ValleyRiversAgain, Waits, WaitMs, HollowsMade, HollowsAgain);
 }
 
 void FVoxelHydrologyNetwork::NoteWaitedBuild(const TCHAR* What, const FVoxelHydrologyBuildRecord& Record, TConstArrayView<FIntPoint> Built)

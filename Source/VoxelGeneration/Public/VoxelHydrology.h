@@ -221,6 +221,17 @@ struct VOXELGENERATION_API FVoxelHydrologyLakeCost
 	int64 BoxCells = 0;
 	int64 LargestBox = 0;
 
+	/**
+	 * Lakes that took the body of a lake made before for the same hollow (G326; voxel.Water.Hydrology.LakeByHollow): no
+	 * body made for them; of those, the ones that took the whole lake, the floods from the cell it was made from skipped
+	 */
+	int64 HollowBodies = 0;
+	int64 HollowLakes = 0;
+
+	/** The last lake's last flood on the generator's grid: the cell it started from and its time (voxel.Water.Hydrology.LakeBench; not added) */
+	FIntPoint LastFloodFrom = FIntPoint::ZeroValue;
+	double LastFloodSeconds = 0.0;
+
 	/** When set (voxel.Water.Hydrology.LakeBench), each fine cell whose height a fine flood looked at is added here */
 	TArray<FIntPoint>* FineCellsOut = nullptr;
 
@@ -361,6 +372,28 @@ struct VOXELGENERATION_API FVoxelHydrologyLake
 	bool IsOpen() const { return Closed == 0; }
 };
 
+/**
+ * A lake kept by its hollow (G326): the pits of one hollow that descents reach have one body, whichever pit it was asked
+ * for. The body is made from the hollow alone (its lowest cell and ground, its cells, its rim and its closure: the floods'
+ * answer, not the pit), so a lake whose floods find a hollow a lake was made for takes that lake's body. And a lake made
+ * by a flood that started at its own lowest cell is the lake any flood from that cell makes: a pit whose floods come to
+ * that cell takes the whole lake, the rest of its floods not run. Shared and immutable.
+ */
+struct VOXELGENERATION_API FVoxelHydrologyHollow
+{
+	/** The cell the lake's last flood started from: the pit it was asked for, or a closed lake's lowest cell of a flood before */
+	FIntPoint From = FIntPoint::ZeroValue;
+
+	/** The lake as it was made, its pit the one it was asked for */
+	TSharedPtr<const FVoxelHydrologyLake> Lake;
+
+	/**
+	 * @return Whether a flood from this cell makes this lake: the lake's last flood started there and its lowest cell is
+	 *         that cell (a closed lake's floods go on from its lowest cell until a flood starts there, and an open lake's stop)
+	 */
+	bool IsFloodFrom(const FIntPoint& Cell) const { return Lake.IsValid() && From == Cell && Lake->LowestCell == Cell; }
+};
+
 /** How a spring's descent ended. */
 enum class EVoxelHydrologyEnd : uint8
 {
@@ -493,6 +526,19 @@ public:
 	/** A valley river's piece by its link's upper node's valley cell (a cache that keeps none returns what it is given) */
 	virtual TSharedPtr<const FVoxelHydrologySystem> FindValleyRiver(const FIntPoint& Link) { return nullptr; }
 	virtual TSharedRef<const FVoxelHydrologySystem> StoreValleyRiver(const TSharedRef<const FVoxelHydrologySystem>& River) { return River; }
+
+	/**
+	 * A lake made before, by its hollow's lowest cell (G326; a cache that keeps none returns none).
+	 * @param LowestCell The hollow's lowest cell
+	 * @param bClaim True once a lake's floods are done, before its body is made: on a thread of a build that works each
+	 *               out once, a hollow no lake is kept for is claimed (the caller makes the body and stores the hollow)
+	 *               and one another thread claimed is waited for. False: what is kept, nothing claimed or waited for
+	 * @return The lake kept for the hollow's lowest cell, or null
+	 */
+	virtual TSharedPtr<const FVoxelHydrologyHollow> FindHollow(const FIntPoint& LowestCell, bool bClaim) { return nullptr; }
+
+	/** Keep a made lake by its hollow's lowest cell: the first stored is kept, a claim on it released */
+	virtual void StoreHollow(const TSharedRef<const FVoxelHydrologyHollow>& Hollow) {}
 };
 
 /** The bodies of a region (FVoxelHydrology::BuildRegion), and what working them out cost. */
@@ -576,9 +622,21 @@ struct VOXELGENERATION_API FVoxelHydrology
 	/**
 	 * A pit's lake.
 	 * @param Pit A cell none of whose neighbours lies under it
+	 * @param Cache When given, the lakes kept by their hollows (G326, FVoxelHydrologyHollow): a lake whose floods come to a
+	 *              hollow a lake was made for takes that lake's body, or the whole lake where a flood would start at its
+	 *              lowest cell; the lake made here is stored by its hollow. The same lake field for field either way
 	 * @return The lake
 	 */
-	static TSharedRef<const FVoxelHydrologyLake> MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit);
+	static TSharedRef<const FVoxelHydrologyLake> MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit,
+		IVoxelHydrologyCache* Cache = nullptr);
+
+	/**
+	 * Whether two lakes' bodies are made from the same hollow (G326): the same lowest cell and ground, cells, rim and
+	 * closure, every number to its bits. The body (the water's level, depth, area, wet cells, lowering and the body
+	 * record) is made from these alone, so two such lakes have the same body.
+	 * @return True when every field the body is made from is the same
+	 */
+	static bool IsSameHollow(const FVoxelHydrologyLake& A, const FVoxelHydrologyLake& B);
 
 	/**
 	 * Two lakes compared field for field (G318: the fine flood's two forms), every number to its bits: the flood's record
