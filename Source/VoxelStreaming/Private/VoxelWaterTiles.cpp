@@ -97,7 +97,8 @@ void FVoxelWaterTiles::ProcessDirty(int32 MaxTiles, const FVoxelWaterTileGrid& G
 		if (WaterMeshData.IsValid())
 		{
 			Renderer.UpdateWaterTileMesh(TileCoord, WaterMeshData);
-			UE_LOG(LogVoxelStreaming, Log, TEXT("Water tile (%d,%d): mesh submitted — %d verts, %d tris"),
+			// One line a tile submitted, at Verbose (G327: read by nothing, 130 to 260 a play session at Log)
+			UE_LOG(LogVoxelStreaming, Verbose, TEXT("Water tile (%d,%d): mesh submitted — %d verts, %d tris"),
 				TileCoord.X, TileCoord.Y,
 				WaterMeshData.GetVertexCount(), WaterMeshData.GetTriangleCount());
 		}

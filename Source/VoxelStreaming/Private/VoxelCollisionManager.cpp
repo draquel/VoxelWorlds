@@ -2448,7 +2448,9 @@ void UVoxelCollisionManager::ApplyCollisionResult(FAsyncCollisionResult& Result)
 		}
 		OnCollisionReady.Broadcast(Result.ChunkCoord);
 
-		UE_LOG(LogVoxelCollision, Log, TEXT("Created collision for chunk (%d,%d,%d) (%d verts, %d tris)"),
+		// One line a cook at Verbose (G327: 760 to 1,255 a play session at Log); stream_probe.py raises the category for its
+		// session to time a teleport's cooks, and voxel.Collision.CookStats counts them at every verbosity.
+		UE_LOG(LogVoxelCollision, Verbose, TEXT("Created collision for chunk (%d,%d,%d) (%d verts, %d tris)"),
 			Result.ChunkCoord.X, Result.ChunkCoord.Y, Result.ChunkCoord.Z,
 			Result.NumVertices, Result.NumTriangles);
 	}
@@ -2683,7 +2685,8 @@ UPrimitiveComponent* UVoxelCollisionManager::CreateCollisionComponent(const FInt
 		CollisionComp->RecreatePhysicsState();
 	}
 
-	UE_LOG(LogVoxelCollision, Log,
+	// At Verbose, as the cook's own line (G327); a body that was not made is the Warning above.
+	UE_LOG(LogVoxelCollision, Verbose,
 		TEXT("Created collision component for chunk (%d,%d,%d) at (%.0f, %.0f, %.0f) — PhysicsValid=%s, TriMeshCount=%d"),
 		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z,
 		ChunkWorldPos.X, ChunkWorldPos.Y, ChunkWorldPos.Z,

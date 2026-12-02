@@ -379,6 +379,7 @@ void UVoxelScatterRenderer::Shutdown()
 	Streamable.Reset();
 	bStallDefinitionLoads = false;
 	DefinitionLoadsInFlight = 0;
+	FirstComponentLogged.Empty();
 	SkeletalWarnings.Empty();
 
 	// Destroy container actor
@@ -1974,10 +1975,20 @@ UHierarchicalInstancedStaticMeshComponent* UVoxelScatterRenderer::CreateHISMComp
 	// Register with world
 	HISM->RegisterComponent();
 
-	// When a type's first instances can show, against when its assets were asked for (G287: the world's seconds)
-	UE_LOG(LogVoxelScatter, Log, TEXT("Created HISM component for: %s (ID: %d, MeshType: %d) at %.2f s, %s"),
-		*Definition.Name, Definition.ScatterID, static_cast<int32>(Definition.MeshType), CachedWorld ? CachedWorld->GetTimeSeconds() : 0.0,
-		*DescribeDefinitionLoad(Definition.ScatterID));
+	// When a type's first instances can show, against when its assets were asked for (G287: the world's seconds): the
+	// type's first component at Log, every other region's at Verbose (G327: about 20 a type in a play session)
+	if (NoteFirstComponent(Definition.ScatterID))
+	{
+		UE_LOG(LogVoxelScatter, Log, TEXT("Created HISM component for: %s (ID: %d, MeshType: %d) at %.2f s, %s"),
+			*Definition.Name, Definition.ScatterID, static_cast<int32>(Definition.MeshType), CachedWorld ? CachedWorld->GetTimeSeconds() : 0.0,
+			*DescribeDefinitionLoad(Definition.ScatterID));
+	}
+	else
+	{
+		UE_LOG(LogVoxelScatter, Verbose, TEXT("Created HISM component for: %s (ID: %d, MeshType: %d) at %.2f s, %s"),
+			*Definition.Name, Definition.ScatterID, static_cast<int32>(Definition.MeshType), CachedWorld ? CachedWorld->GetTimeSeconds() : 0.0,
+			*DescribeDefinitionLoad(Definition.ScatterID));
+	}
 
 	return HISM;
 }
@@ -2224,6 +2235,13 @@ FString UVoxelScatterRenderer::DescribeDefinitionLoad(int32 ScatterTypeID) const
 		Load->HeldTicks);
 }
 
+bool UVoxelScatterRenderer::NoteFirstComponent(int32 ScatterTypeID)
+{
+	bool bAlreadyLogged = false;
+	FirstComponentLogged.Add(ScatterTypeID, &bAlreadyLogged);
+	return !bAlreadyLogged;
+}
+
 UInstancedSkinnedMeshComponent* UVoxelScatterRenderer::GetOrCreateSkinnedComponent(int32 ScatterTypeID, const FIntVector& Region)
 {
 	if (!bIsInitialized || !ScatterManager || !ContainerActor)
@@ -2311,9 +2329,19 @@ UInstancedSkinnedMeshComponent* UVoxelScatterRenderer::CreateSkinnedComponent(co
 	ApplyOverrideMaterials(Component, Definition);
 
 	Component->RegisterComponent();
-	UE_LOG(LogVoxelScatter, Log, TEXT("Created skinned component for: %s (ID: %d, %s, %s) at %.2f s, %s"), *Definition.Name, Definition.ScatterID,
-		*Mesh->GetName(), Component->GetTransformProvider() ? *Component->GetTransformProvider()->GetClass()->GetName() : TEXT("no transform provider: drawn at rest"),
-		CachedWorld ? CachedWorld->GetTimeSeconds() : 0.0, *DescribeDefinitionLoad(Definition.ScatterID));
+	// As a HISM's line: the type's first component at Log, every other region's at Verbose (G327)
+	if (NoteFirstComponent(Definition.ScatterID))
+	{
+		UE_LOG(LogVoxelScatter, Log, TEXT("Created skinned component for: %s (ID: %d, %s, %s) at %.2f s, %s"), *Definition.Name, Definition.ScatterID,
+			*Mesh->GetName(), Component->GetTransformProvider() ? *Component->GetTransformProvider()->GetClass()->GetName() : TEXT("no transform provider: drawn at rest"),
+			CachedWorld ? CachedWorld->GetTimeSeconds() : 0.0, *DescribeDefinitionLoad(Definition.ScatterID));
+	}
+	else
+	{
+		UE_LOG(LogVoxelScatter, Verbose, TEXT("Created skinned component for: %s (ID: %d, %s, %s) at %.2f s, %s"), *Definition.Name, Definition.ScatterID,
+			*Mesh->GetName(), Component->GetTransformProvider() ? *Component->GetTransformProvider()->GetClass()->GetName() : TEXT("no transform provider: drawn at rest"),
+			CachedWorld ? CachedWorld->GetTimeSeconds() : 0.0, *DescribeDefinitionLoad(Definition.ScatterID));
+	}
 	return Component;
 }
 
