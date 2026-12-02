@@ -773,6 +773,17 @@ protected:
 	/** A definition's load for the log: when it was asked for and in, the ticks its instances were held, or how its assets load */
 	FString DescribeDefinitionLoad(int32 ScatterTypeID) const;
 
+	/** The types whose first component (HISM or skinned) was logged at Log since the renderer started (G327) */
+	TSet<int32> FirstComponentLogged;
+
+	/**
+	 * Whether a new component of this type is the type's first since the renderer started: its line is then written at
+	 * Log (the type's first use, G287), every other region's at Verbose (G327). Notes the type.
+	 * @param ScatterTypeID The component's type
+	 * @return True for the type's first component
+	 */
+	bool NoteFirstComponent(int32 ScatterTypeID);
+
 	/** Loads requested and not yet seen done (UpdateDefinitionLoads stamps them; 0 skips its walk) */
 	int32 DefinitionLoadsInFlight = 0;
 
