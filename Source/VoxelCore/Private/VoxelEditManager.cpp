@@ -653,6 +653,34 @@ bool UVoxelEditManager::ShouldPrepareChunkSets()
 	return CVarVoxelEditChunkSetWrite.GetValueOnAnyThread() >= 2;
 }
 
+bool UVoxelEditManager::WouldMovePreparedSet(const FIntVector& ChunkCoord, const FVoxelPreparedChunkSet& Prepared, bool bRecord,
+	EEditSource Source) const
+{
+	if (!bIsInitialized || !Configuration || !Prepared.IsPrepared() || Prepared.Requested == 0)
+	{
+		return false;
+	}
+	// The move leaves what the one-pass write would only where nothing could tell them apart: no edit and no marked voxel in
+	// the layer (no Before to keep, no Local rule to apply), no record to make, every voxel let through.
+	const FChunkEditLayer* Existing = EditLayers.Find(ChunkCoord);
+	if (CVarVoxelEditChunkSetWrite.GetValueOnGameThread() < 2 || bRecord || Prepared.Edits.Num() == 0
+		|| Prepared.ChunkSize != Configuration->ChunkSize || (Existing && (!Existing->IsEmpty() || Existing->HasReplicatedVoxels())))
+	{
+		return false;
+	}
+	if (EditValidator && !EditValidator->AcceptsEveryEdit(Source))
+	{
+		for (const TPair<int32, FVoxelEdit>& Pair : Prepared.Edits)
+		{
+			if (!EditValidator->CanApplyEdit(LocalToWorldPos(ChunkCoord, Pair.Value.LocalPosition), Source))
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 int32 UVoxelEditManager::ApplyPreparedSetVoxelsInChunk(const FIntVector& ChunkCoord, FVoxelPreparedChunkSet& Prepared,
 	bool bKeepChangeRecord)
 {
@@ -673,22 +701,8 @@ int32 UVoxelEditManager::ApplyPreparedSetVoxelsInChunk(const FIntVector& ChunkCo
 	const bool bLocal = Operation.Replication == EVoxelEditReplication::Local;
 	const bool bRecord = bKeepChangeRecord || Operation.bAddToUndoHistory || !bLocal;
 
-	// The move leaves what the one-pass write would only where nothing could tell them apart: no edit and no marked voxel in
-	// the layer (no Before to keep, no Local rule to apply), no record to make, every voxel let through.
-	const FChunkEditLayer* Existing = EditLayers.Find(ChunkCoord);
-	bool bMove = CVarVoxelEditChunkSetWrite.GetValueOnGameThread() >= 2 && !bRecord && Prepared.Edits.Num() > 0
-		&& Prepared.ChunkSize == Configuration->ChunkSize && (!Existing || (Existing->IsEmpty() && !Existing->HasReplicatedVoxels()));
-	if (bMove && EditValidator && !EditValidator->AcceptsEveryEdit(CurrentEditSource))
-	{
-		for (const TPair<int32, FVoxelEdit>& Pair : Prepared.Edits)
-		{
-			if (!EditValidator->CanApplyEdit(LocalToWorldPos(ChunkCoord, Pair.Value.LocalPosition), CurrentEditSource))
-			{
-				bMove = false;
-				break;
-			}
-		}
-	}
+	// The one rule for the move, the one a caller asks ahead of the write (G334).
+	const bool bMove = WouldMovePreparedSet(ChunkCoord, Prepared, bRecord, CurrentEditSource);
 
 	int32 Taken = 0;
 	if (bMove)

@@ -284,6 +284,25 @@ public:
 	 */
 	int32 ApplyPreparedSetVoxelsInChunk(const FIntVector& ChunkCoord, FVoxelPreparedChunkSet& Prepared, bool bKeepChangeRecord = true);
 
+	/**
+	 * Whether ApplyPreparedSetVoxelsInChunk would move a prepared map into the chunk's layer rather than write its voxels in
+	 * one pass (G334): the rule the write itself asks, so a caller that prices the write ahead of it (a dungeon stamp's
+	 * tick, whose moves cost a few hundredths of a millisecond and whose one-pass writes milliseconds) cannot disagree with
+	 * it. True when voxel.Edit.ChunkSetWrite is 2 or more, no record is kept, the map holds voxels of the world's chunk
+	 * size, the chunk's layer is absent or empty with no marked voxel (a chunk a player dug, or whose replicated dig reached
+	 * this machine, is written), and the validator lets every voxel through (asked per voxel unless
+	 * IVoxelEditValidator::AcceptsEveryEdit says it lets every edit of the source through). Game thread.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param Prepared The chunk's voxels (PrepareChunkSetVoxels)
+	 * @param bRecord Whether the write keeps a change record: its bKeepChangeRecord, or its operation in the undo history
+	 *        or not Local (ApplyPreparedSetVoxelsInChunk's own rule; with no operation open the write begins one in the
+	 *        history, so true)
+	 * @param Source The edit source the write runs with (the validator is asked with it)
+	 * @return True when the map would be moved, false when its voxels would be written
+	 */
+	bool WouldMovePreparedSet(const FIntVector& ChunkCoord, const FVoxelPreparedChunkSet& Prepared, bool bRecord, EEditSource Source) const;
+
 	// ==================== Undo/Redo ====================
 
 	/**
