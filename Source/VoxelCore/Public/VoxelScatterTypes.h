@@ -426,6 +426,35 @@ struct VOXELCORE_API FScatterDefinition
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mesh", meta = (ClampMin = "0.0", EditCondition = "bEnableCollision"))
 	float SkeletalCollisionHeight = 0.0f;
 
+	/**
+	 * A static definition with bEnableCollision (G336): a pawn meets each instance as a round trunk, a capsule standing on
+	 * the instance's base (TrunkCollisionRadius, TrunkCollisionHeight) in a hidden collision-only component beside the
+	 * HISM that blocks the Pawn channel alone, while the HISM ignores the Pawn channel and its mesh's collision still
+	 * answers every other query (visibility, the camera, an arrow, a settle trace). For trees whose mesh collides by its
+	 * render triangles (a body setup of complex as simple): without it a walking pawn steps onto the roots and branches,
+	 * stands on them in walking mode and can be held between two trees. Off (the default): the mesh's collision blocks
+	 * everything, the pawn included. A skeletal definition already has its capsule (G149) and ignores it; so do a
+	 * billboard and a voxel injection.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mesh", meta = (EditCondition = "bEnableCollision"))
+	bool bTrunkCollision = false;
+
+	/**
+	 * The trunk capsule's radius (cm at instance scale 1; bTrunkCollision). 0 = from the mesh's bounds, as a skeletal
+	 * definition's (a fifth of the smaller horizontal half extent; UVoxelScatterRenderer::GetTrunkCollisionCapsule): set
+	 * it from the trunk when the canopy is wide (the stylized spruces' bounds give 35 to 58 for a trunk of 17).
+	 * Scales with the instance.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mesh", meta = (ClampMin = "0.0", EditCondition = "bEnableCollision && bTrunkCollision"))
+	float TrunkCollisionRadius = 0.0f;
+
+	/**
+	 * The trunk capsule's height (cm at instance scale 1; bTrunkCollision), from the instance's base along its up. 0 =
+	 * the mesh's bounds' top, so nothing can land on the capsule's top below the crown. Scales with the instance.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mesh", meta = (ClampMin = "0.0", EditCondition = "bEnableCollision && bTrunkCollision"))
+	float TrunkCollisionHeight = 0.0f;
+
 	/** Cast shadows from mesh instances */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mesh")
 	bool bCastShadows = true;
@@ -528,6 +557,15 @@ struct VOXELCORE_API FScatterDefinition
 	bool IsSkeletal() const
 	{
 		return MeshType == EScatterMeshType::StaticMesh && !SkeletalMesh.IsNull();
+	}
+
+	/**
+	 * Whether the definition asks for a trunk capsule for pawns (G336): a static mesh definition with bEnableCollision and
+	 * bTrunkCollision. The renderer applies it unless voxel.Scatter.TrunkCollision is 0.
+	 */
+	bool WantsTrunkCollision() const
+	{
+		return bEnableCollision && bTrunkCollision && MeshType == EScatterMeshType::StaticMesh && SkeletalMesh.IsNull();
 	}
 
 	// ==================== Methods ====================

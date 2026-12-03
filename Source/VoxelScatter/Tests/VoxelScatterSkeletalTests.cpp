@@ -58,7 +58,7 @@ namespace VoxelScatterSkeletalTestUtils
 	/** A plane world whose trees are static or skeletal, regions of one chunk. */
 	struct FHarness : FScatterTestWorld
 	{
-		explicit FHarness(const TCHAR* WorldName, bool bSkeletal, UMaterialInterface* Override, bool bCollision = false)
+		explicit FHarness(const TCHAR* WorldName, bool bSkeletal, UMaterialInterface* Override, bool bCollision = false, bool bTrunk = false)
 			: FScatterTestWorld(WorldName)
 		{
 			Config->ChunkSize = ChunkSize;
@@ -80,6 +80,9 @@ namespace VoxelScatterSkeletalTestUtils
 				Copy.bEnableCollision = bCollision;
 				Copy.SkeletalCollisionRadius = bCollision ? CapsuleRadius : 0.0f;
 				Copy.SkeletalCollisionHeight = bCollision ? CapsuleHeight : 0.0f;
+				Copy.bTrunkCollision = bTrunk;
+				Copy.TrunkCollisionRadius = bTrunk ? CapsuleRadius : 0.0f;
+				Copy.TrunkCollisionHeight = bTrunk ? CapsuleHeight : 0.0f;
 				if (bCollision)
 				{
 					Copy.HarvestCategory = TEXT("Tree");
@@ -524,6 +527,253 @@ bool FVoxelScatterSkeletalCollisionTest::RunTest(const FString& Parameters)
 	TWeakObjectPtr<UInstancedStaticMeshComponent> Any = Collision.Num() > 0 ? Collision[0].Value : nullptr;
 	Manager->Shutdown();
 	TestTrue(TEXT("Shutdown destroys the collision components"), !Any.IsValid() || Any->IsBeingDestroyed() || !Any->IsRegistered());
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// A static definition's trunk collision (G336): with bEnableCollision and bTrunkCollision its HISMs ignore the Pawn channel
+// and a hidden collision-only instanced static mesh per type and region (its trunk component) holds a capsule per instance
+// that blocks the Pawn channel alone, unwalkable, added with the instances and removed with their release.
+// - The HISMs ignore the Pawn channel and block every other as before; the trunk components sit at their region's origin,
+//   hidden and out of the render scene, static objects blocking the Pawn channel alone, unwalkable, no step up.
+// - A capsule per instance drawn, the definition's capsule on its transform, each with a physics body; a trace on the Pawn
+//   channel across a trunk hits a capsule, one on the Visibility channel the mesh.
+// - A harvest, an edit's re-add, an unload and a reload through the HISM's pool (its released instances reused) keep a
+//   capsule per instance drawn, none left behind, none twice; Shutdown destroys the trunk components.
+// - With bTrunkCollision off (the default), or for a skeletal definition, nothing changes: the HISM blocks a pawn with its
+//   mesh and no trunk component is made. The capsule falls back to the mesh's bounds.
+// Red with voxel.Scatter.TrunkCollision 0 (the setting ignored: the HISMs as before G336).
+// ---------------------------------------------------------------------------
+
+namespace VoxelScatterSkeletalTestUtils
+{
+	/** Every capsule of the trees' trunk components, world transforms; counts the capsules with no physics body. */
+	TArray<FTransform> TrunkCapsules(const UVoxelScatterRenderer* Renderer, int32& OutMissingBodies)
+	{
+		TArray<FTransform> Out;
+		OutMissingBodies = 0;
+		TArray<TPair<FIntVector, UInstancedStaticMeshComponent*>> Components;
+		Renderer->GetTypeTrunkComponents(TreeID, Components);
+		for (const TPair<FIntVector, UInstancedStaticMeshComponent*>& Pair : Components)
+		{
+			for (int32 i = 0; i < Pair.Value->GetInstanceCount(); ++i)
+			{
+				FTransform Xf;
+				if (Pair.Value->GetInstanceTransform(i, Xf, /*bWorldSpace=*/true))
+				{
+					Out.Add(Xf);
+				}
+				const FBodyInstance* Body = Pair.Value->GetBodyInstance(NAME_None, /*bGetWelded=*/false, i);
+				OutMissingBodies += (Body && Body->IsValidBodyInstance()) ? 0 : 1;
+			}
+		}
+		return Out;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterTrunkCollisionTest,
+	"VoxelWorlds.Scatter.TrunkCollision",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterTrunkCollisionTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelScatterSkeletalTestUtils;
+	const TArray<FIntVector> Coords = { FIntVector(0, 0, 0), FIntVector(1, 0, 0), FIntVector(0, 1, 0), FIntVector(1, 1, 0) };
+
+	// The default: bTrunkCollision off leaves a static definition with collision as before G336.
+	{
+		FHarness Plain(TEXT("VoxelScatterTrunkCollisionPlainTest"), /*bSkeletal=*/false, nullptr, /*bCollision=*/true);
+		UVoxelScatterRenderer* Renderer = Plain.Renderer();
+		const FScatterDefinition* Trees = Plain.Manager->GetScatterDefinition(TreeID);
+		if (!TestNotNull(TEXT("Plain: the trees' definition"), Trees))
+		{
+			return false;
+		}
+		TestFalse(TEXT("Plain: no trunk collision asked"), Trees->WantsTrunkCollision() || Renderer->UsesTrunkCollision(*Trees));
+		for (const FIntVector& Coord : Coords)
+		{
+			Plain.Submit(Coord);
+		}
+		Renderer->WaitForDefinitionLoads();
+		Plain.Settle();
+		TArray<TPair<FIntVector, UHierarchicalInstancedStaticMeshComponent*>> HISMs;
+		Renderer->GetTypeHISMs(TreeID, HISMs);
+		TestTrue(TEXT("Plain: the trees are drawn"), HISMs.Num() > 0 && Plain.DrawnTrees().Num() > 4);
+		for (const TPair<FIntVector, UHierarchicalInstancedStaticMeshComponent*>& Pair : HISMs)
+		{
+			TestEqual(TEXT("Plain: the HISM blocks a pawn"), Pair.Value->GetCollisionResponseToChannel(ECC_Pawn), ECR_Block);
+		}
+		TestEqual(TEXT("Plain: no trunk component"), Renderer->GetTrunkComponentCount(), 0);
+		TestEqual(TEXT("Plain: no trunk capsule"), Renderer->GetTrunkCapsuleCount(), 0);
+
+		// A skeletal definition never takes it (its own capsules, G149), nor one without collision
+		FScatterDefinition Other = *Trees;
+		Other.bTrunkCollision = true;
+		Other.SkeletalMesh = TSoftObjectPtr<USkeletalMesh>(FSoftObjectPath(SkeletalCubePath));
+		TestFalse(TEXT("A skeletal definition takes no trunk collision"), Other.WantsTrunkCollision());
+		Other.SkeletalMesh.Reset();
+		Other.bEnableCollision = false;
+		TestFalse(TEXT("Nor one without collision"), Other.WantsTrunkCollision());
+	}
+
+	FHarness Harness(TEXT("VoxelScatterTrunkCollisionTest"), /*bSkeletal=*/false, nullptr, /*bCollision=*/true, /*bTrunk=*/true);
+	UVoxelScatterManager* Manager = Harness.Manager;
+	UVoxelScatterRenderer* Renderer = Harness.Renderer();
+	const FScatterDefinition* Trees = Manager->GetScatterDefinition(TreeID);
+	if (!TestNotNull(TEXT("The trees' definition"), Trees) || !TestTrue(TEXT("... static, with collision and trunk collision"),
+		!Trees->IsSkeletal() && Trees->WantsTrunkCollision()))
+	{
+		return false;
+	}
+	TestTrue(TEXT("The renderer uses it (voxel.Scatter.TrunkCollision 1)"), Renderer->UsesTrunkCollision(*Trees));
+	for (const FIntVector& Coord : Coords)
+	{
+		Harness.Submit(Coord);
+	}
+	Renderer->WaitForDefinitionLoads();
+	Harness.Settle();
+	const TArray<FTransform> Drawn = Harness.DrawnTrees();
+	if (!TestTrue(TEXT("The plane grows trees"), Drawn.Num() > 4))
+	{
+		return false;
+	}
+
+	// The HISMs: the Pawn channel ignored, the others blocked as before.
+	TArray<TPair<FIntVector, UHierarchicalInstancedStaticMeshComponent*>> HISMs;
+	Renderer->GetTypeHISMs(TreeID, HISMs);
+	for (const TPair<FIntVector, UHierarchicalInstancedStaticMeshComponent*>& Pair : HISMs)
+	{
+		const FString Where = Pair.Key.ToString();
+		TestEqual(*FString::Printf(TEXT("HISM %s: ignores a pawn"), *Where), Pair.Value->GetCollisionResponseToChannel(ECC_Pawn), ECR_Ignore);
+		TestEqual(*FString::Printf(TEXT("HISM %s: blocks visibility"), *Where), Pair.Value->GetCollisionResponseToChannel(ECC_Visibility), ECR_Block);
+		TestEqual(*FString::Printf(TEXT("HISM %s: blocks the camera"), *Where), Pair.Value->GetCollisionResponseToChannel(ECC_Camera), ECR_Block);
+		TestEqual(*FString::Printf(TEXT("HISM %s: blocks world static"), *Where), Pair.Value->GetCollisionResponseToChannel(ECC_WorldStatic), ECR_Block);
+		TestEqual(*FString::Printf(TEXT("HISM %s: blocks world dynamic"), *Where), Pair.Value->GetCollisionResponseToChannel(ECC_WorldDynamic), ECR_Block);
+	}
+
+	// The trunk components: one beside each HISM, at its region's origin, hidden and out of the scene, the Pawn channel's alone.
+	TArray<TPair<FIntVector, UInstancedStaticMeshComponent*>> Trunks;
+	Renderer->GetTypeTrunkComponents(TreeID, Trunks);
+	TestEqual(TEXT("A trunk component per HISM"), Trunks.Num(), HISMs.Num());
+	for (const TPair<FIntVector, UInstancedStaticMeshComponent*>& Pair : Trunks)
+	{
+		UInstancedStaticMeshComponent* Component = Pair.Value;
+		const FString Where = Pair.Key.ToString();
+		TestTrue(*FString::Printf(TEXT("Region %s: at its origin"), *Where),
+			Component->GetComponentLocation().Equals(Renderer->GetTypeRegions(TreeID).GetRegionOrigin(Pair.Key), 0.01));
+		TestFalse(*FString::Printf(TEXT("Region %s: hidden"), *Where), Component->IsVisible());
+		TestNull(*FString::Printf(TEXT("Region %s: ... never in the render scene"), *Where), Component->SceneProxy);
+		TestFalse(*FString::Printf(TEXT("Region %s: no tick"), *Where), Component->PrimaryComponentTick.IsTickFunctionRegistered());
+		TestEqual(*FString::Printf(TEXT("Region %s: queries and physics"), *Where), Component->GetCollisionEnabled(), ECollisionEnabled::QueryAndPhysics);
+		TestEqual(*FString::Printf(TEXT("Region %s: a static object"), *Where), Component->GetCollisionObjectType(), ECC_WorldStatic);
+		TestEqual(*FString::Printf(TEXT("Region %s: blocks a pawn"), *Where), Component->GetCollisionResponseToChannel(ECC_Pawn), ECR_Block);
+		TestEqual(*FString::Printf(TEXT("Region %s: ignores visibility"), *Where), Component->GetCollisionResponseToChannel(ECC_Visibility), ECR_Ignore);
+		TestEqual(*FString::Printf(TEXT("Region %s: ignores the camera"), *Where), Component->GetCollisionResponseToChannel(ECC_Camera), ECR_Ignore);
+		TestEqual(*FString::Printf(TEXT("Region %s: ignores world dynamic"), *Where), Component->GetCollisionResponseToChannel(ECC_WorldDynamic), ECR_Ignore);
+		TestEqual(*FString::Printf(TEXT("Region %s: unwalkable"), *Where),
+			Component->GetWalkableSlopeOverride().GetWalkableSlopeBehavior(), WalkableSlope_Unwalkable);
+		TestEqual(*FString::Printf(TEXT("Region %s: no step up"), *Where), Component->CanCharacterStepUpOn.GetValue(), ECB_No);
+	}
+
+	// The capsules: one per tree drawn, the definition's capsule on the tree's transform, each with its body.
+	int32 MissingBodies = 0;
+	TestEqual(TEXT("The renderer counts a capsule per instance"), Renderer->GetTrunkCapsuleCount(), Drawn.Num());
+	TArray<FTransform> Placed = TrunkCapsules(Renderer, MissingBodies);
+	TestEqual(TEXT("A capsule per tree drawn"), Placed.Num(), Drawn.Num());
+	TestEqual(TEXT("... each on its tree"), CountUnmatched(Placed, ExpectedCapsules(Drawn)), 0);
+	TestEqual(TEXT("... each with a physics body"), MissingBodies, 0);
+
+	// A trace across a tree's trunk: on the Pawn channel a capsule, on the Visibility channel the mesh.
+	{
+		const FTransform& Tree = Drawn[0];
+		const FVector Up = Tree.GetRotation().GetUpVector();
+		const FVector Side = Tree.GetRotation().GetRightVector();
+		const FVector Mid = Tree.GetLocation() + Up * (CapsuleHeight * 0.2 * Tree.GetScale3D().Z);
+		FHitResult Hit;
+		const bool bPawnHit = Harness.World->LineTraceSingleByChannel(Hit, Mid - Side * 500.0, Mid + Side * 500.0, ECC_Pawn);
+		TestTrue(TEXT("A pawn trace across a trunk hits"), bPawnHit);
+		TestTrue(TEXT("... a trunk component"), bPawnHit && Trunks.ContainsByPredicate(
+			[&Hit](const TPair<FIntVector, UInstancedStaticMeshComponent*>& Pair) { return Pair.Value == Hit.GetComponent(); }));
+		const bool bSeen = Harness.World->LineTraceSingleByChannel(Hit, Mid - Side * 500.0, Mid + Side * 500.0, ECC_Visibility);
+		TestTrue(TEXT("A visibility trace across it hits"), bSeen);
+		TestTrue(TEXT("... the mesh's HISM"), bSeen && HISMs.ContainsByPredicate(
+			[&Hit](const TPair<FIntVector, UHierarchicalInstancedStaticMeshComponent*>& Pair) { return Pair.Value == Hit.GetComponent(); }));
+	}
+
+	// A harvest takes its tree's capsule with it.
+	{
+		const FVector Base = Drawn[0].GetLocation();
+		FScatterHarvestResult Removed;
+		TestTrue(TEXT("The tree is harvested"), Manager->HarvestScatterNear(Base, 50.0f, /*bRemove=*/true, Removed));
+		Harness.Settle();
+		const TArray<FTransform> After = Harness.DrawnTrees();
+		TestTrue(TEXT("... it is gone"), After.Num() < Drawn.Num());
+		TestEqual(TEXT("... the capsules still pair with the instances"), Renderer->GetTrunkCapsuleCount(), After.Num());
+		Placed = TrunkCapsules(Renderer, MissingBodies);
+		TestEqual(TEXT("... a capsule per tree left"), CountUnmatched(Placed, ExpectedCapsules(After)), 0);
+		TestEqual(TEXT("... and none for a tree gone"), Placed.Num(), After.Num());
+		TestFalse(TEXT("... no capsule where it stood"), Placed.ContainsByPredicate([&Base](const FTransform& Xf) { return Xf.GetLocation().Equals(Base, 1.0); }));
+	}
+
+	// An edit's re-add (the chunk's instances of the type replaced, here by half of them) keeps them paired.
+	{
+		const FIntVector Edited = Coords[2];
+		TArray<FTransform> Kept;
+		Renderer->GetChunkInstanceTransforms(Edited, TreeID, Kept);
+		TestTrue(TEXT("The edited chunk has trees"), Kept.Num() > 1);
+		Kept.SetNum(Kept.Num() / 2);
+		const int32 KeptNum = Kept.Num();
+		Renderer->UpdateChunkTypeInstances(Edited, TreeID, Kept);
+		Harness.Settle();
+		TestEqual(TEXT("Edited: the chunk's capsules are its instances"), Renderer->GetChunkTrunkCapsuleCount(Edited, TreeID), KeptNum);
+		TestEqual(TEXT("... the capsules pair with the instances"), Renderer->GetTrunkCapsuleCount(), Harness.DrawnTrees().Num());
+		Placed = TrunkCapsules(Renderer, MissingBodies);
+		TestEqual(TEXT("... each on its tree"), CountUnmatched(Placed, ExpectedCapsules(Harness.DrawnTrees())), 0);
+	}
+
+	// A chunk unloaded takes its capsules; reloaded (its instances from the HISM's pool), they come back once.
+	const FIntVector Unloaded = Coords[1];
+	const int32 InChunk = Renderer->GetChunkInstanceCount(Unloaded, TreeID);
+	const int32 Before = Renderer->GetTrunkCapsuleCount();
+	Manager->OnChunkUnloaded(Unloaded);
+	TestTrue(TEXT("The unloaded chunk had trees"), InChunk > 0);
+	TestEqual(TEXT("Unloaded: its capsules go"), Renderer->GetTrunkCapsuleCount(), Before - InChunk);
+	TestEqual(TEXT("... none left in the chunk"), Renderer->GetChunkTrunkCapsuleCount(Unloaded, TreeID), 0);
+	Placed = TrunkCapsules(Renderer, MissingBodies);
+	TestEqual(TEXT("... the components hold the rest"), Placed.Num(), Before - InChunk);
+	Harness.Submit(Unloaded);
+	Harness.Settle();
+	TestEqual(TEXT("Reloaded: its capsules come back"), Renderer->GetTrunkCapsuleCount(), Before);
+	TestEqual(TEXT("... paired with its instances"), Renderer->GetTrunkCapsuleCount(), Harness.DrawnTrees().Num());
+	Placed = TrunkCapsules(Renderer, MissingBodies);
+	TestEqual(TEXT("... none twice"), CountUnmatched(Placed, ExpectedCapsules(Harness.DrawnTrees())), 0);
+	TestEqual(TEXT("... as many as drawn"), Placed.Num(), Harness.DrawnTrees().Num());
+	TestEqual(TEXT("... each with a physics body"), MissingBodies, 0);
+
+	// The capsule's fallback: from the mesh's bounds when the fields are zero, the radius at most half the height.
+	{
+		FScatterDefinition Bare = *Trees;
+		Bare.TrunkCollisionRadius = 0.0f;
+		Bare.TrunkCollisionHeight = 0.0f;
+		const UStaticMesh* Mesh = Bare.Mesh.Get();
+		const FVector2D Derived = UVoxelScatterRenderer::GetTrunkCollisionCapsule(Bare, Mesh);
+		if (TestNotNull(TEXT("The trees' mesh"), Mesh) && Mesh->GetBoundingBox().Max.Z > 0.0)
+		{
+			const FBox Box = Mesh->GetBoundingBox();
+			TestEqual(TEXT("Fallback height: the bounds' top"), Derived.Y, Box.Max.Z, 0.01);
+			TestEqual(TEXT("Fallback radius: a fifth of the smaller half extent"), Derived.X,
+				FMath::Min(0.2 * FMath::Min(Box.GetExtent().X, Box.GetExtent().Y), Box.Max.Z * 0.5), 0.01);
+		}
+		TestTrue(TEXT("No mesh and no fields: no capsule"), UVoxelScatterRenderer::GetTrunkCollisionCapsule(Bare, nullptr).IsZero());
+		Bare.TrunkCollisionRadius = 500.0f;
+		Bare.TrunkCollisionHeight = 100.0f;
+		TestEqual(TEXT("The radius at most half the height"), UVoxelScatterRenderer::GetTrunkCollisionCapsule(Bare, nullptr).X, 50.0, 0.01);
+	}
+
+	// Shutdown: the trunk components go.
+	TWeakObjectPtr<UInstancedStaticMeshComponent> Any = Trunks.Num() > 0 ? Trunks[0].Value : nullptr;
+	Manager->Shutdown();
+	TestTrue(TEXT("Shutdown destroys the trunk components"), !Any.IsValid() || Any->IsBeingDestroyed() || !Any->IsRegistered());
 	return true;
 }
 

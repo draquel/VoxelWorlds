@@ -114,6 +114,15 @@ static TAutoConsoleVariable<int32> CVarVoxelScatterPreloadAssets(
 	TEXT("A skeletal definition's always load ahead (D68)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarVoxelScatterTrunkCollision(
+	TEXT("voxel.Scatter.TrunkCollision"),
+	1,
+	TEXT("A static scatter definition with bTrunkCollision (G336). 1 = its instances meet a pawn as a capsule round the trunk:\n")
+	TEXT("its HISMs ignore the Pawn channel, and a hidden capsule component per type and region blocks the Pawn channel alone,\n")
+	TEXT("unwalkable (a pawn slides round it and never stands on it); every other channel meets the mesh as before. 0 = the setting\n")
+	TEXT("is ignored: the HISMs block a pawn with the mesh (before G336). Read when a scatter renderer initializes (a new world or PIE)."),
+	ECVF_Default);
+
 UVoxelScatterRenderer::UVoxelScatterRenderer()
 {
 }
@@ -207,8 +216,12 @@ void UVoxelScatterRenderer::Initialize(UVoxelScatterManager* Manager, UWorld* Wo
 	DenseRegions.RegionChunks = FMath::Max(0, DenseRegionChunksSetting);
 	DenseTypeDecisions.Reset();
 
+	// A definition's bTrunkCollision applies for this renderer's life (G336): a HISM's response and its trunk capsules agree
+	bTrunkCollisionOn = CVarVoxelScatterTrunkCollision.GetValueOnGameThread() != 0;
+
 	bIsInitialized = true;
-	UE_LOG(LogVoxelScatter, Log, TEXT("ScatterRenderer initialized (dense types' HISM regions: %d chunks, 0 = none dense)"), DenseRegions.RegionChunks);
+	UE_LOG(LogVoxelScatter, Log, TEXT("ScatterRenderer initialized (dense types' HISM regions: %d chunks, 0 = none dense; trunk collision %d)"),
+		DenseRegions.RegionChunks, bTrunkCollisionOn ? 1 : 0);
 }
 
 void UVoxelScatterRenderer::Tick(const FVector& ViewerPosition, float /*DeltaTime*/)
@@ -364,6 +377,16 @@ void UVoxelScatterRenderer::Shutdown()
 	}
 	CollisionComponents.Empty();
 	AllCollisionComponents.Empty();
+	for (auto& Pair : TrunkComponents)
+	{
+		if (Pair.Value)
+		{
+			Pair.Value->DestroyComponent();
+		}
+	}
+	TrunkComponents.Empty();
+	AllTrunkComponents.Empty();
+	TrunkWarnings.Empty();
 	CollisionCapsuleMesh = nullptr;
 
 	// The definitions' loads go with the components that wanted them: cancelled (no delegate is bound, so nothing is
@@ -396,8 +419,8 @@ void UVoxelScatterRenderer::Shutdown()
 	CachedWorld = nullptr;
 	bIsInitialized = false;
 
-	UE_LOG(LogVoxelScatter, Log, TEXT("ScatterRenderer shutdown (Added: %lld, Removed: %lld)"),
-		TotalInstancesAdded, TotalInstancesRemoved);
+	UE_LOG(LogVoxelScatter, Log, TEXT("ScatterRenderer shutdown (Added: %lld, Removed: %lld; trunk capsules added %lld, removed %lld, %.1f ms)"),
+		TotalInstancesAdded, TotalInstancesRemoved, TotalTrunkCapsulesAdded, TotalTrunkCapsulesRemoved, TrunkCapsuleSeconds * 1000.0);
 }
 
 // ==================== Instance Management ====================
@@ -617,6 +640,13 @@ void UVoxelScatterRenderer::ReleaseChunkScatterType(const FIntVector& ChunkCoord
 	// The chunk's HISM: its type's in the chunk's region (WM-BP7; a dense type's own, G292)
 	const FVoxelScatterHISMKey Key{ ScatterTypeID, GetTypeRegions(ScatterTypeID).GetRegion(ChunkCoord) };
 
+	// The chunk's trunk capsules of the type (G336) leave at once, by id, whatever the pool and the held writes do with its
+	// render instances below: an unload, the distance cleanup, an edit's or a harvest's re-add (UpdateChunkTypeInstances)
+	if (TrunkCapsules.Contains(Key))
+	{
+		RemoveTrunkCapsules(Key, ChunkCoord);
+	}
+
 	// A skeletal definition's instances leave its skinned component by id at once: no pool, no held write (D68)
 	if (SkinnedInstances.Contains(Key))
 	{
@@ -767,7 +797,7 @@ void UVoxelScatterRenderer::ClearAllInstances()
 			Pair.Value->ClearInstances();
 		}
 	}
-	// The skinned instances' capsules go with them (G149)
+	// The skinned instances' capsules go with them (G149), and the static ones' trunk capsules (G336)
 	for (auto& Pair : CollisionComponents)
 	{
 		if (Pair.Value)
@@ -775,6 +805,15 @@ void UVoxelScatterRenderer::ClearAllInstances()
 			Pair.Value->ClearInstances();
 		}
 	}
+	for (auto& Pair : TrunkComponents)
+	{
+		if (Pair.Value)
+		{
+			TotalTrunkCapsulesRemoved += Pair.Value->GetInstanceCount();
+			Pair.Value->ClearInstances();
+		}
+	}
+	TrunkCapsules.Empty();
 
 	// Clear tracking and pools
 	ChunkScatterTypes.Empty();
@@ -916,6 +955,41 @@ int32 UVoxelScatterRenderer::GetSkinnedCollisionCount() const
 		Total += Pair.Value.NumCollision;
 	}
 	return Total;
+}
+
+bool UVoxelScatterRenderer::UsesTrunkCollision(const FScatterDefinition& Definition) const
+{
+	return bTrunkCollisionOn && Definition.WantsTrunkCollision();
+}
+
+void UVoxelScatterRenderer::GetTypeTrunkComponents(int32 ScatterTypeID, TArray<TPair<FIntVector, UInstancedStaticMeshComponent*>>& OutComponents) const
+{
+	OutComponents.Reset();
+	for (const auto& Pair : TrunkComponents)
+	{
+		if (Pair.Key.ScatterTypeID == ScatterTypeID && Pair.Value)
+		{
+			OutComponents.Emplace(Pair.Key.Region, Pair.Value.Get());
+		}
+	}
+}
+
+int32 UVoxelScatterRenderer::GetTrunkCapsuleCount() const
+{
+	int32 Total = 0;
+	for (const auto& Pair : TrunkCapsules)
+	{
+		Total += Pair.Value.Num;
+	}
+	return Total;
+}
+
+int32 UVoxelScatterRenderer::GetChunkTrunkCapsuleCount(const FIntVector& ChunkCoord, int32 ScatterTypeID) const
+{
+	const FVoxelScatterHISMKey Key{ ScatterTypeID, GetTypeRegions(ScatterTypeID).GetRegion(ChunkCoord) };
+	const FTrunkCapsuleSet* Set = TrunkCapsules.Find(Key);
+	const TArray<FPrimitiveInstanceId>* Ids = Set ? Set->ChunkIds.Find(ChunkCoord) : nullptr;
+	return Ids ? Ids->Num() : 0;
 }
 
 void UVoxelScatterRenderer::GetTypeCollisionComponents(int32 ScatterTypeID, TArray<TPair<FIntVector, UInstancedStaticMeshComponent*>>& OutComponents) const
@@ -1555,6 +1629,10 @@ FString UVoxelScatterRenderer::GetHISMBreakdown(int32 TopN) const
 	Out += FString::Printf(TEXT("\n  pools: %d HISMs with no live instance (%lld pooled), %d with more pooled than live (%lld pooled, %lld live), %lld pooled in the rest; %d empty HISMs; pool trim %d: %lld cleared, %lld compacted by the trim pass"),
 		EmptiedHISMs, EmptiedPooled, MostlyPooledHISMs, MostlyPooledPooled, MostlyPooledLive, OtherPooled, EmptyHISMs, IsTrimmingHISMPools() ? 1 : 0,
 		TotalHISMClears, TotalHISMTrimCompactions);
+	// The static definitions' trunk capsules (G336)
+	Out += FString::Printf(TEXT("\n  trunk collision %d: %d trunk components, %d capsules (%lld added, %lld removed, %.2f ms adding and removing)"),
+		bTrunkCollisionOn ? 1 : 0, TrunkComponents.Num(), GetTrunkCapsuleCount(), TotalTrunkCapsulesAdded, TotalTrunkCapsulesRemoved,
+		TrunkCapsuleSeconds * 1000.0);
 	if (SkinnedComponents.Num() > 0)
 	{
 		// The skeletal definitions' skinned components (D68): per type its components and instances (no pool)
@@ -2021,6 +2099,11 @@ void UVoxelScatterRenderer::ConfigureHISMComponent(UHierarchicalInstancedStaticM
 	{
 		HISM->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
 		HISM->SetCollisionResponseToAllChannels(ECR_Block);
+		if (UsesTrunkCollision(Definition))
+		{
+			// A pawn meets the instances' trunk capsules instead (G336: AddTrunkCapsules), every other channel the mesh
+			HISM->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
+		}
 	}
 	else
 	{
@@ -2508,21 +2591,14 @@ UStaticMesh* UVoxelScatterRenderer::GetCollisionCapsuleMesh()
 	return Mesh;
 }
 
-UInstancedStaticMeshComponent* UVoxelScatterRenderer::GetOrCreateCollisionComponent(const FScatterDefinition& Definition, const FIntVector& Region)
+UInstancedStaticMeshComponent* UVoxelScatterRenderer::CreateCapsuleComponent(const FName& Name, const FVector& Origin)
 {
-	const FVoxelScatterHISMKey Key{ Definition.ScatterID, Region };
-	if (const TObjectPtr<UInstancedStaticMeshComponent>* Existing = CollisionComponents.Find(Key))
-	{
-		return Existing->Get();
-	}
 	UStaticMesh* Capsule = GetCollisionCapsuleMesh();
 	if (!Capsule || !ContainerActor)
 	{
 		return nullptr;
 	}
-	const FName ComponentName = MakeUniqueObjectName(ContainerActor, UInstancedStaticMeshComponent::StaticClass(), Regions.IsSplit()
-		? FName(*FString::Printf(TEXT("ISMCol_%s_%d_R%d_%d_%d"), *Definition.Name, Definition.ScatterID, Region.X, Region.Y, Region.Z))
-		: FName(*FString::Printf(TEXT("ISMCol_%s_%d"), *Definition.Name, Definition.ScatterID)));
+	const FName ComponentName = MakeUniqueObjectName(ContainerActor, UInstancedStaticMeshComponent::StaticClass(), Name);
 	UInstancedStaticMeshComponent* Component = NewObject<UInstancedStaticMeshComponent>(ContainerActor, ComponentName, RF_Transient);
 	if (!Component)
 	{
@@ -2531,7 +2607,7 @@ UInstancedStaticMeshComponent* UVoxelScatterRenderer::GetOrCreateCollisionCompon
 	Component->PrimaryComponentTick.bCanEverTick = false;
 	Component->PrimaryComponentTick.bStartWithTickEnabled = false;
 	Component->AttachToComponent(ContainerActor->GetRootComponent(), FAttachmentTransformRules::KeepRelativeTransform);
-	Component->SetRelativeLocation(Regions.GetRegionOrigin(Region));
+	Component->SetRelativeLocation(Origin);
 	Component->SetStaticMesh(Capsule);
 
 	// Hidden and casting nothing: never added to the render scene (UPrimitiveComponent::ShouldComponentAddToScene), so the
@@ -2540,18 +2616,154 @@ UInstancedStaticMeshComponent* UVoxelScatterRenderer::GetOrCreateCollisionCompon
 	Component->SetHiddenInGame(true);
 	Component->SetCastShadow(false);
 	Component->bAffectDistanceFieldLighting = false;
+	Component->SetMobility(EComponentMobility::Static);
+	Component->SetCanEverAffectNavigation(false);
+	return Component;
+}
+
+UInstancedStaticMeshComponent* UVoxelScatterRenderer::GetOrCreateCollisionComponent(const FScatterDefinition& Definition, const FIntVector& Region)
+{
+	const FVoxelScatterHISMKey Key{ Definition.ScatterID, Region };
+	if (const TObjectPtr<UInstancedStaticMeshComponent>* Existing = CollisionComponents.Find(Key))
+	{
+		return Existing->Get();
+	}
+	UInstancedStaticMeshComponent* Component = CreateCapsuleComponent(Regions.IsSplit()
+		? FName(*FString::Printf(TEXT("ISMCol_%s_%d_R%d_%d_%d"), *Definition.Name, Definition.ScatterID, Region.X, Region.Y, Region.Z))
+		: FName(*FString::Printf(TEXT("ISMCol_%s_%d"), *Definition.Name, Definition.ScatterID)), Regions.GetRegionOrigin(Region));
+	if (!Component)
+	{
+		return nullptr;
+	}
 
 	// Blocking as a static definition's HISM (ConfigureHISMComponent)
-	Component->SetMobility(EComponentMobility::Static);
 	Component->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
 	Component->SetCollisionResponseToAllChannels(ECR_Block);
-	Component->SetCanEverAffectNavigation(false);
 	Component->RegisterComponent();
 
 	CollisionComponents.Add(Key, Component);
 	AllCollisionComponents.Add(Component);
 	UE_LOG(LogVoxelScatter, Log, TEXT("Created collision component for: %s (ID: %d)"), *Definition.Name, Definition.ScatterID);
 	return Component;
+}
+
+FVector2D UVoxelScatterRenderer::GetTrunkCollisionCapsule(const FScatterDefinition& Definition, const UStaticMesh* Mesh)
+{
+	double Radius = Definition.TrunkCollisionRadius;
+	double Height = Definition.TrunkCollisionHeight;
+	if ((Radius <= 0.0 || Height <= 0.0) && Mesh)
+	{
+		// The mesh's bounds, its pivot at the plant's base: GetSkeletalCollisionCapsule's rule. A conifer's canopy makes
+		// the bounds' radius two to three times its trunk's (the spruces of VoxelDemo: 35 to 58 for a trunk of 17), so a
+		// definition of one sets TrunkCollisionRadius.
+		const FBox Box = Mesh->GetBoundingBox();
+		if (Radius <= 0.0)
+		{
+			Radius = 0.2 * FMath::Min(Box.GetExtent().X, Box.GetExtent().Y);
+		}
+		if (Height <= 0.0)
+		{
+			Height = Box.Max.Z;
+		}
+	}
+	if (Radius <= 0.0 || Height <= 0.0)
+	{
+		return FVector2D::ZeroVector;
+	}
+	return FVector2D(FMath::Min(Radius, Height * 0.5), Height);
+}
+
+UInstancedStaticMeshComponent* UVoxelScatterRenderer::GetOrCreateTrunkComponent(const FScatterDefinition& Definition, const FIntVector& Region)
+{
+	const FVoxelScatterHISMKey Key{ Definition.ScatterID, Region };
+	if (const TObjectPtr<UInstancedStaticMeshComponent>* Existing = TrunkComponents.Find(Key))
+	{
+		return Existing->Get();
+	}
+	// At the type's region's origin, as the type's HISM (a dense type's regions are its own, G292)
+	const FVoxelRenderRegions& TypeRegions = GetTypeRegions(Definition.ScatterID);
+	UInstancedStaticMeshComponent* Component = CreateCapsuleComponent(TypeRegions.IsSplit()
+		? FName(*FString::Printf(TEXT("ISMTrunk_%s_%d_R%d_%d_%d"), *Definition.Name, Definition.ScatterID, Region.X, Region.Y, Region.Z))
+		: FName(*FString::Printf(TEXT("ISMTrunk_%s_%d"), *Definition.Name, Definition.ScatterID)), TypeRegions.GetRegionOrigin(Region));
+	if (!Component)
+	{
+		return nullptr;
+	}
+
+	// A pawn's alone: the Pawn channel blocked (a character's capsule moving, a query on the channel), every other channel
+	// meeting the HISM's mesh as before (ConfigureHISMComponent). A static object, so a pawn's floor; unwalkable, so a floor
+	// a pawn never stands on (its floor search and the landing test take the slope override), and no step up onto it.
+	Component->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+	Component->SetCollisionObjectType(ECC_WorldStatic);
+	Component->SetCollisionResponseToAllChannels(ECR_Ignore);
+	Component->SetCollisionResponseToChannel(ECC_Pawn, ECR_Block);
+	Component->SetWalkableSlopeOverride(FWalkableSlopeOverride(WalkableSlope_Unwalkable, 0.0f));
+	Component->CanCharacterStepUpOn = ECB_No;
+	Component->RegisterComponent();
+
+	TrunkComponents.Add(Key, Component);
+	AllTrunkComponents.Add(Component);
+	UE_LOG(LogVoxelScatter, Log, TEXT("Created trunk collision component for: %s (ID: %d)"), *Definition.Name, Definition.ScatterID);
+	return Component;
+}
+
+void UVoxelScatterRenderer::AddTrunkCapsules(const FScatterDefinition& Definition, const FVoxelScatterHISMKey& Key, const UStaticMesh* Mesh,
+	const FIntVector& ChunkCoord, TConstArrayView<FTransform> Transforms)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_AddTrunkCapsules);
+	if (Transforms.Num() == 0)
+	{
+		return;
+	}
+	const double StartSeconds = FPlatformTime::Seconds();
+	const FVector2D Capsule = GetTrunkCollisionCapsule(Definition, Mesh);
+	UInstancedStaticMeshComponent* Trunk = Capsule.X > 0.0 ? GetOrCreateTrunkComponent(Definition, Key.Region) : nullptr;
+	if (!Trunk)
+	{
+		if (!TrunkWarnings.Contains(Definition.ScatterID))
+		{
+			TrunkWarnings.Add(Definition.ScatterID);
+			UE_LOG(LogVoxelScatter, Warning, TEXT("Scatter type %d (%s): no trunk capsule could be made (radius %.1f, height %.1f); a pawn passes through its instances."),
+				Definition.ScatterID, *Definition.Name, Capsule.X, Capsule.Y);
+		}
+		return;
+	}
+
+	// Local to the component (at the type's region's origin, as its HISM), so a planet's capsules stay small floats; the
+	// capsule scaled per axis and then placed as the instance (its scale, its tilt when aligned to the surface)
+	const FTransform& ComponentTransform = Trunk->GetComponentTransform();
+	TArray<FTransform> Local;
+	Local.Reserve(Transforms.Num());
+	for (const FTransform& Transform : Transforms)
+	{
+		Local.Add(MakeSkinnedCollisionTransform(Capsule, Transform.GetRelativeTransform(ComponentTransform)));
+	}
+	const TArray<FPrimitiveInstanceId> Ids = Trunk->AddInstancesById(Local, /*bWorldSpace=*/false, /*bUpdateNavigation=*/false);
+	FTrunkCapsuleSet& Set = TrunkCapsules.FindOrAdd(Key);
+	Set.ChunkIds.FindOrAdd(ChunkCoord).Append(Ids);
+	Set.Num += Ids.Num();
+	TotalTrunkCapsulesAdded += Ids.Num();
+	TrunkCapsuleSeconds += FPlatformTime::Seconds() - StartSeconds;
+}
+
+int32 UVoxelScatterRenderer::RemoveTrunkCapsules(const FVoxelScatterHISMKey& Key, const FIntVector& ChunkCoord)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_RemoveTrunkCapsules);
+	FTrunkCapsuleSet* Set = TrunkCapsules.Find(Key);
+	TArray<FPrimitiveInstanceId> Ids;
+	if (!Set || !Set->ChunkIds.RemoveAndCopyValue(ChunkCoord, Ids))
+	{
+		return 0;
+	}
+	const double StartSeconds = FPlatformTime::Seconds();
+	Set->Num -= Ids.Num();
+	if (const TObjectPtr<UInstancedStaticMeshComponent>* Found = TrunkComponents.Find(Key); Found && *Found)
+	{
+		(*Found)->RemoveInstancesById(Ids, /*bUpdateNavigation=*/false);
+	}
+	TotalTrunkCapsulesRemoved += Ids.Num();
+	TrunkCapsuleSeconds += FPlatformTime::Seconds() - StartSeconds;
+	return Ids.Num();
 }
 
 void UVoxelScatterRenderer::FlushPendingInstanceAdds()
@@ -2716,6 +2928,13 @@ void UVoxelScatterRenderer::FlushPendingInstanceAdds()
 				Pool.TotalAllocated += ToGrow;
 			}
 			DirtyHISMs.Add(HISM);
+		}
+
+		// The instances' trunk capsules (G336), added now: a held batch draws them at its write, a pawn meets them at once
+		if (Definition && UsesTrunkCollision(*Definition))
+		{
+			AddTrunkCapsules(*Definition, FVoxelScatterHISMKey{ PendingAdd.ScatterTypeID, Region }, HISM->GetStaticMesh(), PendingAdd.ChunkCoord,
+				MakeArrayView(PendingAdd.Transforms.GetData(), ToProcess));
 		}
 
 		TotalInstancesAdded += ToProcess;
