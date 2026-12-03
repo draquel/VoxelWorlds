@@ -186,6 +186,9 @@ struct FScatterDefinition
     bool bEnableCollision = false;            // static: the mesh's collision; skeletal: a capsule per instance (G149)
     float SkeletalCollisionRadius = 0.0f;     // skeletal: the capsule's radius at scale 1; 0 = from the mesh's bounds
     float SkeletalCollisionHeight = 0.0f;     // skeletal: the capsule's height from the base; 0 = the bounds' top
+    bool bTrunkCollision = false;             // static with collision: a pawn meets a capsule round the trunk (G336)
+    float TrunkCollisionRadius = 0.0f;        // its radius at scale 1; 0 = from the mesh's bounds
+    float TrunkCollisionHeight = 0.0f;        // its height from the base; 0 = the bounds' top
     bool bReceivesDecals = true;
 
     // Debug
@@ -936,12 +939,100 @@ through the aim trace as before and its harvest removes the capsule with the ins
 no capsule behind and none twice (24 capsules for 24 junipers before, 0 and 0 away, 24 unique after). Test
 `VoxelWorlds.Scatter.SkeletalCollision`.
 
-A static definition never touches any of it. The diagnostics are `voxel.Scatter.Skinned` (the components, their
+A static definition never touches any of it (its own trunk capsules are [Trunk collision](#trunk-collision-g336) below). The diagnostics are `voxel.Scatter.Skinned` (the components, their
 instances, provider and ticking count, and the collision capsules with their radius and height), `voxel.Scatter.Skinned.TimeRefresh` (what the tick would cost) and
 `voxel.Scatter.Skinned.Sample` (stat unit's times over a few seconds); `voxel.Scatter.Stats hism` lists the skinned
 components per type. The costs and the decision (the skinned instances everywhere, no near range, the static bakes
 retired) are the foliage and bolt plan's F2 and F3 results (`Plugins/WorldWeatherPlugin/Documentation/WEATHER_SYSTEM.md`
 section 10). Test `VoxelWorlds.Scatter.Skeletal`.
+
+### Trunk collision (G336)
+
+A static definition with `bEnableCollision` collides by its mesh's own collision, and a mesh whose body setup uses its
+triangles as its simple collision (`CTF_UseComplexAsSimple`) gives a pawn the whole tree: the Stylized Spruce Forest
+pack's `SM_Spruce_01` to `03` are made so, and a character climbs their trunks (floor normals 0.27 to 0.34 against the
+walkable limit 0.71, which `UVCMovementComponent::FindFloor`'s line trace makes walkable), is held between two trunks,
+stands on a canopy after `vox.TP` (1,258 uu over the ground) and the server and the client disagree where it steps up
+(the corrections at a trunk, `server_corrections.py`). With `bTrunkCollision` such a definition meets a pawn as a capsule
+round its trunk instead, as a skeletal one does (G149):
+
+- **Its HISMs ignore the Pawn channel** (`ConfigureHISMComponent`): every other channel meets the mesh as before (the
+  camera's pull-in, the Visibility channel of the weather's shelter and the dig and place aims, `vox.TP`'s settle and the
+  spawn's floor search on WorldStatic, an arrow's `BlockAllDynamic`).
+- **A trunk component per type and region** (`GetOrCreateTrunkComponent`, named `ISMTrunk_<Name>_<ID>`, at the type's
+  region's origin as its HISM, a dense type's own regions included): a hidden collision-only
+  `UInstancedStaticMeshComponent` of G149's unit capsule (`CreateCapsuleComponent`, shared with the skeletal
+  definitions' collision components), out of the render scene, no tick, no navigation; a static object (`WorldStatic`)
+  that ignores every channel but the Pawn channel, its walkable slope `WalkableSlope_Unwalkable` (the floor search and the
+  landing test read it, so a pawn never stands on a capsule, the top included) and no step up onto it.
+- **A capsule per instance** (`AddTrunkCapsules`, `FTrunkCapsuleSet`: the capsules' ids per chunk), the definition's
+  capsule on the instance's transform (`MakeSkinnedCollisionTransform`: its scale, its tilt when aligned to the surface).
+  The add queue adds a chunk's capsules as it takes its instances (a held batch draws the instances at its write, up to
+  `voxel.Scatter.HISMMaxHoldSeconds` later; the pawn meets the capsules at once), and `ReleaseChunkScatterType` removes
+  them by id first, whatever the pool and the held writes then do with the render instances: so an unload, the distance
+  cleanup, an edit's re-add, an exclusion volume and a harvest (`UpdateChunkTypeInstances`) move them, a compaction or a
+  cleared HISM never touches them (it renumbers render instances, not a chunk's capsules), and `ClearAllInstances` and
+  `Shutdown` clear and destroy the components.
+- **The size**: `TrunkCollisionRadius` and `TrunkCollisionHeight` at scale 1, or from the mesh's bounds when zero
+  (`GetTrunkCollisionCapsule`: G149's rule, a fifth of the smaller horizontal half extent, up to the bounds' top, the
+  radius at most half the height). A conifer's canopy makes that radius two to three times its trunk's: the spruces'
+  bounds give 35 (`SM_Spruce_02`) to 58 (`SM_Spruce_01`). Their trunk, shared by the four meshes, is 15 to 18 uu from the
+  axis between 50 and 100 uu up and 12.5 to 14 between 100 and 150 (their vertices; the flare below 50 reaches 23 to 40),
+  and a pawn-height trace across standing trees meets it at 17.3 at scale 1 (18.4, 16.0 and 14.8 at 80, 120 and 160 uu up
+  on one at 1.17); so the demo's definitions set 18 (`Scripts/configure_trunk_collision.py`: `Spruce01`, `02`, `03` and
+  `05` of `DemoSmoothScatterConfig`), 18 to 27 over their scale range 1 to 1.5, and the height 0 (the bounds' top, 1,625
+  at scale 1: the capsule runs up through the canopy). Another pack's tree takes the setting and its own measured radius;
+  `Scripts/setup_smooth_terrain.py`'s clones clear it, so the Megascans worlds collide as before.
+- **The trade** (D209): a pawn passes through the canopy, the lowest branches (from 150 to 200 uu up at scale 1) among
+  them, where the mesh stopped it; the camera still meets them.
+
+`voxel.Scatter.TrunkCollision 0` ignores the setting (the HISMs block a pawn with the mesh, as before G336), read when a
+renderer starts, for an A/B in one editor; `voxel.Scatter.Stats hism` and the renderer's shutdown line count the trunk
+components, capsules and the time their adds and removals took. Scatter has no net-mode branch: a dedicated server, a
+listen server and a client each build the same capsules from the seed.
+
+Measured on `VoxelDemo` in the editor, the two sides alternated (`Scripts/qa/tree_collision.py`, two rounds, each run a
+fresh world, the wind calmed; the base on `dev` 55dee9d the same as the 0 side):
+
+- **Walks.** Unsteered along the bisector of G328's pair (`HISM_Spruce02_1` at scale 1.28 and `HISM_Spruce01_0` at 1.49,
+  106 uu apart): stopped every time on both sides, with the mesh standing on the ground or a trunk, with the capsules
+  always on the ground: their gap, 106 less 23 and 27, is 56 uu, under the pawn's 68 (the trunks themselves, 22 and 26
+  at the pawn's waist, leave 58), so the stop is the trees' and the steered walks of G328 go round it. A lone spruce
+  (scale 1.17) met 40 and 20 uu left of its centre, at it, and 20 and 40 right: with the mesh stopped at -40 standing on
+  the trunk 58 uu up and dead at -20, and on the trunk 13 to 44 uu up at 0 and 20 (both runs alike); with the capsules it
+  passes at every offset but the centre, never on the tree, and met dead centre (a capsule against a capsule, head-on) it
+  stops on the ground, 2 runs of 2.
+- **Teleport and fall.** `vox.TP` under the canopy (80 uu from the axis, settled): with the mesh the pawn walks on the
+  canopy 1,258 uu over the ground; with the capsules the settle still lands it on the canopy (its trace is WorldStatic),
+  it falls through and stands on the ground 6 uu over it beside the trunk. A drop from 1,200 uu 40 uu from the axis: on
+  the canopy 1,522 uu up against on the ground.
+- **The readers.** At the lone spruce and the pair's larger one, horizontal traces at 10 to 340 uu and down traces: the
+  Visibility channel, the Camera channel, `BlockAll` and an arrow's `BlockAllDynamic` meet the mesh exactly as before
+  (18.4 to 14.8 uu from the axis at 80 to 160 uu up; the canopy's top 1,895 uu up from above); the pawn's sweep and the
+  Pawn channel's sphere (the hostile sweeps, the surface NPCs' floor projection) meet the capsule (21.1 uu at scale 1.17,
+  26.9 at 1.49, at every height to its top) and pass through the canopy down to the ground. The weather's shelter
+  exposure under the canopy is the same on both sides (0.778 and 0.889 at 60 and 120 uu from the lone spruce's axis,
+  0.889 at the pair). A chop fells a spruce and a dig 150 uu from the pair clears its trees on both sides, the capsules
+  with them.
+- **Life.** A capsule for every spruce drawn at each stage, none twice, none left behind (in one run 176, 202 and 219
+  for the three types at the start, 218 Spruce03 after the chop, 160, 193 and 198 after the dig, 101, 95, 101 away and
+  155, 175, 197 back); the 0 side has none.
+- **Server and client.** `server_process.py`, three sessions a side alternated, plain and with `--late-client=20`, all
+  passing: plain, the mesh 0, 0 and 0 corrections, the capsules 1, 1 (1.8 uu where the pawn slides round the lone
+  spruce) and 7 (all after client frames of 710 and 720 ms, G337); with a late player the walker had 7, 6 and 4 with the
+  mesh (11 named at a tree, up to 30.5 uu) and 1, 2 and 4 with the capsules (1.7 to 3.3 uu, none on a tree), the late
+  player 2 or 3 at its spawn on both (G338). `server_ground.py --walk=60` with the capsules, listen and dedicated, steered and
+  not: all four walked 29,128 to 29,552 uu on the server; the steered listen walk met the lone spruce head-on once and
+  stepped round it. Unsteered from G328's pair's side along its bisector the second player stops at the pair (494 uu), as
+  on `dev` with the mesh: the gap, not the collision.
+- **Cost.** A capsule's add or removal about 11 to 12 µs (1,167 to 1,787 capsules added and removed in 25 to 44 ms of a
+  3.5 minute session); a trunk component's bodies are static and nothing runs per frame. Four `stream_probe.py`
+  sessions alternated, four teleports each: the renderer's flush took 45 to 57 ms a 25 s phase with the capsules and 35
+  to 50 without (their adds, under the tick's allowance: its longest tick 1.3 to 2.2 ms on both), and the frame's P50,
+  P95 and P99 were the same (17.0 to 17.8, 21.2 to 24.3, 23.6 to 28.6 ms). VoxelDemo holds 600 to 900 trunk capsules
+  near a player.
+
+Test `VoxelWorlds.Scatter.TrunkCollision`.
 
 ### Assets loaded ahead (G287)
 

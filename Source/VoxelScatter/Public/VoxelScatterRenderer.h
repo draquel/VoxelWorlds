@@ -81,6 +81,20 @@ struct FSkinnedInstanceSet
 };
 
 /**
+ * A static definition's trunk capsules in one region's trunk component (G336), by chunk: added with the chunk's instances
+ * as the add queue takes them and removed by id with their release, whatever the HISM's pool and held writes do with the
+ * render instances (a compaction renumbers the HISM's instances, not a chunk's capsules).
+ */
+struct FTrunkCapsuleSet
+{
+	/** Each chunk's capsules: ChunkCoord -> their ids in the trunk component */
+	TMap<FIntVector, TArray<FPrimitiveInstanceId>> ChunkIds;
+
+	/** Live capsules in the trunk component */
+	int32 Num = 0;
+};
+
+/**
  * Manages HISM (Hierarchical Instanced Static Mesh) components for scatter rendering.
  *
  * Creates one HISM per scatter type (per type and region on a planet, FVoxelScatterHISMKey; voxel.Scatter.RegionChunks) and
@@ -98,6 +112,11 @@ struct FSkinnedInstanceSet
  * its instances added and removed by id (FSkinnedInstanceSet). With
  * bEnableCollision a hidden collision-only UInstancedStaticMeshComponent per type and region holds a capsule per instance
  * (G149), added and removed with the skinned instances.
+ *
+ * A static definition that asks for trunk collision (FScatterDefinition::WantsTrunkCollision, G336) meets a pawn as a round
+ * trunk: its HISM ignores the Pawn channel and a hidden collision-only UInstancedStaticMeshComponent per type and region
+ * (its trunk component) holds a capsule per instance blocking the Pawn channel alone, unwalkable, added with the chunk's
+ * instances and removed with their release (FTrunkCapsuleSet). voxel.Scatter.TrunkCollision 0 ignores the setting.
  *
  * Every definition's assets (the mesh, and for a skeletal one the assembly parts it references; the override materials; a
  * billboard's texture and material) are loaded ahead asynchronously as the definitions load (PreloadDefinition), and a
@@ -508,6 +527,54 @@ public:
 	int32 GetSkinnedCollisionCount() const;
 
 	/**
+	 * Whether a definition's instances meet a pawn as trunk capsules (G336): it asks for it
+	 * (FScatterDefinition::WantsTrunkCollision) and voxel.Scatter.TrunkCollision was on when this renderer initialized.
+	 *
+	 * @param Definition The definition
+	 * @return Whether its HISMs ignore the Pawn channel and its instances get trunk capsules
+	 */
+	bool UsesTrunkCollision(const FScatterDefinition& Definition) const;
+
+	/**
+	 * Every trunk component of a static scatter type (G336), by region.
+	 *
+	 * @param ScatterTypeID Scatter type ID
+	 * @param OutComponents Region and component pairs
+	 */
+	void GetTypeTrunkComponents(int32 ScatterTypeID, TArray<TPair<FIntVector, UInstancedStaticMeshComponent*>>& OutComponents) const;
+
+	/** @return Trunk components made (static definitions using trunk collision, one per type and region; G336) */
+	int32 GetTrunkComponentCount() const { return TrunkComponents.Num(); }
+
+	/** @return Trunk capsules live (one per instance of a static definition using trunk collision; G336) */
+	int32 GetTrunkCapsuleCount() const;
+
+	/**
+	 * A chunk's trunk capsules of a type (G336): the capsules its instances added and its releases have not removed.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param ScatterTypeID Scatter type ID
+	 * @return The capsules
+	 */
+	int32 GetChunkTrunkCapsuleCount(const FIntVector& ChunkCoord, int32 ScatterTypeID) const;
+
+	/**
+	 * A static definition's trunk capsule at instance scale 1 (G336): its TrunkCollisionRadius and TrunkCollisionHeight, a
+	 * zero one from the mesh's bounds as a skeletal definition's (GetSkeletalCollisionCapsule's rule: the radius a fifth of
+	 * the smaller horizontal half extent, the height the bounds' top above the base), the radius at most half the height.
+	 *
+	 * @param Definition The definition
+	 * @param Mesh Its static mesh (loaded), for the bounds; null = the fields alone
+	 * @return X the radius, Y the height (cm); zero when there is none to make
+	 */
+	static FVector2D GetTrunkCollisionCapsule(const FScatterDefinition& Definition, const UStaticMesh* Mesh);
+
+	/** @return Trunk capsules added and removed this session, and the seconds their adds and removals took (G336) */
+	int64 GetTotalTrunkCapsulesAdded() const { return TotalTrunkCapsulesAdded; }
+	int64 GetTotalTrunkCapsulesRemoved() const { return TotalTrunkCapsulesRemoved; }
+	double GetTrunkCapsuleSeconds() const { return TrunkCapsuleSeconds; }
+
+	/**
 	 * A skeletal definition's collision capsule at instance scale 1 (G149): its SkeletalCollisionRadius and
 	 * SkeletalCollisionHeight, a zero one from the mesh's bounds (the radius a fifth of the smaller horizontal half extent,
 	 * the height the bounds' top above the base), the radius at most half the height.
@@ -659,6 +726,49 @@ protected:
 	UStaticMesh* GetCollisionCapsuleMesh();
 
 	/**
+	 * A hidden collision-only component of the unit capsule at a region's origin (G149, G336): never in the render scene, no
+	 * tick, no navigation, static; the caller sets what it blocks.
+	 *
+	 * @param Name The component's name (made unique in the container)
+	 * @param Origin The component's place: its region's origin (the capsules are local to it)
+	 * @return The component, not registered (the caller sets its collision and registers it); null when the capsule mesh
+	 *         could not be made
+	 */
+	UInstancedStaticMeshComponent* CreateCapsuleComponent(const FName& Name, const FVector& Origin);
+
+	/**
+	 * Get or create a static definition's trunk component in a region (G336): a capsule component that blocks the Pawn
+	 * channel alone and that no pawn can stand on (its walkable slope unwalkable).
+	 *
+	 * @param Definition The definition (UsesTrunkCollision)
+	 * @param Region The type's region (GetTypeRegions)
+	 * @return The component; null when the capsule mesh could not be made
+	 */
+	UInstancedStaticMeshComponent* GetOrCreateTrunkComponent(const FScatterDefinition& Definition, const FIntVector& Region);
+
+	/**
+	 * Add trunk capsules for a chunk's instances of a static definition (G336), in the type's region's trunk component.
+	 *
+	 * @param Definition The definition (UsesTrunkCollision)
+	 * @param Key The definition and region
+	 * @param Mesh The definition's mesh (the HISM's), for a capsule size taken from its bounds
+	 * @param ChunkCoord The chunk
+	 * @param Transforms The instances' world transforms
+	 */
+	void AddTrunkCapsules(const FScatterDefinition& Definition, const FVoxelScatterHISMKey& Key, const UStaticMesh* Mesh,
+		const FIntVector& ChunkCoord, TConstArrayView<FTransform> Transforms);
+
+	/**
+	 * Remove a chunk's trunk capsules of a type (G336): with its instances' release (an unload, the distance cleanup, an edit,
+	 * an exclusion volume, a harvest).
+	 *
+	 * @param Key The definition and region
+	 * @param ChunkCoord The chunk
+	 * @return The capsules removed
+	 */
+	int32 RemoveTrunkCapsules(const FVoxelScatterHISMKey& Key, const FIntVector& ChunkCoord);
+
+	/**
 	 * Add a chunk's instances of a skeletal definition to its region's component (world transforms, stored local to it), and
 	 * with bEnableCollision their capsules to its region's collision component (G149).
 	 *
@@ -742,6 +852,27 @@ protected:
 	/** The unit capsule the collision components instance (GetCollisionCapsuleMesh) */
 	UPROPERTY()
 	TObjectPtr<UStaticMesh> CollisionCapsuleMesh;
+
+	/** Trunk components per static scatter type using trunk collision and region (G336) */
+	TMap<FVoxelScatterHISMKey, TObjectPtr<UInstancedStaticMeshComponent>> TrunkComponents;
+
+	/** Every trunk component (keeps TrunkComponents' values referenced for the garbage collector) */
+	UPROPERTY()
+	TArray<TObjectPtr<UInstancedStaticMeshComponent>> AllTrunkComponents;
+
+	/** The capsules of each trunk component, by chunk (G336) */
+	TMap<FVoxelScatterHISMKey, FTrunkCapsuleSet> TrunkCapsules;
+
+	/** The static definitions warned of once that no trunk capsule could be made for them (G336) */
+	TSet<int32> TrunkWarnings;
+
+	/** voxel.Scatter.TrunkCollision when this renderer initialized: a definition's bTrunkCollision applies (G336) */
+	bool bTrunkCollisionOn = true;
+
+	/** Trunk capsules added and removed this session, and the seconds their adds and removals took (G336) */
+	int64 TotalTrunkCapsulesAdded = 0;
+	int64 TotalTrunkCapsulesRemoved = 0;
+	double TrunkCapsuleSeconds = 0.0;
 
 	/**
 	 * A definition's asynchronous load (PreloadDefinition): the assets it is for, the handle keeping them loaded for the
