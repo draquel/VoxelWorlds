@@ -122,10 +122,11 @@ public:
 	 * parameters "FadeAlpha" (dither threshold) and "FadeInvert" (0 = dither in, 1 = dither
 	 * out) driving OpacityMask via DitherTemporalAA.
 	 *
-	 * If never called, the component auto-derives it when SetMaterial runs: base material
-	 * "<Path>/M_Foo" looks for "<Path>/M_Foo_Fade". No fade material = instant swaps (legacy).
-	 * Note: name-derived materials are soft references — packaged games should either assign
-	 * this explicitly or ensure the _Fade asset is cooked.
+	 * If never called, the component finds it when SetMaterial runs: the world's fade material
+	 * (SetWorldFadeMaterial) if it has one, else the base material's companion by name, "<Path>/M_Foo"
+	 * looks for "<Path>/M_Foo_Fade" (GetDerivedFadeMaterialPath). No fade material = instant swaps.
+	 * A name alone is no reference a cook follows: AVoxelWorldActor records the companion as its
+	 * FadeMaterial when its level is cooked, so a packaged game has it (G342).
 	 *
 	 * @param InFadeMaterial Masked fade material, or nullptr to disable crossfading
 	 */
@@ -135,6 +136,24 @@ public:
 	/** Get the active fade material (explicit or auto-derived), null if crossfade unavailable */
 	UFUNCTION(BlueprintPure, Category = "Voxel|LOD")
 	UMaterialInterface* GetFadeMaterial() const { return FadeMaterial; }
+
+	/**
+	 * The world's fade material (AVoxelWorldActor::FadeMaterial; the renderer sets it before registration). It comes
+	 * before the companion found by name, and a cooked world names it this way (G342). Ignored after an explicit
+	 * SetFadeMaterial. A path that does not load logs a warning and the name-derived companion is used.
+	 *
+	 * @param InFadeMaterial The world's fade material, or a null path for the companion by name
+	 */
+	void SetWorldFadeMaterial(const FSoftObjectPath& InFadeMaterial);
+
+	/**
+	 * The fade companion of a terrain material by name: its base material's (the parents of instances walked)
+	 * "<Package>_Fade.<Name>_Fade". Null for an engine material or none. Says nothing of whether the asset exists.
+	 *
+	 * @param Material The terrain material (an instance or a base material)
+	 * @return The companion's path, or a null path
+	 */
+	static FSoftObjectPath GetDerivedFadeMaterialPath(const UMaterialInterface* Material);
 
 	// ==================== Water Tile Management ====================
 
@@ -686,12 +705,18 @@ private:
 
 	// ==================== Mesh-Swap Crossfade State ====================
 
-	/** Masked fade material (explicit via SetFadeMaterial, or auto-derived from the base material name) */
+	/** Masked fade material (explicit via SetFadeMaterial, the world's, or auto-derived from the base material name) */
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInterface> FadeMaterial;
 
 	/** True once SetFadeMaterial was called explicitly — auto-derivation stops overriding it */
 	bool bExplicitFadeMaterial = false;
+
+	/** The world's fade material (SetWorldFadeMaterial); null for the companion by name */
+	FSoftObjectPath WorldFadeMaterialPath;
+
+	/** WorldFadeMaterialPath's warning given once (a path that does not load) */
+	bool bWorldFadeMaterialWarned = false;
 
 	/** MID pools (GC owners). "In" MIDs have FadeInvert=0, "Out" MIDs FadeInvert=1. */
 	UPROPERTY(Transient)
@@ -799,7 +824,7 @@ private:
 	/** Return a fade's MIDs to the cooling lists */
 	void RetireFadeMIDs(FActiveChunkFade& Fade);
 
-	/** Auto-derive FadeMaterial from the current material's base ("M_Foo" -> "M_Foo_Fade") unless explicitly set */
+	/** Resolve FadeMaterial unless explicitly set: the world's (SetWorldFadeMaterial), else the base's ("M_Foo" -> "M_Foo_Fade") */
 	void RefreshDerivedFadeMaterial();
 
 	/** Send the fade material + its relevance to a scene proxy (explicit target — CreateSceneProxy syncs before SceneProxy is assigned) */

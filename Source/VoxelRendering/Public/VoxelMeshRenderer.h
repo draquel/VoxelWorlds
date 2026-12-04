@@ -92,6 +92,15 @@ public:
 	virtual void SetMaterialAtlas(UVoxelMaterialAtlas* Atlas) override;
 	virtual UVoxelMaterialAtlas* GetMaterialAtlas() const override;
 
+	/**
+	 * The world's crossfade material (AVoxelWorldActor::FadeMaterial), given to every region component
+	 * (UVoxelRegionComponent::SetWorldFadeMaterial). A null path: each component finds the terrain material's companion
+	 * by name. Call before Initialize to have the first components use it.
+	 *
+	 * @param FadeMaterial The world's fade material, or a null path
+	 */
+	void SetFadeMaterial(const FSoftObjectPath& FadeMaterial);
+
 	// Water Tile Support
 	virtual void UpdateWaterTileMesh(
 		const FIntVector2& TileCoord,
@@ -248,6 +257,9 @@ private:
 
 	/** Current terrain material */
 	TWeakObjectPtr<UMaterialInterface> CurrentMaterial;
+
+	/** The world's crossfade material (SetFadeMaterial); null for the companion by name */
+	FSoftObjectPath CurrentFadeMaterialPath;
 
 	/** Current water material */
 	TWeakObjectPtr<UMaterialInterface> CurrentWaterMaterial;

@@ -49,6 +49,8 @@ public class VoxelStreaming : ModuleRules
 		if (Target.bBuildEditor)
 		{
 			PrivateDependencyModuleNames.Add("UnrealEd");
+			// Streaming.CookedFadeMaterial: a cook's save context needs a target platform (G342)
+			PrivateDependencyModuleNames.Add("TargetPlatform");
 		}
 
 		DynamicallyLoadedModuleNames.AddRange(

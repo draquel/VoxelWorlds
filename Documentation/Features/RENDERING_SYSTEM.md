@@ -521,8 +521,19 @@ level (0.96 against 0.97), so what is left on screen is the screen traces' view 
 
 A chunk's mesh is never swapped in one frame. When a chunk re-meshes (an LOD change, a correction) the proxy keeps the
 previous mesh and draws both with complementary dither masks for `voxel.MeshFade.Duration` (0.35 s) through the
-auto-derived Masked `<Master>_Fade` material; `voxel.MeshFade 0` swaps at once. `FVoxelFadeScheduler` keeps the clock:
+Masked fade material; `voxel.MeshFade 0` swaps at once. `FVoxelFadeScheduler` keeps the clock:
 interiors and seam buckets share one scheduler so everything released together fades together.
+
+- **The fade material.** The world actor's `FadeMaterial` if it names one, else the terrain material's companion by
+  name: its base material's `<Base>_Fade` beside it (`M_VoxelMaster_Fade` for `M_VoxelMaster` and its instances,
+  `UVoxelRegionComponent::GetDerivedFadeMaterialPath`); none (an engine material, no companion) swaps at once. A name is
+  no reference the cooker follows, so a packaged game had no crossfade until G342 (2026-12-04): the cook of a level now
+  records the companion as its world actor's `FadeMaterial` when that is None (`AVoxelWorldActor::PreSave`, a save
+  with a target platform only), a soft reference the cooker takes, and the region components use the world's before
+  the name (`SetWorldFadeMaterial`, through `FVoxelMeshRenderer::SetFadeMaterial`). An editor save keeps None, so in
+  the editor the companion follows `VoxelMaterial` as before. A world actor spawned at runtime, never saved in a
+  cooked level, records nothing: it names its fade material itself or ships the companion another way. Test
+  `Streaming.CookedFadeMaterial` (headless too); the packaged game's record is under G342 in `Documentation/FINDINGS.md`.
 
 - **Holds** (R24). An LOD-change interior swap holds at the old mesh until its rebuilt seams land, then fades in with
   them (`voxel.MeshFade.SeamHoldMs`, 1,000 ms, a failsafe; a ring sweep releases in 0.2-0.6 s). The chunk manager

@@ -7,7 +7,10 @@
 #include "VoxelMaterialAtlas.h"
 #include "DistanceBandLODStrategy.h"
 #include "VoxelMeshRenderer.h"
+#include "VoxelRegionComponent.h"
 #include "Engine/World.h"
+#include "Misc/PackageName.h"
+#include "UObject/ObjectSaveContext.h"
 
 AVoxelWorldActor::AVoxelWorldActor()
 {
@@ -16,6 +19,33 @@ AVoxelWorldActor::AVoxelWorldActor()
 
 	// Create chunk manager component
 	ChunkManager = CreateDefaultSubobject<UVoxelChunkManager>(TEXT("ChunkManager"));
+}
+
+void AVoxelWorldActor::PreSave(FObjectPreSaveContext ObjectSaveContext)
+{
+	Super::PreSave(ObjectSaveContext);
+
+	// Only a cook: an editor save keeps None, so the companion keeps following VoxelMaterial there
+	if (ObjectSaveContext.IsCooking())
+	{
+		RecordFadeMaterialForCook();
+	}
+}
+
+bool AVoxelWorldActor::RecordFadeMaterialForCook()
+{
+	if (!FadeMaterial.IsNull() || !VoxelMaterial)
+	{
+		return false;
+	}
+	const FSoftObjectPath Companion = UVoxelRegionComponent::GetDerivedFadeMaterialPath(VoxelMaterial);
+	if (Companion.IsNull() || !FPackageName::DoesPackageExist(Companion.GetLongPackageName()))
+	{
+		return false;
+	}
+	FadeMaterial = TSoftObjectPtr<UMaterialInterface>(Companion);
+	UE_LOG(LogVoxelStreaming, Log, TEXT("VoxelWorldActor %s: the cook records the fade material %s (G342)"), *GetName(), *Companion.ToString());
+	return true;
 }
 
 void AVoxelWorldActor::BeginPlay()
@@ -142,6 +172,8 @@ void AVoxelWorldActor::InitializeVoxelWorld()
 
 	// Set material BEFORE Initialize - REQUIRED for Custom VF renderer
 	// The scene proxy is created during Initialize, so material must be set first
+	// The world's crossfade material, if it names one (a cooked world does, G342), before the terrain material
+	CustomVFRenderer->SetFadeMaterial(FadeMaterial.ToSoftObjectPath());
 	if (VoxelMaterial)
 	{
 		CustomVFRenderer->SetMaterial(VoxelMaterial);
