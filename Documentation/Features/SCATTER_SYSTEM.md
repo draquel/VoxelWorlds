@@ -922,6 +922,23 @@ components.
   most half the height). The Utah Junipers' stages A, B, C come out at 59 x 464, 42 x 276 and 17 x 211 cm (a stage A's
   trunk is about a metre across at its base); the canopy stays passable, as the old static bakes' was (they had no
   simple collision at all, only their triangles for traces).
+- **What the engine builds, and a ray along the axis (G339).** Chaos makes each instance's body from the sphyl scaled
+  by the instance's transform (`FKSphylElem::GetFinalScaled`): a capsule with a cylinder, its radius 50 times the larger
+  of X and Y, its cylinder the height less two radii (1,860 uu for a spruce's trunk of 21.1 x 1,902), so the unit
+  capsule's zero length never reaches a query. A ray down a capsule's axis meets a fault of the engine's ray against a
+  capsule (Chaos' `RayCapsule`, 5.8.4), every capsule's, a character's `UCapsuleComponent` too: it starts the ray where
+  the ray enters the capsule's bounding box, on the axis the cap's apex, and when its overlap test misses that point by
+  a rounding the cap sphere's test takes it as inside and returns a time with no point and no normal. The hit's
+  `Distance` and `Location` are right; its `ImpactPoint` and `ImpactNormal` are what an earlier query left (the base
+  when none had run). Within 0.05 uu of the axis (the instance's own float rounding widens the line) a ray or a sphere
+  sweep down reports such a point at 28% of 400 trunk-sized capsules and 18 of `VoxelDemo`'s 65 trunks near its lone
+  spruce, at 0.1 uu at none; a horizontal ray exactly through the axis along the capsule's own X or Y passes through it
+  (about 40%), at 0.001 uu aside or at any other heading none does. No reader traces so (a pawn's movement sweeps a
+  capsule and its floor trace starts at its centre, which a trunk keeps 52 to 61 uu from its axis; the surface NPCs'
+  floor projection skips scatter components), nothing in the project can change the engine's test, and another shape
+  would cost a cook or only move the line, so the capsule stays as it is; a reader that needs the point of a hit on a
+  capsule from straight above takes its `Location`. An engine upgrade measures it again (G339's row in
+  `Documentation/FINDINGS.md`).
 - **Out of the render scene.** The component is hidden, casts nothing and is never added to the scene
   (`UPrimitiveComponent::ShouldComponentAddToScene`), so it costs only its physics bodies; it blocks every channel as a
   static definition's HISM does, does not tick and does not affect navigation.
