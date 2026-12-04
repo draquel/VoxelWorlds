@@ -34,6 +34,9 @@ public:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Tick(float DeltaSeconds) override;
 
+	/** At a cook, records the terrain material's fade companion as FadeMaterial when it names none (RecordFadeMaterialForCook) */
+	virtual void PreSave(FObjectPreSaveContext ObjectSaveContext) override;
+
 	// ==================== Configuration ====================
 
 	/** Optional configuration asset. If null, default config is created. */
@@ -67,6 +70,16 @@ public:
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Rendering")
 	TObjectPtr<UMaterialInterface> VoxelMaterial;
+
+	/**
+	 * The Masked material the LOD crossfade (voxel.MeshFade) draws with: a variant of VoxelMaterial's base with the
+	 * FadeAlpha and FadeInvert parameters (RENDERING_SYSTEM.md, "Crossfades"). None: the base material's companion by
+	 * name, "<Base>_Fade" beside it (M_VoxelMaster_Fade for M_VoxelMaster and its instances). A name is no reference the
+	 * cooker follows, so a cook of this actor's level records the companion here when it is None (PreSave, G342): a
+	 * packaged game has its fade material, and the editor's asset keeps None.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Voxel|Rendering")
+	TSoftObjectPtr<UMaterialInterface> FadeMaterial;
 
 	/**
 	 * Material atlas for texture lookup and face variants.
@@ -121,6 +134,15 @@ public:
 	/** Whether BeginPlay built the world (the chunk manager streams). */
 	UFUNCTION(BlueprintCallable, Category = "Voxel")
 	bool IsVoxelWorldInitialized() const { return bIsVoxelWorldInitialized; }
+
+	/**
+	 * Name the fade material a cook must take: when FadeMaterial is None, set it to VoxelMaterial's companion by name
+	 * (UVoxelRegionComponent::GetDerivedFadeMaterialPath) if that asset exists. PreSave calls it at a cook only, so the
+	 * cooked actor carries a soft reference the cooker follows (G342); a world that names its own is left as it is.
+	 *
+	 * @return True if FadeMaterial was set
+	 */
+	bool RecordFadeMaterialForCook();
 
 protected:
 	/** Initialize the voxel world systems */

@@ -1844,6 +1844,45 @@ void UVoxelRegionComponent::RetireFadeMIDs(FActiveChunkFade& Fade)
 	}
 }
 
+void UVoxelRegionComponent::SetWorldFadeMaterial(const FSoftObjectPath& InFadeMaterial)
+{
+	check(IsInGameThread());
+	if (WorldFadeMaterialPath == InFadeMaterial)
+	{
+		return;
+	}
+	WorldFadeMaterialPath = InFadeMaterial;
+	bWorldFadeMaterialWarned = false;
+	RefreshDerivedFadeMaterial();
+}
+
+FSoftObjectPath UVoxelRegionComponent::GetDerivedFadeMaterialPath(const UMaterialInterface* Material)
+{
+	// The active material is usually the runtime atlas MID — walk instance parents to the
+	// base asset material, whose package name can derive the companion asset path.
+	const UMaterialInterface* Base = Material;
+	while (const UMaterialInstance* Instance = Cast<UMaterialInstance>(Base))
+	{
+		if (!Instance->Parent)
+		{
+			break;
+		}
+		Base = Instance->Parent;
+	}
+
+	const UMaterial* BaseMaterial = Cast<UMaterial>(Base);
+	if (!BaseMaterial)
+	{
+		return FSoftObjectPath();
+	}
+	const FString PackageName = BaseMaterial->GetOutermost()->GetName();
+	if (PackageName.StartsWith(TEXT("/Engine/")))
+	{
+		return FSoftObjectPath();
+	}
+	return FSoftObjectPath(FString::Printf(TEXT("%s_Fade.%s_Fade"), *PackageName, *BaseMaterial->GetName()));
+}
+
 void UVoxelRegionComponent::RefreshDerivedFadeMaterial()
 {
 	if (bExplicitFadeMaterial)
@@ -1853,25 +1892,25 @@ void UVoxelRegionComponent::RefreshDerivedFadeMaterial()
 
 	UMaterialInterface* NewFadeMaterial = nullptr;
 
-	// The active material is usually the runtime atlas MID — walk instance parents to the
-	// base asset material, whose package name can derive the companion asset path.
-	UMaterialInterface* Base = VoxelMaterial;
-	while (UMaterialInstance* Instance = Cast<UMaterialInstance>(Base))
+	// The world's fade material first: a cooked world names it (AVoxelWorldActor records the companion at the cook,
+	// G342), so a packaged game has it; a name alone is no reference the cooker follows
+	if (!WorldFadeMaterialPath.IsNull())
 	{
-		if (!Instance->Parent)
+		NewFadeMaterial = Cast<UMaterialInterface>(WorldFadeMaterialPath.TryLoad());
+		if (!NewFadeMaterial && !bWorldFadeMaterialWarned)
 		{
-			break;
+			bWorldFadeMaterialWarned = true;
+			UE_LOG(LogVoxelRendering, Warning, TEXT("UVoxelRegionComponent: the world's fade material %s does not load; the companion by name is used"),
+				*WorldFadeMaterialPath.ToString());
 		}
-		Base = Instance->Parent;
 	}
 
-	if (UMaterial* BaseMaterial = Cast<UMaterial>(Base))
+	if (!NewFadeMaterial)
 	{
-		const FString PackageName = BaseMaterial->GetOutermost()->GetName();
-		if (!PackageName.StartsWith(TEXT("/Engine/")))
+		const FSoftObjectPath DerivedPath = GetDerivedFadeMaterialPath(VoxelMaterial);
+		if (!DerivedPath.IsNull())
 		{
-			const FString FadeObjectPath = FString::Printf(TEXT("%s_Fade.%s_Fade"), *PackageName, *BaseMaterial->GetName());
-			NewFadeMaterial = Cast<UMaterialInterface>(FSoftObjectPath(FadeObjectPath).TryLoad());
+			NewFadeMaterial = Cast<UMaterialInterface>(DerivedPath.TryLoad());
 		}
 	}
 

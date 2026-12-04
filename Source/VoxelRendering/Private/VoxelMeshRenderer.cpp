@@ -161,7 +161,9 @@ UVoxelRegionComponent* FVoxelMeshRenderer::CreateRegionComponent(const FIntVecto
 	Component->SetUsingAbsoluteScale(true);
 	Component->SetWorldLocation(Regions.GetRegionOrigin(Region));
 
-	// Set initial material BEFORE registration - scene proxy is created during RegisterComponent
+	// The world's crossfade material (G342), then the terrain material, BEFORE registration - scene proxy is created during
+	// RegisterComponent
+	Component->SetWorldFadeMaterial(CurrentFadeMaterialPath);
 	if (CurrentMaterial.IsValid())
 	{
 		Component->SetMaterial(0, CurrentMaterial.Get());
@@ -522,6 +524,21 @@ void FVoxelMeshRenderer::SetMaterial(UMaterialInterface* Material)
 		if (Pair.Value)
 		{
 			Pair.Value->SetMaterial(0, Material);
+		}
+	}
+}
+
+void FVoxelMeshRenderer::SetFadeMaterial(const FSoftObjectPath& FadeMaterial)
+{
+	check(IsInGameThread());
+
+	CurrentFadeMaterialPath = FadeMaterial;
+
+	for (const TPair<FIntVector, TObjectPtr<UVoxelRegionComponent>>& Pair : RegionComponents)
+	{
+		if (Pair.Value)
+		{
+			Pair.Value->SetWorldFadeMaterial(FadeMaterial);
 		}
 	}
 }

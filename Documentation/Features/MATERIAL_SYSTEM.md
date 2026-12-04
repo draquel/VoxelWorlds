@@ -966,7 +966,7 @@ See [MASTER_MATERIAL_SETUP.md](../Guides/MASTER_MATERIAL_SETUP.md) for detailed 
 
 **Material Assets (`/VoxelWorlds/Materials/`):**
 - `M_VoxelMaster` - Unified master material
-- `M_VoxelMaster_Fade` - The crossfade twin (Masked)
+- `M_VoxelMaster_Fade` - The crossfade twin (Masked), found by name beside its master; a cook records it as the world actor's `FadeMaterial` (G342, `RENDERING_SYSTEM.md` "Crossfades"). A master of a world's own gets crossfades with a `<Name>_Fade` twin beside it, or one named in the actor's `FadeMaterial`
 - `MI_VoxelMaster_Nanite` - The terrain on Nanite's opaque section (D161, "The Terrain on Nanite")
 - `M_VoxelMaster_Tessellated`, `MI_VoxelMaster_Tessellated` - The tessellated variant a world can choose (D163)
 - `MI_VoxelDefault` - Default material instance
