@@ -584,6 +584,14 @@ static TAutoConsoleVariable<int32> CVarSnapshotMaxAgeTicks(
 	     "every 64 ticks (world modes review G69)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarSnapshotReleaseOnWorker(
+	TEXT("voxel.Snapshot.ReleaseOnWorker"),
+	1,
+	TEXT("1 = the snapshot cache's age sweep hands the arrays and shells it evicts to a worker task, which drops them (a "
+	     "sweep's frees took 10 to 30 ms of the game thread in a packaged game, G344); 0 = they are freed in the sweep, on "
+	     "the game thread, as before. What is evicted, and when, is the same either way."),
+	ECVF_Default);
+
 static TAutoConsoleVariable<int32> CVarFarCompressionCodec(
 	TEXT("voxel.FarCompression.Codec"),
 	3, // Oodle — bake-off winner (best ratio + fastest encode/decode; de-interleave hurts on
@@ -7003,32 +7011,7 @@ void UVoxelChunkManager::TickSeamScheduler()
 	++SeamTickCounter;
 	if ((SeamTickCounter & 63) == 0)
 	{
-		const uint64 MaxAge = static_cast<uint64>(FMath::Max(1, CVarSnapshotMaxAgeTicks.GetValueOnGameThread()));
-		for (auto It = FaceSlabsCache.CreateIterator(); It; ++It)
-		{
-			if (SeamTickCounter - It->Value.LastUsedTick > MaxAge)
-			{
-				It.RemoveCurrent();
-			}
-		}
-		for (auto It = RecentlyEvictedSnapshots.CreateIterator(); It; ++It)
-		{
-			if (SeamTickCounter - It->Value > 600)
-			{
-				It.RemoveCurrent();
-			}
-		}
-		for (auto It = VoxelSnapshotCache.CreateIterator(); It; ++It)
-		{
-			if (SeamTickCounter - It->Value.LastUsedTick > MaxAge)
-			{
-				RecentlyEvictedSnapshots.Add(It->Key, SeamTickCounter);
-				++SnapshotCounters.EvictedByAge;
-				SnapshotCounters.EvictedByAgeUnread += (It->Value.Hits == 0) ? 1 : 0;
-				SnapshotCounters.EvictedAgeTicksSum += static_cast<int64>(SeamTickCounter - It->Value.CreatedTick);
-				It.RemoveCurrent();
-			}
-		}
+		SweepSnapshotCaches();
 	}
 
 	// Instrumentation: the frame time this tick runs in, so cap sweeps can see their frame cost.
@@ -7041,7 +7024,10 @@ void UVoxelChunkManager::TickSeamScheduler()
 	}
 
 	// Drain finished async seam meshes first — frees in-flight slots for this tick's dispatches.
-	ProcessCompletedSeamMeshes();
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_ProcessCompleted);
+		ProcessCompletedSeamMeshes();
+	}
 
 	// Enable/debug flags were synced early in TickComponent so this tick's generation/meshing
 	// completions already registered into the registry. Here we only schedule + process.
@@ -7049,7 +7035,10 @@ void UVoxelChunkManager::TickSeamScheduler()
 	// the job processor. Both are budget-capped so the per-tick cost stays bounded.
 	const FIntVector ViewerChunk = WorldToChunkCoord(CurrentViewerPosition);
 	const int32 NearRadius = FMath::Max(0, CVarSeamNearChunkRadius.GetValueOnGameThread());
-	SeamRegistry->ScheduleReadySeams(ViewerChunk, NearRadius, FMath::Max(0, CVarSeamMaxSchedulePerTick.GetValueOnGameThread()));
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Schedule);
+		SeamRegistry->ScheduleReadySeams(ViewerChunk, NearRadius, FMath::Max(0, CVarSeamMaxSchedulePerTick.GetValueOnGameThread()));
+	}
 
 	const int32 MaxJobs = FMath::Max(0, CVarSeamMaxJobsPerTick.GetValueOnGameThread());
 	// Pop jobs (bounded by the free in-flight slots) and run the mode-matched seam mesher on the
@@ -7065,6 +7054,7 @@ void UVoxelChunkManager::TickSeamScheduler()
 	}
 	if (DrainBudget > 0)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Dispatch);
 		TArray<FVoxelSeamJob> Jobs;
 		SeamRegistry->DrainSeamJobs(Jobs, DrainBudget);
 		for (const FVoxelSeamJob& Job : Jobs)
@@ -7076,8 +7066,12 @@ void UVoxelChunkManager::TickSeamScheduler()
 	// Release LOD transitions whose seams have all landed (results were submitted at the top
 	// of this tick, deferred buckets just below), or that hit the hold cap (R24). Everything released here
 	// starts fading on one clock.
-	FlushDueSeamBuckets();
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_FlushBuckets);
+		FlushDueSeamBuckets();
+	}
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_HoldReleases);
 		FVoxelSeamTransitionHolds::FRelease Released;
 		const double HoldSeconds = FMath::Max(0, CVarSeamHoldMs.GetValueOnGameThread()) / 1000.0;
 		SeamHolds.CollectReleases(SeamRegistry->NowSeconds(), HoldSeconds, Released);
@@ -7608,6 +7602,116 @@ void UVoxelChunkManager::SubmitSeamOwnerBucket(const FIntVector& Owner)
 		MeshRenderer->SetSeamFadeHold(Owner, true);
 	}
 	MeshRenderer->UpdateSeamMeshFromCPU(Owner, 0, MinLOD, MoveTemp(Merged), /*bCrossfade*/ true);
+}
+
+void UVoxelChunkManager::SweepSnapshotCaches()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_SnapshotSweep);
+	const double SweepStart = FPlatformTime::Seconds();
+	const uint64 MaxAge = static_cast<uint64>(FMath::Max(1, CVarSnapshotMaxAgeTicks.GetValueOnGameThread()));
+	// G344: an evicted entry is often the last holder of its array (a 64^3 chunk's snapshot is 1 MB), and freeing a
+	// sweep's arrays took 10 to 30 ms of the game thread in a packaged game. They are handed to a worker that drops them.
+	const bool bReleaseOnWorker = CVarSnapshotReleaseOnWorker.GetValueOnGameThread() != 0;
+	TArray<TSharedPtr<const TArray<FVoxelData>>> ArraysToRelease;
+	TArray<TSharedPtr<const FVoxelFaceSlabs>> ShellsToRelease;
+	int32 ShellsEvicted = 0, ShellsLast = 0, SnapsEvicted = 0, SnapsLast = 0;
+	int64 ShellBytesLast = 0, SnapBytesLast = 0;
+	const int32 ShellsSeen = FaceSlabsCache.Num();
+	for (auto It = FaceSlabsCache.CreateIterator(); It; ++It)
+	{
+		if (SeamTickCounter - It->Value.LastUsedTick > MaxAge)
+		{
+			++ShellsEvicted;
+			if (It->Value.Shell.IsValid() && It->Value.Shell.IsUnique())
+			{
+				++ShellsLast;
+				ShellBytesLast += It->Value.Shell->GetAllocatedSize();
+			}
+			if (bReleaseOnWorker && It->Value.Shell.IsValid())
+			{
+				ShellsToRelease.Add(MoveTemp(It->Value.Shell));
+			}
+			It.RemoveCurrent();
+		}
+	}
+	for (auto It = RecentlyEvictedSnapshots.CreateIterator(); It; ++It)
+	{
+		if (SeamTickCounter - It->Value > 600)
+		{
+			It.RemoveCurrent();
+		}
+	}
+	const int32 SnapsSeen = VoxelSnapshotCache.Num();
+	for (auto It = VoxelSnapshotCache.CreateIterator(); It; ++It)
+	{
+		if (SeamTickCounter - It->Value.LastUsedTick > MaxAge)
+		{
+			++SnapsEvicted;
+			if (It->Value.Data.IsValid() && It->Value.Data.IsUnique())
+			{
+				++SnapsLast;
+				SnapBytesLast += It->Value.Data->GetAllocatedSize();
+			}
+			if (bReleaseOnWorker && It->Value.Data.IsValid())
+			{
+				ArraysToRelease.Add(MoveTemp(It->Value.Data));
+			}
+			RecentlyEvictedSnapshots.Add(It->Key, SeamTickCounter);
+			++SnapshotCounters.EvictedByAge;
+			SnapshotCounters.EvictedByAgeUnread += (It->Value.Hits == 0) ? 1 : 0;
+			SnapshotCounters.EvictedAgeTicksSum += static_cast<int64>(SeamTickCounter - It->Value.CreatedTick);
+			It.RemoveCurrent();
+		}
+	}
+
+	// Where the sweep's last references were dropped (G344; voxel.Snapshot.Stats)
+	const int64 LastRefs = SnapsLast + ShellsLast;
+	const int64 LastBytes = SnapBytesLast + ShellBytesLast;
+	if (bReleaseOnWorker)
+	{
+		SnapshotCounters.SweepReleasedOnWorker += LastRefs;
+		SnapshotCounters.SweepReleasedOnWorkerBytes += LastBytes;
+	}
+	else
+	{
+		SnapshotCounters.SweepFreedOnGameThread += LastRefs;
+		SnapshotCounters.SweepFreedOnGameThreadBytes += LastBytes;
+	}
+	if (ArraysToRelease.Num() > 0 || ShellsToRelease.Num() > 0)
+	{
+		// Each release waits for the one before, so waiting for the last waits for all (WaitForSnapshotReleases). The task
+		// holds no reference to the manager: what it drops outlives a world torn down meanwhile.
+		LastSnapshotRelease = UE::Tasks::Launch(UE_SOURCE_LOCATION,
+			[Arrays = MoveTemp(ArraysToRelease), Shells = MoveTemp(ShellsToRelease)]() mutable
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SnapshotRelease);
+				Arrays.Empty();
+				Shells.Empty();
+			},
+			UE::Tasks::Prerequisites(LastSnapshotRelease), UE::Tasks::ETaskPriority::BackgroundNormal);
+	}
+
+	// A sweep of a millisecond or more, with what it evicted and the last references it dropped (G344)
+	const double SweepMs = (FPlatformTime::Seconds() - SweepStart) * 1000.0;
+	++SnapshotCounters.Sweeps;
+	SnapshotCounters.SweepMaxLastBytes = FMath::Max(SnapshotCounters.SweepMaxLastBytes, LastBytes);
+	SnapshotCounters.SweepMaxMs = FMath::Max(SnapshotCounters.SweepMaxMs, SweepMs);
+	if (SweepMs >= 1.0)
+	{
+		UE_LOG(LogVoxelStreaming, Log,
+			TEXT("[SnapSweep] t=%.1f ms=%.2f %s | shells %d of %d evicted, %d last %.1f MB | snapshots %d of %d evicted, %d last %.1f MB"),
+			GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f, SweepMs, bReleaseOnWorker ? TEXT("released on a worker") : TEXT("freed here"),
+			ShellsEvicted, ShellsSeen, ShellsLast, ShellBytesLast / (1024.0 * 1024.0),
+			SnapsEvicted, SnapsSeen, SnapsLast, SnapBytesLast / (1024.0 * 1024.0));
+	}
+}
+
+void UVoxelChunkManager::WaitForSnapshotReleases()
+{
+	if (LastSnapshotRelease.IsValid())
+	{
+		LastSnapshotRelease.Wait();
+	}
 }
 
 void UVoxelChunkManager::FlushDueSeamBuckets()
@@ -8262,14 +8366,20 @@ FString UVoxelChunkManager::DescribeSnapshotCache() const
 			ShellN[3], FaceSlabsMade[0], FaceSlabsMade[1], FaceSlabsMade[2], FaceSlabsMade[3], ShellHits);
 	}
 	const FSnapshotCacheCounters& C = SnapshotCounters;
-	Out += FString::Printf(TEXT("session: made copied %lld, with edits %lld, decoded compressed %lld, decoded uniform %lld, shared ")
+	// One count per ESnapshotKind, in its order (G350: a sixth label read past the array)
+	static_assert(static_cast<int32>(ESnapshotKind::Num) == 5, "the session line names each snapshot kind");
+	Out += FString::Printf(TEXT("session: made copied %lld, with edits %lld, decoded compressed %lld, shared ")
 		TEXT("uniform %lld, shared resident %lld; reads after ")
 		TEXT("the first %lld; replaced %lld; evicted by age %lld (%lld never read again, mean life %.0f ticks); removed on unload %lld, on ")
 		TEXT("water %lld"),
-		C.Made[0], C.Made[1], C.Made[2], C.Made[3], C.Made[4], C.Made[5], C.Hits, C.Replaced, C.EvictedByAge, C.EvictedByAgeUnread,
+		C.Made[0], C.Made[1], C.Made[2], C.Made[3], C.Made[4], C.Hits, C.Replaced, C.EvictedByAge, C.EvictedByAgeUnread,
 		C.EvictedByAge > 0 ? static_cast<double>(C.EvictedAgeTicksSum) / C.EvictedByAge : 0.0, C.RemovedOnUnload, C.RemovedOnWater);
 	Out += FString::Printf(TEXT("\nsession: made again within 600 ticks of an eviction %lld (max age %d ticks); a cook's own dropped ")
 		TEXT("after the cook %lld"), C.RemadeAfterEviction, CVarSnapshotMaxAgeTicks.GetValueOnGameThread(), C.ReleasedAfterCook);
+	Out += FString::Printf(TEXT("\nsession: %lld age sweeps, the longest %.2f ms, the most one dropped %.0f MB; their last references dropped ")
+		TEXT("on a worker %lld (%.0f MB), freed in the sweep %lld (%.0f MB) (voxel.Snapshot.ReleaseOnWorker %d, G344)"), C.Sweeps, C.SweepMaxMs,
+		C.SweepMaxLastBytes * ToMB, C.SweepReleasedOnWorker, C.SweepReleasedOnWorkerBytes * ToMB,
+		C.SweepFreedOnGameThread, C.SweepFreedOnGameThreadBytes * ToMB, CVarSnapshotReleaseOnWorker.GetValueOnGameThread());
 	return Out;
 }
 

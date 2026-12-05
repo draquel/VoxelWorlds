@@ -390,6 +390,25 @@ great circles a third to a half of the cache had been such copies: its peak fell
 to 0.31-0.50 GB, the peak with it and the far field to 0.88-1.08 GB. What remains is mostly far-compressed chunks decoded
 for seam jobs (a seam shell deep enough for their rings would keep three quarters of a chunk at LOD 2).
 
+**The sweep's frees go to a worker** (G344). Every 64 seam ticks the cache's age sweep (`SweepSnapshotCaches`) evicts
+what no reader took for `voxel.Snapshot.MaxAgeTicks`; most of a walk's evicted snapshots are their array's last
+reference (copies and decodes the chunk does not hold), and freeing them was the sweep's cost. In a packaged game it
+freed 50 to 180 MB of 1 MB arrays in one tick and took 10 to 30 ms of the game thread (a 113 MB sweep 27.6 ms): on six
+runs of `Scripts/qa/walk_frames.py --packaged` (`VoxelDemo`, a 240 s walk and a teleport, three at `t.MaxFPS 60` and
+three uncapped) every seam tick of 5 ms or more fell on that one tick of 64, the longest 22 to 30 ms, and 33 of the 40
+frames over 33.3 ms held one of 10 ms or more. An editor's PIE walk with the same scopes had no sweep over 1.7 ms. The
+sweep now moves the evicted arrays and shells into one `UE::Tasks` task, chained after the previous sweep's, which drops
+them on a background worker (`voxel.Snapshot.ReleaseOnWorker`, 1; 0 frees them in the sweep as before). What is evicted
+and when is unchanged, so cache hits and seam meshes are too. On the same six runs: the sweep's longest 0.15 to 0.34 ms,
+the seam tick's 5.0 to 7.1 ms (the finished meshes' drain, `ProcessCompletedSeamMeshes`), 10 frames over 33.3 ms and
+none holding a seam tick of 10 ms or more; the near seams' ready-to-done p95 (32 ms capped, 19 to 21 ms uncapped) and
+the seconds from the teleport until no seam completes (6.8 capped, 7.3 to 7.7 uncapped) as before. With the cvar
+alternated every 20 s in one process the old path's sweeps reached 19.9 ms (capped) and 24.1 ms (uncapped), the new
+path's 0.33 and 0.24 ms, with the same seam latency in both. The frees still cost what they did, now on a worker: the
+release task's median 3.8 to 4.4 ms, its longest 31 to 37 ms, 1.5 to 2.3 s of one worker's time over a 5.5-minute
+run. `voxel.Snapshot.Stats` counts where the sweeps' last references went and the longest sweep. The records:
+`Saved/QA/g344/` and `Saved/QA/play_trace/g344*` of the change's worktree.
+
 **Uniform chunks collapse as they are generated** (G67). A chunk whose every voxel is the same (sky, rock, open sea) used to
 stay resident (1 MB at 64³) until the sweep found it idle (`IdleFrames`). After a teleport that put a third of the window's
 voxel data in chunks with nothing in them for several seconds. Generation now finds them on its worker
