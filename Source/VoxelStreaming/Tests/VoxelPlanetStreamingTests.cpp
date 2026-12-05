@@ -1602,6 +1602,93 @@ bool FVoxelPlaneCollisionShellsTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+/**
+ * G344: the snapshot cache's age sweep drops what it evicts on a worker, never on the game thread, and what it drops is
+ * freed. A streamed plane with a dig (chunks with edits: their snapshots are copies the cache alone holds); the snapshots of
+ * the edited chunks taken and watched; the sweep run with an age of one tick, with voxel.Snapshot.ReleaseOnWorker 1 and
+ * then 0 (snapshots taken again between). With 1 every last reference the sweep drops goes to a worker and none is freed
+ * in the sweep; with 0 the reverse (the old path); either way every watched array is freed once the workers have run.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelSnapshotSweepReleaseTest,
+	"VoxelWorlds.Streaming.Plane.SnapshotSweepRelease",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelSnapshotSweepReleaseTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelPlanetStreamingTestUtils;
+
+	FPlanetStreamingWorld World;
+	World.StartPlane(TEXT("VoxelSnapshotSweepReleaseTestWorld"), 23000.0f, 7000.0f, 300.0f);
+	TestTrue(TEXT("the pipeline settled"), World.Settle());
+
+	FVoxelSurfaceSample Ground;
+	if (World.Manager->QueryEditMergedSurfacePoint(World.Viewer, Ground))
+	{
+		FVoxelBrushParams Brush;
+		Brush.Shape = EVoxelBrushShape::Sphere;
+		Brush.Radius = 300.0f;
+		Brush.Strength = 1.0f;
+		Brush.FalloffType = EVoxelBrushFalloff::Linear;
+		Brush.DensityDelta = 255;
+		World.Manager->GetEditManager()->ApplyBrushEdit(Ground.Position, Brush, EEditMode::Subtract);
+	}
+	TestTrue(TEXT("settled after the dig"), World.Settle());
+	TArray<FIntVector> Edited;
+	World.Manager->GetEditManager()->GetEditedChunkCoords(Edited);
+	Edited.RemoveAll([&World](const FIntVector& C) { return !World.Manager->HasChunkVoxelData(C); });
+	TestTrue(*FString::Printf(TEXT("the dig made loaded chunks with edits (%d)"), Edited.Num()), Edited.Num() > 0);
+
+	for (const int32 OnWorker : { 1, 0 })
+	{
+		VoxelTesting::FScopedCVar Release(TEXT("voxel.Snapshot.ReleaseOnWorker"), OnWorker);
+		// The edited chunks' snapshots: copies with the edits applied, held by the cache alone once these are dropped
+		TArray<TWeakPtr<const TArray<FVoxelData>>> Watched;
+		for (const FIntVector& Coord : Edited)
+		{
+			TSharedPtr<const TArray<FVoxelData>> Snapshot = World.Manager->GetVoxelSnapshot(Coord);
+			if (Snapshot.IsValid())
+			{
+				Watched.Add(Snapshot);
+			}
+		}
+		int64 WorkerBefore = 0, GameThreadBefore = 0;
+		World.Manager->GetSnapshotSweepReleases(WorkerBefore, GameThreadBefore);
+		{
+			VoxelTesting::FScopedCVar Age(TEXT("voxel.Snapshot.MaxAgeTicks"), 1);
+			for (int32 Tick = 0; Tick < 140; ++Tick)
+			{
+				World.Manager->TickComponent(1.0f / 60.0f, LEVELTICK_All, nullptr);
+			}
+		}
+		World.Manager->WaitForSnapshotReleases();
+		int64 WorkerAfter = 0, GameThreadAfter = 0;
+		World.Manager->GetSnapshotSweepReleases(WorkerAfter, GameThreadAfter);
+		const int64 ToWorker = WorkerAfter - WorkerBefore;
+		const int64 InSweep = GameThreadAfter - GameThreadBefore;
+		AddInfo(FString::Printf(TEXT("ReleaseOnWorker %d: %d snapshots watched; last references dropped on a worker %lld, freed in the sweep %lld"),
+			OnWorker, Watched.Num(), ToWorker, InSweep));
+		TestTrue(*FString::Printf(TEXT("ReleaseOnWorker %d: snapshots watched (%d)"), OnWorker, Watched.Num()), Watched.Num() > 0);
+		if (OnWorker)
+		{
+			TestTrue(*FString::Printf(TEXT("ReleaseOnWorker 1: the sweep's last references go to a worker (%lld)"), ToWorker), ToWorker >= Watched.Num());
+			TestEqual(TEXT("ReleaseOnWorker 1: nothing is freed in the sweep"), InSweep, int64(0));
+		}
+		else
+		{
+			TestTrue(*FString::Printf(TEXT("ReleaseOnWorker 0: the sweep frees its last references itself (%lld)"), InSweep), InSweep >= Watched.Num());
+			TestEqual(TEXT("ReleaseOnWorker 0: nothing goes to a worker"), ToWorker, int64(0));
+		}
+		int32 StillHeld = 0;
+		for (const TWeakPtr<const TArray<FVoxelData>>& Weak : Watched)
+		{
+			StillHeld += Weak.IsValid() ? 1 : 0;
+		}
+		TestEqual(*FString::Printf(TEXT("ReleaseOnWorker %d: every watched snapshot is freed"), OnWorker), StillHeld, 0);
+	}
+	World.Stop();
+	return true;
+}
+
 namespace VoxelPlanetStreamingTestUtils
 {
 	/** What a streamed place's resident chunks' snapshots did. */

@@ -700,6 +700,22 @@ public:
 	int64 GetSnapshotDecodeCount() const { return SnapshotDecodeTasks; }
 
 	/**
+	 * The snapshot cache's age sweep this session (G344): the last references it dropped (arrays and shells no other
+	 * reader held, so dropping them frees them), counted where they went.
+	 *
+	 * @param OutOnWorker      Last references handed to a worker task (voxel.Snapshot.ReleaseOnWorker 1)
+	 * @param OutOnGameThread  Last references freed in the sweep itself, on the game thread (voxel.Snapshot.ReleaseOnWorker 0)
+	 */
+	void GetSnapshotSweepReleases(int64& OutOnWorker, int64& OutOnGameThread) const
+	{
+		OutOnWorker = SnapshotCounters.SweepReleasedOnWorker;
+		OutOnGameThread = SnapshotCounters.SweepFreedOnGameThread;
+	}
+
+	/** Wait until the worker tasks dropping what the age sweep evicted have run (G344; tests). Game thread. */
+	void WaitForSnapshotReleases();
+
+	/**
 	 * The seam snapshot cache's contents and session counters (world modes review G69): entries and MB by how they were
 	 * made (copied from a resident chunk, with edits, decoded from a compressed or a uniform chunk), by the reader that
 	 * made them and the last that read them, by age since their last read and by reads; how many workers still hold;
@@ -2876,6 +2892,14 @@ protected:
 		int64 RemovedOnWater = 0;
 		int64 RemadeAfterEviction = 0; // made again within 600 ticks of its eviction by age
 		int64 ReleasedAfterCook = 0;   // a cook's own snapshot dropped once the cook took it, no other reader having (G69)
+		/** The age sweep's last references (arrays and shells no one else held), dropped on a worker or freed in the sweep (G344). */
+		int64 SweepReleasedOnWorker = 0;
+		int64 SweepReleasedOnWorkerBytes = 0;
+		int64 SweepFreedOnGameThread = 0;
+		int64 SweepFreedOnGameThreadBytes = 0;
+		int64 Sweeps = 0;
+		int64 SweepMaxLastBytes = 0;   // the most one sweep dropped
+		double SweepMaxMs = 0.0;       // the longest sweep on the game thread
 	};
 
 	/**
@@ -2966,6 +2990,15 @@ protected:
 
 	/** Monotonic TickSeamScheduler counter (drives the snapshot age sweep). */
 	uint64 SeamTickCounter = 0;
+
+	/**
+	 * The age sweep of the snapshot and shell caches (every 64 seam ticks): evicts the entries unread for
+	 * voxel.Snapshot.MaxAgeTicks; what they held is dropped by a worker task (voxel.Snapshot.ReleaseOnWorker, G344).
+	 */
+	void SweepSnapshotCaches();
+
+	/** The last worker task dropping what a sweep evicted; each waits for the one before (G344). */
+	UE::Tasks::FTask LastSnapshotRelease;
 
 	/**
 	 * Dedicated mesher for seam jobs (created lazily when the pipeline activates), matching

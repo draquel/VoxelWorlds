@@ -224,8 +224,11 @@ bump it (the water pull drops the chunk's cached snapshot instead).
 
 Only ready seams (every participant resident) enter the scan rotation. Each tick `TickSeamScheduler`:
 
-1. every 64 ticks evicts snapshots and face slabs unread for `voxel.Snapshot.MaxAgeTicks` (128) ticks (workers keep
-   what they hold alive through their own references);
+1. every 64 ticks evicts snapshots and face slabs unread for `voxel.Snapshot.MaxAgeTicks` (128) ticks
+   (`SweepSnapshotCaches`; workers keep what they hold alive through their own references). The evicted arrays and
+   shells go to one worker task, chained after the previous sweep's, which drops them
+   (`voxel.Snapshot.ReleaseOnWorker`, 1): a sweep that held the last reference to 50 to 180 MB of 1 MB arrays spent
+   10 to 30 ms of the game thread freeing them in a packaged game (G344; the result in `STREAMING_PERFORMANCE.md`);
 2. drains finished jobs (`ProcessCompletedSeamMeshes`, at most `voxel.Seam.MaxSubmitsPerTick`), storing each in its
    owner's slot and submitting the merged bucket;
 3. schedules dirty ready seams, nearest first (`ScheduleReadySeams`, `ComputeSeamPriority`: the near tier within
