@@ -15,6 +15,7 @@
 #include "ObjectCacheEventSink.h"
 #endif
 #include "VoxelRendering.h"
+#include "VoxelPSOPrecache.h"
 #include "VoxelMaterialAtlas.h"
 #include "VoxelBiomeLookup.h"
 #include "Engine/Texture2D.h"
@@ -396,6 +397,14 @@ void UVoxelRegionComponent::GetUsedMaterials(TArray<UMaterialInterface*>& OutMat
 	}
 }
 
+void UVoxelRegionComponent::CollectPSOPrecacheData(const FPSOPrecacheParams& BasePrecachePSOParams, FMaterialInterfacePSOPrecacheParamsList& OutParams)
+{
+	// The chunk meshes and the water tiles draw through the same vertex factory; the crossfade's instances share their
+	// parent's shaders. The Nanite primitives (runtime Nanite, a world's option) are left out: another vertex factory.
+	VoxelPSOPrecache::AddMaterials({ VoxelMaterial.Get(), FadeMaterial.Get(), WaterMaterial.Get() },
+		VoxelPSOPrecache::GetChunkVertexFactoryDataList(), BasePrecachePSOParams, EPSOPrecachePriority::High, OutParams);
+}
+
 UMaterialInterface* UVoxelRegionComponent::GetMaterial(int32 ElementIndex) const
 {
 	return VoxelMaterial;
@@ -441,6 +450,12 @@ void UVoxelRegionComponent::SetMaterial(int32 ElementIndex, UMaterialInterface* 
 		RefreshDerivedFadeMaterial();
 
 		MarkRenderStateDirtyAndNotify();
+
+		// The new material's pipeline states (G346); an unregistered component requests at registration
+		if (IsRegistered())
+		{
+			PrecachePSOs();
+		}
 	}
 }
 
@@ -630,7 +645,12 @@ void UVoxelRegionComponent::SetWaterMaterial(UMaterialInterface* InMaterial)
 {
 	check(IsInGameThread());
 
+	const bool bWaterMaterialChanged = WaterMaterial != InMaterial;
 	WaterMaterial = InMaterial;
+	if (bWaterMaterialChanged && InMaterial && IsRegistered())
+	{
+		PrecachePSOs(); // G346
+	}
 
 	FVoxelSceneProxy* Proxy = GetVoxelSceneProxy();
 	if (Proxy && InMaterial)
@@ -981,6 +1001,10 @@ void UVoxelRegionComponent::SetFadeMaterial(UMaterialInterface* InFadeMaterial)
 	CoolingFadeOutMIDs.Empty();
 
 	FadeMaterial = InFadeMaterial;
+	if (InFadeMaterial && IsRegistered())
+	{
+		PrecachePSOs(); // G346
+	}
 	PushFadeMaterialToProxy(GetVoxelSceneProxy());
 
 	UE_LOG(LogVoxelRendering, Log, TEXT("UVoxelRegionComponent: Fade material set to %s (crossfade %s)"),
@@ -2597,6 +2621,8 @@ void UVoxelRegionComponent::CreateChunkPrimitiveRenderState(const FIntVector4& K
 void UVoxelRegionComponent::OnRegister()
 {
 	Super::OnRegister();
+	// The materials' pipeline states, before the first chunk draws (G346): UPrimitiveComponent requests nothing itself
+	PrecachePSOs();
 	// A component holding nothing takes the mode now; one that holds meshes keeps its mode until the flush's
 	// EnsureChunkPrimitiveMode, which has the owner send them again in the new one
 	FScopeLock Lock(&ChunkInfoLock);

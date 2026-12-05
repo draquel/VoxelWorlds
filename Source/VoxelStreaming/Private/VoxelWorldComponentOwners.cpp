@@ -15,6 +15,7 @@
 #include "VoxelFarField.h"
 #include "VoxelFarFieldPatchComponent.h"
 #include "VoxelWaterBodyMesh.h"
+#include "VoxelPSOPrecache.h"
 
 void FVoxelSeaUnderside::Update(bool bBelow, bool& bShown, TFunctionRef<void(bool)> Apply)
 {
@@ -162,7 +163,14 @@ namespace VoxelFarOceanManagerPrivate
 			/*bCreateCollision=*/false);
 		if (Material)
 		{
+			const bool bNewMaterial = Component->GetMaterial(Section) != Material;
 			Component->SetMaterial(Section, Material);
+			// A procedural mesh component reports no pipeline states for precaching: its owner asks for them (G346), once
+			// per material given
+			if (bNewMaterial)
+			{
+				VoxelPSOPrecache::RequestLocalVertexFactoryMaterials(Component, { Material });
+			}
 		}
 	}
 
@@ -304,6 +312,7 @@ void FVoxelPlanetOceanOwner::Build(AActor* Owner, const FVoxelPlanetOceanSetting
 		NoUV, NoUV, Underside.Colors, MakeTangents(Underside.Tangents), /*bCreateCollision=*/false);
 	Component->SetMaterial(0, WaterMaterial);
 	Component->SetMaterial(1, WaterMaterial);
+	VoxelPSOPrecache::RequestLocalVertexFactoryMaterials(Component, { WaterMaterial }); // G346
 	Component->SetVisibility(bVisible);
 	bUndersideShown = true; // force the first update to decide
 	UpdateUnderside(ViewerPosition);
@@ -395,6 +404,7 @@ void FVoxelWaterBodyMeshOwner::AddEntry(AActor* Owner, const FVoxelWaterBody& Bo
 	{
 		Component->SetMaterial(0, Material);
 		Component->SetMaterial(1, Material);
+		VoxelPSOPrecache::RequestLocalVertexFactoryMaterials(Component, { Material }); // G346
 	}
 	Component->SetVisibility(bVisible);
 

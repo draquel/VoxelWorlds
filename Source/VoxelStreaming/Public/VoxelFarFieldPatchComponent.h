@@ -97,6 +97,15 @@ public:
 	//~ UMeshComponent
 	virtual int32 GetNumMaterials() const override;
 
+	/**
+	 * The sections' materials' pipeline states (the engine's local vertex factory), at high priority, for the engine's PSO
+	 * precaching (G346): UMeshComponent::SetMaterial asks for them as SetPatchSection gives a section its material.
+	 *
+	 * @param BasePrecachePSOParams The component's parameters
+	 * @param OutParams             Receives one entry per material
+	 */
+	virtual void CollectPSOPrecacheData(const FPSOPrecacheParams& BasePrecachePSOParams, FMaterialInterfacePSOPrecacheParamsList& OutParams) override;
+
 private:
 	/** Recompute the local bounds from the sections' boxes and send them to the render thread. */
 	void UpdateLocalBounds();

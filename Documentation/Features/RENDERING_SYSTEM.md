@@ -19,9 +19,10 @@
 10. [Renderer Interface](#renderer-interface)
 11. [Water Tile Rendering](#water-tile-rendering)
 12. [What the Renderer Does Not Draw](#what-the-renderer-does-not-draw)
-13. [Collision](#collision)
-14. [Integration Flow](#integration-flow)
-15. [Debugging](#debugging)
+13. [Pipeline States in a Cooked Game](#pipeline-states-in-a-cooked-game)
+14. [Collision](#collision)
+15. [Integration Flow](#integration-flow)
+16. [Debugging](#debugging)
 
 ---
 
@@ -691,6 +692,59 @@ underside with the water material.
 - Above the voxel cut-over ([LOD_SYSTEM.md](LOD_SYSTEM.md) "Orbit and Back") the window holds no chunk and the far
   field is all that draws the terrain: on the 50 km test planet 145 patches (18.5 MB) at 600 m, 59 (9 MB) from 1 R and
   41 (6 MB) from 2 R.
+
+---
+
+## Pipeline States in a Cooked Game
+
+A cooked game has no shader compiler, but the driver still turns each pipeline state (a material's shaders with a
+vertex declaration and a pass's render state) into GPU code. The engine's PSO precaching (`r.PSOPrecaching`) does that
+on its precompile pool when a component registers, for the materials the component reports; a state a draw needs that
+was not precached is created at that draw, on the render thread, and the game logs it as
+`Encountered a new graphics PSO ... (PSOPrecacheState: Missed)`. The editor precaches nothing (`IsComponentPSOPrecachingEnabled`
+is off with `GIsEditor`), so only a packaged game, or `UnrealEditor.exe -game`, shows any of this.
+
+**What the voxel engine reports (G346, 2026-12-05).** `UPrimitiveComponent::PrecachePSOs` asks the class's
+`CollectPSOPrecacheData`, which is empty unless the class fills it, and `UMeshComponent::SetMaterial` calls it again on
+a new material. The voxel components filled nothing, so a cooked game created every voxel state at its first draw:
+under `r.PSOPrecache.Validation 2` eight kinds, `M_VoxelMaster` on the region component (shadow, one-pass point light,
+velocity and virtual texture passes) and on the far field's patches (depth and base), `M_VoxelMaster_Fade` on the region
+component (base, shadow, depth), and `M_VoxelWater` and `MI_VoxelRiver_Demo` on the procedural meshes of the seas and the
+water bodies (single layer water). Now:
+
+- `UVoxelRegionComponent::CollectPSOPrecacheData` reports the terrain material, the crossfade's and the water's (each
+  once) through the local vertex factory the chunk meshes use, at high priority; the component asks for them at
+  `OnRegister` and when `SetMaterial`, `SetFadeMaterial` or `SetWaterMaterial` changes one. The vertex factory's data
+  is `VoxelPSOPrecache::GetChunkVertexFactoryDataList` (`VoxelPSOPrecache.h`): with manual vertex fetch (DirectX 12) the
+  type's default declaration, whose position-only stream is the chunk meshes' (the stride is no part of a D3D12
+  pipeline state); without it the declaration `InitVoxelLocalVertexFactory` builds, from the same
+  `FillVoxelLocalVertexFactoryData`. The runtime Nanite primitives draw through another vertex factory and are not
+  reported.
+- `UVoxelFarFieldPatchComponent::CollectPSOPrecacheData` reports its sections' materials through the local vertex
+  factory.
+- The procedural mesh components (an engine class that reports nothing) are requested by their owners after their
+  materials are set: the far ocean's sections (`VoxelFarOceanManagerPrivate::SetSection`, only for a new material), the
+  planet's ocean and the water bodies' meshes (`VoxelPSOPrecache::RequestLocalVertexFactoryMaterials`).
+
+Tests `Rendering.PSOPrecache.RegionReportsItsMaterials` and `Rendering.PSOPrecache.AddMaterials` (headless too) read
+what the region component reports; the requests themselves only a packaged game shows (`r.PSOPrecache.Validation 2` on
+its command line as `-ini:Engine:[ConsoleVariables]:r.PSOPrecache.Validation=2` logs a `PSO PRECACHING MISS` block per
+kind, with the component and the material).
+
+**What is left is the engine's.** Twelve packaged walks of `VoxelDemo` before and after (`walk_frames.py --packaged`, three
+at `t.MaxFPS 60` and three uncapped each, the driver's shader cache warm) log 91 or 92 misses before and 83 or 84 after:
+about 80 global graphics states at the start that nothing precaches, the Lumen scene's raster state about 100 s in and
+the hair pass's at about 174 s. With the driver's cache warm (every launch of an executable after its first) none costs a
+frame: the first frames, the walk's percentiles and its frames over 33.3 ms are the same before and after (the misses'
+creation time in the first 20 s, 0.33 to 1.4 s on the workers before, 0.19 to 0.74 s after). With it cold (the first
+launch after an install or a driver update; two runs each with a renamed executable) the first frame takes 3.8 to 4.6 s
+and the fourth 1.8 to 2.4 s before and after alike; after, the fifth is 0.25 to 0.41 s instead of 0.62 to 0.68 s, a
+0.35 to 0.39 s frame about a second after it is gone, the misses' creation time is 5.1 to 5.9 s instead of 7.8 to 8.7 s, and the
+pawn stands 0.8 s sooner. On a cold cache the precache pool's 15 threads also compile about 5,600 states for about 110 s,
+before and after alike (the fix adds 27): most are the engine's global compute shaders, all of which Windows precaches at
+the start (`r.PSOPrecache.GlobalShaders 1`, MegaLights' and Lumen's among them), and while they compile the game thread
+can starve (one cold run of four had 33 frames over 33.3 ms in the walk's first 40 s). Whether a bundled, recorded
+pipeline cache should take the start's share is D213 in `Documentation/FINDINGS.md`.
 
 ---
 
