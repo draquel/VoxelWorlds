@@ -189,23 +189,18 @@ namespace VoxelFadeDebug
 
 // ==================== Helper Function Implementation ====================
 
-void InitVoxelLocalVertexFactory(
-	FRHICommandListBase& RHICmdList,
-	FLocalVertexFactory* VertexFactory,
+void FillVoxelLocalVertexFactoryData(
 	const FVertexBuffer* VertexBuffer,
 	bool bPositionOnly,
 	FRHIShaderResourceView* ColorSRV,
 	FRHIShaderResourceView* TangentsSRV,
-	FRHIShaderResourceView* TexCoordSRV)
+	FRHIShaderResourceView* TexCoordSRV,
+	FLocalVertexFactory::FDataType& NewData)
 {
-	check(IsInRenderingThread());
-	check(VertexFactory != nullptr);
 	check(VertexBuffer != nullptr);
 
 	const uint32 Stride = bPositionOnly ? sizeof(FVector3f) : sizeof(FVoxelLocalVertex);
-
-	// Build FDataType for FLocalVertexFactory
-	FLocalVertexFactory::FDataType NewData;
+	NewData = FLocalVertexFactory::FDataType();
 
 	// Position stream component - reads from the vertex buffer via vertex input (offset 0 in both layouts)
 	NewData.PositionComponent = FVertexStreamComponent(
@@ -255,6 +250,22 @@ void InitVoxelLocalVertexFactory(
 	// Light map coordinate index
 	NewData.LightMapCoordinateIndex = 0;
 	NewData.NumTexCoords = 2;
+}
+
+void InitVoxelLocalVertexFactory(
+	FRHICommandListBase& RHICmdList,
+	FLocalVertexFactory* VertexFactory,
+	const FVertexBuffer* VertexBuffer,
+	bool bPositionOnly,
+	FRHIShaderResourceView* ColorSRV,
+	FRHIShaderResourceView* TangentsSRV,
+	FRHIShaderResourceView* TexCoordSRV)
+{
+	check(IsInRenderingThread());
+	check(VertexFactory != nullptr);
+
+	FLocalVertexFactory::FDataType NewData;
+	FillVoxelLocalVertexFactoryData(VertexBuffer, bPositionOnly, ColorSRV, TangentsSRV, TexCoordSRV, NewData);
 
 	// Set the data on the vertex factory
 	VertexFactory->SetData(RHICmdList, NewData);

@@ -69,6 +69,17 @@ public:
 	 */
 	virtual void GetUsedMaterials(TArray<UMaterialInterface*>& OutMaterials, bool bGetDebugMaterials = false) const override;
 
+	/**
+	 * The terrain, fade and water materials' pipeline states as the chunk meshes draw them (the engine's local vertex
+	 * factory over the voxel vertices), at high priority, for the engine's PSO precaching: without them a cooked game
+	 * created each state at the first draw that needed it (G346). PrecachePSOs runs at registration and when a material
+	 * changes; the origin region's component registers at the world's start, before its first chunk.
+	 *
+	 * @param BasePrecachePSOParams The component's parameters (shadow casting, mobility, passes)
+	 * @param OutParams             Receives one entry per material
+	 */
+	virtual void CollectPSOPrecacheData(const FPSOPrecacheParams& BasePrecachePSOParams, FMaterialInterfacePSOPrecacheParamsList& OutParams) override;
+
 	// ==================== Chunk Management ====================
 
 	/**

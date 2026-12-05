@@ -356,6 +356,25 @@ private:
 };
 
 /**
+ * The local vertex factory's data for voxel vertex data: the streams and SRVs the chunk meshes draw with. The vertex
+ * factory's declaration follows from it, which PSO precaching needs without a mesh (VoxelPSOPrecache, G346).
+ *
+ * @param VertexBuffer Vertex buffer: FVoxelLocalVertex data, or the positions alone (bPositionOnly)
+ * @param bPositionOnly The buffer holds the positions alone (FVector3f), the other attributes read from the SRVs (G120)
+ * @param ColorSRV SRV for vertex colors (manual vertex fetch); null for the null buffer's
+ * @param TangentsSRV SRV for tangents (manual vertex fetch); null for the null buffer's
+ * @param TexCoordSRV SRV for texture coordinates (manual vertex fetch); null for the null buffer's
+ * @param OutData Receives the data
+ */
+void VOXELRENDERING_API FillVoxelLocalVertexFactoryData(
+	const FVertexBuffer* VertexBuffer,
+	bool bPositionOnly,
+	FRHIShaderResourceView* ColorSRV,
+	FRHIShaderResourceView* TangentsSRV,
+	FRHIShaderResourceView* TexCoordSRV,
+	FLocalVertexFactory::FDataType& OutData);
+
+/**
  * Helper function to initialize FLocalVertexFactory with voxel vertex data.
  *
  * @param RHICmdList RHI command list

@@ -2,6 +2,7 @@
 
 #include "VoxelFarFieldPatchComponent.h"
 #include "VoxelFarField.h"
+#include "VoxelPSOPrecache.h"
 #include "PrimitiveSceneProxy.h"
 #include "PrimitiveViewRelevance.h"
 #include "PrimitiveDrawingUtils.h"
@@ -13,6 +14,7 @@
 #include "Materials/MaterialRenderProxy.h"
 #include "Engine/Engine.h"
 #include "StaticMeshResources.h"
+#include "LocalVertexFactory.h"
 #include "RenderUtils.h"
 #include "HAL/IConsoleManager.h"
 #include "RayTracingInstance.h"
@@ -478,6 +480,20 @@ FBoxSphereBounds UVoxelFarFieldPatchComponent::CalcBounds(const FTransform& Loca
 int32 UVoxelFarFieldPatchComponent::GetNumMaterials() const
 {
 	return Sections.Num();
+}
+
+void UVoxelFarFieldPatchComponent::CollectPSOPrecacheData(const FPSOPrecacheParams& BasePrecachePSOParams, FMaterialInterfacePSOPrecacheParamsList& OutParams)
+{
+	TArray<UMaterialInterface*, TInlineAllocator<4>> Materials;
+	for (int32 Index = 0; Index < GetNumMaterials(); ++Index)
+	{
+		Materials.Add(GetMaterial(Index));
+	}
+	// The sections' vertices are the engine's dynamic mesh vertices (FStaticMeshVertexBuffers::InitFromDynamicVertex): the
+	// local vertex factory's default declaration with manual vertex fetch
+	FPSOPrecacheVertexFactoryDataList VertexFactoryData;
+	VertexFactoryData.Add(FPSOPrecacheVertexFactoryData(&FLocalVertexFactory::StaticType));
+	VoxelPSOPrecache::AddMaterials(Materials, VertexFactoryData, BasePrecachePSOParams, EPSOPrecachePriority::High, OutParams);
 }
 
 void UVoxelFarFieldPatchComponent::UpdateLocalBounds()
