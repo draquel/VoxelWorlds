@@ -1483,9 +1483,19 @@ int32 BillboardAtlasRows = 4;    // Atlas grid rows
 1. Tries to load `/VoxelWorlds/Materials/M_Billboard_Master`, which exists since the weather plan's P3 (2026-11-07; the
    parent's `Scripts/setup_weather_materials.py` builds it): two-sided masked, `BaseTexture` to Base Color and Opacity
    Mask, and a world position offset, **BillboardWind**, that leans the quad along `MPC_VoxelMaterial`'s `WindDirection`
-   by `WindIntensity` and `GustFactor`, by the square of the vertex's height over the instance (nothing moves at the
-   base; `ObjectOrientation` is the up, so a planet's billboards lean in their own frame), swaying by time with a
-   per-instance phase (`PerInstanceRandom`). The weather plugin fills the collection; without it the quads stand still.
+   (its part across the card's up) by `WindIntensity` and `GustFactor`, swaying by time with a per-instance phase
+   (`PerInstanceRandom`). The lean is the card's own: the vertex's height on the card is its local position in the
+   instance (Local Position, Instance, no offsets) over the card's height, the instance's local bounds (the Bounds
+   node, Instance Local: Min.z + Max.z, the mesh's, the pivot at the base); the instance's up and scale are the local up
+   transformed to the world. A vertex moves by 0.25 x intensity x gust x sway x the square of that fraction x the
+   card's height in the world: nothing at the base, about a quarter of the card's height at the top in a storm, the
+   same angle for every type, size and instance scale (D214), and on a planet in each card's own frame. The weather
+   plugin fills the collection; without it the quads stand still. (Until G353 the lean divided by `ObjectRadius` and
+   took `ObjectOrientation` as the up: on the scatter's instanced components both are the whole component's, its
+   bounds 62 to 136 m across on the demo's block world, so no card moved.)
+   The script empties the master's graph node by node before it rebuilds it, so the asset holds only the 12 nodes it
+   builds (`VoxelWorlds.Scatter.BillboardMaster.HoldsOnlyItsGraph`); the engine's `delete_all_material_expressions`
+   skips nodes, and until G353's cleanup each rebuild had left part of the previous graph in the asset, unconnected.
 2. Falls back to runtime-generated `UMaterial` with proper settings:
    - `TwoSided = true`, `BlendMode = BLEND_Masked`, `bUsedWithInstancedStaticMeshes = true`
    - `TextureSampleParameter2D("BaseTexture")` connected to BaseColor + OpacityMask
