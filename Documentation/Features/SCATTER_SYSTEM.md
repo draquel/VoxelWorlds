@@ -1493,6 +1493,9 @@ int32 BillboardAtlasRows = 4;    // Atlas grid rows
    plugin fills the collection; without it the quads stand still. (Until G353 the lean divided by `ObjectRadius` and
    took `ObjectOrientation` as the up: on the scatter's instanced components both are the whole component's, its
    bounds 62 to 136 m across on the demo's block world, so no card moved.)
+   The script empties the master's graph node by node before it rebuilds it, so the asset holds only the 12 nodes it
+   builds (`VoxelWorlds.Scatter.BillboardMaster.HoldsOnlyItsGraph`); the engine's `delete_all_material_expressions`
+   skips nodes, and until G353's cleanup each rebuild had left part of the previous graph in the asset, unconnected.
 2. Falls back to runtime-generated `UMaterial` with proper settings:
    - `TwoSided = true`, `BlendMode = BLEND_Masked`, `bUsedWithInstancedStaticMeshes = true`
    - `TextureSampleParameter2D("BaseTexture")` connected to BaseColor + OpacityMask

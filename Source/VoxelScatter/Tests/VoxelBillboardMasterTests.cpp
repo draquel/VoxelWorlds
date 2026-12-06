@@ -90,4 +90,69 @@ bool FVoxelBillboardMasterWindInputsTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// The saved master lists only the nodes the script builds. The script empties the graph before it rebuilds it; the
+// engine's UMaterialEditingLibrary::DeleteAllMaterialExpressions loops over the material's expression array while each
+// delete removes from it, so it skips nodes, and every rebuild before the fix left part of the old graph in the asset
+// (19 expressions after G353's first rebuild, 7 of them the previous graph's, ObjectRadius and ObjectOrientation among
+// them). Unconnected nodes compile into nothing, but an audit of the master finds them. The count per class is the
+// script's (Scripts/setup_weather_materials.py, setup_billboard): change both together.
+// ---------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelBillboardMasterOnlyItsGraphTest, "VoxelWorlds.Scatter.BillboardMaster.HoldsOnlyItsGraph",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelBillboardMasterOnlyItsGraphTest::RunTest(const FString& Parameters)
+{
+	UMaterial* Master = LoadObject<UMaterial>(nullptr, FVoxelBillboardMeshGenerator::BillboardMaterialPath);
+	if (!TestNotNull(TEXT("the billboard master loads"), Master))
+	{
+		return false;
+	}
+
+	// What setup_billboard builds, by class name: 12 expressions
+	const TMap<FString, int32> Expected = {
+		{TEXT("MaterialExpressionTextureSampleParameter2D"), 1},	// BaseTexture
+		{TEXT("MaterialExpressionLocalPosition"), 1},
+		{TEXT("MaterialExpressionBounds"), 1},
+		{TEXT("MaterialExpressionConstant3Vector"), 1},				// the local up, (0, 0, 1)
+		{TEXT("MaterialExpressionTransform"), 1},					// local to world
+		{TEXT("MaterialExpressionObjectPositionWS"), 1},
+		{TEXT("MaterialExpressionPerInstanceRandom"), 1},
+		{TEXT("MaterialExpressionTime"), 1},
+		{TEXT("MaterialExpressionCollectionParameter"), 3},			// WindDirection, WindIntensity, GustFactor
+		{TEXT("MaterialExpressionCustom"), 1},						// BillboardWind
+	};
+	int32 ExpectedTotal = 0;
+	for (const TPair<FString, int32>& Pair : Expected)
+	{
+		ExpectedTotal += Pair.Value;
+	}
+
+	TMap<FString, int32> Found;
+	for (const UMaterialExpression* Expression : Master->GetExpressions())
+	{
+		if (!Expression)
+		{
+			continue;
+		}
+		TestFalse(FString::Printf(TEXT("%s: no ObjectRadius anywhere in the master"), *Expression->GetName()),
+			Expression->IsA<UMaterialExpressionObjectRadius>());
+		TestFalse(FString::Printf(TEXT("%s: no ObjectOrientation anywhere in the master"), *Expression->GetName()),
+			Expression->IsA<UMaterialExpressionObjectOrientation>());
+		Found.FindOrAdd(Expression->GetClass()->GetName())++;
+	}
+
+	TestEqual(TEXT("the master's expression count is the script's"), Master->GetExpressions().Num(), ExpectedTotal);
+	for (const TPair<FString, int32>& Pair : Found)
+	{
+		TestEqual(FString::Printf(TEXT("%s nodes"), *Pair.Key), Pair.Value, Expected.FindRef(Pair.Key));
+	}
+	for (const TPair<FString, int32>& Pair : Expected)
+	{
+		TestEqual(FString::Printf(TEXT("%s nodes, as the script builds them"), *Pair.Key), Found.FindRef(Pair.Key), Pair.Value);
+	}
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS && WITH_EDITORONLY_DATA
