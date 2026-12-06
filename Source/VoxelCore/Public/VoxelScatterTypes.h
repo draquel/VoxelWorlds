@@ -487,6 +487,16 @@ struct VOXELCORE_API FScatterDefinition
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cubic Scatter|Billboard", meta = (ClampMin = "1.0", EditCondition = "MeshType == EScatterMeshType::CrossBillboard"))
 	float BillboardHeight = 100.0f;
 
+	/**
+	 * The billboard master a cook recorded for a cross billboard (G349): M_Billboard_Master
+	 * (UVoxelScatterConfiguration::DefaultBillboardMaterialPath), which the renderer otherwise loads by its path, no
+	 * reference the cooker follows. Only a cook writes it (UVoxelScatterConfiguration::PreSave with a target platform);
+	 * an editor save clears it, so it is None in every asset on disk. The renderer takes it before the path
+	 * (FVoxelBillboardMeshGenerator::CreateBillboardMaterial).
+	 */
+	UPROPERTY()
+	TSoftObjectPtr<UMaterialInterface> CookedBillboardMaterial;
+
 	// ==================== Billboard Atlas Settings ====================
 
 	/** Use a texture atlas tile instead of a standalone BillboardTexture */

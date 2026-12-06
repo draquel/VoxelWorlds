@@ -2711,22 +2711,45 @@ FVoxelChunkSceneProxy* UVoxelRegionComponent::FChunkPrimitive::GetChunkProxy() c
 	return bNanite ? nullptr : static_cast<FVoxelChunkSceneProxy*>(Proxy);
 }
 
+FSoftObjectPath UVoxelRegionComponent::ResolveNaniteMaterialPath(const FSoftObjectPath& Own, const FSoftObjectPath& Recorded,
+	const FString& CvarValue, bool bCvarSet)
+{
+	// The world's own Nanite material first (a tessellated one, D163)
+	if (!Own.IsNull())
+	{
+		return Own;
+	}
+	// The cvar's material as the cook named it (G349): only while nothing set the cvar, which stays the runtime's override
+	if (!bCvarSet && !Recorded.IsNull())
+	{
+		return Recorded;
+	}
+	return CvarValue.IsEmpty() ? FSoftObjectPath() : FSoftObjectPath(CvarValue);
+}
+
 UMaterialInterface* UVoxelRegionComponent::GetNaniteMaterial()
 {
 	UMaterialInterface* Terrain = VoxelMaterial ? VoxelMaterial.Get() : UMaterial::GetDefaultMaterial(MD_Surface);
-	static const TConsoleVariableData<FString>* MaterialPath =
-		IConsoleManager::Get().FindTConsoleVariableDataString(TEXT("voxel.Render.Nanite.Material"));
-	// The world's own Nanite material first (a tessellated one, D163), then the cvar's
-	const FString Path = !NaniteMaterialPath.IsNull() ? NaniteMaterialPath.ToString()
-		: (MaterialPath ? MaterialPath->GetValueOnGameThread() : FString());
-	if (Path.IsEmpty())
+	static IConsoleVariable* const MaterialVar = IConsoleManager::Get().FindConsoleVariable(TEXT("voxel.Render.Nanite.Material"));
+	const FString CvarValue = MaterialVar ? MaterialVar->GetString() : FString();
+	const bool bCvarSet = MaterialVar && (MaterialVar->GetFlags() & ECVF_SetByMask) != ECVF_SetByConstructor;
+	const FSoftObjectPath Material = ResolveNaniteMaterialPath(NaniteMaterialPath, CookedNaniteMaterialPath, CvarValue, bCvarSet);
+	if (Material.IsNull())
 	{
 		return Terrain;
 	}
+	const FString Path = Material.ToString();
 	UMaterialInterface* Parent = NaniteMaterialInstance ? NaniteMaterialInstance->Parent.Get() : nullptr;
 	if (!NaniteMaterialInstance || !Parent || Parent->GetPathName() != Path)
 	{
 		UMaterialInterface* NewParent = LoadObject<UMaterialInterface>(nullptr, *Path);
+		if (!NewParent && Material == CookedNaniteMaterialPath)
+		{
+			// A cook's record that does not load: dropped, and the cvar's value by its path from now on (G349)
+			UE_LOG(LogVoxelRendering, Warning, TEXT("UVoxelRegionComponent: the cook's Nanite material %s does not load; voxel.Render.Nanite.Material's by its path is used"), *Path);
+			CookedNaniteMaterialPath.Reset();
+			return GetNaniteMaterial();
+		}
 		if (!NewParent)
 		{
 			UE_LOG(LogVoxelRendering, Warning, TEXT("voxel.Render.Nanite.Material: %s does not load; Nanite draws with the terrain material"), *Path);

@@ -148,6 +148,8 @@ UVoxelRegionComponent* FVoxelMeshRenderer::CreateRegionComponent(const FIntVecto
 	// The terrain on Nanite or not (D158): the world's choice, under voxel.Render.Nanite
 	Component->SetNaniteTerrain(WorldConfig->NaniteTerrain);
 	Component->SetNaniteMaterial(WorldConfig->NaniteMaterial.ToSoftObjectPath());
+	// What a cook recorded for the cvar's material (G349): none in the editor and an uncooked game
+	Component->SetCookedNaniteMaterial(WorldConfig->CookedNaniteMaterial.ToSoftObjectPath());
 
 	// Sync material mode with configuration's meshing mode
 	// Both MarchingCubes and DualContouring use triplanar texturing instead of atlas faces

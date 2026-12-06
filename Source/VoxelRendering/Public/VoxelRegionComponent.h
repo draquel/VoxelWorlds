@@ -466,6 +466,30 @@ public:
 	 */
 	void SetNaniteMaterial(const FSoftObjectPath& Material) { NaniteMaterialPath = Material; }
 
+	/**
+	 * The Nanite material a cook recorded for this world (UVoxelWorldConfiguration::CookedNaniteMaterial, G349; the
+	 * renderer sets it): voxel.Render.Nanite.Material's at the cook, a reference the cooker followed. Taken for the cvar's
+	 * material while the cvar is at its default (ResolveNaniteMaterialPath). Read when a Nanite primitive is created.
+	 *
+	 * @param Material The recorded material, or a null path (the editor's and an uncooked game's)
+	 */
+	void SetCookedNaniteMaterial(const FSoftObjectPath& Material) { CookedNaniteMaterialPath = Material; }
+
+	/**
+	 * Which material a world's Nanite meshes draw their opaque section with (G349): the world's own NaniteMaterial; else,
+	 * while voxel.Render.Nanite.Material is at its default, the material a cook recorded for the world; else the cvar's
+	 * value, by its path (a cvar set by anything, the editor's and an uncooked game's way). A null result: the terrain
+	 * material.
+	 *
+	 * @param Own       The world's NaniteMaterial, or a null path
+	 * @param Recorded  The cook's record (UVoxelWorldConfiguration::CookedNaniteMaterial), or a null path
+	 * @param CvarValue voxel.Render.Nanite.Material's value
+	 * @param bCvarSet  Whether anything set the cvar (a console, a command line, an ini), not its default
+	 * @return The material's path, or a null path for the terrain material
+	 */
+	static FSoftObjectPath ResolveNaniteMaterialPath(const FSoftObjectPath& Own, const FSoftObjectPath& Recorded,
+		const FString& CvarValue, bool bCvarSet);
+
 	// ==================== Material Atlas ====================
 
 	/**
@@ -632,6 +656,9 @@ private:
 
 	/** The world's Nanite material (SetNaniteMaterial); null for voxel.Render.Nanite.Material's */
 	FSoftObjectPath NaniteMaterialPath;
+
+	/** The Nanite material a cook recorded for the world (SetCookedNaniteMaterial); null in the editor and an uncooked game */
+	FSoftObjectPath CookedNaniteMaterialPath;
 
 	/** The world's Nanite setting (SetNaniteTerrain); Off until the renderer sets it */
 	EVoxelNaniteTerrain NaniteTerrain = EVoxelNaniteTerrain::Off;

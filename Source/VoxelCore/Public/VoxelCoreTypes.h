@@ -64,6 +64,34 @@ enum class EVoxelNaniteTerrain : uint8
 };
 
 /**
+ * What a world's Nanite setting asks for, before what the machine can draw: the setting's part of
+ * ResolveVoxelNaniteTerrain (VoxelRendering), which the runtime adds the platform and the process to, and what a cook
+ * reads to know whether a world needs its Nanite material (UVoxelWorldConfiguration::NeedsNaniteMaterialAtCook, G349).
+ *
+ * @param Setting         The world's setting (UVoxelWorldConfiguration::NaniteTerrain)
+ * @param Override        voxel.Render.Nanite: -1 = the setting, 0 = off, 1 = on
+ * @param bVirtualShadows Whether virtual shadow maps are on (what Auto follows)
+ * @return True if the setting puts the terrain on Nanite
+ */
+inline bool ResolveVoxelNaniteSetting(EVoxelNaniteTerrain Setting, int32 Override, bool bVirtualShadows)
+{
+	if (Override >= 0)
+	{
+		return Override != 0;
+	}
+	switch (Setting)
+	{
+	case EVoxelNaniteTerrain::On:
+		return true;
+	case EVoxelNaniteTerrain::Auto:
+		return bVirtualShadows;
+	case EVoxelNaniteTerrain::Off:
+	default:
+		return false;
+	}
+}
+
+/**
  * The shadow method a world asks for while it runs (D164): the project's, or virtual shadow maps or shadow maps for this
  * world alone. A planet seen from altitude draws the terrain's distant cast shadows only with virtual shadow maps, at
  * about the GPU time of shadow maps (with its terrain on Nanite, which EVoxelNaniteTerrain::Auto then gives it); a plane

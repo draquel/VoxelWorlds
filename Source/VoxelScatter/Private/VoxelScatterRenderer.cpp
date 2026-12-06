@@ -142,13 +142,14 @@ void UVoxelScatterRenderer::GatherDefinitionAssets(const FScatterDefinition& Def
 	}
 	else if (Definition.MeshType == EScatterMeshType::CrossBillboard)
 	{
-		// The cross mesh is made at runtime; its texture and the billboard material are assets (CreateHISMComponent)
+		// The cross mesh is made at runtime; its texture and the billboard material are assets (CreateHISMComponent): the
+		// material the cook recorded on the type, else the master by its path (G349)
 		const TSoftObjectPtr<UTexture2D>& Texture = Definition.bUseBillboardAtlas ? Definition.BillboardAtlasTexture : Definition.BillboardTexture;
 		if (!Texture.IsNull())
 		{
 			OutPaths.Add(Texture.ToSoftObjectPath());
 		}
-		OutPaths.Add(FSoftObjectPath(FVoxelBillboardMeshGenerator::BillboardMaterialPath));
+		OutPaths.Add(FVoxelBillboardMeshGenerator::GetBillboardMaterialPath(Definition.CookedBillboardMaterial.ToSoftObjectPath()));
 	}
 	else if (!Definition.Mesh.IsNull())
 	{
@@ -2029,7 +2030,7 @@ UHierarchicalInstancedStaticMeshComponent* UVoxelScatterRenderer::CreateHISMComp
 		if (BillboardTex)
 		{
 			UMaterialInstanceDynamic* BillboardMat = FVoxelBillboardMeshGenerator::CreateBillboardMaterial(
-				BillboardTex, HISM);
+				BillboardTex, HISM, Definition.CookedBillboardMaterial.ToSoftObjectPath());
 			if (BillboardMat)
 			{
 				HISM->SetMaterial(0, BillboardMat);
@@ -2042,7 +2043,8 @@ UHierarchicalInstancedStaticMeshComponent* UVoxelScatterRenderer::CreateHISMComp
 				*Definition.Name, Definition.ScatterID);
 
 			// Apply a basic two-sided material so geometry is at least visible for debugging
-			UMaterialInstanceDynamic* FallbackMat = FVoxelBillboardMeshGenerator::CreateBillboardMaterial(nullptr, HISM);
+			UMaterialInstanceDynamic* FallbackMat = FVoxelBillboardMeshGenerator::CreateBillboardMaterial(nullptr, HISM,
+				Definition.CookedBillboardMaterial.ToSoftObjectPath());
 			if (FallbackMat)
 			{
 				HISM->SetMaterial(0, FallbackMat);
