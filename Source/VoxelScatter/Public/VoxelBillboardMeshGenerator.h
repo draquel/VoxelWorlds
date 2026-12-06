@@ -27,10 +27,14 @@ public:
 	 * @param Height Height of each quad in cm
 	 * @param UVMin Minimum UV coordinate (default 0,0 for full texture)
 	 * @param UVMax Maximum UV coordinate (default 1,1 for full texture)
-	 * @return Static mesh with 2 intersecting quads, or nullptr on failure
+	 * @return Static mesh with 2 intersecting quads, a tangent basis and one material slot (BillboardMaterialSlotName,
+	 *         holding no material: the instanced component's override draws, G352), or nullptr on failure
 	 */
 	static UStaticMesh* GetOrCreateBillboardMesh(float Width, float Height,
 		FVector2f UVMin = FVector2f(0.0f, 0.0f), FVector2f UVMax = FVector2f(1.0f, 1.0f));
+
+	/** The cross mesh's one material slot, which its polygon group names (G352) */
+	static const FName BillboardMaterialSlotName;
 
 	/**
 	 * Create a billboard material instance from a texture.
