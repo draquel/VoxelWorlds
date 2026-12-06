@@ -1425,7 +1425,36 @@ Cross-billboard meshes are generated at runtime by `FVoxelBillboardMeshGenerator
 - **Vertices**: 8 vertices, 4 triangles per instance
 - **UVs**: Baked into mesh vertices — atlas mode uses tile region UVs, standalone uses [0,1]
 - **Mesh cache**: Keyed by hash of (width, height, UVMin, UVMax) to avoid re-creation
+- **Tangents**: along each quad's width, the bitangent down the quad (the way V increases); the build copies the
+  description's tangents, and zero ones shaded one quad of the cross black (G352)
+- **Material slot**: one, `FVoxelBillboardMeshGenerator::BillboardMaterialSlotName` (`Billboard`), holding no material;
+  the renderer's material instance overrides it on the instanced component (below, "The mesh's material slot"); its
+  UV channel data (the texture streamer's density for the sprite sheet: world units per UV unit, the square root of the
+  card's area over its tile's UV area) is set by the generator, since only an editor build computes it
 - **Material**: Two-sided masked with `TextureSampleParameter2D("BaseTexture")` → BaseColor (RGB) + OpacityMask (Alpha)
+
+**The mesh's material slot (G352).** Until 2026-12-05 the cross mesh had no material slot: the renderer set its
+material instance on slot 0 of the HISM, which draws, but the engine counts a static mesh component's materials by its
+mesh's slots (`UStaticMeshComponent::GetNumMaterials`), so the component had none of its own. With
+`M_Billboard_Master`'s wind (a world position offset, which puts a masked material in the velocity pass), the card got
+no velocity-pass draw; the project's depth prepass (`DDM_AllOpaqueNoVelocity`, velocity in the depth pass) leaves a
+mesh with velocity to the velocity pass to write its depth, so nothing wrote it, and the base pass, which tests depth
+equal after a full prepass, dropped every pixel. In the editor and an uncooked game the block worlds' billboards were
+not drawn at all; a packaged game (the Development package of G349) drew them as dark opaque cards (why a cooked game
+shows the dropped card as a dark quad rather than nothing was not pinned; the one change cures both). The same instance
+and texture on the engine's Cube drew, and one slot added to the live runtime mesh brought back the card and its
+velocity draw (`ProfileGPU` with `r.ShowMaterialDrawEvents 1`). The mesh now has one slot, which its polygon group
+names. Tests `VoxelWorlds.Scatter.BillboardMesh.MaterialSlot` (the slot, the section's index naming it, a HISM with the
+override counting one material) and `.Tangents` (headless too); both failed before the change. A mesh built at runtime
+for a component that overrides its materials needs a slot for each section the override covers. A slot made at runtime
+also needs its UV channel data: the texture streamer reads it (`UStaticMesh::GetUVChannelData`), and only an editor
+build computes it (`UStaticMesh::UpdateUVChannelData` is editor-only, and from section densities the fast build does
+not make), so the first fixed package raised an ensure in every Development run (two-thirds of a second, two seconds
+in) and the streamer had no density for the sheet (with none it skips the texture for that component, as it did before
+the slot, when the component had no material). The generator sets it: initialized, overridden (an editor rebuild keeps
+it), the card's density on UV 0. Test `.UVChannelData` (red before, in the editor build too: density 0). The packaged
+block world from a fresh world, before and after: the same start, the dark cards before, the sprites after, no ensure,
+no warning or error kind the base run lacks.
 
 #### Billboard Atlas Support
 
@@ -1474,8 +1503,8 @@ so the asset on disk does not change. The renderer passes the record to `CreateB
 the master's place (`FVoxelBillboardMeshGenerator::GetBillboardMaterialPath`). The block worlds' scatter configurations
 (`DemoCubicScatterConfig`, 8 cross billboard types; `CubicTerrain_Plane_Scatter`, 29) record it, and every cook of the
 project takes them through the POI roads' list of world configurations (G351), `VoxelDemo`'s package among them. A
-packaged block world loads the master for them but still draws them as dark opaque cards (G352, open). Tests
-`Streaming.CookedBillboardMaterial.Record` and `.Runtime` (headless too); the cooks are under G349 in
+packaged block world loads the master for them and, with the mesh's slot (G352, above), draws them as the editor
+does. Tests `Streaming.CookedBillboardMaterial.Record` and `.Runtime` (headless too); the cooks are under G349 in
 `Documentation/FINDINGS.md`.
 
 ### Scatter Edit Integration for Block Edits
