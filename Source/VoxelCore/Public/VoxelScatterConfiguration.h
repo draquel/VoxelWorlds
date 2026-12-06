@@ -60,6 +60,22 @@ public:
 	 */
 	bool ValidateConfiguration() const;
 
+	/** The cross billboards' master material, loaded by this path when a definition names none (FVoxelBillboardMeshGenerator) */
+	static constexpr const TCHAR* DefaultBillboardMaterialPath = TEXT("/VoxelWorlds/Materials/M_Billboard_Master.M_Billboard_Master");
+
+	/** At a cook, records the billboard master on each cross billboard (RecordBillboardMaterialsForCook); an editor save clears the records */
+	virtual void PreSave(FObjectPreSaveContext SaveContext) override;
+
+	/**
+	 * Name the billboard master a cook must take (G349): each CrossBillboard definition's CookedBillboardMaterial becomes
+	 * DefaultBillboardMaterialPath, if that asset exists; every other definition's is cleared. PreSave calls it at a cook
+	 * only, so the cooked asset carries a soft reference the cooker follows where a type draws as a cross billboard, and
+	 * none where no type does.
+	 *
+	 * @return The number of definitions that recorded it
+	 */
+	int32 RecordBillboardMaterialsForCook();
+
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 #endif

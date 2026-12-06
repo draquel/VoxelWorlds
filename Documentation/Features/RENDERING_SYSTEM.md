@@ -535,6 +535,8 @@ interiors and seam buckets share one scheduler so everything released together f
   the editor the companion follows `VoxelMaterial` as before. A world actor spawned at runtime, never saved in a
   cooked level, records nothing: it names its fade material itself or ships the companion another way. Test
   `Streaming.CookedFadeMaterial` (headless too); the packaged game's record is under G342 in `Documentation/FINDINGS.md`.
+  The two other materials the code found by a path, the Nanite section's and the cross billboards', are recorded the
+  same way since G349 (`MATERIAL_SYSTEM.md` "The Terrain on Nanite", `SCATTER_SYSTEM.md` "Billboard Material").
 
 - **Holds** (R24). An LOD-change interior swap holds at the old mesh until its rebuilt seams land, then fades in with
   them (`voxel.MeshFade.SeamHoldMs`, 1,000 ms, a failsafe; a ring sweep releases in 0.2-0.6 s). The chunk manager

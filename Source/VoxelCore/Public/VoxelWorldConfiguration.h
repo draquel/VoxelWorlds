@@ -572,6 +572,18 @@ public:
 	TSoftObjectPtr<UMaterialInterface> NaniteMaterial;
 
 	/**
+	 * The Nanite material a cook recorded for this world (G349): voxel.Render.Nanite.Material's at the cook, when the
+	 * world's terrain is on Nanite there and it names no NaniteMaterial (RecordNaniteMaterialForCook). The cvar names a
+	 * path, which is no reference the cooker follows; this soft reference in the cooked asset is, so a packaged game has
+	 * the material. Only a cook writes it (PreSave with a target platform); an editor save clears it, so it is None in
+	 * every asset on disk. At runtime the region component takes it for the cvar's material while the cvar is at its
+	 * default (UVoxelRegionComponent::ResolveNaniteMaterialPath): a world's NaniteMaterial and a cvar set by anything
+	 * come first.
+	 */
+	UPROPERTY()
+	TSoftObjectPtr<UMaterialInterface> CookedNaniteMaterial;
+
+	/**
 	 * Runtime Virtual Textures the terrain writes into.
 	 *
 	 * The UVoxelRegionComponent is created at runtime by the custom-VF renderer; this list is
@@ -817,6 +829,29 @@ public:
 
 	/** Logs GetLoadWarnings, so a bad asset is reported when it loads. */
 	virtual void PostLoad() override;
+
+	/** At a cook, records the Nanite material the world needs (RecordNaniteMaterialForCook); an editor save clears the record */
+	virtual void PreSave(FObjectPreSaveContext SaveContext) override;
+
+	/**
+	 * Whether a cook must take this world's Nanite material by reference: its terrain is on Nanite by its setting as the
+	 * cooking process reads it (G349). NaniteTerrain through ResolveVoxelNaniteSetting, with voxel.Render.Nanite as the
+	 * override, and for Auto the virtual shadow maps the world will run with: ShadowMethod's when it names them,
+	 * r.Shadow.Virtual.Enable's (the project's renderer setting) for Project. What only the playing machine knows (a
+	 * platform without Nanite, a dedicated server) is not asked: a cook takes the material where the setting wants it.
+	 *
+	 * @return True if the setting puts the terrain on Nanite
+	 */
+	bool NeedsNaniteMaterialAtCook() const;
+
+	/**
+	 * Record the Nanite material a cook must take (G349): when NeedsNaniteMaterialAtCook and the world names no
+	 * NaniteMaterial, CookedNaniteMaterial becomes voxel.Render.Nanite.Material's value (the project's, as the cook reads
+	 * it), if that asset exists; otherwise it is cleared. PreSave calls it at a cook only.
+	 *
+	 * @return True if a material was recorded
+	 */
+	bool RecordNaniteMaterialForCook();
 
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;

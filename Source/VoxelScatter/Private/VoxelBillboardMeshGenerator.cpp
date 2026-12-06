@@ -2,6 +2,7 @@
 
 #include "VoxelBillboardMeshGenerator.h"
 #include "VoxelScatter.h"
+#include "VoxelScatterConfiguration.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h" // CreateBillboardMaterial passes a UTexture2D* as a UTexture* (VoxelMaterialAtlas.h only forward-declares it)
 #include "Materials/Material.h"
@@ -15,7 +16,7 @@
 #endif
 
 TMap<int64, TWeakObjectPtr<UStaticMesh>> FVoxelBillboardMeshGenerator::CachedMeshes;
-const TCHAR* const FVoxelBillboardMeshGenerator::BillboardMaterialPath = TEXT("/VoxelWorlds/Materials/M_Billboard_Master.M_Billboard_Master");
+const TCHAR* const FVoxelBillboardMeshGenerator::BillboardMaterialPath = UVoxelScatterConfiguration::DefaultBillboardMaterialPath;
 
 int64 FVoxelBillboardMeshGenerator::MakeCacheKey(float Width, float Height)
 {
@@ -209,21 +210,49 @@ static UMaterial* GetOrCreateRuntimeBillboardBaseMaterial()
 	return Mat;
 }
 
-UMaterialInstanceDynamic* FVoxelBillboardMeshGenerator::CreateBillboardMaterial(UTexture2D* Texture, UObject* Outer)
+FSoftObjectPath FVoxelBillboardMeshGenerator::GetBillboardMaterialPath(const FSoftObjectPath& Recorded)
+{
+	return Recorded.IsNull() ? FSoftObjectPath(BillboardMaterialPath) : Recorded;
+}
+
+UMaterialInstanceDynamic* FVoxelBillboardMeshGenerator::CreateBillboardMaterial(UTexture2D* Texture, UObject* Outer,
+	const FSoftObjectPath& Material)
 {
 	if (!Outer)
 	{
 		return nullptr;
 	}
 
-	// Try to load user-provided billboard master material first (found, not loaded, once the scatter renderer has loaded
-	// it ahead, G287)
-	UMaterialInterface* BaseMaterial = Cast<UMaterialInterface>(
-		StaticLoadObject(UMaterialInterface::StaticClass(), nullptr, BillboardMaterialPath));
+	// The type's recorded material first: a cooked game's names the master, a reference its cook followed (G349). Found,
+	// not loaded, once the scatter renderer has loaded it ahead (G287)
+	UMaterialInterface* BaseMaterial = nullptr;
+	if (!Material.IsNull())
+	{
+		BaseMaterial = Cast<UMaterialInterface>(Material.TryLoad());
+		static bool bRecordedWarned = false;
+		if (!BaseMaterial && !bRecordedWarned)
+		{
+			bRecordedWarned = true;
+			UE_LOG(LogVoxelScatter, Warning, TEXT("Billboard material %s does not load; %s by its path is used"), *Material.ToString(), BillboardMaterialPath);
+		}
+	}
+
+	// Then the master by its path (the editor's and an uncooked game's way, a cook's record aside)
+	if (!BaseMaterial)
+	{
+		BaseMaterial = Cast<UMaterialInterface>(StaticLoadObject(UMaterialInterface::StaticClass(), nullptr, BillboardMaterialPath));
+	}
 
 	if (!BaseMaterial)
 	{
-		// Create runtime billboard material as fallback
+		// Create runtime billboard material as fallback: in a cooked game it has no shaders of its own and draws with the
+		// engine's default material, so say so once
+		static bool bMasterWarned = false;
+		if (!bMasterWarned)
+		{
+			bMasterWarned = true;
+			UE_LOG(LogVoxelScatter, Warning, TEXT("Billboard material %s does not load; the cross billboards draw with a material made at runtime"), BillboardMaterialPath);
+		}
 		BaseMaterial = GetOrCreateRuntimeBillboardBaseMaterial();
 	}
 

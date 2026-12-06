@@ -34,13 +34,27 @@ public:
 
 	/**
 	 * Create a billboard material instance from a texture.
-	 * Uses an alpha-tested, two-sided material.
+	 * Uses an alpha-tested, two-sided material: the parent is the type's recorded material (a cooked game's, G349) if
+	 * it loads, else BillboardMaterialPath's master, else a material made at runtime (with a warning: in a cooked game
+	 * it has no shaders of its own).
 	 *
 	 * @param Texture The billboard texture (with alpha channel)
 	 * @param Outer Outer object for the material instance
+	 * @param Material The type's recorded material (FScatterDefinition::CookedBillboardMaterial), or a null path
 	 * @return Material instance, or nullptr on failure
 	 */
-	static UMaterialInstanceDynamic* CreateBillboardMaterial(UTexture2D* Texture, UObject* Outer);
+	static UMaterialInstanceDynamic* CreateBillboardMaterial(UTexture2D* Texture, UObject* Outer,
+		const FSoftObjectPath& Material = FSoftObjectPath());
+
+	/**
+	 * The master a type's billboards draw with: its recorded material (FScatterDefinition::CookedBillboardMaterial, which a
+	 * cook writes, G349), else BillboardMaterialPath. What the renderer loads ahead (G287) and CreateBillboardMaterial
+	 * takes first.
+	 *
+	 * @param Recorded The type's recorded material, or a null path
+	 * @return The path of the master to draw with
+	 */
+	static FSoftObjectPath GetBillboardMaterialPath(const FSoftObjectPath& Recorded);
 
 	/** The billboard master material CreateBillboardMaterial uses when it exists (the scatter renderer loads it ahead, G287) */
 	static const TCHAR* const BillboardMaterialPath;

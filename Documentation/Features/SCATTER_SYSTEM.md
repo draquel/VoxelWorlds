@@ -1058,7 +1058,7 @@ Every definition's assets load in the background as the definitions load, a stat
 definition and by `AddScatterDefinition` for one it adds or replaces, asks the renderer's streamable manager for
 `GatherDefinitionAssets`: the mesh (its materials and their textures are its references and come with it; for a
 skeletal definition the skeletal mesh and its assembly parts; for a billboard its texture, or its atlas, and
-`M_Billboard_Master` instead, the cross mesh being made at runtime) and the override materials. A type's queued
+`M_Billboard_Master` instead, the cross mesh being made at runtime; the cook's record of it if there is one, G349) and the override materials. A type's queued
 instances wait in the add queue until its load is in (`IsDefinitionLoaded` in `FlushPendingInstanceAdds`), the entries
 behind them going on; meanwhile they count as the chunk's instances (`GetChunkInstanceCount`, which the digest's
 `caches:` line and the residency audit read), so nothing that reads the scatter sees a type missing: the spawn points,
@@ -1449,6 +1449,8 @@ int32 BillboardAtlasRows = 4;    // Atlas grid rows
 #### Billboard Material
 
 `CreateBillboardMaterial()` creates a `UMaterialInstanceDynamic`:
+0. Loads the definition's `CookedBillboardMaterial` when a cook recorded one (below); one that does not load warns once
+   and goes on to the path.
 1. Tries to load `/VoxelWorlds/Materials/M_Billboard_Master`, which exists since the weather plan's P3 (2026-11-07; the
    parent's `Scripts/setup_weather_materials.py` builds it): two-sided masked, `BaseTexture` to Base Color and Opacity
    Mask, and a world position offset, **BillboardWind**, that leans the quad along `MPC_VoxelMaterial`'s `WindDirection`
@@ -1460,6 +1462,21 @@ int32 BillboardAtlasRows = 4;    // Atlas grid rows
    - `TextureSampleParameter2D("BaseTexture")` connected to BaseColor + OpacityMask
    - Material expressions created via `#if WITH_EDITORONLY_DATA`
    - Cached in static `CachedRuntimeBillboardBaseMaterial`
+   - Warns once that the cross billboards draw with it (a cooked game has no expressions and no shader compiler, so
+     there it draws as the engine's default material)
+
+**In a cooked game (G349).** The master is found by a path in code (`UVoxelScatterConfiguration::DefaultBillboardMaterialPath`),
+no reference the cooker follows, so a cooked world with cross billboards had no `M_Billboard_Master`. A cook now records
+it, the way G342 records the crossfade's material: a save of a scatter configuration with a target platform
+(`UVoxelScatterConfiguration::PreSave`) writes the master into the `CookedBillboardMaterial` of each `CrossBillboard`
+definition, a soft reference the cooker takes; the other types record nothing, and an editor save clears every record,
+so the asset on disk does not change. The renderer passes the record to `CreateBillboardMaterial` and preloads it in
+the master's place (`FVoxelBillboardMeshGenerator::GetBillboardMaterialPath`). The block worlds' scatter configurations
+(`DemoCubicScatterConfig`, 8 cross billboard types; `CubicTerrain_Plane_Scatter`, 29) record it, and every cook of the
+project takes them through the POI roads' list of world configurations (G351), `VoxelDemo`'s package among them. A
+packaged block world loads the master for them but still draws them as dark opaque cards (G352, open). Tests
+`Streaming.CookedBillboardMaterial.Record` and `.Runtime` (headless too); the cooks are under G349 in
+`Documentation/FINDINGS.md`.
 
 ### Scatter Edit Integration for Block Edits
 
