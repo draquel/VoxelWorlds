@@ -105,4 +105,34 @@ bool FVoxelBillboardMeshTangentsTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelBillboardMeshUVChannelDataTest, "VoxelWorlds.Scatter.BillboardMesh.UVChannelData",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelBillboardMeshUVChannelDataTest::RunTest(const FString& Parameters)
+{
+	// The slot's UV channel data, which the texture streamer reads (UStaticMesh::GetUVChannelData) and which only an
+	// editor build computes (UStaticMesh::UpdateUVChannelData is editor-only): the generator sets it itself, so a cooked
+	// game has it too (G352: the slot without it raised an ensure in every packaged Development run). The density is the
+	// engine's: world units per UV unit, sqrt(world area / UV area), the same for every triangle of a card.
+	UStaticMesh* Mesh = VoxelBillboardMeshTest::MakeGrassTileMesh();
+	if (!TestNotNull(TEXT("billboard mesh made"), Mesh) || !TestEqual(TEXT("one slot"), Mesh->GetStaticMaterials().Num(), 1))
+	{
+		return false;
+	}
+	const FMeshUVChannelInfo& Info = Mesh->GetStaticMaterials()[0].UVChannelData;
+	TestTrue(TEXT("the generator set the densities (bOverrideDensities: an editor rebuild keeps them)"), Info.bOverrideDensities);
+	TestTrue(TEXT("UV channel data initialized with a density"), Info.IsInitialized());
+
+	const float DU = (7.0f / 9.0f - 0.001f) - (6.0f / 9.0f + 0.001f);
+	const float DV = (6.0f / 10.0f - 0.001f) - (5.0f / 10.0f + 0.001f);
+	const float Expected = FMath::Sqrt((95.0f * 100.0f) / (DU * DV));
+	TestTrue(FString::Printf(TEXT("UV 0 density %.1f is the card's %.1f world units per UV"), Info.LocalUVDensities[0], Expected),
+		FMath::IsNearlyEqual(Info.LocalUVDensities[0], Expected, Expected * 0.01f));
+	for (int32 Channel = 1; Channel < MAX_TEXCOORDS; ++Channel)
+	{
+		TestEqual(FString::Printf(TEXT("UV %d density (no such channel)"), Channel), Info.LocalUVDensities[Channel], 0.0f);
+	}
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

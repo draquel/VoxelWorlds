@@ -168,6 +168,16 @@ UStaticMesh* FVoxelBillboardMeshGenerator::GetOrCreateBillboardMesh(float Width,
 #if WITH_EDITORONLY_DATA
 	BillboardSlot.ImportedMaterialSlotName = BillboardMaterialSlotName;
 #endif
+	// The slot's UV channel data, which the texture streamer reads to pick the sprite sheet's mips
+	// (UStaticMesh::GetUVChannelData). Only an editor build computes it (UStaticMesh::UpdateUVChannelData is editor-only),
+	// and from section densities this fast build does not make, so the slot had none: an ensure in every cooked
+	// Development run, and no density for the streamer anywhere (G352). Set here, it is the same in every build: the
+	// engine's density, world units per UV unit, sqrt(world area / UV area), the same for every triangle of the card.
+	// bOverrideDensities keeps an editor rebuild of the densities from replacing it.
+	const float UVArea = FMath::Abs((UVMax.X - UVMin.X) * (UVMax.Y - UVMin.Y));
+	BillboardSlot.UVChannelData.bInitialized = true;
+	BillboardSlot.UVChannelData.bOverrideDensities = true;
+	BillboardSlot.UVChannelData.LocalUVDensities[0] = UVArea > UE_SMALL_NUMBER ? FMath::Sqrt(Width * Height / UVArea) : 0.0f;
 	Mesh->GetStaticMaterials().Add(BillboardSlot);
 
 	// Build the static mesh from mesh description

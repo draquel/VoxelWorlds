@@ -28,7 +28,8 @@ public:
 	 * @param UVMin Minimum UV coordinate (default 0,0 for full texture)
 	 * @param UVMax Maximum UV coordinate (default 1,1 for full texture)
 	 * @return Static mesh with 2 intersecting quads, a tangent basis and one material slot (BillboardMaterialSlotName,
-	 *         holding no material: the instanced component's override draws, G352), or nullptr on failure
+	 *         holding no material: the instanced component's override draws; its UV channel data, the texture streamer's
+	 *         density, set here for every build, G352), or nullptr on failure
 	 */
 	static UStaticMesh* GetOrCreateBillboardMesh(float Width, float Height,
 		FVector2f UVMin = FVector2f(0.0f, 0.0f), FVector2f UVMax = FVector2f(1.0f, 1.0f));

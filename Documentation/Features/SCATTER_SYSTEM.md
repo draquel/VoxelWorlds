@@ -1428,7 +1428,9 @@ Cross-billboard meshes are generated at runtime by `FVoxelBillboardMeshGenerator
 - **Tangents**: along each quad's width, the bitangent down the quad (the way V increases); the build copies the
   description's tangents, and zero ones shaded one quad of the cross black (G352)
 - **Material slot**: one, `FVoxelBillboardMeshGenerator::BillboardMaterialSlotName` (`Billboard`), holding no material;
-  the renderer's material instance overrides it on the instanced component (below, "The mesh's material slot")
+  the renderer's material instance overrides it on the instanced component (below, "The mesh's material slot"); its
+  UV channel data (the texture streamer's density for the sprite sheet: world units per UV unit, the square root of the
+  card's area over its tile's UV area) is set by the generator, since only an editor build computes it
 - **Material**: Two-sided masked with `TextureSampleParameter2D("BaseTexture")` → BaseColor (RGB) + OpacityMask (Alpha)
 
 **The mesh's material slot (G352).** Until 2026-12-05 the cross mesh had no material slot: the renderer set its
@@ -1444,7 +1446,15 @@ and texture on the engine's Cube drew, and one slot added to the live runtime me
 velocity draw (`ProfileGPU` with `r.ShowMaterialDrawEvents 1`). The mesh now has one slot, which its polygon group
 names. Tests `VoxelWorlds.Scatter.BillboardMesh.MaterialSlot` (the slot, the section's index naming it, a HISM with the
 override counting one material) and `.Tangents` (headless too); both failed before the change. A mesh built at runtime
-for a component that overrides its materials needs a slot for each section the override covers.
+for a component that overrides its materials needs a slot for each section the override covers. A slot made at runtime
+also needs its UV channel data: the texture streamer reads it (`UStaticMesh::GetUVChannelData`), and only an editor
+build computes it (`UStaticMesh::UpdateUVChannelData` is editor-only, and from section densities the fast build does
+not make), so the first fixed package raised an ensure in every Development run (two-thirds of a second, two seconds
+in) and the streamer had no density for the sheet (with none it skips the texture for that component, as it did before
+the slot, when the component had no material). The generator sets it: initialized, overridden (an editor rebuild keeps
+it), the card's density on UV 0. Test `.UVChannelData` (red before, in the editor build too: density 0). The packaged
+block world from a fresh world, before and after: the same start, the dark cards before, the sprites after, no ensure,
+no warning or error kind the base run lacks.
 
 #### Billboard Atlas Support
 
