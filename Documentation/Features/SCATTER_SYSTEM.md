@@ -344,21 +344,26 @@ call unchanged). Tests: `Scatter.Planet.AlongLocalUp`
 `Scatter.Planet.LineTop.{Duplicates,FlatPad,Edits}` (one open point per ray at ten sites, over a flat pad at every height
 across a chunk face, and over edits past the faces).
 
-**A mesh's own billboard LOD on a planet (G354, measured 2026-12-06).** The instances stand on local up, but the
+**A mesh's own billboard LOD on a planet (G354, D216 (b), built 2026-12-07).** The instances stand on local up, but the
 scatter's instanced components carry no rotation (the container actor at the origin with `FRotator::ZeroRotator`, each
 component only moved to its region's origin), so a material that reads the primitive's frame reads the world's. The
-Megascans plants' last LOD is a card on the pack's `M_MS_Billboard_Material` (23 instances, the mesh's own slot 1; no
-definition overrides it), which turns the card about `ObjectOrientation` by the camera's azimuth less the instance's
-yaw, both read in the world's XY plane: on these components a cylindrical billboard about the world's +Z. On a flat
-world that is right (a plant aligned to a slope keeps its lean, in a direction that follows the camera). On a planet a
-card leaves its plant's up by up to twice the plant's colatitude from the +Z pole: on `SmoothTerrain_Planet` (50 km,
-the one planet that draws these plants, its spawn at that pole) 1 deg at 0.87 km from the pole, 10 deg at 8.7 km;
-decoded on the GPU, the card's up against the plant's median 3 deg at the spawn, 30 deg at latitude 45, 51 deg at the
-equator, and small plants' cards lie on the ground or vanish edge-on past their switch to the card (1.5 to 40 m by the
-meshes' screen sizes). How the planet's plants get a turn in their own frame is the open decision D216 in
-`Documentation/FINDINGS.md`; the records are in `Saved/QA/g354/` of the work's worktree. A scatter material that needs
-the instance's up takes the local up transformed to the world, as `M_Billboard_Master` does (G353), not
-`ObjectOrientation`.
+Megascans plants' last LOD is a card on the pack's `M_MS_Billboard_Material` (23 instances, the mesh's own slot 1), which
+turns the card about `ObjectOrientation` by the camera's azimuth less the instance's yaw, both read in the world's XY
+plane: on these components a cylindrical billboard about the world's +Z. On a flat world that is right (a plant aligned
+to a slope keeps its lean, in a direction that follows the camera). On a planet a card left its plant's up by up to
+twice the plant's colatitude from the +Z pole, and small plants' cards lay on the ground or vanished edge-on past their
+switch to the card (1.5 to 40 m by the meshes' screen sizes). The planets draw these cards with a project-owned copy of
+the master, `/Game/PluginTesting/Demo_Megascans/Billboard/M_SmoothTerrain_Billboard`, whose turn is in the instance's
+frame (the axis its local up in the world, the angle from the camera's direction in its local X and Y, the pivot its
+origin; the rest of the graph the pack's), and 23 instances of it carrying the pack instances' parameters, named on the
+billboard slots of the planet's scatter configuration by `Scripts/setup_smooth_terrain.py`; the pack is not edited, the
+island and the block world keep the pack's cards. Measured on `SmoothTerrain_Planet` with the real materials, forced
+near, the pack's instances against the project's on the same slots: the turn's axis from the plant's up (p50 / p90) 15 /
+42 deg at latitude 45 and 27 / 45 deg at the equator before, 0 / 0 after; the drawn cards' angle from facing the camera
+median 24 -> 6 deg at latitude 45 and 57 -> 15 deg at the equator, with 1.7 and 4.6 times the card pixels; the spawn
+(colatitude 3.4) the same within two shots' noise. The records are in `Saved/QA/g354/` of the work's worktree. A scatter
+material that needs the instance's up takes the local up transformed to the world, as `M_Billboard_Master` does (G353)
+and the project's billboard master now does, not `ObjectOrientation`.
 
 #### Why not the mesh (G27)
 
