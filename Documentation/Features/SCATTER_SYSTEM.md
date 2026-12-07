@@ -344,6 +344,22 @@ call unchanged). Tests: `Scatter.Planet.AlongLocalUp`
 `Scatter.Planet.LineTop.{Duplicates,FlatPad,Edits}` (one open point per ray at ten sites, over a flat pad at every height
 across a chunk face, and over edits past the faces).
 
+**A mesh's own billboard LOD on a planet (G354, measured 2026-12-06).** The instances stand on local up, but the
+scatter's instanced components carry no rotation (the container actor at the origin with `FRotator::ZeroRotator`, each
+component only moved to its region's origin), so a material that reads the primitive's frame reads the world's. The
+Megascans plants' last LOD is a card on the pack's `M_MS_Billboard_Material` (23 instances, the mesh's own slot 1; no
+definition overrides it), which turns the card about `ObjectOrientation` by the camera's azimuth less the instance's
+yaw, both read in the world's XY plane: on these components a cylindrical billboard about the world's +Z. On a flat
+world that is right (a plant aligned to a slope keeps its lean, in a direction that follows the camera). On a planet a
+card leaves its plant's up by up to twice the plant's colatitude from the +Z pole: on `SmoothTerrain_Planet` (50 km,
+the one planet that draws these plants, its spawn at that pole) 1 deg at 0.87 km from the pole, 10 deg at 8.7 km;
+decoded on the GPU, the card's up against the plant's median 3 deg at the spawn, 30 deg at latitude 45, 51 deg at the
+equator, and small plants' cards lie on the ground or vanish edge-on past their switch to the card (1.5 to 40 m by the
+meshes' screen sizes). How the planet's plants get a turn in their own frame is the open decision D216 in
+`Documentation/FINDINGS.md`; the records are in `Saved/QA/g354/` of the work's worktree. A scatter material that needs
+the instance's up takes the local up transformed to the world, as `M_Billboard_Master` does (G353), not
+`ObjectOrientation`.
+
 #### Why not the mesh (G27)
 
 Scatter once also took surface points from mesh vertices on the GPU. Since seam ownership a chunk's mesh is its interior
