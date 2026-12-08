@@ -58,15 +58,18 @@ bool FVoxelSettingsOverrideTest::RunTest(const FString& Parameters)
 		{ TEXT("voxel.Collision.MoveUpdateThreshold"), S.CollisionMoveUpdateThreshold },
 		{ TEXT("voxel.Collision.MaxAppliesPerFrame"), static_cast<float>(S.CollisionMaxAppliesPerFrame) },
 		{ TEXT("voxel.Collision.LookAheadChunks"), static_cast<float>(S.CollisionLookAheadChunks) },
+		{ TEXT("voxel.Collision.RecookNearChunks"), S.CollisionRecookNearChunks },
 		{ TEXT("voxel.Nav.CellSize"), S.NavCellSize },
 		{ TEXT("voxel.Nav.MaxNodes"), static_cast<float>(S.NavMaxNodes) },
 		{ TEXT("voxel.Nav.MaxStepRise"), S.NavMaxStepRise },
 		{ TEXT("voxel.Nav.MaxWadeDepth"), S.NavMaxWadeDepth },
 		{ TEXT("voxel.Nav.MaxRadius"), S.NavMaxRadius },
+		{ TEXT("voxel.Nav.SearchBudgetMs"), S.NavSearchBudgetMs },
 		{ TEXT("voxel.MeshFade.Duration"), S.MeshFadeDuration },
 		{ TEXT("voxel.MeshFade.AppearMinDistance"), S.MeshFadeAppearMinDistance },
 		{ TEXT("voxel.Scatter.HISMBatchSeconds"), S.ScatterHISMBatchSeconds },
 		{ TEXT("voxel.Scatter.HISMCompactMinPooled"), static_cast<float>(S.ScatterHISMCompactMinPooled) },
+		{ TEXT("voxel.Scatter.HISMWriteBudgetMs"), S.ScatterHISMWriteBudgetMs },
 		{ TEXT("voxel.Edit.UndoHistoryMB"), S.EditUndoHistoryMB },
 		{ TEXT("voxel.World.FarFieldError"), C->FarFieldScreenError },
 		{ TEXT("voxel.World.FarFieldHeightmapError"), C->FarFieldHeightmapScreenError },
@@ -76,6 +79,8 @@ bool FVoxelSettingsOverrideTest::RunTest(const FString& Parameters)
 		{ TEXT("voxel.World.FarFieldMaxBuilds"), static_cast<float>(C->FarFieldMaxBuilds) },
 		{ TEXT("voxel.Render.RegionChunks"), static_cast<float>(C->RenderRegionChunks) },
 		{ TEXT("voxel.Scatter.RegionChunks"), static_cast<float>(C->ScatterRegionChunks) },
+		{ TEXT("voxel.Scatter.DenseRegionChunks"), static_cast<float>(C->ScatterDenseRegionChunks) },
+		{ TEXT("voxel.Scatter.DenseMinPerChunk"), C->ScatterDenseMinPerChunk },
 	};
 	for (const TPair<const TCHAR*, float>& Pair : Pairs)
 	{

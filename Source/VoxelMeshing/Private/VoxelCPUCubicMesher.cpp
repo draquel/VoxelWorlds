@@ -3,6 +3,284 @@
 #include "VoxelCPUCubicMesher.h"
 #include "VoxelMeshing.h"
 #include "VoxelMaterialRegistry.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/ScopeLock.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+
+static TAutoConsoleVariable<int32> CVarMeshCubicRowMasks(
+	TEXT("voxel.Mesh.CubicRowMasks"),
+	1,
+	TEXT("A/B (G311): 1 = the cubic chunk pass builds its face masks from bit rows of the chunk's solid and occluding voxels, ")
+	TEXT("made once in the array's order, and skips the slices with no face (default); 0 = every voxel and its neighbour read ")
+	TEXT("for each of the 6 x ChunkSize slices, as before. The meshes are the same, bit for bit."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarMeshCubicRowMasksCheck(
+	TEXT("voxel.Mesh.CubicRowMasksCheck"),
+	0,
+	TEXT("Diagnostic (G311): 1 = every cubic chunk pass is meshed a second time the other way (voxel.Mesh.CubicRowMasks) and the ")
+	TEXT("two meshes compared array for array; the counts in voxel.Mesh.CubicStats, a difference logged. Doubles the cost."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarMeshCubicStageTimes(
+	TEXT("voxel.Mesh.CubicStageTimes"),
+	0,
+	TEXT("Diagnostic (G311): 1 = the cubic chunk pass times its stages (the bit rows, the masks, the merge, the quads, the solid ")
+	TEXT("count; per face direction, the boundary slices apart) for voxel.Mesh.CubicStats, at a small cost of its own."),
+	ECVF_Default);
+
+/**
+ * One chunk pass's stage times in cycles (G311), gathered when voxel.Mesh.CubicStageTimes is 1 and added to the
+ * process's counters at the pass's end.
+ */
+struct FVoxelCubicStageTimes
+{
+	/** The bit rows' build (the row path). */
+	uint64 Rows = 0;
+	/** The face masks per face direction: the non-boundary slices, the boundary slice. */
+	uint64 Mask[6] = {};
+	uint64 MaskBoundary[6] = {};
+	/** The merge per face direction (the quads' emission in it): the non-boundary slices, the boundary slice. */
+	uint64 Merge[6] = {};
+	uint64 MergeBoundary[6] = {};
+	/** The quads' attributes (EmitQuad, EmitMergedQuad: positions, normals, UVs, colours, AO), inside the merge. */
+	uint64 Emit = 0;
+	/** The solid voxels' count. */
+	uint64 SolidCount = 0;
+	/** The simple path's voxel loop (its quads in Emit). */
+	uint64 SimpleLoop = 0;
+	/** Slices looked at, and of them those with a face (the masks merged). */
+	uint64 Slices = 0;
+	uint64 SlicesWithFaces = 0;
+	/** Quads emitted. */
+	uint64 Quads = 0;
+};
+
+/**
+ * The chunk's solid and occluding voxels as bit rows (G311). Row R = Y + Z * N holds bit X for the voxel (X, Y, Z). The
+ * neighbours' planes the WholeChunk domain reads are held as rows of the plane's own layout: XPos[Z] bit Y, YPos[Z] bit X,
+ * ZPos[Y] bit X (and the negative sides), set where the neighbour's voxel occludes; zero in the Interior domain and for
+ * a missing neighbour (air, as FCubicPass reads them).
+ */
+struct FVoxelCubicRows
+{
+	int32 N = 0;
+	uint64 Full = 0;
+	const FVoxelData* Own = nullptr;
+	TArray<uint64> Solid;
+	TArray<uint64> Opaque;
+	uint64 XPos[64] = {};
+	uint64 XNeg[64] = {};
+	uint64 YPos[64] = {};
+	uint64 YNeg[64] = {};
+	uint64 ZPos[64] = {};
+	uint64 ZNeg[64] = {};
+	/** The material table's non-occluding flags by MaterialID. */
+	bool NonOccluding[256] = {};
+	/** The solid voxels. */
+	uint64 SolidCount = 0;
+	/** An X face's visible bits per row (VisXFace's), and bit S set when its slice S has a face. */
+	TArray<uint64> VisX;
+	uint64 VisXSlices = 0;
+	int32 VisXFace = -1;
+
+	/**
+	 * The visible faces of one face direction along a row: a solid voxel whose neighbour across the face is not an
+	 * occluding solid while the voxel occludes (ShouldRenderFace: a face when the neighbour is air or either side is
+	 * non-occluding).
+	 * @param Face Face direction (0-5)
+	 * @param Y The row's Y
+	 * @param Z The row's Z
+	 * @return Bit X set when the voxel (X, Y, Z) shows its face
+	 */
+	FORCEINLINE uint64 Visible(int32 Face, int32 Y, int32 Z) const
+	{
+		const int32 R = Y + Z * N;
+		const uint64 S = Solid[R];
+		if (S == 0)
+		{
+			return 0;
+		}
+		const uint64 O = Opaque[R];
+		uint64 Across;
+		switch (Face)
+		{
+		case 0: Across = (O >> 1) | (((XPos[Z] >> Y) & 1ull) << (N - 1)); break;
+		case 1: Across = ((O << 1) & Full) | ((XNeg[Z] >> Y) & 1ull); break;
+		case 2: Across = (Y + 1 < N) ? Opaque[R + 1] : YPos[Z]; break;
+		case 3: Across = (Y > 0) ? Opaque[R - 1] : YNeg[Z]; break;
+		case 4: Across = (Z + 1 < N) ? Opaque[R + N] : ZPos[Y]; break;
+		default: Across = (Z > 0) ? Opaque[R - N] : ZNeg[Y]; break;
+		}
+		return S & ~(O & Across);
+	}
+
+	/**
+	 * The visible bits of an X face (0 or 1) for every row, and which of its slices have a face.
+	 * @param Face 0 (+X) or 1 (-X)
+	 */
+	void PrepareXFace(int32 Face)
+	{
+		if (VisXFace == Face)
+		{
+			return;
+		}
+		VisXFace = Face;
+		VisX.SetNumUninitialized(N * N);
+		uint64 Any = 0;
+		for (int32 Z = 0; Z < N; ++Z)
+		{
+			for (int32 Y = 0; Y < N; ++Y)
+			{
+				const uint64 Bits = Visible(Face, Y, Z);
+				VisX[Y + Z * N] = Bits;
+				Any |= Bits;
+			}
+		}
+		VisXSlices = Any;
+	}
+};
+
+namespace VoxelCubicPassStats
+{
+	/** The passes' counters of one domain (G311): 0 Interior (the mesh jobs), 1 WholeChunk (the collision cooks), 2 seams. */
+	struct FDomain
+	{
+		/** Passes and their cycles by path: [0] voxels, [1] rows. */
+		int64 Passes[2] = {};
+		uint64 Cycles[2] = {};
+		/** Passes with no solid voxel, and with every voxel solid. */
+		int64 Empty = 0;
+		int64 AllSolid = 0;
+		/** Passes that timed their stages, and the sums. */
+		int64 Timed = 0;
+		FVoxelCubicStageTimes Stages;
+		/** voxel.Mesh.CubicRowMasksCheck's comparisons. */
+		int64 Checked = 0;
+		int64 Identical = 0;
+	};
+
+	static FCriticalSection Lock;
+	static FDomain Domains[3];
+	static const TCHAR* DomainNames[3] = { TEXT("interior (mesh jobs)"), TEXT("whole chunk (cooks)"), TEXT("face seams") };
+
+	static void AddStages(FVoxelCubicStageTimes& Sum, const FVoxelCubicStageTimes& Add)
+	{
+		Sum.Rows += Add.Rows;
+		for (int32 Face = 0; Face < 6; ++Face)
+		{
+			Sum.Mask[Face] += Add.Mask[Face];
+			Sum.MaskBoundary[Face] += Add.MaskBoundary[Face];
+			Sum.Merge[Face] += Add.Merge[Face];
+			Sum.MergeBoundary[Face] += Add.MergeBoundary[Face];
+		}
+		Sum.Emit += Add.Emit;
+		Sum.SolidCount += Add.SolidCount;
+		Sum.SimpleLoop += Add.SimpleLoop;
+		Sum.Slices += Add.Slices;
+		Sum.SlicesWithFaces += Add.SlicesWithFaces;
+		Sum.Quads += Add.Quads;
+	}
+
+	static void RecordPass(int32 Domain, bool bRows, uint64 Cycles, uint32 SolidVoxels, int32 ChunkSize, const FVoxelCubicStageTimes* Stages)
+	{
+		FScopeLock ScopeLock(&Lock);
+		FDomain& D = Domains[Domain];
+		++D.Passes[bRows ? 1 : 0];
+		D.Cycles[bRows ? 1 : 0] += Cycles;
+		D.Empty += (SolidVoxels == 0) ? 1 : 0;
+		D.AllSolid += (static_cast<int64>(SolidVoxels) == static_cast<int64>(ChunkSize) * ChunkSize * ChunkSize) ? 1 : 0;
+		if (Stages)
+		{
+			++D.Timed;
+			AddStages(D.Stages, *Stages);
+		}
+	}
+
+	static void RecordCheck(int32 Domain, bool bIdentical)
+	{
+		FScopeLock ScopeLock(&Lock);
+		++Domains[Domain].Checked;
+		Domains[Domain].Identical += bIdentical ? 1 : 0;
+	}
+
+	static double Ms(uint64 Cycles)
+	{
+		return FPlatformTime::ToMilliseconds64(Cycles);
+	}
+
+	static void Log(bool bReset)
+	{
+		FDomain Copy[3];
+		{
+			FScopeLock ScopeLock(&Lock);
+			for (int32 Index = 0; Index < 3; ++Index)
+			{
+				Copy[Index] = Domains[Index];
+				if (bReset)
+				{
+					Domains[Index] = FDomain();
+				}
+			}
+		}
+		for (int32 Index = 0; Index < 3; ++Index)
+		{
+			const FDomain& D = Copy[Index];
+			const int64 Passes = D.Passes[0] + D.Passes[1];
+			if (Passes == 0)
+			{
+				continue;
+			}
+			const auto PerPass = [](uint64 Cycles, int64 Count) { return Count > 0 ? Ms(Cycles) / static_cast<double>(Count) : 0.0; };
+			UE_LOG(LogVoxelMeshing, Log, TEXT("voxel.Mesh.CubicStats %s: %lld passes, %.2f ms a pass, %.2f thread-seconds (rows %lld at %.2f ms, voxels %lld at %.2f ms); no solid voxel %lld, every voxel solid %lld; checked %lld, identical %lld, different %lld"),
+				DomainNames[Index], Passes, PerPass(D.Cycles[0] + D.Cycles[1], Passes), Ms(D.Cycles[0] + D.Cycles[1]) / 1000.0,
+				D.Passes[1], PerPass(D.Cycles[1], D.Passes[1]), D.Passes[0], PerPass(D.Cycles[0], D.Passes[0]), D.Empty, D.AllSolid,
+				D.Checked, D.Identical, D.Checked - D.Identical);
+			if (D.Timed > 0)
+			{
+				const FVoxelCubicStageTimes& S = D.Stages;
+				uint64 Mask = 0, MaskB = 0, Merge = 0, MergeB = 0;
+				FString PerFace;
+				for (int32 Face = 0; Face < 6; ++Face)
+				{
+					Mask += S.Mask[Face];
+					MaskB += S.MaskBoundary[Face];
+					Merge += S.Merge[Face];
+					MergeB += S.MergeBoundary[Face];
+					static const TCHAR* FaceNames[6] = { TEXT("+X"), TEXT("-X"), TEXT("+Y"), TEXT("-Y"), TEXT("+Z"), TEXT("-Z") };
+					PerFace += FString::Printf(TEXT(" %s %.2f/%.2f"), FaceNames[Face], PerPass(S.Mask[Face] + S.MaskBoundary[Face], D.Timed),
+						PerPass(S.Merge[Face] + S.MergeBoundary[Face], D.Timed));
+				}
+				UE_LOG(LogVoxelMeshing, Log, TEXT("voxel.Mesh.CubicStats %s stages (%lld timed passes, ms a pass): rows %.3f, masks %.3f (boundary slices %.3f), merge %.3f (boundary slices %.3f; the quads' attributes %.3f), solid count %.3f, simple loop %.3f; slices %.1f, with a face %.1f; quads %.0f; masks/merge per face:%s"),
+					DomainNames[Index], D.Timed, PerPass(S.Rows, D.Timed), PerPass(Mask + MaskB, D.Timed), PerPass(MaskB, D.Timed),
+					PerPass(Merge + MergeB, D.Timed), PerPass(MergeB, D.Timed), PerPass(S.Emit, D.Timed), PerPass(S.SolidCount, D.Timed),
+					PerPass(S.SimpleLoop, D.Timed), static_cast<double>(S.Slices) / D.Timed, static_cast<double>(S.SlicesWithFaces) / D.Timed,
+					static_cast<double>(S.Quads) / D.Timed, *PerFace);
+			}
+		}
+		if (bReset)
+		{
+			UE_LOG(LogVoxelMeshing, Log, TEXT("voxel.Mesh.CubicStats: reset"));
+		}
+	}
+}
+
+static FAutoConsoleCommand GVoxelMeshCubicStatsCmd(
+	TEXT("voxel.Mesh.CubicStats"),
+	TEXT("Log the cubic mesher's passes since the last reset (G311), by domain (the mesh jobs' Interior, the cooks' WholeChunk, the ")
+	TEXT("face seams): passes, ms a pass and thread-seconds by mask path, the chunks with no or every voxel solid, ")
+	TEXT("voxel.Mesh.CubicRowMasksCheck's comparisons, and with voxel.Mesh.CubicStageTimes 1 the stages; then reset. ")
+	TEXT("Arg: keep (log without the reset)."),
+	FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+	{
+		VoxelCubicPassStats::Log(!(Args.Num() > 0 && Args[0].Equals(TEXT("keep"), ESearchCase::IgnoreCase)));
+	}));
+
+/** The face mask's value for a solid voxel: (MaterialID + 1) | (BiomeID << 8), 0 meaning no face. */
+static FORCEINLINE uint16 PackCubicFaceMask(const FVoxelData& Voxel)
+{
+	return static_cast<uint16>((Voxel.MaterialID + 1) | (Voxel.BiomeID << 8));
+}
 
 // Face direction offsets: +X, -X, +Y, -Y, +Z, -Z
 const FIntVector FVoxelCPUCubicMesher::FaceOffsets[6] = {
@@ -282,6 +560,15 @@ bool FVoxelCPUCubicMesher::GenerateMeshCPU(
 	FChunkMeshData& OutMeshData,
 	FVoxelMeshingStats& OutStats)
 {
+	return GenerateMeshCPUWithPath(Request, OutMeshData, OutStats, EMaskPath::Default);
+}
+
+bool FVoxelCPUCubicMesher::GenerateMeshCPUWithPath(
+	const FVoxelMeshingRequest& Request,
+	FChunkMeshData& OutMeshData,
+	FVoxelMeshingStats& OutStats,
+	EMaskPath Path)
+{
 	if (!bIsInitialized)
 	{
 		UE_LOG(LogVoxelMeshing, Warning, TEXT("CPU Cubic Mesher not initialized"));
@@ -294,25 +581,225 @@ bool FVoxelCPUCubicMesher::GenerateMeshCPU(
 		return false;
 	}
 
+	// The bit rows hold a row along X in one 64-bit word (G311); a wider chunk takes the voxel path.
+	const bool bRowsPossible = Request.ChunkSize >= 1 && Request.ChunkSize <= 64;
+	const bool bRows = bRowsPossible && (Path == EMaskPath::Rows
+		|| (Path == EMaskPath::Default && CVarMeshCubicRowMasks.GetValueOnAnyThread() != 0));
+	const int32 Domain = (Request.MeshCellDomain == EVoxelMeshCellDomain::Interior) ? 0 : 1;
+	FCubicStageTimes Times;
+	FCubicStageTimes* TimesPtr = (CVarMeshCubicStageTimes.GetValueOnAnyThread() != 0) ? &Times : nullptr;
+
+	const uint64 PassStart = FPlatformTime::Cycles64();
 	if (Config.bUseGreedyMeshing)
 	{
 		// Use greedy meshing for optimized output (40-60% fewer triangles)
-		GenerateMeshGreedy(Request, OutMeshData, OutStats);
+		GenerateMeshGreedy(Request, OutMeshData, OutStats, bRows, TimesPtr);
 	}
 	else
 	{
 		// Use simple per-voxel meshing (useful for debugging or when per-face data needed)
-		GenerateMeshSimple(Request, OutMeshData, OutStats);
+		GenerateMeshSimple(Request, OutMeshData, OutStats, bRows, TimesPtr);
+	}
+	VoxelCubicPassStats::RecordPass(Domain, bRows, FPlatformTime::Cycles64() - PassStart, OutStats.SolidVoxelCount, Request.ChunkSize, TimesPtr);
+
+	// The check (G311): the same request meshed the other way, compared array for array.
+	if (Path == EMaskPath::Default && bRowsPossible && CVarMeshCubicRowMasksCheck.GetValueOnAnyThread() != 0)
+	{
+		FChunkMeshData Other;
+		FVoxelMeshingStats OtherStats;
+		if (Config.bUseGreedyMeshing)
+		{
+			GenerateMeshGreedy(Request, Other, OtherStats, !bRows, nullptr);
+		}
+		else
+		{
+			GenerateMeshSimple(Request, Other, OtherStats, !bRows, nullptr);
+		}
+		const bool bIdentical = AreMeshesIdentical(OutMeshData, Other)
+			&& OutStats.VertexCount == OtherStats.VertexCount && OutStats.IndexCount == OtherStats.IndexCount
+			&& OutStats.FaceCount == OtherStats.FaceCount && OutStats.SolidVoxelCount == OtherStats.SolidVoxelCount
+			&& OutStats.CulledFaceCount == OtherStats.CulledFaceCount;
+		VoxelCubicPassStats::RecordCheck(Domain, bIdentical);
+		if (!bIdentical)
+		{
+			UE_LOG(LogVoxelMeshing, Warning, TEXT("voxel.Mesh.CubicRowMasksCheck: chunk %s (%s) meshed differently: rows %d vertices %d indices, voxels %d vertices %d indices"),
+				*Request.ChunkCoord.ToString(), Domain == 0 ? TEXT("Interior") : TEXT("WholeChunk"),
+				(bRows ? OutMeshData : Other).Positions.Num(), (bRows ? OutMeshData : Other).Indices.Num(),
+				(bRows ? Other : OutMeshData).Positions.Num(), (bRows ? Other : OutMeshData).Indices.Num());
+		}
 	}
 
+	return true;
+}
+
+bool FVoxelCPUCubicMesher::AreMeshesIdentical(const FChunkMeshData& A, const FChunkMeshData& B)
+{
+	const auto Same = [](const auto& X, const auto& Y)
+	{
+		return X.Num() == Y.Num() && (X.Num() == 0 || FMemory::Memcmp(X.GetData(), Y.GetData(), X.Num() * X.GetTypeSize()) == 0);
+	};
+	return Same(A.Positions, B.Positions) && Same(A.Normals, B.Normals) && Same(A.UVs, B.UVs) && Same(A.UV1s, B.UV1s)
+		&& Same(A.Colors, B.Colors) && Same(A.MaterialBlends, B.MaterialBlends) && Same(A.Indices, B.Indices)
+		&& A.bHasMaskedMaterial == B.bHasMaskedMaterial;
+}
+
+void FVoxelCPUCubicMesher::BuildCubicRows(const FVoxelMeshingRequest& Request, FCubicRows& OutRows) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCubic_Rows);
+	const int32 N = Request.ChunkSize;
+	OutRows.N = N;
+	OutRows.Full = (N >= 64) ? ~0ull : ((1ull << N) - 1ull);
+	OutRows.Own = Request.VoxelData.GetData();
+	const FVoxelMaterialTable& Materials = GetMaterials();
+	for (int32 Material = 0; Material < 256; ++Material)
+	{
+		OutRows.NonOccluding[Material] = Materials.IsNonOccluding(static_cast<uint8>(Material));
+	}
+	const bool* NonOccluding = OutRows.NonOccluding;
+
+	// The chunk's rows in the array's order: one read of each voxel.
+	OutRows.Solid.SetNumUninitialized(N * N);
+	OutRows.Opaque.SetNumUninitialized(N * N);
+	uint64 SolidCount = 0;
+	const FVoxelData* Voxel = OutRows.Own;
+	for (int32 Row = 0; Row < N * N; ++Row)
+	{
+		uint64 Solid = 0;
+		uint64 Opaque = 0;
+		for (int32 X = 0; X < N; ++X, ++Voxel)
+		{
+			const uint64 bSolid = Voxel->IsAir() ? 0ull : 1ull;
+			const uint64 bOccludes = NonOccluding[Voxel->MaterialID] ? 0ull : 1ull;
+			Solid |= bSolid << X;
+			Opaque |= (bSolid & bOccludes) << X;
+		}
+		OutRows.Solid[Row] = Solid;
+		OutRows.Opaque[Row] = Opaque;
+		SolidCount += FMath::CountBits64(Solid);
+	}
+	OutRows.SolidCount = SolidCount;
+
+	// The neighbours' planes, read only by the WholeChunk domain's boundary slices (FCubicPass reads them through
+	// GetSliceVoxel: a plane of another size is missing, and missing reads as air). The Interior domain reads none.
+	FMemory::Memzero(OutRows.XPos);
+	FMemory::Memzero(OutRows.XNeg);
+	FMemory::Memzero(OutRows.YPos);
+	FMemory::Memzero(OutRows.YNeg);
+	FMemory::Memzero(OutRows.ZPos);
+	FMemory::Memzero(OutRows.ZNeg);
+	if (Request.MeshCellDomain == EVoxelMeshCellDomain::WholeChunk)
+	{
+		const int32 SliceSize = N * N;
+		const auto Occludes = [NonOccluding](const FVoxelData& V) -> uint64
+		{
+			return (!V.IsAir() && !NonOccluding[V.MaterialID]) ? 1ull : 0ull;
+		};
+		// A plane's rows: element (A + B * N) of the plane is bit A of row B.
+		const auto PlaneRows = [N, SliceSize, &Occludes](const TArray<FVoxelData>& Plane, uint64* OutPlaneRows)
+		{
+			if (Plane.Num() != SliceSize)
+			{
+				return;
+			}
+			const FVoxelData* P = Plane.GetData();
+			for (int32 B = 0; B < N; ++B)
+			{
+				uint64 Bits = 0;
+				for (int32 A = 0; A < N; ++A)
+				{
+					Bits |= Occludes(P[A + B * N]) << A;
+				}
+				OutPlaneRows[B] = Bits;
+			}
+		};
+		PlaneRows(Request.NeighborXPos, OutRows.XPos); // index Y + Z * N: XPos[Z] bit Y
+		PlaneRows(Request.NeighborXNeg, OutRows.XNeg);
+		PlaneRows(Request.NeighborYPos, OutRows.YPos); // index X + Z * N: YPos[Z] bit X
+		PlaneRows(Request.NeighborYNeg, OutRows.YNeg);
+		PlaneRows(Request.NeighborZPos, OutRows.ZPos); // index X + Y * N: ZPos[Y] bit X
+		PlaneRows(Request.NeighborZNeg, OutRows.ZNeg);
+	}
+	OutRows.VisXFace = -1;
+	OutRows.VisXSlices = 0;
+}
+
+bool FVoxelCPUCubicMesher::BuildFaceMaskFromRows(int32 Face, int32 SliceIndex, const FCubicRows& Rows, TArray<uint16>& OutMask,
+	uint64& OutRowsWithFaces, bool& bOutAnyNonOccluding) const
+{
+	const int32 N = Rows.N;
+	const FVoxelData* Own = Rows.Own;
+	uint16* Mask = OutMask.GetData();
+	OutRowsWithFaces = 0;
+	bOutAnyNonOccluding = false;
+
+	if (Face <= 1)
+	{
+		// +X / -X: mask (U = Y, V = Z), so the mask's index is the row's; bit SliceIndex of each row's visible bits.
+		check(Rows.VisXFace == Face);
+		if (((Rows.VisXSlices >> SliceIndex) & 1ull) == 0)
+		{
+			return false;
+		}
+		FMemory::Memzero(Mask, N * N * sizeof(uint16));
+		const uint64* VisX = Rows.VisX.GetData();
+		for (int32 Row = 0; Row < N * N; ++Row)
+		{
+			if ((VisX[Row] >> SliceIndex) & 1ull)
+			{
+				const FVoxelData& Voxel = Own[SliceIndex + Row * N];
+				Mask[Row] = PackCubicFaceMask(Voxel);
+				bOutAnyNonOccluding |= Rows.NonOccluding[Voxel.MaterialID];
+				OutRowsWithFaces |= 1ull << (Row / N);
+			}
+		}
+		return true;
+	}
+
+	// +Y / -Y: mask (U = X, V = Z), the row (SliceIndex, V); +Z / -Z: mask (U = X, V = Y), the row (V, SliceIndex).
+	const bool bYFace = (Face <= 3);
+	uint64 Visible[64];
+	uint64 Any = 0;
+	for (int32 V = 0; V < N; ++V)
+	{
+		Visible[V] = bYFace ? Rows.Visible(Face, SliceIndex, V) : Rows.Visible(Face, V, SliceIndex);
+		Any |= Visible[V];
+	}
+	if (Any == 0)
+	{
+		return false;
+	}
+	FMemory::Memzero(Mask, N * N * sizeof(uint16));
+	for (int32 V = 0; V < N; ++V)
+	{
+		uint64 Bits = Visible[V];
+		if (Bits == 0)
+		{
+			continue;
+		}
+		OutRowsWithFaces |= 1ull << V;
+		const int32 Row = bYFace ? (SliceIndex + V * N) : (V + SliceIndex * N);
+		const FVoxelData* RowVoxels = Own + Row * N;
+		uint16* MaskRow = Mask + V * N;
+		while (Bits)
+		{
+			const int32 X = static_cast<int32>(FMath::CountTrailingZeros64(Bits));
+			Bits &= Bits - 1;
+			const FVoxelData& Voxel = RowVoxels[X];
+			MaskRow[X] = PackCubicFaceMask(Voxel);
+			bOutAnyNonOccluding |= Rows.NonOccluding[Voxel.MaterialID];
+		}
+	}
 	return true;
 }
 
 void FVoxelCPUCubicMesher::GenerateMeshGreedy(
 	const FVoxelMeshingRequest& Request,
 	FChunkMeshData& OutMeshData,
-	FVoxelMeshingStats& OutStats)
+	FVoxelMeshingStats& OutStats,
+	bool bRows,
+	FCubicStageTimes* Times)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCubic_ChunkPass);
 	const double StartTime = FPlatformTime::Seconds();
 
 	// Reset output
@@ -339,6 +826,18 @@ void FVoxelCPUCubicMesher::GenerateMeshGreedy(
 	FaceMask.SetNumZeroed(SliceSize);
 	Processed.SetNumZeroed(SliceSize);
 
+	// The row path (G311): the chunk's bit rows, built once.
+	FCubicRows Rows;
+	if (bRows)
+	{
+		const uint64 T0 = Times ? FPlatformTime::Cycles64() : 0;
+		BuildCubicRows(Request, Rows);
+		if (Times)
+		{
+			Times->Rows += FPlatformTime::Cycles64() - T0;
+		}
+	}
+
 	// Process each face direction, slice by slice along its axis
 	for (int32 Face = 0; Face < 6; Face++)
 	{
@@ -347,30 +846,84 @@ void FVoxelCPUCubicMesher::GenerateMeshGreedy(
 		GetFaceAxes(Face, PrimaryAxis, UAxis, VAxis, bPositive);
 		// Interior domain: the slice whose faces lie on the chunk's boundary plane belongs to the face seam.
 		const int32 BoundarySlice = bPositive ? ChunkSize - 1 : 0;
+		if (bRows && PrimaryAxis == 0)
+		{
+			// An X face's visible bits for every row at once (its slices take bit SliceIndex of each).
+			const uint64 T0 = Times ? FPlatformTime::Cycles64() : 0;
+			Rows.PrepareXFace(Face);
+			if (Times)
+			{
+				Times->Mask[Face] += FPlatformTime::Cycles64() - T0;
+			}
+		}
 		for (int32 SliceIndex = 0; SliceIndex < ChunkSize; SliceIndex++)
 		{
 			if (bInterior && SliceIndex == BoundarySlice)
 			{
 				continue;
 			}
-			ProcessSliceGreedy(Face, SliceIndex, Pass, FaceMask, Processed, OutMeshData, GeneratedFaces);
+			const bool bBoundarySlice = (SliceIndex == BoundarySlice);
+			const uint64 T0 = Times ? FPlatformTime::Cycles64() : 0;
+			uint64 RowsWithFaces = ~0ull;
+			bool bAnyNonOccluding = true;
+			bool bAnyFace = true;
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCubic_Mask);
+				if (bRows)
+				{
+					bAnyFace = BuildFaceMaskFromRows(Face, SliceIndex, Rows, FaceMask, RowsWithFaces, bAnyNonOccluding);
+				}
+				else
+				{
+					BuildFaceMask(Face, SliceIndex, Pass, FaceMask);
+				}
+			}
+			const uint64 T1 = Times ? FPlatformTime::Cycles64() : 0;
+			if (bAnyFace)
+			{
+				// A slice with no face emits nothing: the row path skips its merge.
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCubic_Merge);
+				MergeSliceGreedy(Face, SliceIndex, Pass, FaceMask, Processed, RowsWithFaces, bAnyNonOccluding, OutMeshData, GeneratedFaces, Times);
+			}
+			if (Times)
+			{
+				const uint64 T2 = FPlatformTime::Cycles64();
+				(bBoundarySlice ? Times->MaskBoundary[Face] : Times->Mask[Face]) += T1 - T0;
+				(bBoundarySlice ? Times->MergeBoundary[Face] : Times->Merge[Face]) += T2 - T1;
+				++Times->Slices;
+				Times->SlicesWithFaces += bAnyFace ? 1 : 0;
+			}
 		}
 	}
 
 	// Count solid voxels for stats
+	const uint64 CountStart = Times ? FPlatformTime::Cycles64() : 0;
 	uint32 SolidVoxels = 0;
-	for (int32 Z = 0; Z < ChunkSize; Z++)
+	if (bRows)
 	{
-		for (int32 Y = 0; Y < ChunkSize; Y++)
+		SolidVoxels = static_cast<uint32>(Rows.SolidCount);
+	}
+	else
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCubic_SolidCount);
+		for (int32 Z = 0; Z < ChunkSize; Z++)
 		{
-			for (int32 X = 0; X < ChunkSize; X++)
+			for (int32 Y = 0; Y < ChunkSize; Y++)
 			{
-				if (!Request.GetVoxel(X, Y, Z).IsAir())
+				for (int32 X = 0; X < ChunkSize; X++)
 				{
-					SolidVoxels++;
+					if (!Request.GetVoxel(X, Y, Z).IsAir())
+					{
+						SolidVoxels++;
+					}
 				}
 			}
 		}
+	}
+	if (Times)
+	{
+		Times->SolidCount += FPlatformTime::Cycles64() - CountStart;
+		Times->Quads += GeneratedFaces;
 	}
 
 	// Calculate stats
@@ -391,8 +944,11 @@ void FVoxelCPUCubicMesher::GenerateMeshGreedy(
 void FVoxelCPUCubicMesher::GenerateMeshSimple(
 	const FVoxelMeshingRequest& Request,
 	FChunkMeshData& OutMeshData,
-	FVoxelMeshingStats& OutStats)
+	FVoxelMeshingStats& OutStats,
+	bool bRows,
+	FCubicStageTimes* Times)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCubic_ChunkPassSimple);
 	const double StartTime = FPlatformTime::Seconds();
 
 	// Reset output
@@ -417,42 +973,119 @@ void FVoxelCPUCubicMesher::GenerateMeshSimple(
 	const FCubicPass Pass = MakeChunkPass(Request);
 	const bool bInterior = (Request.MeshCellDomain == EVoxelMeshCellDomain::Interior);
 
-	// Iterate through all voxels
-	for (int32 Z = 0; Z < ChunkSize; Z++)
+	if (bRows)
 	{
-		for (int32 Y = 0; Y < ChunkSize; Y++)
+		// The row path (G311): each solid voxel's six faces from its row's visible bits, in the order below.
+		FCubicRows Rows;
+		const uint64 T0 = Times ? FPlatformTime::Cycles64() : 0;
+		BuildCubicRows(Request, Rows);
+		const uint64 T1 = Times ? FPlatformTime::Cycles64() : 0;
+		uint64 EmitCycles = 0;
+		for (int32 Z = 0; Z < ChunkSize; Z++)
 		{
-			for (int32 X = 0; X < ChunkSize; X++)
+			for (int32 Y = 0; Y < ChunkSize; Y++)
 			{
-				const FVoxelData& Voxel = Request.GetVoxel(X, Y, Z);
-
-				// Skip air voxels
-				if (Voxel.IsAir())
+				const int32 Row = Y + Z * ChunkSize;
+				uint64 Solid = Rows.Solid[Row];
+				if (Solid == 0)
 				{
 					continue;
 				}
-
-				SolidVoxels++;
-
-				// Check all 6 faces
+				uint64 Visible[6];
 				for (int32 Face = 0; Face < 6; Face++)
 				{
-					// Interior domain: faces on the chunk's boundary planes belong to the face seams.
-					if (bInterior && IsBoundaryFace(Face, X, Y, Z, ChunkSize))
+					Visible[Face] = Rows.Visible(Face, Y, Z);
+				}
+				while (Solid)
+				{
+					const int32 X = static_cast<int32>(FMath::CountTrailingZeros64(Solid));
+					Solid &= Solid - 1;
+					const FVoxelData& Voxel = Rows.Own[X + Row * ChunkSize];
+					SolidVoxels++;
+					for (int32 Face = 0; Face < 6; Face++)
 					{
-						continue;
-					}
-					if (ShouldRenderFace(Pass, X, Y, Z, Face))
-					{
-						EmitQuad(OutMeshData, Pass, X, Y, Z, Face, Voxel);
-						GeneratedFaces++;
-					}
-					else
-					{
-						CulledFaces++;
+						if (bInterior && IsBoundaryFace(Face, X, Y, Z, ChunkSize))
+						{
+							continue;
+						}
+						if ((Visible[Face] >> X) & 1ull)
+						{
+							const uint64 E0 = Times ? FPlatformTime::Cycles64() : 0;
+							EmitQuad(OutMeshData, Pass, X, Y, Z, Face, Voxel);
+							if (Times)
+							{
+								EmitCycles += FPlatformTime::Cycles64() - E0;
+							}
+							GeneratedFaces++;
+						}
+						else
+						{
+							CulledFaces++;
+						}
 					}
 				}
 			}
+		}
+		if (Times)
+		{
+			Times->Rows += T1 - T0;
+			Times->SimpleLoop += FPlatformTime::Cycles64() - T1;
+			Times->Emit += EmitCycles;
+			Times->Quads += GeneratedFaces;
+		}
+	}
+	else
+	{
+		const uint64 T0 = Times ? FPlatformTime::Cycles64() : 0;
+		uint64 EmitCycles = 0;
+		// Iterate through all voxels
+		for (int32 Z = 0; Z < ChunkSize; Z++)
+		{
+			for (int32 Y = 0; Y < ChunkSize; Y++)
+			{
+				for (int32 X = 0; X < ChunkSize; X++)
+				{
+					const FVoxelData& Voxel = Request.GetVoxel(X, Y, Z);
+
+					// Skip air voxels
+					if (Voxel.IsAir())
+					{
+						continue;
+					}
+
+					SolidVoxels++;
+
+					// Check all 6 faces
+					for (int32 Face = 0; Face < 6; Face++)
+					{
+						// Interior domain: faces on the chunk's boundary planes belong to the face seams.
+						if (bInterior && IsBoundaryFace(Face, X, Y, Z, ChunkSize))
+						{
+							continue;
+						}
+						if (ShouldRenderFace(Pass, X, Y, Z, Face))
+						{
+							const uint64 E0 = Times ? FPlatformTime::Cycles64() : 0;
+							EmitQuad(OutMeshData, Pass, X, Y, Z, Face, Voxel);
+							if (Times)
+							{
+								EmitCycles += FPlatformTime::Cycles64() - E0;
+							}
+							GeneratedFaces++;
+						}
+						else
+						{
+							CulledFaces++;
+						}
+					}
+				}
+			}
+		}
+		if (Times)
+		{
+			Times->SimpleLoop += FPlatformTime::Cycles64() - T0;
+			Times->Emit += EmitCycles;
+			Times->Quads += GeneratedFaces;
 		}
 	}
 
@@ -509,24 +1142,44 @@ void FVoxelCPUCubicMesher::ProcessSliceGreedy(
 	FChunkMeshData& OutMeshData,
 	uint32& OutGeneratedFaces) const
 {
+	// Build face mask for this slice
+	BuildFaceMask(Face, SliceIndex, Pass, FaceMask);
+	MergeSliceGreedy(Face, SliceIndex, Pass, FaceMask, Processed, ~0ull, true, OutMeshData, OutGeneratedFaces, nullptr);
+}
+
+void FVoxelCPUCubicMesher::MergeSliceGreedy(
+	int32 Face,
+	int32 SliceIndex,
+	const FCubicPass& Pass,
+	TArray<uint16>& FaceMask,
+	TArray<bool>& Processed,
+	uint64 RowsWithFaces,
+	bool bAnyNonOccluding,
+	FChunkMeshData& OutMeshData,
+	uint32& OutGeneratedFaces,
+	FCubicStageTimes* Times) const
+{
 	const int32 ChunkSize = Pass.ChunkSize;
 	const int32 SliceSize = ChunkSize * ChunkSize;
+	uint64 EmitCycles = 0;
 
 	// Get axis mapping for this face
 	int32 PrimaryAxis, UAxis, VAxis;
 	bool bPositive;
 	GetFaceAxes(Face, PrimaryAxis, UAxis, VAxis, bPositive);
 
-	// Build face mask for this slice
-	BuildFaceMask(Face, SliceIndex, Pass, FaceMask);
-
 	// Reset processed array
 	FMemory::Memzero(Processed.GetData(), SliceSize * sizeof(bool));
 
 	// Pre-pass: emit non-occluding faces as individual 1x1 quads (not greedy-merged).
 	// These need per-voxel UV offsets for visual density, so they can't be merged.
-	for (int32 V = 0; V < ChunkSize; V++)
+	// Skipped when the mask holds no non-occluding face (it would find none); a row with no face holds none either.
+	for (int32 V = 0; bAnyNonOccluding && V < ChunkSize; V++)
 	{
+		if (((RowsWithFaces >> V) & 1ull) == 0)
+		{
+			continue;
+		}
 		for (int32 U = 0; U < ChunkSize; U++)
 		{
 			const int32 Index = U + V * ChunkSize;
@@ -545,7 +1198,12 @@ void FVoxelCPUCubicMesher::ProcessSliceGreedy(
 				Coords[VAxis] = V;
 
 				const FVoxelData Voxel = Pass.GetVoxel(Coords[0], Coords[1], Coords[2]);
+				const uint64 E0 = Times ? FPlatformTime::Cycles64() : 0;
 				EmitQuad(OutMeshData, Pass, Coords[0], Coords[1], Coords[2], Face, Voxel);
+				if (Times)
+				{
+					EmitCycles += FPlatformTime::Cycles64() - E0;
+				}
 				OutGeneratedFaces++;
 
 				// Remove from mask so greedy merge skips it
@@ -555,9 +1213,13 @@ void FVoxelCPUCubicMesher::ProcessSliceGreedy(
 		}
 	}
 
-	// Greedy merge algorithm
+	// Greedy merge algorithm (a row with no face starts no quad: skipped)
 	for (int32 V = 0; V < ChunkSize; V++)
 	{
+		if (((RowsWithFaces >> V) & 1ull) == 0)
+		{
+			continue;
+		}
 		for (int32 U = 0; U < ChunkSize; U++)
 		{
 			const int32 Index = U + V * ChunkSize;
@@ -617,9 +1279,18 @@ void FVoxelCPUCubicMesher::ProcessSliceGreedy(
 			// Lower 8 bits: MaterialID + 1, Upper 8 bits: BiomeID
 			const uint8 MaterialID = static_cast<uint8>((CurrentMaterial & 0xFF) - 1);
 			const uint8 BiomeID = static_cast<uint8>((CurrentMaterial >> 8) & 0xFF);
+			const uint64 E0 = Times ? FPlatformTime::Cycles64() : 0;
 			EmitMergedQuad(OutMeshData, Pass, Face, SliceIndex, U, V, Width, Height, MaterialID, BiomeID);
+			if (Times)
+			{
+				EmitCycles += FPlatformTime::Cycles64() - E0;
+			}
 			OutGeneratedFaces++;
 		}
+	}
+	if (Times)
+	{
+		Times->Emit += EmitCycles;
 	}
 }
 
@@ -690,6 +1361,7 @@ bool FVoxelCPUCubicMesher::GenerateFaceSeamMeshCPU(const FVoxelFaceSeamRequest& 
 	const int32 PositiveFace = SeamRequest.Axis * 2;
 	const int32 NegativeFace = PositiveFace + 1;
 	uint32 GeneratedFaces = 0;
+	const uint64 PassStart = FPlatformTime::Cycles64();
 	if (Config.bUseGreedyMeshing)
 	{
 		TArray<uint16> FaceMask;
@@ -704,6 +1376,8 @@ bool FVoxelCPUCubicMesher::GenerateFaceSeamMeshCPU(const FVoxelFaceSeamRequest& 
 		ProcessSliceSimple(PositiveFace, ChunkSize - 1, Pass, OutMeshData, GeneratedFaces);
 		ProcessSliceSimple(NegativeFace, ChunkSize, Pass, OutMeshData, GeneratedFaces);
 	}
+	// The face seams read their two planes voxel by voxel either way (counted apart: voxel.Mesh.CubicStats).
+	VoxelCubicPassStats::RecordPass(2, false, FPlatformTime::Cycles64() - PassStart, 1, ChunkSize, nullptr);
 	return true;
 }
 

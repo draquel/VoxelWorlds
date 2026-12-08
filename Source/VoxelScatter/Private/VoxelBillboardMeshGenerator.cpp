@@ -2,6 +2,7 @@
 
 #include "VoxelBillboardMeshGenerator.h"
 #include "VoxelScatter.h"
+#include "VoxelScatterConfiguration.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h" // CreateBillboardMaterial passes a UTexture2D* as a UTexture* (VoxelMaterialAtlas.h only forward-declares it)
 #include "Materials/Material.h"
@@ -15,6 +16,8 @@
 #endif
 
 TMap<int64, TWeakObjectPtr<UStaticMesh>> FVoxelBillboardMeshGenerator::CachedMeshes;
+const FName FVoxelBillboardMeshGenerator::BillboardMaterialSlotName(TEXT("Billboard"));
+const TCHAR* const FVoxelBillboardMeshGenerator::BillboardMaterialPath = UVoxelScatterConfiguration::DefaultBillboardMaterialPath;
 
 int64 FVoxelBillboardMeshGenerator::MakeCacheKey(float Width, float Height)
 {
@@ -75,8 +78,9 @@ UStaticMesh* FVoxelBillboardMeshGenerator::GetOrCreateBillboardMesh(float Width,
 
 	const float HalfWidth = Width * 0.5f;
 
-	// Polygon group (single material)
+	// Polygon group (single material), naming the mesh's one material slot (below)
 	const FPolygonGroupID PolyGroup = MD.CreatePolygonGroup();
+	Attributes.GetPolygonGroupMaterialSlotNames()[PolyGroup] = BillboardMaterialSlotName;
 
 	// Quad 1: XZ plane (aligned along X axis, height along Z)
 	// Quad 2: YZ plane (aligned along Y axis, height along Z)
@@ -110,6 +114,13 @@ UStaticMesh* FVoxelBillboardMeshGenerator::GetOrCreateBillboardMesh(float Width,
 		TArray<FVertexInstanceID> VertInstances;
 		VertInstances.Reserve(4);
 
+		// The tangent basis (G352): the build copies tangents from the description, and zero tangents shade one quad of
+		// the cross black. The tangent runs along the quad's width, the way U increases (vertex 0 to 1); the bitangent,
+		// cross(normal, tangent) times the sign, down the quad, the way V increases (the top edge has UVMin.Y).
+		const FVector3f Tangent = (Verts[1].Position - Verts[0].Position).GetSafeNormal();
+		const FVector3f Down = (Verts[0].Position - Verts[3].Position).GetSafeNormal();
+		const float BinormalSign = FVector3f::DotProduct(FVector3f::CrossProduct(Verts[0].Normal, Tangent), Down) < 0.0f ? -1.0f : 1.0f;
+
 		for (int32 i = 0; i < 4; ++i)
 		{
 			const FVertexID VertID = MD.CreateVertex();
@@ -117,6 +128,8 @@ UStaticMesh* FVoxelBillboardMeshGenerator::GetOrCreateBillboardMesh(float Width,
 
 			const FVertexInstanceID VertInstID = MD.CreateVertexInstance(VertID);
 			Attributes.GetVertexInstanceNormals()[VertInstID] = Verts[i].Normal;
+			Attributes.GetVertexInstanceTangents()[VertInstID] = Tangent;
+			Attributes.GetVertexInstanceBinormalSigns()[VertInstID] = BinormalSign;
 			Attributes.GetVertexInstanceUVs()[VertInstID] = Verts[i].UV;
 
 			VertInstances.Add(VertInstID);
@@ -143,6 +156,29 @@ UStaticMesh* FVoxelBillboardMeshGenerator::GetOrCreateBillboardMesh(float Width,
 
 	AddQuad(Quad1);
 	AddQuad(Quad2);
+
+	// One material slot, the one the polygon group names (G352). The scatter renderer sets its material instance on
+	// slot 0 of the instanced component, but the engine counts a static mesh component's materials by its mesh's slots
+	// (UStaticMeshComponent::GetNumMaterials); with none, the component had no materials of its own, and with the
+	// billboard master's wind (world position offset) the renderer drew the mesh in neither the velocity pass nor the
+	// depth prepass, so the base pass's depth test dropped it: invisible in the editor, dark cards in a cooked game. The
+	// slot holds no material; the component's override draws.
+	// (The imported slot name, which an editor build matches the polygon group's name against, is editor-only data.)
+	FStaticMaterial BillboardSlot(nullptr, BillboardMaterialSlotName);
+#if WITH_EDITORONLY_DATA
+	BillboardSlot.ImportedMaterialSlotName = BillboardMaterialSlotName;
+#endif
+	// The slot's UV channel data, which the texture streamer reads to pick the sprite sheet's mips
+	// (UStaticMesh::GetUVChannelData). Only an editor build computes it (UStaticMesh::UpdateUVChannelData is editor-only),
+	// and from section densities this fast build does not make, so the slot had none: an ensure in every cooked
+	// Development run, and no density for the streamer anywhere (G352). Set here, it is the same in every build: the
+	// engine's density, world units per UV unit, sqrt(world area / UV area), the same for every triangle of the card.
+	// bOverrideDensities keeps an editor rebuild of the densities from replacing it.
+	const float UVArea = FMath::Abs((UVMax.X - UVMin.X) * (UVMax.Y - UVMin.Y));
+	BillboardSlot.UVChannelData.bInitialized = true;
+	BillboardSlot.UVChannelData.bOverrideDensities = true;
+	BillboardSlot.UVChannelData.LocalUVDensities[0] = UVArea > UE_SMALL_NUMBER ? FMath::Sqrt(Width * Height / UVArea) : 0.0f;
+	Mesh->GetStaticMaterials().Add(BillboardSlot);
 
 	// Build the static mesh from mesh description
 	TArray<UStaticMeshDescription*> MeshDescriptions;
@@ -208,21 +244,49 @@ static UMaterial* GetOrCreateRuntimeBillboardBaseMaterial()
 	return Mat;
 }
 
-UMaterialInstanceDynamic* FVoxelBillboardMeshGenerator::CreateBillboardMaterial(UTexture2D* Texture, UObject* Outer)
+FSoftObjectPath FVoxelBillboardMeshGenerator::GetBillboardMaterialPath(const FSoftObjectPath& Recorded)
+{
+	return Recorded.IsNull() ? FSoftObjectPath(BillboardMaterialPath) : Recorded;
+}
+
+UMaterialInstanceDynamic* FVoxelBillboardMeshGenerator::CreateBillboardMaterial(UTexture2D* Texture, UObject* Outer,
+	const FSoftObjectPath& Material)
 {
 	if (!Outer)
 	{
 		return nullptr;
 	}
 
-	// Try to load user-provided billboard master material first
-	static const FString BillboardMaterialPath = TEXT("/VoxelWorlds/Materials/M_Billboard_Master");
-	UMaterialInterface* BaseMaterial = Cast<UMaterialInterface>(
-		StaticLoadObject(UMaterialInterface::StaticClass(), nullptr, *BillboardMaterialPath));
+	// The type's recorded material first: a cooked game's names the master, a reference its cook followed (G349). Found,
+	// not loaded, once the scatter renderer has loaded it ahead (G287)
+	UMaterialInterface* BaseMaterial = nullptr;
+	if (!Material.IsNull())
+	{
+		BaseMaterial = Cast<UMaterialInterface>(Material.TryLoad());
+		static bool bRecordedWarned = false;
+		if (!BaseMaterial && !bRecordedWarned)
+		{
+			bRecordedWarned = true;
+			UE_LOG(LogVoxelScatter, Warning, TEXT("Billboard material %s does not load; %s by its path is used"), *Material.ToString(), BillboardMaterialPath);
+		}
+	}
+
+	// Then the master by its path (the editor's and an uncooked game's way, a cook's record aside)
+	if (!BaseMaterial)
+	{
+		BaseMaterial = Cast<UMaterialInterface>(StaticLoadObject(UMaterialInterface::StaticClass(), nullptr, BillboardMaterialPath));
+	}
 
 	if (!BaseMaterial)
 	{
-		// Create runtime billboard material as fallback
+		// Create runtime billboard material as fallback: in a cooked game it has no shaders of its own and draws with the
+		// engine's default material, so say so once
+		static bool bMasterWarned = false;
+		if (!bMasterWarned)
+		{
+			bMasterWarned = true;
+			UE_LOG(LogVoxelScatter, Warning, TEXT("Billboard material %s does not load; the cross billboards draw with a material made at runtime"), BillboardMaterialPath);
+		}
 		BaseMaterial = GetOrCreateRuntimeBillboardBaseMaterial();
 	}
 

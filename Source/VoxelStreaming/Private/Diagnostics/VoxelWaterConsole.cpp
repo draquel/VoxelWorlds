@@ -110,6 +110,12 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelWaterStatsCmd(
 							TEXT("voxel.Water.Stats [%s]: net=%s: hydrology tiles worked out: SyncTiles=%lld inside a gather on the game thread (%.1f ms, the dearest gather %.1f), %lld inside a gather on another thread (%.1f ms), %lld by the worker (%.1f ms), %lld at the start (%.1f ms) and %lld more inside gathers before the first tick (%.1f ms); gathers: %lld complete (%lld too wide), %lld ready (%lld tile(s) missed, %lld too wide to queue); %lld tile(s) announced; %lld warm-up(s) round a viewer that had moved (%.1f ms, the dearest %.2f); %lld tile(s) queued for regions asked for (G232)"),
 							*PlayWorld->GetName(), Net, H.SyncTiles, H.SyncMs, H.WorstSyncMs, H.OffThreadTiles, H.OffThreadMs, H.WorkerTiles, H.WorkerMs, H.WarmTiles, H.WarmMs, H.StartSyncTiles, H.StartSyncMs,
 							H.CompleteGathers, H.CompleteTooWide, H.ReadyGathers, H.ReadyMisses, H.ReadyTooWide, H.Announced, H.WarmUpAsks, H.WarmUpMs, H.WorstWarmUpMs, H.RequestedTiles);
+						// What was worked out twice (two threads missing the same one at once: the first stored is kept) and, in a
+						// build that works each out once, the waits for another thread's (G312).
+						UE_LOG(LogVoxelStreaming, Warning,
+							TEXT("voxel.Water.Stats [%s]: net=%s: hydrology worked out: %lld descent(s) (%lld again), %lld lake(s) (%lld again; their hollows %lld, %lld made again, G326), %lld system(s) (%lld again), %lld valley river piece(s) (%lld again); %lld wait(s) for another thread's (%.0f ms); %lld build(s) waited, the last: %s"),
+							*PlayWorld->GetName(), Net, H.TracesMade, H.TracesAgain, H.LakesMade, H.LakesAgain, H.HollowsMade, H.HollowsAgain, H.SystemsMade, H.SystemsAgain, H.ValleyRiversMade, H.ValleyRiversAgain,
+							H.MakeWaits, H.MakeWaitMs, H.WaitedBuilds, *H.LastWaitedBuild.ToString());
 					}
 				}
 			}
@@ -143,6 +149,16 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelWaterStatsCmd(
 			const UVoxelChunkManager::FWaterRepullStats R = CM->GetWaterRepullStats();
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the pull's second passes (G70): %lld queued, %lld run, %lld flooded (%lld voxels), %lld skipped, %d pending"),
 				*TargetWorld->GetName(), R.Queued, R.Run, R.Flooded, R.FloodedVoxels, R.Skipped, R.Pending);
+			const UVoxelChunkManager::FWaterPullStats& P = CM->GetWaterPullStats();
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the pull's face scans (G307): %lld pulls (%lld second), %lld scanned; %lld faces: %lld by the summaries (%lld with no dry air here or no water across), %lld by the voxels; %lld level tests; %lld seeds on %lld faces in %lld pulls; %lld summaries built on the game thread, %lld on workers after the install (%lld installed, %lld discarded; %lld faces scanned while one was on its way); verified %lld, %lld differed; census: %lld faces with dry air under the water, %lld with water across, %lld both"),
+				*TargetWorld->GetName(), P.Calls, P.RepullCalls, P.Scanned, P.Faces, P.SummaryFaces, P.SummaryFacesEmpty, P.VoxelFaces,
+				P.LevelTests, P.Seeds, P.SeedFaces, P.SeededPulls, P.SummariesBuilt, P.SummariesLaunched, P.SummariesInstalled,
+				P.SummariesDiscarded, P.SummaryPendingFaces, P.Verified, P.VerifyMismatches,
+				P.CensusDryUnderFaces, P.CensusWaterFaces, P.CensusBothFaces);
+			const UVoxelChunkManager::FFaceSummaryMemory M = CM->GetFaceSummaryMemory();
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the face summaries (G307): %d of %d chunks with voxels hold one, %.2f MB (%.0f B a chunk); masks %lld none, %lld all, %lld bits"),
+				*TargetWorld->GetName(), M.ChunksWithSummary, M.ChunksWithData, M.Bytes / (1024.0 * 1024.0),
+				M.ChunksWithSummary > 0 ? static_cast<double>(M.Bytes) / M.ChunksWithSummary : 0.0, M.MasksNone, M.MasksAll, M.MasksBits);
 			if (bColumn)
 			{
 				TArray<int32> WetLayers;

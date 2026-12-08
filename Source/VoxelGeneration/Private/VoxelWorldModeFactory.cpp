@@ -2,6 +2,7 @@
 
 #include "VoxelWorldModeFactory.h"
 #include "VoxelHydrology.h"
+#include "VoxelValleyNetwork.h"
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelNoiseTypes.h"
 #include "VoxelWorldConfiguration.h"
@@ -66,6 +67,9 @@ TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConf
 	// biome materials), so the analytic height takes the same context. The mode snapshots it by value: no UObject
 	// reference is kept, and the instance stays safe for tasks that outlive the world.
 	Mode->SetBiomeContext(Config.BiomeConfiguration);
+	// The world's valleys (the valleys plan, D176): a network of its own per mode, a pure function of the
+	// configuration, so every mode made from one configuration carves the same valleys
+	Mode->SetValleyNetwork(FVoxelValleyNetwork::Create(Config));
 	return Mode.ToSharedRef();
 }
 
@@ -144,6 +148,12 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 	if (const FString Hydrology = FVoxelHydrology::GetFingerprintTerm(Config); !Hydrology.IsEmpty())
 	{
 		Params.Add(Hydrology);
+	}
+	// Valleys (the valleys plan's D176): a world that has a valley network carved into its natural height has other
+	// terrain, so a save made without it, or with other settings, is refused. A world that has none has no term.
+	if (const FString Valleys = FVoxelValleyNetwork::GetFingerprintTerm(Config); !Valleys.IsEmpty())
+	{
+		Params.Add(Valleys);
 	}
 
 	FVoxelWorldFingerprint Fingerprint;

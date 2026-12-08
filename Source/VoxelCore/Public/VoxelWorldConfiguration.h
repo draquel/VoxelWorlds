@@ -14,6 +14,7 @@ class UVoxelBiomeConfiguration;
 class UVoxelCaveConfiguration;
 class UVoxelHydrologyConfiguration;
 class UVoxelScatterConfiguration;
+class UVoxelValleyConfiguration;
 class URuntimeVirtualTexture;
 class FVoxelMaterialTable;
 
@@ -305,6 +306,16 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Terrain")
 	float BaseHeight = 0.0f;
 
+	/**
+	 * The world's valleys (Documentation/VALLEYS_PLAN.md, D176: a setting per world): with an asset named, a valley
+	 * network made from the seed over the natural ground (FVoxelValleyNetwork) is carved into the natural height, a
+	 * wide floor falling to the sea between the hills. Null (the default): the natural height as before the plan.
+	 * Naming one changes the world's terrain, so the saves made without it are refused (the fingerprint's Valleys
+	 * term). Read on the plane and the island, smooth meshing; block worlds and planets later (the plan's V5).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Terrain", meta = (EditCondition = "WorldMode != EWorldMode::SphericalPlanet"))
+	TObjectPtr<UVoxelValleyConfiguration> ValleyConfiguration;
+
 	// ==================== Voxel Settings ====================
 
 	/** Size of one voxel in world units (cm) */
@@ -517,6 +528,23 @@ public:
 	int32 ScatterRegionChunks = -1;
 
 	/**
+	 * Chunks along the edge of a dense scatter type's HISM regions (D198): a static type whose density over a chunk's
+	 * surface points is at least ScatterDenseMinPerChunk keeps its HISMs in regions of this many chunks, so each HISM holds
+	 * fewer instances and each of its writes copies fewer (the engine's tree build copies them all); the other types keep
+	 * ScatterRegionChunks'. 0 = every type in ScatterRegionChunks' regions (voxel.Scatter.DenseRegionChunks; read when the
+	 * scatter manager initializes)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rendering", meta = (ClampMin = "0"))
+	int32 ScatterDenseRegionChunks = 2;
+
+	/**
+	 * The instances a chunk that makes a scatter type dense (ScatterDenseRegionChunks): its Density times a chunk's surface
+	 * points ((chunk size / surface point spacing)^2) at least this (voxel.Scatter.DenseMinPerChunk)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rendering", meta = (ClampMin = "0", EditCondition = "ScatterDenseRegionChunks > 0"))
+	float ScatterDenseMinPerChunk = 256.0f;
+
+	/**
 	 * Whether the terrain is drawn through Nanite (D158): Auto when the project uses virtual shadow maps, On for a world
 	 * built around Nanite content, Off never. Needs a platform with Nanite; never on a dedicated server.
 	 * voxel.Render.Nanite overrides it for every world (-1 = this setting).
@@ -542,6 +570,18 @@ public:
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rendering")
 	TSoftObjectPtr<UMaterialInterface> NaniteMaterial;
+
+	/**
+	 * The Nanite material a cook recorded for this world (G349): voxel.Render.Nanite.Material's at the cook, when the
+	 * world's terrain is on Nanite there and it names no NaniteMaterial (RecordNaniteMaterialForCook). The cvar names a
+	 * path, which is no reference the cooker follows; this soft reference in the cooked asset is, so a packaged game has
+	 * the material. Only a cook writes it (PreSave with a target platform); an editor save clears it, so it is None in
+	 * every asset on disk. At runtime the region component takes it for the cvar's material while the cvar is at its
+	 * default (UVoxelRegionComponent::ResolveNaniteMaterialPath): a world's NaniteMaterial and a cvar set by anything
+	 * come first.
+	 */
+	UPROPERTY()
+	TSoftObjectPtr<UMaterialInterface> CookedNaniteMaterial;
 
 	/**
 	 * Runtime Virtual Textures the terrain writes into.
@@ -789,6 +829,29 @@ public:
 
 	/** Logs GetLoadWarnings, so a bad asset is reported when it loads. */
 	virtual void PostLoad() override;
+
+	/** At a cook, records the Nanite material the world needs (RecordNaniteMaterialForCook); an editor save clears the record */
+	virtual void PreSave(FObjectPreSaveContext SaveContext) override;
+
+	/**
+	 * Whether a cook must take this world's Nanite material by reference: its terrain is on Nanite by its setting as the
+	 * cooking process reads it (G349). NaniteTerrain through ResolveVoxelNaniteSetting, with voxel.Render.Nanite as the
+	 * override, and for Auto the virtual shadow maps the world will run with: ShadowMethod's when it names them,
+	 * r.Shadow.Virtual.Enable's (the project's renderer setting) for Project. What only the playing machine knows (a
+	 * platform without Nanite, a dedicated server) is not asked: a cook takes the material where the setting wants it.
+	 *
+	 * @return True if the setting puts the terrain on Nanite
+	 */
+	bool NeedsNaniteMaterialAtCook() const;
+
+	/**
+	 * Record the Nanite material a cook must take (G349): when NeedsNaniteMaterialAtCook and the world names no
+	 * NaniteMaterial, CookedNaniteMaterial becomes voxel.Render.Nanite.Material's value (the project's, as the cook reads
+	 * it), if that asset exists; otherwise it is cleared. PreSave calls it at a cook only.
+	 *
+	 * @return True if a material was recorded
+	 */
+	bool RecordNaniteMaterialForCook();
 
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;

@@ -745,4 +745,412 @@ bool FCubicMeshingSeamClosureTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// ==================== The row masks against the voxel masks (G311) ====================
+
+namespace CubicRowMaskTestHelpers
+{
+	/** A solid voxel of a material and biome at a density at or over the surface. */
+	FVoxelData SolidVoxel(uint8 Material, uint8 Biome = 0, uint8 Density = 255)
+	{
+		FVoxelData V = FVoxelData::Solid(Material, Biome);
+		V.Density = Density;
+		return V;
+	}
+
+	/** Air that still carries a material, a biome and the water flag (what a sea's voxels hold), at a density under the surface. */
+	FVoxelData WaterAir(uint8 Material, uint8 Density = 0)
+	{
+		FVoxelData V(Material, Density, 3);
+		V.SetWaterFlag(true);
+		return V;
+	}
+
+	/** A block-world terrain column field with every material the cases need: grass over dirt over stone, ores, wood and leaves, water air above. */
+	FVoxelData TerrainVoxel(int32 X, int32 Y, int32 Z, int32 N, const FVector& Seed)
+	{
+		const float Height = N * 0.5f + N * 0.2f * FMath::PerlinNoise2D(FVector2D((X + Seed.X) / 11.0, (Y + Seed.Y) / 11.0))
+			+ N * 0.08f * FMath::PerlinNoise2D(FVector2D((X + Seed.X) / 4.0 + 7.0, (Y + Seed.Y) / 4.0 + 3.0));
+		const uint8 Biome = static_cast<uint8>(((X + Y) / 8) & 3);
+		if (Z < Height - 4)
+		{
+			const float Ore = FMath::PerlinNoise3D(FVector(X, Y, Z) / 3.0f + Seed);
+			return SolidVoxel(static_cast<uint8>(Ore > 0.35f ? EVoxelMaterial::Iron : (Ore < -0.4f ? 255 : EVoxelMaterial::Stone)), Biome);
+		}
+		if (Z < Height - 1)
+		{
+			return SolidVoxel(EVoxelMaterial::Dirt, Biome, static_cast<uint8>(127 + (X * 7 + Y * 3 + Z) % 129));
+		}
+		if (Z < Height)
+		{
+			return SolidVoxel(EVoxelMaterial::Grass, Biome);
+		}
+		// A tree now and then: a wood trunk and a leaf crown.
+		const bool bTrunk = ((X * 31 + Y * 17) % 23 == 0) && Z < Height + 4;
+		if (bTrunk)
+		{
+			return SolidVoxel(EVoxelMaterial::Wood, Biome);
+		}
+		const bool bCrown = ((X / 3 * 31 + Y / 3 * 17) % 5 == 0) && Z >= Height + 3 && Z < Height + 6;
+		if (bCrown)
+		{
+			return SolidVoxel(EVoxelMaterial::Leaves, Biome);
+		}
+		// Water air under a sea level, plain air (some at density 126: just under the surface) over it.
+		return (Z < N * 0.55f) ? WaterAir(EVoxelMaterial::Sand) : FVoxelData(0, static_cast<uint8>((X + Z) % 2 ? 126 : 0), 0, 0);
+	}
+
+	FVoxelMeshingRequest MakeRequest(int32 N, TFunctionRef<FVoxelData(int32, int32, int32)> Voxel)
+	{
+		FVoxelMeshingRequest Request;
+		Request.ChunkCoord = FIntVector(1, -2, 3);
+		Request.ChunkSize = N;
+		Request.VoxelSize = 100.0f;
+		Request.VoxelData.SetNum(N * N * N);
+		for (int32 Z = 0; Z < N; ++Z)
+		{
+			for (int32 Y = 0; Y < N; ++Y)
+			{
+				for (int32 X = 0; X < N; ++X)
+				{
+					Request.VoxelData[X + Y * N + Z * N * N] = Voxel(X, Y, Z);
+				}
+			}
+		}
+		return Request;
+	}
+
+	/** A neighbour plane (N * N, the request's layout for that face) from a function of its two in-plane coordinates. */
+	TArray<FVoxelData> MakePlane(int32 N, TFunctionRef<FVoxelData(int32, int32)> Voxel)
+	{
+		TArray<FVoxelData> Plane;
+		Plane.SetNum(N * N);
+		for (int32 B = 0; B < N; ++B)
+		{
+			for (int32 A = 0; A < N; ++A)
+			{
+				Plane[A + B * N] = Voxel(A, B);
+			}
+		}
+		return Plane;
+	}
+
+	/** The six neighbour planes' arrays of a request, +X -X +Y -Y +Z -Z. */
+	TArray<FVoxelData>* Planes(FVoxelMeshingRequest& Request, int32 Face)
+	{
+		TArray<FVoxelData>* All[6] = { &Request.NeighborXPos, &Request.NeighborXNeg, &Request.NeighborYPos,
+			&Request.NeighborYNeg, &Request.NeighborZPos, &Request.NeighborZNeg };
+		return All[Face];
+	}
+
+	/** The neighbour settings a case is meshed with. */
+	enum class ENeighbors : uint8 { Interior, Missing, Terrain, UniformAir, UniformSolid, UniformLeaves, Mixed, WrongSize };
+
+	const TCHAR* NeighborsName(ENeighbors N)
+	{
+		switch (N)
+		{
+		case ENeighbors::Interior: return TEXT("interior");
+		case ENeighbors::Missing: return TEXT("whole, no neighbour");
+		case ENeighbors::Terrain: return TEXT("whole, terrain neighbours");
+		case ENeighbors::UniformAir: return TEXT("whole, uniform air neighbours");
+		case ENeighbors::UniformSolid: return TEXT("whole, uniform stone neighbours");
+		case ENeighbors::UniformLeaves: return TEXT("whole, uniform leaf neighbours");
+		case ENeighbors::Mixed: return TEXT("whole, some missing");
+		default: return TEXT("whole, a plane of the wrong size");
+		}
+	}
+
+	/** The request with its domain and neighbour planes set as the setting says (the chunk's voxels kept). */
+	void SetNeighbors(FVoxelMeshingRequest& Request, ENeighbors Setting, const FVector& Seed)
+	{
+		const int32 N = Request.ChunkSize;
+		Request.MeshCellDomain = (Setting == ENeighbors::Interior) ? EVoxelMeshCellDomain::Interior : EVoxelMeshCellDomain::WholeChunk;
+		for (int32 Face = 0; Face < 6; ++Face)
+		{
+			Planes(Request, Face)->Reset();
+		}
+		if (Setting == ENeighbors::Interior || Setting == ENeighbors::Missing)
+		{
+			return;
+		}
+		for (int32 Face = 0; Face < 6; ++Face)
+		{
+			TArray<FVoxelData>& Plane = *Planes(Request, Face);
+			if (Setting == ENeighbors::Mixed && Face % 3 == 0)
+			{
+				continue; // +X and -Y missing
+			}
+			switch (Setting)
+			{
+			case ENeighbors::UniformAir: Plane = MakePlane(N, [](int32, int32) { return FVoxelData::Air(); }); break;
+			case ENeighbors::UniformSolid: Plane = MakePlane(N, [](int32, int32) { return SolidVoxel(EVoxelMaterial::Stone); }); break;
+			case ENeighbors::UniformLeaves: Plane = MakePlane(N, [](int32, int32) { return SolidVoxel(EVoxelMaterial::Leaves); }); break;
+			default:
+			{
+				// A terrain neighbour's plane: the same field one chunk over, read along the plane's two axes.
+				const int32 Axis = Face / 2;
+				const int32 Fixed = (Face % 2 == 0) ? N : -1;
+				Plane = MakePlane(N, [N, Axis, Fixed, &Seed](int32 A, int32 B)
+				{
+					int32 C[3];
+					C[Axis] = Fixed;
+					C[Axis == 0 ? 1 : 0] = A;
+					C[Axis == 2 ? 1 : 2] = B;
+					return TerrainVoxel(C[0], C[1], C[2], N, Seed);
+				});
+				break;
+			}
+			}
+			if (Setting == ENeighbors::WrongSize && Face == 4)
+			{
+				// A deeper plane than one: the mesher reads it as missing (air), both ways.
+				const TArray<FVoxelData> Copy = Plane;
+				Plane.Append(Copy);
+			}
+		}
+	}
+
+	/**
+	 * Mesh a request both ways with a config and compare the meshes array for array and the stats.
+	 * @return true when the two are the same
+	 */
+	bool SameBothWays(FAutomationTestBase& Test, FVoxelCPUCubicMesher& Mesher, const FVoxelMeshingRequest& Request, const FString& Case,
+		int32& OutFacesSeen)
+	{
+		FChunkMeshData Voxels, Rows;
+		FVoxelMeshingStats VoxelStats, RowStats;
+		Mesher.GenerateMeshCPUWithPath(Request, Voxels, VoxelStats, FVoxelCPUCubicMesher::EMaskPath::Voxels);
+		Mesher.GenerateMeshCPUWithPath(Request, Rows, RowStats, FVoxelCPUCubicMesher::EMaskPath::Rows);
+		const bool bSame = FVoxelCPUCubicMesher::AreMeshesIdentical(Voxels, Rows)
+			&& VoxelStats.VertexCount == RowStats.VertexCount && VoxelStats.IndexCount == RowStats.IndexCount
+			&& VoxelStats.FaceCount == RowStats.FaceCount && VoxelStats.SolidVoxelCount == RowStats.SolidVoxelCount
+			&& VoxelStats.CulledFaceCount == RowStats.CulledFaceCount;
+		if (!bSame)
+		{
+			Test.AddError(FString::Printf(TEXT("%s: the row masks mesh differently (voxels %d vertices %d indices %u faces %u solid, rows %d %d %u %u)"),
+				*Case, Voxels.Positions.Num(), Voxels.Indices.Num(), VoxelStats.FaceCount, VoxelStats.SolidVoxelCount,
+				Rows.Positions.Num(), Rows.Indices.Num(), RowStats.FaceCount, RowStats.SolidVoxelCount));
+		}
+		OutFacesSeen += Voxels.Positions.Num() / 4;
+		return bSame;
+	}
+
+	/** The meshing configs a case is meshed with: greedy and simple, AO on and off, the default table (leaves non-occluding). */
+	TArray<TPair<FString, FVoxelMeshingConfig>> Configs()
+	{
+		TArray<TPair<FString, FVoxelMeshingConfig>> Out;
+		for (int32 Greedy = 1; Greedy >= 0; --Greedy)
+		{
+			for (int32 AO = 1; AO >= 0; --AO)
+			{
+				FVoxelMeshingConfig Config;
+				Config.bUseGreedyMeshing = Greedy != 0;
+				Config.bCalculateAO = AO != 0;
+				Config.UVScale = Greedy ? 1.0f : 0.5f;
+				Out.Emplace(FString::Printf(TEXT("%s%s"), Greedy ? TEXT("greedy") : TEXT("simple"), AO ? TEXT("+AO") : TEXT("")), Config);
+			}
+		}
+		return Out;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCubicMeshingRowMasksSameTest, "VoxelWorlds.Meshing.Cubic.RowMasksSame",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::MediumPriority)
+
+bool FCubicMeshingRowMasksSameTest::RunTest(const FString& Parameters)
+{
+	using namespace CubicRowMaskTestHelpers;
+
+	// The chunks (G311): every kind the masks must get right, at sizes 16, 32, 64 and an odd 7.
+	struct FCase
+	{
+		FString Name;
+		TFunction<FVoxelData(int32, int32, int32, int32)> Voxel; // X, Y, Z, N
+	};
+	const FVector Seed(13.0, -7.0, 5.0);
+	TArray<FCase> Cases;
+	Cases.Add({ TEXT("all air"), [](int32, int32, int32, int32) { return FVoxelData::Air(); } });
+	Cases.Add({ TEXT("all stone"), [](int32, int32, int32, int32) { return SolidVoxel(EVoxelMaterial::Stone); } });
+	Cases.Add({ TEXT("all leaves"), [](int32, int32, int32, int32) { return SolidVoxel(EVoxelMaterial::Leaves); } });
+	Cases.Add({ TEXT("checkerboard of stone and leaves"), [](int32 X, int32 Y, int32 Z, int32)
+	{
+		return ((X + Y + Z) & 1) ? FVoxelData::Air() : SolidVoxel((X & 2) ? EVoxelMaterial::Leaves : EVoxelMaterial::Stone, static_cast<uint8>(Z & 3));
+	} });
+	Cases.Add({ TEXT("terrain with trees and a sea"), [&Seed](int32 X, int32 Y, int32 Z, int32 N) { return TerrainVoxel(X, Y, Z, N, Seed); } });
+	Cases.Add({ TEXT("edited terrain"), [&Seed](int32 X, int32 Y, int32 Z, int32 N)
+	{
+		// A dug sphere and a placed box of planks (wood) and glass-like leaves, as edits leave a chunk.
+		const FVector C(N * 0.4, N * 0.6, N * 0.5);
+		if (FVector::DistSquared(FVector(X, Y, Z), C) < FMath::Square(N * 0.25))
+		{
+			return FVoxelData::Air();
+		}
+		if (X >= N / 2 && X < N / 2 + 3 && Y >= 1 && Y < 5 && Z >= N - 4)
+		{
+			return SolidVoxel((Y == 2) ? EVoxelMaterial::Leaves : EVoxelMaterial::Wood, 1);
+		}
+		return TerrainVoxel(X, Y, Z, N, Seed);
+	} });
+	Cases.Add({ TEXT("water air against stone"), [](int32 X, int32 Y, int32 Z, int32 N)
+	{
+		return (Z < N / 3 || (X == N / 2 && Y == N / 2)) ? SolidVoxel(EVoxelMaterial::Stone) : WaterAir(EVoxelMaterial::Sand, static_cast<uint8>((X * Y) % 127));
+	} });
+	Cases.Add({ TEXT("leaves inside stone and in the air"), [](int32 X, int32 Y, int32 Z, int32 N)
+	{
+		if (X > 1 && X < N - 2 && Y > 1 && Y < N - 2 && Z > 1 && Z < N / 2)
+		{
+			return SolidVoxel(EVoxelMaterial::Leaves, 2);
+		}
+		if (Z < N / 2 + 1)
+		{
+			return SolidVoxel(EVoxelMaterial::Stone, 2);
+		}
+		return ((X + Y) % 3 == 0) ? SolidVoxel(EVoxelMaterial::Leaves) : FVoxelData::Air();
+	} });
+	Cases.Add({ TEXT("densities about the surface"), [](int32 X, int32 Y, int32 Z, int32)
+	{
+		const uint8 Density = static_cast<uint8>(124 + (X + 2 * Y + 3 * Z) % 7); // 124..130: 127 is the first solid
+		return FVoxelData(static_cast<uint8>((X * 5 + Z) % 23), Density, static_cast<uint8>(Y & 1), 0);
+	} });
+	Cases.Add({ TEXT("material 255 and every biome bit"), [](int32 X, int32 Y, int32 Z, int32 N)
+	{
+		return (Z < N / 2) ? SolidVoxel(static_cast<uint8>((X % 4 == 0) ? 255 : EVoxelMaterial::Gold), static_cast<uint8>((X * 37 + Y * 11) & 0xFF)) : FVoxelData::Air();
+	} });
+	// A single voxel at each corner, edge middle and face middle (each case one voxel), of stone and of leaves.
+	for (int32 CX = 0; CX < 3; ++CX)
+	{
+		for (int32 CY = 0; CY < 3; ++CY)
+		{
+			for (int32 CZ = 0; CZ < 3; ++CZ)
+			{
+				const int32 Ends = (CX != 1) + (CY != 1) + (CZ != 1);
+				if (Ends == 0)
+				{
+					continue; // the centre: SingleVoxel's case
+				}
+				for (int32 Leaf = 0; Leaf < 2; ++Leaf)
+				{
+					Cases.Add({ FString::Printf(TEXT("single %s voxel at %s (%d,%d,%d)"), Leaf ? TEXT("leaf") : TEXT("stone"),
+						Ends == 3 ? TEXT("a corner") : (Ends == 2 ? TEXT("an edge") : TEXT("a face")), CX, CY, CZ),
+						[CX, CY, CZ, Leaf](int32 X, int32 Y, int32 Z, int32 N)
+					{
+						const auto At = [N](int32 C) { return C == 0 ? 0 : (C == 1 ? N / 2 : N - 1); };
+						return (X == At(CX) && Y == At(CY) && Z == At(CZ))
+							? SolidVoxel(Leaf ? EVoxelMaterial::Leaves : EVoxelMaterial::Stone) : FVoxelData::Air();
+					} });
+				}
+			}
+		}
+	}
+
+	const ENeighbors Settings[] = { ENeighbors::Interior, ENeighbors::Missing, ENeighbors::Terrain, ENeighbors::UniformAir,
+		ENeighbors::UniformSolid, ENeighbors::UniformLeaves, ENeighbors::Mixed, ENeighbors::WrongSize };
+	const int32 Sizes[] = { 16, 32, 64, 7 };
+	int32 Compared = 0;
+	int32 Different = 0;
+	int32 FacesSeen = 0;
+	for (const TPair<FString, FVoxelMeshingConfig>& Config : Configs())
+	{
+		FVoxelCPUCubicMesher Mesher;
+		Mesher.Initialize();
+		Mesher.SetConfig(Config.Value);
+		for (const int32 N : Sizes)
+		{
+			// The big chunks with every case and setting would be slow on the voxel path: 64 takes the main cases.
+			for (int32 CaseIndex = 0; CaseIndex < Cases.Num(); ++CaseIndex)
+			{
+				const FCase& Case = Cases[CaseIndex];
+				if (N == 64 && Case.Name.StartsWith(TEXT("single")) && !Case.Name.Contains(TEXT("a corner")))
+				{
+					continue;
+				}
+				FVoxelMeshingRequest Request = MakeRequest(N, [&Case, N](int32 X, int32 Y, int32 Z) { return Case.Voxel(X, Y, Z, N); });
+				for (const ENeighbors Setting : Settings)
+				{
+					if (N == 64 && Setting != ENeighbors::Interior && Setting != ENeighbors::Terrain && Setting != ENeighbors::Mixed)
+					{
+						continue;
+					}
+					SetNeighbors(Request, Setting, Seed);
+					// Cubic meshes at full resolution whatever the LOD (D7): a request's LOD changes nothing either way.
+					Request.LODLevel = (CaseIndex % 3);
+					++Compared;
+					Different += SameBothWays(*this, Mesher, Request, FString::Printf(TEXT("%s, size %d, %s, %s, LOD %d"), *Case.Name, N,
+						NeighborsName(Setting), *Config.Key, Request.LODLevel), FacesSeen) ? 0 : 1;
+				}
+			}
+		}
+		Mesher.Shutdown();
+	}
+	AddInfo(FString::Printf(TEXT("%d meshes compared both ways (%d faces on the voxel path), %d different"), Compared, FacesSeen, Different));
+	TestTrue(TEXT("The cases make faces"), FacesSeen > 0);
+	TestEqual(TEXT("Every mesh the same both ways"), Different, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCubicMeshingRowMasksBenchTest, "VoxelWorlds.Meshing.Cubic.RowMasksBench",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::MediumPriority)
+
+bool FCubicMeshingRowMasksBenchTest::RunTest(const FString& Parameters)
+{
+	using namespace CubicRowMaskTestHelpers;
+
+	// A 64-voxel terrain chunk (G311) meshed both ways, the Interior domain as a mesh job and the WholeChunk domain as a
+	// collision cook, greedy with AO as the block world's configuration: the milliseconds a pass, the same mesh.
+	const FVector Seed(3.0, 29.0, -11.0);
+	const int32 N = 64;
+	FVoxelMeshingRequest Request = MakeRequest(N, [N, &Seed](int32 X, int32 Y, int32 Z) { return TerrainVoxel(X, Y, Z, N, Seed); });
+	FVoxelMeshingConfig Config;
+	Config.bUseGreedyMeshing = true;
+	Config.bCalculateAO = true;
+	FVoxelCPUCubicMesher Mesher;
+	Mesher.Initialize();
+	Mesher.SetConfig(Config);
+	const int32 Runs = 5;
+	for (const ENeighbors Setting : { ENeighbors::Interior, ENeighbors::Terrain })
+	{
+		SetNeighbors(Request, Setting, Seed);
+		double Best[2] = { 1e9, 1e9 };
+		FChunkMeshData Meshes[2];
+		for (int32 Run = 0; Run < Runs; ++Run)
+		{
+			for (int32 Path = 0; Path < 2; ++Path)
+			{
+				FVoxelMeshingStats Stats;
+				const double T0 = FPlatformTime::Seconds();
+				Mesher.GenerateMeshCPUWithPath(Request, Meshes[Path], Stats,
+					Path == 0 ? FVoxelCPUCubicMesher::EMaskPath::Voxels : FVoxelCPUCubicMesher::EMaskPath::Rows);
+				Best[Path] = FMath::Min(Best[Path], (FPlatformTime::Seconds() - T0) * 1000.0);
+			}
+		}
+		AddInfo(FString::Printf(TEXT("64^3 terrain, %s: voxel masks %.2f ms, row masks %.2f ms (best of %d), %d quads"),
+			NeighborsName(Setting), Best[0], Best[1], Runs, Meshes[1].Positions.Num() / 4));
+		TestTrue(TEXT("The same mesh both ways"), FVoxelCPUCubicMesher::AreMeshesIdentical(Meshes[0], Meshes[1]));
+		TestTrue(TEXT("The chunk has faces"), Meshes[1].Positions.Num() > 0);
+	}
+	// The uniform chunks a block world's mesh jobs also reach (about a third all air, a tenth all stone on Review_Cubic).
+	for (int32 Uniform = 0; Uniform < 2; ++Uniform)
+	{
+		FVoxelMeshingRequest Flat = MakeRequest(N, [Uniform](int32, int32, int32) { return Uniform ? SolidVoxel(EVoxelMaterial::Stone) : FVoxelData::Air(); });
+		SetNeighbors(Flat, ENeighbors::Interior, Seed);
+		double Best[2] = { 1e9, 1e9 };
+		for (int32 Run = 0; Run < Runs; ++Run)
+		{
+			for (int32 Path = 0; Path < 2; ++Path)
+			{
+				FChunkMeshData Mesh;
+				FVoxelMeshingStats Stats;
+				const double T0 = FPlatformTime::Seconds();
+				Mesher.GenerateMeshCPUWithPath(Flat, Mesh, Stats, Path == 0 ? FVoxelCPUCubicMesher::EMaskPath::Voxels : FVoxelCPUCubicMesher::EMaskPath::Rows);
+				Best[Path] = FMath::Min(Best[Path], (FPlatformTime::Seconds() - T0) * 1000.0);
+				TestEqual(TEXT("A uniform chunk's Interior pass has no face"), Mesh.Positions.Num(), 0);
+			}
+		}
+		AddInfo(FString::Printf(TEXT("64^3 %s, interior: voxel masks %.2f ms, row masks %.2f ms (best of %d)"),
+			Uniform ? TEXT("all stone") : TEXT("all air"), Best[0], Best[1], Runs));
+	}
+	Mesher.Shutdown();
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

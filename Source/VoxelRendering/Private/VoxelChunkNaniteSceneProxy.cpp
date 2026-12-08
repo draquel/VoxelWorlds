@@ -172,20 +172,7 @@ bool ResolveVoxelNaniteTerrain(EVoxelNaniteTerrain Setting, int32 Override, bool
 	{
 		return false;
 	}
-	if (Override >= 0)
-	{
-		return Override != 0;
-	}
-	switch (Setting)
-	{
-	case EVoxelNaniteTerrain::On:
-		return true;
-	case EVoxelNaniteTerrain::Auto:
-		return bVirtualShadows;
-	case EVoxelNaniteTerrain::Off:
-	default:
-		return false;
-	}
+	return ResolveVoxelNaniteSetting(Setting, Override, bVirtualShadows);
 }
 
 int32 GetVoxelNaniteOverride()

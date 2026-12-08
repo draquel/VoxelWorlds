@@ -13,6 +13,7 @@
 
 class IVoxelWorldMode;
 class UVoxelWorldConfiguration;
+class FVoxelValleyNetwork;
 
 /**
  * The natural ground the hydrology generator reads, and the world's values it works in. The height is a function any
@@ -53,6 +54,13 @@ struct VOXELGENERATION_API FVoxelHydrologyGround
 	double VoxelSize = 100.0;
 	double ChunkWorldSize = 3200.0;
 	int32 Seed = 0;
+
+	/**
+	 * The world's valley network (Documentation/VALLEYS_PLAN.md, section 6.4), or null: its valleys are in Height
+	 * already (the world mode carves them); the generator also makes a valley river on each valley's floor, a piece a
+	 * link (BuildValleyRiver), and a descent that reaches one ends there (EVoxelHydrologyEnd::ValleyRiver)
+	 */
+	TSharedPtr<const FVoxelValleyNetwork> Valleys;
 
 	/** @return Whether the ground can be read: the height function of its kind is set */
 	bool IsValid() const { return bRadial ? static_cast<bool>(Altitude) : static_cast<bool>(Height); }
@@ -155,6 +163,86 @@ private:
 };
 
 /**
+ * What the lakes made with one set of heights cost (G318): the floods on the generator's grid, and each lake's second
+ * flood on the fine grid with its ground reads. Counted outside shipping builds only (all zero in one). A build that
+ * waits sums its batches' ("Hydrology: a build that waited (...): its lakes"); voxel.Water.Hydrology.LakeBench reports
+ * them over a network's lakes.
+ */
+struct VOXELGENERATION_API FVoxelHydrologyLakeCost
+{
+	/** Lakes made (MakeLake), floods on the generator's grid (FloodFromPit, a closed lake's floods again included) */
+	int64 Lakes = 0;
+	int64 Floods = 0;
+
+	/** Lakes whose fine flood ran (deep and wide enough on the generator's grid), and of those the ones kept as bodies */
+	int64 FineFloods = 0;
+	int64 KeptLakes = 0;
+
+	/** The fine floods' cells: taken by the flood, whose height was looked at, looked at (a cell may be looked at many times) */
+	int64 FineTaken = 0;
+	int64 FineCells = 0;
+	int64 FineLookups = 0;
+
+	/**
+	 * Heights read from the ground: the fine floods' (their descent to the pit and the flood), the footprint's edge, and
+	 * the footprint's ground at its cells' corners and centres (the shore, FVoxelWaterLake::WithGround); and those found
+	 * already read (the same place read before, in the same lake: G318's shared reads)
+	 */
+	int64 FineReads = 0;
+	int64 EdgeReads = 0;
+	int64 ShoreReads = 0;
+	int64 ReadsShared = 0;
+
+	/** Seconds: the floods on the generator's grid, the bodies (MakeLakeBody whole), those of lakes not kept, and inside the bodies the ground reads of each kind */
+	double FloodSeconds = 0.0;
+	double BodySeconds = 0.0;
+	double DroppedBodySeconds = 0.0;
+	double FineReadSeconds = 0.0;
+	double EdgeReadSeconds = 0.0;
+	double ShoreReadSeconds = 0.0;
+
+	/** The slowest single body */
+	double SlowestBodySeconds = 0.0;
+
+	/**
+	 * The fine floods' phases, reads included: the hollow's surroundings (the domain), the descent to the pit and the
+	 * flood, the footprint, its edge, and the body's shape (its cells, the shore's ground, the record)
+	 */
+	double DomainSeconds = 0.0;
+	double FineFloodSeconds = 0.0;
+	double FootprintSeconds = 0.0;
+	double EdgeSeconds = 0.0;
+	double ShapeSeconds = 0.0;
+
+	/** Fine cells a fine flood on the dense grid kept out of its box (G318: none expected) */
+	int64 CellsOutOfBox = 0;
+
+	/** The dense grid's boxes: their cells summed over the lakes and the largest (each cell 9 bytes while its lake is made) */
+	int64 BoxCells = 0;
+	int64 LargestBox = 0;
+
+	/**
+	 * Lakes that took the body of a lake made before for the same hollow (G326; voxel.Water.Hydrology.LakeByHollow): no
+	 * body made for them; of those, the ones that took the whole lake, the floods from the cell it was made from skipped
+	 */
+	int64 HollowBodies = 0;
+	int64 HollowLakes = 0;
+
+	/** The last lake's last flood on the generator's grid: the cell it started from and its time (voxel.Water.Hydrology.LakeBench; not added) */
+	FIntPoint LastFloodFrom = FIntPoint::ZeroValue;
+	double LastFloodSeconds = 0.0;
+
+	/** When set (voxel.Water.Hydrology.LakeBench), each fine cell whose height a fine flood looked at is added here */
+	TArray<FIntPoint>* FineCellsOut = nullptr;
+
+	/** Adds another's counters (not FineCellsOut) */
+	void Add(const FVoxelHydrologyLakeCost& Other);
+
+	/** @return The counters as one line */
+	FString ToString() const;
+};
+
+/**
  * The natural ground on the generator's grid, kept as it is read. One per piece of work and per thread: not shared.
  */
 class VOXELGENERATION_API FVoxelHydrologyHeights
@@ -171,8 +259,12 @@ public:
 	/** @return The place of a cell: world (X, Y, 0), or on a planet the unit direction through its centre */
 	FVector PlaceOf(const FIntPoint& Cell) const { return Grid.PlaceOf(Cell); }
 
-	/** @return Whether a cell's ground is at or under the sea */
-	bool IsSea(const FIntPoint& Cell) { return Ground.bSea && At(Cell) <= Ground.SeaLevel; }
+	/**
+	 * @return Whether a cell's ground is under the sea: strictly, as the sea covers it (FVoxelSeaSurface::GetDepth over 0;
+	 *         G268: a valley floor falling through the sea's level put a cell's float altitude at the level itself, and a
+	 *         descent ended there in a sea that does not cover it)
+	 */
+	bool IsSea(const FIntPoint& Cell) { return Ground.bSea && At(Cell) < Ground.SeaLevel; }
 
 	/**
 	 * Where water runs from a cell: the lowest of its neighbours that lies under it, by the steepest fall (a diagonal
@@ -189,11 +281,25 @@ public:
 	const FVoxelHydrologyGround& GetGround() const { return Ground; }
 	const FVoxelHydrologyGrid& GetGrid() const { return Grid; }
 
+	/** @return What the lakes made with these heights cost (G318; counted outside shipping builds) */
+	FVoxelHydrologyLakeCost& GetLakeCost() { return LakeCost; }
+	const FVoxelHydrologyLakeCost& GetLakeCost() const { return LakeCost; }
+
+	/**
+	 * Which fine flood the lakes made with these heights run on a heightmap world (G318): 1 the dense grid with its
+	 * reads shared, 0 the hash maps with every place read, -1 (the default) voxel.Water.Hydrology.LakeFineGrid's. The
+	 * same body either way; the tests and voxel.Water.Hydrology.LakeBench set it to compare the two.
+	 */
+	void SetLakeFineGrid(int32 InValue) { LakeFineGrid = InValue; }
+	int32 GetLakeFineGrid() const { return LakeFineGrid; }
+
 private:
 	const FVoxelHydrologyGround& Ground;
 	FVoxelHydrologyGrid Grid;
 	TMap<FIntPoint, double> Kept;
 	int64 NumSamples = 0;
+	FVoxelHydrologyLakeCost LakeCost;
+	int32 LakeFineGrid = -1;
 };
 
 /**
@@ -266,6 +372,28 @@ struct VOXELGENERATION_API FVoxelHydrologyLake
 	bool IsOpen() const { return Closed == 0; }
 };
 
+/**
+ * A lake kept by its hollow (G326): the pits of one hollow that descents reach have one body, whichever pit it was asked
+ * for. The body is made from the hollow alone (its lowest cell and ground, its cells, its rim and its closure: the floods'
+ * answer, not the pit), so a lake whose floods find a hollow a lake was made for takes that lake's body. And a lake made
+ * by a flood that started at its own lowest cell is the lake any flood from that cell makes: a pit whose floods come to
+ * that cell takes the whole lake, the rest of its floods not run. Shared and immutable.
+ */
+struct VOXELGENERATION_API FVoxelHydrologyHollow
+{
+	/** The cell the lake's last flood started from: the pit it was asked for, or a closed lake's lowest cell of a flood before */
+	FIntPoint From = FIntPoint::ZeroValue;
+
+	/** The lake as it was made, its pit the one it was asked for */
+	TSharedPtr<const FVoxelHydrologyLake> Lake;
+
+	/**
+	 * @return Whether a flood from this cell makes this lake: the lake's last flood started there and its lowest cell is
+	 *         that cell (a closed lake's floods go on from its lowest cell until a flood starts there, and an open lake's stop)
+	 */
+	bool IsFloodFrom(const FIntPoint& Cell) const { return Lake.IsValid() && From == Cell && Lake->LowestCell == Cell; }
+};
+
 /** How a spring's descent ended. */
 enum class EVoxelHydrologyEnd : uint8
 {
@@ -278,7 +406,9 @@ enum class EVoxelHydrologyEnd : uint8
 	/** Longer than the longest river */
 	TooLong,
 	/** Across more hollows than a river may cross */
-	TooManyLakes
+	TooManyLakes,
+	/** In a valley river (the valleys plan's D179): a river like one that ends in the sea */
+	ValleyRiver
 };
 
 /**
@@ -368,6 +498,13 @@ struct VOXELGENERATION_API FVoxelHydrologySystem
 
 	/** The first such cell, for a diagnostic: the cell and the two ways on */
 	FString ConflictNote;
+
+	/**
+	 * A piece of a valley river (the valleys plan's D179, section 6.4): one reach along one valley link, Mouth the
+	 * link's upper node's lattice cell (a valley lattice's, not the hydrology grid's), NumSprings its drainage. Never
+	 * refused: a valley is never dry.
+	 */
+	bool bValleyRiver = false;
 };
 
 /** What the generator keeps between pieces of work (the network's cache; a test may pass none). Thread-safe. */
@@ -385,6 +522,23 @@ public:
 
 	virtual TSharedPtr<const FVoxelHydrologySystem> FindSystem(const FIntPoint& Mouth) = 0;
 	virtual TSharedRef<const FVoxelHydrologySystem> StoreSystem(const TSharedRef<const FVoxelHydrologySystem>& System) = 0;
+
+	/** A valley river's piece by its link's upper node's valley cell (a cache that keeps none returns what it is given) */
+	virtual TSharedPtr<const FVoxelHydrologySystem> FindValleyRiver(const FIntPoint& Link) { return nullptr; }
+	virtual TSharedRef<const FVoxelHydrologySystem> StoreValleyRiver(const TSharedRef<const FVoxelHydrologySystem>& River) { return River; }
+
+	/**
+	 * A lake made before, by its hollow's lowest cell (G326; a cache that keeps none returns none).
+	 * @param LowestCell The hollow's lowest cell
+	 * @param bClaim True once a lake's floods are done, before its body is made: on a thread of a build that works each
+	 *               out once, a hollow no lake is kept for is claimed (the caller makes the body and stores the hollow)
+	 *               and one another thread claimed is waited for. False: what is kept, nothing claimed or waited for
+	 * @return The lake kept for the hollow's lowest cell, or null
+	 */
+	virtual TSharedPtr<const FVoxelHydrologyHollow> FindHollow(const FIntPoint& LowestCell, bool bClaim) { return nullptr; }
+
+	/** Keep a made lake by its hollow's lowest cell: the first stored is kept, a claim on it released */
+	virtual void StoreHollow(const TSharedRef<const FVoxelHydrologyHollow>& Hollow) {}
 };
 
 /** The bodies of a region (FVoxelHydrology::BuildRegion), and what working them out cost. */
@@ -468,9 +622,29 @@ struct VOXELGENERATION_API FVoxelHydrology
 	/**
 	 * A pit's lake.
 	 * @param Pit A cell none of whose neighbours lies under it
+	 * @param Cache When given, the lakes kept by their hollows (G326, FVoxelHydrologyHollow): a lake whose floods come to a
+	 *              hollow a lake was made for takes that lake's body, or the whole lake where a flood would start at its
+	 *              lowest cell; the lake made here is stored by its hollow. The same lake field for field either way
 	 * @return The lake
 	 */
-	static TSharedRef<const FVoxelHydrologyLake> MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit);
+	static TSharedRef<const FVoxelHydrologyLake> MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit,
+		IVoxelHydrologyCache* Cache = nullptr);
+
+	/**
+	 * Whether two lakes' bodies are made from the same hollow (G326): the same lowest cell and ground, cells, rim and
+	 * closure, every number to its bits. The body (the water's level, depth, area, wet cells, lowering and the body
+	 * record) is made from these alone, so two such lakes have the same body.
+	 * @return True when every field the body is made from is the same
+	 */
+	static bool IsSameHollow(const FVoxelHydrologyLake& A, const FVoxelHydrologyLake& B);
+
+	/**
+	 * Two lakes compared field for field (G318: the fine flood's two forms), every number to its bits: the flood's record
+	 * (pit, cells, rim, closure, saddle, ways to it), the water (level, depth, area, wet cells, lowering) and the body
+	 * (id, kind, level, bounds, depth and cave limit, the footprint's grid, cells, frame and ground at every corner and centre).
+	 * @return The first field that differs, empty when none does
+	 */
+	static FString FindLakeDifference(const FVoxelHydrologyLake& A, const FVoxelHydrologyLake& B);
 
 	/**
 	 * A lattice square's descent.
@@ -535,4 +709,33 @@ struct VOXELGENERATION_API FVoxelHydrology
 
 	/** The steepest a bed's segment may be on a block world: a block a column along a diagonal, with the shape functions' margin */
 	static double GetBlockBedGrade();
+
+	// ---- Valley rivers (Documentation/VALLEYS_PLAN.md, section 6.4; D179) ----
+
+	/**
+	 * A valley link's river: one river reach along the link's centre curve, winding across its floor (a sine of
+	 * RiverHalfWaves half-waves, nothing at the two nodes, over RiverWinding of the room between the river's banks and
+	 * the floor's edge), its surface SurfaceBelowGroundVoxels under the floor or the ground there, whichever is lower,
+	 * never rising, from the upper node's level to the lower node's (so the pieces meet), down to a tuck under the sea at
+	 * a coast; a head starts from nothing half a link down, where the valley's floor is whole. With its bed, a
+	 * lower-only line DepthVoxels under the surface. A pure function of the network and the ground.
+	 * @param Link The link's upper node's valley lattice cell
+	 * @return The piece (no reach when the cell carries no valley)
+	 */
+	static TSharedRef<const FVoxelHydrologySystem> BuildValleyRiver(const FVoxelHydrologySettings& Settings, const FVoxelHydrologyGround& Ground, const FIntPoint& Link);
+
+	/**
+	 * The valley river pieces whose reaches may reach a region, by their links' cells, from the cache when it has them.
+	 * @param Region A box of world XY, or on a planet a cap (the world's kind; another gives none)
+	 * @param Cache What is kept between calls (may be null)
+	 * @param Out The pieces (appended), in a fixed order
+	 */
+	static void GatherValleyRivers(const FVoxelHydrologySettings& Settings, const FVoxelHydrologyGround& Ground, const FVoxelConditioningRegion& Region,
+		IVoxelHydrologyCache* Cache, TArray<TSharedRef<const FVoxelHydrologySystem>>& Out);
+
+	/** @return A valley river piece's body id from its link's cell (never the sea's 0; a hash of its own, apart from a brook's) */
+	static uint32 MakeValleyReachId(int32 Seed, const FIntPoint& Link);
+
+	/** @return A valley river piece's bed line id: counted up from -2^59, over every brook's bed (from -2^60) */
+	static int64 MakeValleyBedLineId(const FIntPoint& Link);
 };

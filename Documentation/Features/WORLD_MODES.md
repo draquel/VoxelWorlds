@@ -649,6 +649,97 @@ above the density isosurface that smooth meshing draws. The game systems use the
 
 Cubic forces LOD off (`IsLODEnabled()`, D7) and meshes interiors plus face seams only.
 
+The cubic chunk pass (`FVoxelCPUCubicMesher`: a mesh job's Interior domain and a collision cook's WholeChunk) builds a
+face mask for each slice of each of the six face directions and merges it greedily (or, with `bUseGreedyMeshing` off,
+emits a quad per face). Since G311 the masks come from two bit rows per row of the chunk along X, made once from the
+voxel array in its own order: which voxels are solid, and which are solid and occlude (not a non-occluding material such
+as leaves). A face shows where a solid voxel's neighbour across it is not an occluding solid while the voxel itself
+occludes (`ShouldRenderFace`), so a row of 64 is tested at once: across an X face by shifting the row, across a Y or Z
+face against the next row. The WholeChunk domain reads its six neighbour planes once into rows of their own for the
+boundary slices (a missing plane, or one of another size, is air). A slice with no face is skipped, and the merge skips
+the mask's rows with no face. The mesh is the same, array for array, as reading every voxel and its neighbour for each
+of the 6 x 64 slices, which `voxel.Mesh.CubicRowMasks 0` still does (tests `VoxelWorlds.Meshing.Cubic.RowMasksSame`,
+`VoxelWorlds.Streaming.Cubic.RowMasks`; `voxel.Mesh.CubicRowMasksCheck 1` compares every pass in play). On
+`Review_Cubic` a 64-voxel mesh job's pass is 1.2 to 1.5 ms against 24 to 28 (`voxel.Mesh.CubicStats` with
+`voxel.Mesh.CubicStageTimes 1`: the rows 0.34 ms, the masks 0.26, the merge 0.73 of which the quads' attributes 0.39;
+the voxel reads were 20.8 ms of masks, the ±X faces' the dearest, and 6.4 of a merge that scanned all 378 slices), a
+cook's 1.8 to 2.7 against 28 to 36. About a third of a teleport's mesh jobs are of chunks with no solid voxel and a tenth
+of chunks all solid; such a pass costs 0.4 ms against 11 (all air) and 29 (all stone) on the voxel path (the bench `VoxelWorlds.Meshing.Cubic.RowMasksBench`, which also meshes a 64-voxel terrain chunk of 24,000 quads in 5.8 ms against 25). The face seams read their two planes voxel by voxel
+(0.4 ms a seam job).
+
+---
+
+## Valleys
+
+A world configuration that names a `UVoxelValleyConfiguration` (`UVoxelWorldConfiguration::ValleyConfiguration`;
+`Documentation/VALLEYS_PLAN.md` at the project root, D176) has a valley network made from its seed over its natural
+ground: on a plane, an island or a planet, meshed smooth or in blocks (`FVoxelValleyNetwork::IsEnabled`; block worlds
+and planets since the plan's V5). Since V2 the network is carved into the natural height (below); since V3 a world that
+also generates hydrology has a river on every valley's floor (`WATER_SYSTEM.md`, "Valley rivers").
+
+- **The network** (`FVoxelValleyNetwork`, `VoxelGeneration/Public/VoxelValleyNetwork.h`) is a pure function of the
+  seed, the settings (`FVoxelValleySettings`) and the natural height without the valleys (`FVoxelValleyGround`, a
+  closed form built from the configuration). A lattice cell (`CellSize`, 350 m by default) holds a node placed by a
+  hash; a node links to its steepest fall among its eight neighbours; a node lower than all of them (a sink)
+  links on through the lowest saddle out of its hollow to the first lower node within `BreachCells` (D180), the
+  breach's steps at the sink's floor, and keeps no link if there is none. A node's drainage counts the nodes linking
+  into it within `DrainageReach` links; a link from a node of `ValleyDrainage` or more is a valley. A node's floor is
+  `FloorFraction` of its ground over the sea (the sea's level at a coast) and never rises along a link.
+- **The curves.** A valley's links are joined into a curve, each node's corner spread between its main link in and its
+  link out; a side valley ends on the trunk's curve. Each link's curve is a list of segments
+  (`FVoxelValleySegment`) with the floor, the floor's, the valley's and the river's half widths, and a taper that
+  starts a valley from nothing at its head.
+- **Tiles.** The network is worked out by tiles of `TileCells` cells, each built from the ground out to a fixed margin
+  (`GetMarginCells`), so two tiles never disagree; any thread builds a tile and the network keeps it (`GetTile`,
+  `GatherSegments`). On `VoxelDemo` a tile of 8 cells costs about 1.1 ms on one thread.
+- **In the height** (V2). `VoxelValleyCarve` (`VoxelChunkValleySegments.h`) is the one evaluation: each segment that
+  reaches a point gives a weight (1 on the floor, a smoothstep to 0 across the side to the valley's half width, times
+  the head's taper) and the floor there; its change is the weight times (floor - natural), and the segments combine as
+  the deepest cut plus the highest fill, each continuous where valleys overlap, so a junction has no step. Ground under
+  the sea is left as it is, and a land node's floor stands at least `MinFloorHeight` (3 m) over it, so a floor near the
+  coast does not read as flooded where the far field draws its sea; a coast's floor lies as far under it, so a valley
+  comes down to a drowned mouth and not to a flat at the sea's very level, which the sea does not cover (V3). The plane's and the island's `GetTerrainHeightAt` apply it after continentalness and the
+  island's falloff (`FVoxelValleyNetwork::ApplyToHeight`, from the segments that reach the point's tile, bucketed and
+  kept; a thread keeps the tile it read last and reads it again with no lock and no reference count, `FindReach`,
+  `voxel.World.Valleys.ReachPerThread`: with every worker reading the ground at once the reaches' lock and the shared
+  reach's count made the carve 2.3 µs a read against 0.05 µs alone, G318), so every reader of the natural surface (`GetSurfaceOnUpLine`, the far field, the map, the surface queries, the
+  hydrology's ground, the navigation) gets the valleys; the CPU generator per column (`FVoxelChunkValleyColumns`) and
+  the GPU from the same chunk list (`GPU_PIPELINE.md`), both before the conditioning lines and zones, so a road or a pad
+  conditions the valley's ground as any other. A column's surface range (`GetSurfaceRange`, the LOD window's slab)
+  widens by the floors of every valley that reaches its footprint (`AddValleyFloorsToRange`). The world mode holds the
+  network (`SetValleyNetwork`, set by `FVoxelWorldModeFactory::Create`) and the chunk manager hands it to each
+  generation request (`FVoxelNoiseGenerationRequest::Valleys`). The spike combined overlapping valleys by the greatest
+  weight; that steps where two floors overlap, so V2 takes the cut and the fill.
+- **Saves.** The fingerprint gains `Valleys=<version>:<hash of the settings>` (`GetFingerprintTerm`), so a save made
+  without the valleys or with other settings is refused; a world with none keeps its fingerprint, and
+  `GenerationVersion` does not move.
+- **On a planet** (V5). The lattice is a cube sphere's (`FVoxelValleyLattice` over `FVoxelCubeSphereGrid`, the grid
+  the hydrology's cells use): as many cells along a face's edge as bring a cell nearest to `CellSize` at a face's middle,
+  a cell an atlas coordinate, its neighbours the cells it shares a side or a corner with on the sphere
+  (`GetAdjacentCell`), the same relation from both sides of a face's edge (eight, seven round the cube's eight
+  corners), and a tile a face's square of `TileCells` cells (a face's last tiles smaller). A tile's margin is the cells
+  a breadth-first walk reaches in `GetMarginCells` steps, which on a square grid is the plane's square, so a node, its
+  link and its valley are the same from any tile and whichever face they are worked out from. The ground is the
+  planet's radial displacement (an altitude), the sea an altitude; a node is placed by the hash in its cell's face
+  coordinates; its point, every point of a curve (each brought back onto the datum sphere) and every segment's ends lie
+  on the datum sphere, relative to the planet's centre; a step's length is the chord. The carve is the same
+  evaluation in 3D: a segment's rows carry its ends' three coordinates (every z 0 on a heightmap world, so its floats
+  are the plane's), the distance is the chord, the planet's `GetTerrainAltitude` applies it after the radial
+  displacement (`FVoxelValleyNetwork::ApplyToAltitude`, from the segments that reach the direction's lattice cell, a
+  tile's cells its buckets), and so do the readers that take the displacement themselves (the surface queries, the far
+  field: `FSphericalPlanetWorldMode::ApplyValleys`); the generators read a chunk's list in the conditioning lines'
+  frame, datum points less the chunk anchor's (`FVoxelChunkValleySegments::BuildOnSphere`), at each voxel's datum
+  point, before the lines; the planet slab's cells widen by the floors that reach them, as a heightmap column does.
+- **The review worlds.** The review planet (`Review_Planet`, 2.5 km across) and the review block world
+  (`Review_Cubic`) name `ReviewValleyConfig` since the fix of G268 (`Scripts/setup_review_valleys.py`): D181's values
+  with the lattice and the widths at 0.3 (a 105 m lattice), since at 350 m the planet's land holds one valley link and
+  the block world's small islands a few, none near its start.
+- **On a block world** (V5) the valleys are the smooth world's: generation does not know the meshing mode, and the
+  block tops follow the carved height, so a floor is a level of blocks and a side steps a block a column as any ground
+  does. A valley river's bed steps a block a column at most (`WATER_SYSTEM.md`, "Valley rivers").
+- **The survey.** `voxel.World.Valleys.Survey` builds a window's tiles (a planet's every tile) and logs the nodes,
+  sinks, breaches, valley links and length and the longest valley (`Documentation/EDITOR_CONSOLE_GUIDE.md`).
+
 ---
 
 ## Mode parity

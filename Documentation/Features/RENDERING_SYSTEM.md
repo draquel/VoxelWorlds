@@ -19,9 +19,10 @@
 10. [Renderer Interface](#renderer-interface)
 11. [Water Tile Rendering](#water-tile-rendering)
 12. [What the Renderer Does Not Draw](#what-the-renderer-does-not-draw)
-13. [Collision](#collision)
-14. [Integration Flow](#integration-flow)
-15. [Debugging](#debugging)
+13. [Pipeline States in a Cooked Game](#pipeline-states-in-a-cooked-game)
+14. [Collision](#collision)
+15. [Integration Flow](#integration-flow)
+16. [Debugging](#debugging)
 
 ---
 
@@ -521,8 +522,21 @@ level (0.96 against 0.97), so what is left on screen is the screen traces' view 
 
 A chunk's mesh is never swapped in one frame. When a chunk re-meshes (an LOD change, a correction) the proxy keeps the
 previous mesh and draws both with complementary dither masks for `voxel.MeshFade.Duration` (0.35 s) through the
-auto-derived Masked `<Master>_Fade` material; `voxel.MeshFade 0` swaps at once. `FVoxelFadeScheduler` keeps the clock:
+Masked fade material; `voxel.MeshFade 0` swaps at once. `FVoxelFadeScheduler` keeps the clock:
 interiors and seam buckets share one scheduler so everything released together fades together.
+
+- **The fade material.** The world actor's `FadeMaterial` if it names one, else the terrain material's companion by
+  name: its base material's `<Base>_Fade` beside it (`M_VoxelMaster_Fade` for `M_VoxelMaster` and its instances,
+  `UVoxelRegionComponent::GetDerivedFadeMaterialPath`); none (an engine material, no companion) swaps at once. A name is
+  no reference the cooker follows, so a packaged game had no crossfade until G342 (2026-12-04): the cook of a level now
+  records the companion as its world actor's `FadeMaterial` when that is None (`AVoxelWorldActor::PreSave`, a save
+  with a target platform only), a soft reference the cooker takes, and the region components use the world's before
+  the name (`SetWorldFadeMaterial`, through `FVoxelMeshRenderer::SetFadeMaterial`). An editor save keeps None, so in
+  the editor the companion follows `VoxelMaterial` as before. A world actor spawned at runtime, never saved in a
+  cooked level, records nothing: it names its fade material itself or ships the companion another way. Test
+  `Streaming.CookedFadeMaterial` (headless too); the packaged game's record is under G342 in `Documentation/FINDINGS.md`.
+  The two other materials the code found by a path, the Nanite section's and the cross billboards', are recorded the
+  same way since G349 (`MATERIAL_SYSTEM.md` "The Terrain on Nanite", `SCATTER_SYSTEM.md` "Billboard Material").
 
 - **Holds** (R24). An LOD-change interior swap holds at the old mesh until its rebuilt seams land, then fades in with
   them (`voxel.MeshFade.SeamHoldMs`, 1,000 ms, a failsafe; a ring sweep releases in 0.2-0.6 s). The chunk manager
@@ -683,6 +697,59 @@ underside with the water material.
 
 ---
 
+## Pipeline States in a Cooked Game
+
+A cooked game has no shader compiler, but the driver still turns each pipeline state (a material's shaders with a
+vertex declaration and a pass's render state) into GPU code. The engine's PSO precaching (`r.PSOPrecaching`) does that
+on its precompile pool when a component registers, for the materials the component reports; a state a draw needs that
+was not precached is created at that draw, on the render thread, and the game logs it as
+`Encountered a new graphics PSO ... (PSOPrecacheState: Missed)`. The editor precaches nothing (`IsComponentPSOPrecachingEnabled`
+is off with `GIsEditor`), so only a packaged game, or `UnrealEditor.exe -game`, shows any of this.
+
+**What the voxel engine reports (G346, 2026-12-05).** `UPrimitiveComponent::PrecachePSOs` asks the class's
+`CollectPSOPrecacheData`, which is empty unless the class fills it, and `UMeshComponent::SetMaterial` calls it again on
+a new material. The voxel components filled nothing, so a cooked game created every voxel state at its first draw:
+under `r.PSOPrecache.Validation 2` eight kinds, `M_VoxelMaster` on the region component (shadow, one-pass point light,
+velocity and virtual texture passes) and on the far field's patches (depth and base), `M_VoxelMaster_Fade` on the region
+component (base, shadow, depth), and `M_VoxelWater` and `MI_VoxelRiver_Demo` on the procedural meshes of the seas and the
+water bodies (single layer water). Now:
+
+- `UVoxelRegionComponent::CollectPSOPrecacheData` reports the terrain material, the crossfade's and the water's (each
+  once) through the local vertex factory the chunk meshes use, at high priority; the component asks for them at
+  `OnRegister` and when `SetMaterial`, `SetFadeMaterial` or `SetWaterMaterial` changes one. The vertex factory's data
+  is `VoxelPSOPrecache::GetChunkVertexFactoryDataList` (`VoxelPSOPrecache.h`): with manual vertex fetch (DirectX 12) the
+  type's default declaration, whose position-only stream is the chunk meshes' (the stride is no part of a D3D12
+  pipeline state); without it the declaration `InitVoxelLocalVertexFactory` builds, from the same
+  `FillVoxelLocalVertexFactoryData`. The runtime Nanite primitives draw through another vertex factory and are not
+  reported.
+- `UVoxelFarFieldPatchComponent::CollectPSOPrecacheData` reports its sections' materials through the local vertex
+  factory.
+- The procedural mesh components (an engine class that reports nothing) are requested by their owners after their
+  materials are set: the far ocean's sections (`VoxelFarOceanManagerPrivate::SetSection`, only for a new material), the
+  planet's ocean and the water bodies' meshes (`VoxelPSOPrecache::RequestLocalVertexFactoryMaterials`).
+
+Tests `Rendering.PSOPrecache.RegionReportsItsMaterials` and `Rendering.PSOPrecache.AddMaterials` (headless too) read
+what the region component reports; the requests themselves only a packaged game shows (`r.PSOPrecache.Validation 2` on
+its command line as `-ini:Engine:[ConsoleVariables]:r.PSOPrecache.Validation=2` logs a `PSO PRECACHING MISS` block per
+kind, with the component and the material).
+
+**What is left is the engine's.** Twelve packaged walks of `VoxelDemo` before and after (`walk_frames.py --packaged`, three
+at `t.MaxFPS 60` and three uncapped each, the driver's shader cache warm) log 91 or 92 misses before and 83 or 84 after:
+about 80 global graphics states at the start that nothing precaches, the Lumen scene's raster state about 100 s in and
+the hair pass's at about 174 s. With the driver's cache warm (every launch of an executable after its first) none costs a
+frame: the first frames, the walk's percentiles and its frames over 33.3 ms are the same before and after (the misses'
+creation time in the first 20 s, 0.33 to 1.4 s on the workers before, 0.19 to 0.74 s after). With it cold (the first
+launch after an install or a driver update; two runs each with a renamed executable) the first frame takes 3.8 to 4.6 s
+and the fourth 1.8 to 2.4 s before and after alike; after, the fifth is 0.25 to 0.41 s instead of 0.62 to 0.68 s, a
+0.35 to 0.39 s frame about a second after it is gone, the misses' creation time is 5.1 to 5.9 s instead of 7.8 to 8.7 s, and the
+pawn stands 0.8 s sooner. On a cold cache the precache pool's 15 threads also compile about 5,600 states for about 110 s,
+before and after alike (the fix adds 27): most are the engine's global compute shaders, all of which Windows precaches at
+the start (`r.PSOPrecache.GlobalShaders 1`, MegaLights' and Lumen's among them), and while they compile the game thread
+can starve (one cold run of four had 33 frames over 33.3 ms in the walk's first 40 s). Whether a bundled, recorded
+pipeline cache should take the start's share is D213 in `Documentation/FINDINGS.md`.
+
+---
+
 ## Collision
 
 Collision is cooked apart from the visual meshes, on workers, by `UVoxelCollisionManager` (VoxelStreaming): chunks
@@ -712,6 +779,37 @@ ChunkManager::OnChunkMeshingComplete()
     │
     └→ the chunk's seams restaled and queued; collision queued if in range
 ```
+
+**What a submit costs the game thread (G294, 2026-11-26).** Each part of a submit has its own scope in an Insights trace:
+`VoxelSubmit_Renderer` (the renderer's whole call) and inside it `VoxelSubmit_Convert` (`ConvertToVoxelVertices` with the
+bounds), `VoxelSubmit_FindRegion`, `VoxelSubmit_RegionChunk` (the region component's), `VoxelSubmit_ChunkInfo`,
+`VoxelSubmit_StartFade`, `VoxelSubmit_MeshCards` (the `FVoxelChunkMesh` and its Lumen cards), `VoxelSubmit_Nanite`,
+`VoxelSubmit_Retire`, `VoxelSubmit_Proxy` (the chunk primitive's proxy), `VoxelSubmit_CancelFade` and `VoxelSubmit_Bounds`;
+beside it in the chunk manager `VoxelSubmit_FindPending`, `VoxelSubmit_Scatter`, `VoxelSubmit_SeamHold`,
+`VoxelSubmit_SeamRegistry`, `VoxelSubmit_Water` (the pull and the water tile, `WATER_SYSTEM.md`), `VoxelSubmit_FreeMesh`
+and `VoxelSubmit_Loaded`; the region's flush has `VoxelSubmit_FlushPrimitives`. In a traced teleport onto fresh ground on
+VoxelDemo (931 submits, 435 of them a mesh and the rest an empty chunk's removal) the renderer's part was 59 to 66 ms of
+the submits' 583 to 619, 70 µs a submit: the region's work 50 ms (115 µs a mesh; of it the fade's start 60 µs, the proxy
+16 µs, the retire 4 µs, the bounds 4 µs, the mesh with its prebuilt cards under 1 µs), the conversion 11 ms (25 µs a
+mesh), and the primitives' flush 16 ms over the frames (outside the submit). What the submits did cost there was the
+water's (390 to 417 ms, `WATER_SYSTEM.md`, "What the water costs a mesh submit"), now 159 to 166. On a block world
+(`Review_Cubic`, 947 submits, 483 meshes) the conversion was 93 to 94 ms a teleport, 192 to 195 µs a mesh: a cubic mesh
+has more vertices, and the conversion wrote them into a fresh allocation on the game thread.
+
+**The render vertices on the mesh worker (G294).** The conversion is pure, so the chunk's mesh job runs it on its
+worker beside the Lumen cards (`FChunkMeshData::PrepareRenderVertices`, the one conversion,
+`FChunkMeshData::ConvertToVoxelVertices`, which `ConvertToVoxelVertices` here calls too): `FChunkMeshData::RenderVertices`
+and `RenderBounds` ride the mesh to the submit, and the job drops the attributes only the conversion read (normals, UVs,
+colours, blends; the positions and indices stay). The submit moves them in (`HasRenderVertices`) and converts a mesh that
+came another way, and `FVoxelSubmitCounters` counts both. The job prepares only for a renderer that takes them
+(`IVoxelMeshRenderer::TakesPreparedVertices`, true here) and never on a dedicated server, whose renderer still converts
+at the submit; `voxel.Mesh.PrepareRenderVertices 0` converts at the submit as before. The same bytes reach the region:
+the conversion now starts each vertex's two packed words from zero (bits 28-31 of the material word, which nothing reads,
+held whatever the allocation held), and `Streaming.PreparedVertices.SmoothSameData` and `.CubicSameData` stream a plane both ways, dig,
+and find every chunk's vertices, indices, bounds and drawn triangles the same (`Meshing.PreparedRenderVertices`: each
+mesher's prepared vertices byte for byte against the conversion). A queued mesh holds its positions and its render
+vertices (40 bytes a vertex) where it held the mesher's arrays (36 to 48), and a result superseded, discarded or
+deduplicated before its submit frees them with its mesh.
 
 ---
 

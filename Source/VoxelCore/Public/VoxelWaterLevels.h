@@ -417,6 +417,13 @@ struct VOXELCORE_API FVoxelWaterBody
 	/** The surface's water level; a river reach's highest (its vertices carry the rest) */
 	double Level = 0.0;
 
+	/**
+	 * How far from the viewer its source asks for it to be drawn (world units; 0: as far as its kind is): a valley river
+	 * is meant to be seen from the hills, a brook is under a pixel wide past a few kilometres (the valleys plan's V3).
+	 * What is drawn only, never what the body is
+	 */
+	float DrawDistance = 0.0f;
+
 	/** Where the record holds: the body's water lies inside these bounds, and a change to it invalidates them (D112) */
 	FBox Bounds = FBox(ForceInit);
 
@@ -783,6 +790,27 @@ public:
 	 * @return True when a Complete gather over the cap would work nothing out
 	 */
 	virtual bool HoldsWaterBodiesOnSphere(const FVector& Direction, double AngularRadius) const { return true; }
+
+	/**
+	 * Work out and keep, all at once, what Complete gathers over several regions of a heightmap world would work out:
+	 * for a reader about to test many small places it knows ahead (the POI layer's road warm-up at a world's start places
+	 * its blocks of POIs after this, G297), so that each later gather finds its bodies at hand. A source that works its
+	 * bodies out in parallel does so over the regions together, not a region at a time. Defaults to a Complete gather
+	 * over each region in turn.
+	 *
+	 * @param Regions World XY regions (a region of the other kind of world, or too wide for a Complete gather, is skipped)
+	 * @return How many units of the source's work (a generated source's tiles) were worked out here
+	 */
+	virtual int32 PrepareWaterBodies(TConstArrayView<FBox2D> Regions) const
+	{
+		TArray<FVoxelWaterBody> Unused;
+		for (const FBox2D& Region : Regions)
+		{
+			Unused.Reset();
+			GatherWaterBodies(Region, EVoxelConditioningGather::Complete, Unused);
+		}
+		return 0;
+	}
 
 	/**
 	 * The lowest and the highest level of the bodies at hand that may reach a cap of a planet, with no body listed: for

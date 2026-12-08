@@ -5,6 +5,7 @@
 #include "VoxelBoundedDrain.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelChunkManager.h"
+#include "VoxelEditManager.h"
 #include "VoxelWorkerJobGuard.h"
 #include "VoxelCoordinates.h"
 #include "ChunkRenderData.h"
@@ -24,12 +25,21 @@
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
 #include "HAL/IConsoleManager.h"
+#include "UObject/UObjectHash.h"
+#include "UObject/UObjectGlobals.h"
+#include "ProfilingDebugging/CsvProfiler.h"
 
 // Chaos physics includes (UE5 always uses Chaos)
 #include "Chaos/TriangleMeshImplicitObject.h"
 #include "VoxelResidencyStats.h"
+#include "VoxelTickBudget.h"
+#include "VoxelMaterialRegistry.h"
+#include "Hash/CityHash.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVoxelCollision, Log, All);
+
+// A CSV profile's columns of a frame's collision component creations (G320): their time, and those made over an object of their name.
+CSV_DEFINE_CATEGORY(VoxelCollision, true);
 
 // ==================== Tier 0 pawn-centred, speed-aware collision cvars (see UVoxelCollisionManager::Update) ====================
 
@@ -51,6 +61,14 @@ static TAutoConsoleVariable<float> CVarCollisionResweepSeconds(
 	1.0f,
 	TEXT("Re-run the collision decision sweep at least this often (seconds) even when the focus is stationary, so ")
 	TEXT("chunks that finish loading around a pawn that stopped after a teleport still get collision. 0 = movement only."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCollisionJumpIsCut(
+	TEXT("voxel.Collision.JumpIsCut"),
+	1,
+	TEXT("G282: 1 = a focus that moves more than a chunk in one tick has jumped (a teleport, a respawn): the shell takes no speed ")
+	TEXT("from it, so its radius does not reach back over the place left; 0 = the jump counts as speed, as before. The project's ")
+	TEXT("value is UVoxelWorldsSettings::bCollisionJumpIsCut; the cvar overrides it once set."),
 	ECVF_Default);
 
 static TAutoConsoleVariable<float> CVarCollisionMoveUpdateThreshold(
@@ -81,6 +99,86 @@ static TAutoConsoleVariable<int32> CVarCollisionLookAheadChunks(
 	     "chunk it is descending into — at top priority, so ground under imminent (incl. downhill) footfalls is "
 	     "cooked before entry. 0 disables path coverage."),
 	ECVF_Default);
+
+// ---- G283: the cooks a teleport repeats ----
+
+static TAutoConsoleVariable<int32> CVarCollisionSkipNoSurface(
+	TEXT("voxel.Collision.SkipNoSurface"),
+	1,
+	TEXT("G283: 1 = a chunk whose cook would read no surface (its voxels and the planes it reads of its 26 neighbours all air or ")
+	TEXT("all solid) is ready-empty without the mesher: on the game thread when it and its neighbours are held uniform, else on ")
+	TEXT("the cook's worker before the copy; 0 = every such chunk is meshed, as before. The project's value is ")
+	TEXT("UVoxelWorldsSettings::bCollisionSkipNoSurface; the cvar overrides it once set."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCollisionArrivalShortcuts(
+	TEXT("voxel.Collision.ArrivalShortcuts"),
+	1,
+	TEXT("G310 (A/B): 1 = when a chunk's voxels arrive, the check of each cooked neighbour that read it as air takes a uniform ")
+	TEXT("chunk's slab from its value, and the slabs it must read (and a far-compressed neighbour's decode) are read on a worker ")
+	TEXT("while the tick goes on; the outcomes are applied at the top of the collision manager's update in the same tick: the ")
+	TEXT("same arrivals skipped and the same re-cooks requested. 0 = every slab read and every decode waited for in the ")
+	TEXT("generation's apply, as before."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCollisionCookAudit(
+	TEXT("voxel.Collision.CookAudit"),
+	0,
+	TEXT("G283 diagnostic: 1 = every cook works out whether it would find no surface and meshes anyway, counting where the ")
+	TEXT("prediction and the mesh disagree, and hashes its triangle mesh so a re-cook that builds the same one is counted ")
+	TEXT("(voxel.Collision.CookStats). Costs a hash a cook; 0 = off."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCollisionNeighborWait(
+	TEXT("voxel.Collision.NeighborWait"),
+	0,
+	TEXT("G283, D196 (decided by the user on 2026-11-25: off; an A/B switch): 1 = a chunk's first cook away from every focus waits while one of ")
+	TEXT("its 26 neighbours is still being generated, so it reads them instead of air and needs no re-cook when they arrive; ")
+	TEXT("the chunks near a focus and the path coverage never wait. The project's value is ")
+	TEXT("UVoxelWorldsSettings::bCollisionNeighborWait; the cvar overrides it once set."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarCollisionRecookNearChunks(
+	TEXT("voxel.Collision.RecookNearChunks"),
+	2.0f,
+	TEXT("G299, D201 (decided by the user on 2026-11-28: (b), on for every process at 2): N > 0 = a neighbour re-cook of a chunk whose\n")
+	TEXT("centre is within N chunk widths of a focus queues as a first cook at its distance would; 0 = below every first cook (G32),\n")
+	TEXT("as before D201 (the A/B switch). A machine whose cooks lag (a dedicated server process: four workers, the CPU generating\n")
+	TEXT("its window) launches first cooks without end, so a re-cook below them was never launched and the server kept a cook that\n")
+	TEXT("read a neighbour as air under a walking player, a few uu off the client's re-cooked collision at every chunk face. The\n")
+	TEXT("project's value is UVoxelWorldsSettings::CollisionRecookNearChunks; the cvar overrides it once set."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarCollisionNeighborWaitChunks(
+	TEXT("voxel.Collision.NeighborWaitChunks"),
+	2.0f,
+	TEXT("G283, D196: with voxel.Collision.NeighborWait 1, a chunk whose centre is within this many chunk widths of a focus never ")
+	TEXT("waits for its neighbours. The project's value is UVoxelWorldsSettings::CollisionNeighborWaitChunks."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarCollisionNeighborWaitMaxSeconds(
+	TEXT("voxel.Collision.NeighborWaitMaxSeconds"),
+	3.0f,
+	TEXT("G283, D196: with voxel.Collision.NeighborWait 1, the longest a chunk's first cook waits for its neighbours, from when it ")
+	TEXT("was queued, in seconds. The project's value is UVoxelWorldsSettings::CollisionNeighborWaitMaxSeconds."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCollisionFreeNames(
+	TEXT("voxel.Collision.FreeNames"),
+	1,
+	TEXT("G320 (A/B): 1 = before a chunk's collision component or body setup is made under its chunk's name (VoxelCollision_X_Y_Z),\n")
+	TEXT("an object still holding that name (the component a re-cook replaces, destroyed but not yet collected) is renamed out of\n")
+	TEXT("the way, so the new one is made in fresh memory and the old one is collected like any destroyed component; 0 = the new one\n")
+	TEXT("is made over the old object, as before: the engine destroys it in place, and for a component the game thread waits for\n")
+	TEXT("the render thread to pass the old component's detach fence (8 to 20 ms a re-cook on a -game client). voxel.Collision.NameStats\n")
+	TEXT("counts both."),
+	ECVF_Default);
+
+namespace VoxelCollisionNoSurface
+{
+	/** The path coverage's boost (ForcePathCoverage): a request at or above half of it is a footfall's and never waits. */
+	constexpr float PathBoost = 1.0e6f;
+}
 
 // ==================== UVoxelCollisionComponent ====================
 
@@ -217,7 +315,19 @@ void UVoxelCollisionManager::Initialize(UVoxelWorldConfiguration* Config, UVoxel
 	TotalNeighborRecooks = 0;
 	TotalNeighborArrivalsSkipped = 0;
 	TotalNeighborArrivalsSkippedSolid = 0;
+	TotalSkippedAtLaunch = 0;
+	TotalArrivalUniformSlabs = 0;
+	TotalArrivalChecksOnWorkers = 0;
+	TotalArrivalWaits = 0;
 	PendingNeighborRecooks.Empty();
+	PendingArrivalChecks.Empty();
+	ResetCookStats();
+	ResetCreationStats();
+
+#if !UE_BUILD_SHIPPING
+	// What each garbage collection finds of this manager's destroyed objects (G320, G277's ground): a diagnostic count.
+	PreGarbageCollectHandle = FCoreUObjectDelegates::GetPreGarbageCollectDelegate().AddUObject(this, &UVoxelCollisionManager::OnPreGarbageCollect);
+#endif
 
 	bIsInitialized = true;
 
@@ -237,6 +347,7 @@ void UVoxelCollisionManager::Shutdown()
 	CookingQueueSet.Empty();
 	AsyncCollisionInProgress.Empty();
 	PendingNeighborRecooks.Empty();
+	PendingArrivalChecks.Empty(); // their tasks hold only the snapshots they read
 	FurtherFoci.Reset();
 	LastSweepFurtherFoci.Reset();
 
@@ -246,7 +357,8 @@ void UVoxelCollisionManager::Shutdown()
 		while (CompletedCollisionQueue.Dequeue(Stale)) {}
 	}
 
-	// Release all collision data and components
+	// Release all collision data and components (those waiting to be destroyed too, G282)
+	DestroyPendingComponents(nullptr);
 	for (auto& Pair : CollisionData)
 	{
 		if (Pair.Value.CollisionComponent)
@@ -276,20 +388,146 @@ void UVoxelCollisionManager::Shutdown()
 
 	UE_LOG(LogVoxelCollision, Log, TEXT("VoxelCollisionManager shutdown. Stats: Generated=%lld, Removed=%lld, NeighborRecooks=%lld"),
 		TotalCollisionsGenerated, TotalCollisionsRemoved, TotalNeighborRecooks);
+
+#if !UE_BUILD_SHIPPING
+	FCoreUObjectDelegates::GetPreGarbageCollectDelegate().Remove(PreGarbageCollectHandle);
+	PreGarbageCollectHandle.Reset();
+	UE_LOG(LogVoxelCollision, Log, TEXT("VoxelCollisionManager shutdown. Names (G320): %s"), *DescribeCreationStats());
+#endif
 }
 
-// ==================== Per-Frame Update ====================
+// ==================== The names of a chunk's objects (G320) ====================
 
-void UVoxelCollisionManager::Update(const FVector& ViewerPosition, float DeltaTime)
+bool UVoxelCollisionManager::ShouldFreeNames()
+{
+	return CVarCollisionFreeNames.GetValueOnGameThread() != 0;
+}
+
+bool UVoxelCollisionManager::MakeRoomForName(UObject* Outer, FName Name, FVoxelCollisionCreationKindStats& Stats)
+{
+	// The lookup NewObject's StaticAllocateObject makes: an object of the name in the outer, in any state. A destroyed
+	// component and a body setup marked as garbage stay in the hash until a collection takes them.
+	UObject* Holder = Outer ? StaticFindObjectFastInternal(nullptr, Outer, Name, EFindObjectFlags::ExactClass) : nullptr;
+	if (!Holder)
+	{
+		return false;
+	}
+	if (!ShouldFreeNames())
+	{
+		return true; // made over it, as before
+	}
+
+#if !UE_BUILD_SHIPPING
+	const double T0 = FPlatformTime::Seconds();
+#endif
+	// Renamed within its outer (its owner, attachment and registration are untouched): it keeps what it was and goes as
+	// it would have, at the next collection. Not transactional and dirtying nothing: these are transient runtime objects.
+	const FName Freed = MakeUniqueObjectName(Outer, Holder->GetClass(), FName(*(Name.ToString() + TEXT("_Replaced"))));
+	Holder->Rename(*Freed.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
+#if !UE_BUILD_SHIPPING
+	const double Ms = (FPlatformTime::Seconds() - T0) * 1000.0;
+	++Stats.NamesFreed;
+	Stats.FreeMs += Ms;
+	Stats.FreeMaxMs = FMath::Max(Stats.FreeMaxMs, Ms);
+#endif
+	return false;
+}
+
+void UVoxelCollisionManager::NoteCreation(FVoxelCollisionCreationKindStats& Stats, bool bOverOld, double Ms)
+{
+	++Stats.Made;
+	if (bOverOld)
+	{
+		++Stats.MadeOverOld;
+		Stats.OverOldMs += Ms;
+		Stats.OverOldMaxMs = FMath::Max(Stats.OverOldMaxMs, Ms);
+		if (Stats.OverOldSamples.Num() < FVoxelCollisionCreationKindStats::MaxSamples)
+		{
+			Stats.OverOldSamples.Add(static_cast<float>(Ms));
+		}
+	}
+	else
+	{
+		Stats.FreshMs += Ms;
+		Stats.FreshMaxMs = FMath::Max(Stats.FreshMaxMs, Ms);
+	}
+}
+
+void UVoxelCollisionManager::OnPreGarbageCollect()
 {
 	if (!bIsInitialized)
 	{
 		return;
 	}
+	int64 WaitingComponents = 0;
+	int64 LiveComponents = 0;
+	if (CollisionContainerActor)
+	{
+		ForEachObjectWithOuter(CollisionContainerActor, [&WaitingComponents, &LiveComponents](UObject* Object)
+		{
+			if (Object->IsA<UVoxelCollisionComponent>())
+			{
+				(IsValid(Object) ? LiveComponents : WaitingComponents) += 1;
+			}
+		}, EGetObjectsFlags::None);
+	}
+	int64 WaitingBodySetups = 0;
+	ForEachObjectWithOuter(this, [&WaitingBodySetups](UObject* Object)
+	{
+		WaitingBodySetups += (Object->IsA<UBodySetup>() && !IsValid(Object)) ? 1 : 0;
+	}, EGetObjectsFlags::None);
+
+	++CreationStats.Collections;
+	CreationStats.WaitingComponentsSum += WaitingComponents;
+	CreationStats.WaitingComponentsMax = FMath::Max(CreationStats.WaitingComponentsMax, WaitingComponents);
+	CreationStats.WaitingBodySetupsSum += WaitingBodySetups;
+	CreationStats.WaitingBodySetupsMax = FMath::Max(CreationStats.WaitingBodySetupsMax, WaitingBodySetups);
+	CreationStats.LiveComponentsLast = LiveComponents;
+}
+
+FString UVoxelCollisionManager::DescribeCreationStats() const
+{
+	auto Kind = [](const TCHAR* Label, const FVoxelCollisionCreationKindStats& S)
+	{
+		TArray<float> Sorted = S.OverOldSamples;
+		Sorted.Sort();
+		auto At = [&Sorted](double Fraction)
+		{
+			return Sorted.Num() > 0 ? Sorted[FMath::Clamp(FMath::FloorToInt32(Fraction * (Sorted.Num() - 1) + 0.5), 0, Sorted.Num() - 1)] : 0.0f;
+		};
+		const int64 Fresh = S.Made - S.MadeOverOld;
+		return FString::Printf(TEXT("%s %lld made, %lld over an object of their name (%.2f ms median, %.2f P90, %.2f most, %.1f in all), %lld names freed first (%.3f ms each, %.2f most), %lld fresh (%.3f ms each, %.2f most)"),
+			Label, S.Made, S.MadeOverOld, At(0.5), At(0.9), S.OverOldMaxMs, S.OverOldMs, S.NamesFreed,
+			S.NamesFreed > 0 ? S.FreeMs / static_cast<double>(S.NamesFreed) : 0.0, S.FreeMaxMs, Fresh,
+			Fresh > 0 ? S.FreshMs / static_cast<double>(Fresh) : 0.0, S.FreshMaxMs);
+	};
+	const FVoxelCollisionCreationStats& C = CreationStats;
+	const double PerCollection = C.Collections > 0 ? 1.0 / static_cast<double>(C.Collections) : 0.0;
+	return FString::Printf(TEXT("free names %d; %s; %s; %lld collections found waiting %.1f components (%lld most) and %.1f body setups (%lld most), %lld components live at the last"),
+		ShouldFreeNames() ? 1 : 0, *Kind(TEXT("components"), C.Components), *Kind(TEXT("body setups"), C.BodySetups), C.Collections,
+		C.WaitingComponentsSum * PerCollection, C.WaitingComponentsMax, C.WaitingBodySetupsSum * PerCollection, C.WaitingBodySetupsMax,
+		C.LiveComponentsLast);
+}
+
+// ==================== Per-Frame Update ====================
+
+void UVoxelCollisionManager::Update(const FVector& ViewerPosition, float DeltaTime, const FVoxelTickBudget* Budget)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Collision);
+	if (!bIsInitialized)
+	{
+		return;
+	}
+
+	// The arrival checks read on workers since the last update (G310), first: their outcomes land in the tick their arrivals
+	// did, before anything below reads the neighbours' masks.
+	ApplyArrivalChecks();
 
 	// Reset per-tick sub-phase attribution (accumulated by cook launches + result applies below).
 	LastPrepMs = 0.0f;
 	LastApplyMs = 0.0f;
+	// With a tick budget the sweep leaves the components of chunks that left the shell to DestroyPendingComponents (G282).
+	bDeferSweepDestroys = Budget && Budget->IsLimited();
 
 	// 1. Always drain completed async results first (lightweight game-thread work)
 	ProcessCompletedCollisionCooks();
@@ -307,7 +545,18 @@ void UVoxelCollisionManager::Update(const FVector& ViewerPosition, float DeltaTi
 	// so a teleport spike doesn't blow the radius out for a frame.
 	FVector FocusVelocity = FVector::ZeroVector;
 	float FocusSpeed = 0.0f;
-	if (DeltaTime > SMALL_NUMBER && LastFocusPosition.X != FLT_MAX)
+	// A jump of more than a chunk in one tick (a teleport, a respawn) is a cut, not speed (G282): taken as speed it grew
+	// the radius to the whole world for a second (877,518 uu after a teleport of 90 km on VoxelDemo), so the sweep queued
+	// every chunk still loaded at the place left and dropped them again a second later.
+	const bool bJumpIsCut = VoxelSettings::Resolve(CVarCollisionJumpIsCut, UVoxelWorldsSettings::Get().bCollisionJumpIsCut ? 1 : 0) != 0;
+	const bool bJumped = bJumpIsCut && Configuration && LastFocusPosition.X != FLT_MAX
+		&& FVector::DistSquared(FocusPosition, LastFocusPosition) > FMath::Square(Configuration->GetChunkWorldSize());
+	if (bJumped)
+	{
+		SmoothedFocusSpeed = 0.0f;
+		++TotalFocusJumps;
+	}
+	else if (DeltaTime > SMALL_NUMBER && LastFocusPosition.X != FLT_MAX)
 	{
 		FocusVelocity = (FocusPosition - LastFocusPosition) / DeltaTime;
 		const float InstHorizSpeed = FVector2D(FocusVelocity.X, FocusVelocity.Y).Size();
@@ -360,6 +609,7 @@ void UVoxelCollisionManager::Update(const FVector& ViewerPosition, float DeltaTi
 
 	bWasStationary = FocusSpeed <= StationarySpeedThreshold;
 	LastFocusPosition = FocusPosition;
+	LastUpdateFocus = FocusPosition;
 
 	// Tier 1: guarantee the ground under the pawn and the chunks it is about to enter — including the
 	// one it is descending into — are cooked FIRST, overriding their center-distance priority (a
@@ -372,12 +622,55 @@ void UVoxelCollisionManager::Update(const FVector& ViewerPosition, float DeltaTi
 		ForcePathCoverage(Focus.Position, Focus.Velocity);
 	}
 
-	// 3. Process dirty chunks (from edits, and neighbours that arrived after a cook: G32) — just queues requests, lightweight
+	// 3. Process dirty chunks (from edits, and neighbours that arrived after a cook: G32) — just queues requests, lightweight.
 	ProcessNeighborRecooks();
 	ProcessDirtyChunks(FocusPosition);
 
 	// 4. Launch async tasks from queue (no mesh gen here, just dispatch)
 	ProcessCookingQueue();
+
+	// 5. The components of chunks that left the shell, within what is left of the tick (G282)
+	DestroyPendingComponents(Budget);
+}
+
+int32 UVoxelCollisionManager::DestroyPendingComponents(const FVoxelTickBudget* Budget)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Collision_DestroyPendingComponents);
+	int32 Destroyed = 0;
+	for (auto It = PendingDestroys.CreateIterator(); It; ++It)
+	{
+		if (Budget && !Budget->MayContinue(Destroyed))
+		{
+			break;
+		}
+		if (UPrimitiveComponent* Component = It.Value().Component.Get())
+		{
+			Component->DestroyComponent();
+		}
+		if (UBodySetup* BodySetup = It.Value().BodySetup.Get())
+		{
+			BodySetup->MarkAsGarbage();
+		}
+		It.RemoveCurrent();
+		++Destroyed;
+	}
+	return Destroyed;
+}
+
+void UVoxelCollisionManager::DestroyPendingComponent(const FIntVector& ChunkCoord)
+{
+	FPendingDestroy Pending;
+	if (PendingDestroys.RemoveAndCopyValue(ChunkCoord, Pending))
+	{
+		if (UPrimitiveComponent* Component = Pending.Component.Get())
+		{
+			Component->DestroyComponent();
+		}
+		if (UBodySetup* BodySetup = Pending.BodySetup.Get())
+		{
+			BodySetup->MarkAsGarbage();
+		}
+	}
 }
 
 FVector UVoxelCollisionManager::ResolveFocusPosition(const FVector& FallbackViewerPosition) const
@@ -430,7 +723,7 @@ void UVoxelCollisionManager::ForcePathCoverage(const FVector& FocusPosition, con
 
 	// Boost path priorities far above the distance-based ones (which max at ~CurrentEffectiveRadius),
 	// so imminent-footfall chunks cook first. RequestCollision re-prioritizes an already-queued chunk.
-	constexpr float PathBoost = 1.0e6f;
+	constexpr float PathBoost = VoxelCollisionNoSurface::PathBoost;
 
 	// Local down and the heading across it come from the world mode: world -Z and the horizontal velocity in heightmap
 	// modes, the radius and the tangent on a planet (SP-C4).
@@ -489,6 +782,13 @@ float UVoxelCollisionManager::GetDirtyPriority(const FChunkCollisionData& Data, 
 	const float FirstCook = CollisionRadius - Distance;
 	if (Data.bNeighborRecookOnly)
 	{
+		// Near a focus (D201, 2 chunk widths by default): as a first cook at this distance, so a machine whose first cooks never
+		// run out still re-cooks the ground its players walk on (G299). Read on the game thread, where the queue is ordered.
+		const float NearChunks = VoxelSettings::Resolve(CVarCollisionRecookNearChunks, UVoxelWorldsSettings::Get().CollisionRecookNearChunks);
+		if (NearChunks > 0.0f && Configuration && Distance <= NearChunks * Configuration->GetChunkWorldSize())
+		{
+			return FirstCook;
+		}
 		// Below every first cook: the old body is live and only its boundary cells facing the new neighbour are off, while a
 		// chunk without collision has nothing. Waiting in the queue also folds the neighbours still arriving into one re-cook.
 		return FirstCook - 2.0f * FMath::Max(CurrentEffectiveRadius, CollisionRadius) - 1000.0f;
@@ -498,6 +798,7 @@ float UVoxelCollisionManager::GetDirtyPriority(const FChunkCollisionData& Data, 
 
 void UVoxelCollisionManager::ProcessDirtyChunks(const FVector& ViewerPosition)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Collision_ProcessDirtyChunks);
 	if (!Configuration)
 	{
 		return;
@@ -522,8 +823,11 @@ void UVoxelCollisionManager::ProcessDirtyChunks(const FVector& ViewerPosition)
 			// Request regeneration
 			RequestCollision(Data.ChunkCoord, Priority);
 
-			UE_LOG(LogVoxelCollision, Log, TEXT("Chunk (%d,%d,%d) dirty collision queued for regeneration"),
-				Data.ChunkCoord.X, Data.ChunkCoord.Y, Data.ChunkCoord.Z);
+			// Requested again every tick the chunk waits, with its priority now: at VeryVerbose. The chunk's turning dirty is
+			// logged once, with why, where it is marked (G313: at Log here a dedicated server process whose cooks lag its
+			// window wrote tens of thousands of these lines a session).
+			UE_LOG(LogVoxelCollision, VeryVerbose, TEXT("Chunk (%d,%d,%d) dirty collision requested (priority=%.1f)"),
+				Data.ChunkCoord.X, Data.ChunkCoord.Y, Data.ChunkCoord.Z, Priority);
 		}
 	}
 }
@@ -534,12 +838,22 @@ void UVoxelCollisionManager::MarkChunkDirty(const FIntVector& ChunkCoord)
 {
 	if (FChunkCollisionData* Data = CollisionData.Find(ChunkCoord))
 	{
+		// Logged once when the chunk turns dirty for an edit (G313); marked again before its re-cook launches, at Verbose.
+		const bool bTurnsDirty = !Data->bNeedsUpdate || Data->bNeighborRecookOnly;
 		Data->bNeedsUpdate = true;
 		// An edit's re-cook keeps the edit priority, even when a neighbour's arrival marked the chunk first.
 		Data->bNeighborRecookOnly = false;
 
-		UE_LOG(LogVoxelCollision, Verbose, TEXT("Chunk (%d,%d,%d) collision marked dirty"),
-			ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+		if (bTurnsDirty)
+		{
+			UE_LOG(LogVoxelCollision, Log, TEXT("Chunk (%d,%d,%d) dirty collision queued for regeneration (an edit)"),
+				ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+		}
+		else
+		{
+			UE_LOG(LogVoxelCollision, Verbose, TEXT("Chunk (%d,%d,%d) collision marked dirty"),
+				ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+		}
 	}
 }
 
@@ -604,6 +918,60 @@ namespace VoxelCollisionNeighbors
 		}
 		return bSolid ? ESlab::Solid : ESlab::Air;
 	}
+
+	/**
+	 * Call Visit for each voxel position of the region a cook reads of a neighbour (G283), in the neighbour's own
+	 * coordinates: across each axis Offset is not zero on, the Depth planes next to the shared face (Offset +1: the
+	 * neighbour's low planes; -1: its high ones), the whole range along the others. Stops when Visit returns false.
+	 *
+	 * @return False if Visit stopped it
+	 */
+	template <typename TVisit>
+	bool ForEachNeighborRegionVoxel(const FIntVector& Offset, int32 ChunkSize, int32 Depth, TVisit&& Visit)
+	{
+		const int32 D = FMath::Clamp(Depth, 1, ChunkSize);
+		int32 Min[3], Max[3];
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			const int32 O = Offset[Axis];
+			Min[Axis] = O < 0 ? ChunkSize - D : 0;
+			Max[Axis] = O > 0 ? D - 1 : ChunkSize - 1;
+		}
+		for (int32 Z = Min[2]; Z <= Max[2]; ++Z)
+		for (int32 Y = Min[1]; Y <= Max[1]; ++Y)
+		for (int32 X = Min[0]; X <= Max[0]; ++X)
+		{
+			if (!Visit(X, Y, Z))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+}
+
+namespace VoxelCollisionNeighbors
+{
+	/**
+	 * What an arrival means for one cooked neighbour that read the arrived chunk as air (G32): skipped with air on both sides
+	 * of the boundary (0), skipped with solid on both sides (1), or a re-cook (2). A slab given as known (0 air, 1 solid,
+	 * 2 mixed; -1 not known) is not read; the cooked chunk's slab is read only when the arrived one is not mixed.
+	 * Any thread: the snapshots are immutable (G310: the arrival checks' worker).
+	 */
+	uint8 DecideArrival(const UVoxelCollisionManager::FArrivalChecks& Checks, const UVoxelCollisionManager::FArrivalChecks::FPair& Pair)
+	{
+		const ESlab Other = Pair.Other >= 0 ? static_cast<ESlab>(Pair.Other)
+			: Checks.Arrived.IsValid() ? ClassifySlab(*Checks.Arrived, Checks.ChunkSize, FIntVector::ZeroValue - Pair.Offset, Checks.OtherDepth)
+			: ESlab::Mixed;
+		if (Other == ESlab::Mixed)
+		{
+			return 2;
+		}
+		const ESlab Own = Pair.Own >= 0 ? static_cast<ESlab>(Pair.Own)
+			: Pair.OwnVoxels.IsValid() ? ClassifySlab(*Pair.OwnVoxels, Checks.ChunkSize, Pair.Offset, Checks.OwnDepth)
+			: ESlab::Mixed;
+		return Own == Other ? (Own == ESlab::Air ? 0 : 1) : 2;
+	}
 }
 
 int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkCoord)
@@ -613,9 +981,9 @@ int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkC
 	{
 		return 0;
 	}
+	using VoxelCollisionNeighbors::ESlab;
 
 	// The arriving chunk's voxels, fetched only if some cooked neighbour read it as air.
-	TSharedPtr<const TArray<FVoxelData>> Arrived;
 	bool bFetchedArrived = false;
 	const int32 ChunkSize = Configuration->ChunkSize;
 	// How deep a cook's results depend on the voxels across a face at its stride. The neighbour's planes go stride + 1
@@ -625,6 +993,18 @@ int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkC
 	const int32 Stride = 1 << FMath::Clamp(CollisionLODLevel, 0, 7);
 	const int32 OwnDepth = FMath::Min(2 * Stride, ChunkSize);
 	const int32 OtherDepth = FMath::Min(Stride <= 1 ? 1 : 2 * Stride, ChunkSize);
+
+	// The checks of this arrival (G310): a uniform chunk's slab is its value, known here; the slabs to read are read on a
+	// worker while the tick goes on, and the outcomes are applied at the top of this manager's Update in the same tick
+	// (ApplyArrivalChecks), before anything there reads them. Off: every slab read here, as before.
+	const bool bShortcuts = CVarCollisionArrivalShortcuts.GetValueOnGameThread() != 0;
+	const UVoxelEditManager* Edits = ChunkManager->GetEditManager();
+	TSharedRef<FArrivalChecks> Checks = MakeShared<FArrivalChecks>();
+	Checks->ChunkSize = ChunkSize;
+	Checks->OtherDepth = OtherDepth;
+	Checks->OwnDepth = OwnDepth;
+	int8 ArrivedKnown = -1;
+	TArray<UE::Tasks::FTask> Decodes;
 
 	int32 Noted = 0;
 	for (int32 DZ = -1; DZ <= 1; ++DZ)
@@ -655,30 +1035,98 @@ int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkC
 		//   that opens the rock there re-cooks the chunk (MarkNeighborsDirtyForEdit), so a buried wall is never exposed.
 		if (!bFetchedArrived)
 		{
-			Arrived = ChunkManager->GetVoxelSnapshot(ChunkCoord);
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_SnapshotArrived);
+			// A uniform chunk with no edits (G310): its every slab is its value (the snapshot a reader gets is that value
+			// everywhere, which ClassifySlab would read so).
+			FVoxelData Uniform;
+			if (bShortcuts && ChunkManager->GetUniformVoxel(ChunkCoord, Uniform))
+			{
+				ArrivedKnown = Uniform.IsAir() ? 0 : 1;
+			}
+			Checks->Arrived = ChunkManager->GetVoxelSnapshot(ChunkCoord);
 			bFetchedArrived = true;
 		}
-		if (Arrived.IsValid())
+
+		FArrivalChecks::FPair Pair;
+		Pair.NeighborCoord = NeighborCoord;
+		Pair.Offset = Offset;
+		Pair.Bit = Bit;
+		Pair.Other = Checks->Arrived.IsValid() ? ArrivedKnown : static_cast<int8>(ESlab::Mixed);
+		if (Pair.Other >= 0)
 		{
-			using VoxelCollisionNeighbors::ESlab;
-			const ESlab Other = VoxelCollisionNeighbors::ClassifySlab(*Arrived, ChunkSize, FIntVector::ZeroValue - Offset, OtherDepth);
-			if (Other != ESlab::Mixed)
-			{
-				const TSharedPtr<const TArray<FVoxelData>> OwnVoxels = ChunkManager->GetVoxelSnapshot(NeighborCoord);
-				const ESlab Own = OwnVoxels.IsValid() ? VoxelCollisionNeighbors::ClassifySlab(*OwnVoxels, ChunkSize, Offset, OwnDepth) : ESlab::Mixed;
-				if (Own == Other)
-				{
-					++(Own == ESlab::Air ? TotalNeighborArrivalsSkipped : TotalNeighborArrivalsSkippedSolid);
-					continue;
-				}
-			}
+			TotalArrivalUniformSlabs += Pair.Other != static_cast<int8>(ESlab::Mixed) ? 1 : 0;
+		}
+		FVoxelData OwnUniform;
+		if (bShortcuts && Pair.Other != static_cast<int8>(ESlab::Mixed) && ChunkManager->GetUniformVoxel(NeighborCoord, OwnUniform))
+		{
+			Pair.Own = OwnUniform.IsAir() ? 0 : 1;
+			++TotalArrivalUniformSlabs;
 		}
 
-		// Moved from missing to arrived; ProcessNeighborRecooks requests the re-cook once no other missing neighbour is
-		// still being generated. A cook in flight read the air too: the request after it applies re-cooks it.
-		Data->ArrivedNeighborMask |= Bit;
-		PendingNeighborRecooks.Add(NeighborCoord);
-		++Noted;
+		uint8 Outcome = 2;
+		if (Pair.Other == static_cast<int8>(ESlab::Mixed) || (Pair.Other >= 0 && Pair.Own >= 0))
+		{
+			// Known here.
+			Outcome = VoxelCollisionNeighbors::DecideArrival(*Checks, Pair);
+		}
+		else if (bShortcuts && !(Edits && Edits->ChunkHasEdits(NeighborCoord)))
+		{
+			// Read on a worker. The cooked chunk's snapshot shares its array (or is decoding: the meshing queue's prefetch of
+			// this arrival's neighbours launched it), so taking it here costs nothing; a chunk with edits would be merged into
+			// a copy here, so it stays on the path below, where the copy is made only when the arrived slab asks for it.
+			if (Pair.Own < 0)
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_SnapshotOwn);
+				UE::Tasks::FTask Ready;
+				Pair.OwnVoxels = ChunkManager->GetVoxelSnapshotNoWait(NeighborCoord, Ready);
+				if (Ready.IsValid())
+				{
+					Decodes.Add(Ready);
+				}
+			}
+			Data->PendingArrivalMask |= Bit;
+			Checks->Pairs.Add(MoveTemp(Pair));
+			continue;
+		}
+		else
+		{
+			// As before G310: the slabs read here, the cooked chunk's snapshot taken only when the arrived slab is one solidity.
+			ESlab Other;
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_ClassifyArrived);
+				Other = Pair.Other >= 0 ? static_cast<ESlab>(Pair.Other)
+					: VoxelCollisionNeighbors::ClassifySlab(*Checks->Arrived, ChunkSize, FIntVector::ZeroValue - Offset, OtherDepth);
+			}
+			Pair.Other = static_cast<int8>(Other);
+			if (Other != ESlab::Mixed && Pair.Own < 0)
+			{
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_SnapshotOwn);
+					Pair.OwnVoxels = ChunkManager->GetVoxelSnapshot(NeighborCoord);
+				}
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollArrival_ClassifyOwn);
+				Pair.Own = static_cast<int8>(Pair.OwnVoxels.IsValid()
+					? VoxelCollisionNeighbors::ClassifySlab(*Pair.OwnVoxels, ChunkSize, Offset, OwnDepth) : ESlab::Mixed);
+			}
+			Outcome = VoxelCollisionNeighbors::DecideArrival(*Checks, Pair);
+		}
+		Noted += ApplyArrivalOutcome(*Data, NeighborCoord, Bit, Outcome) ? 1 : 0;
+	}
+
+	if (Checks->Pairs.Num() > 0)
+	{
+		// One task for the arrival's slabs, after the decodes it reads.
+		TotalArrivalChecksOnWorkers += Checks->Pairs.Num();
+		FPendingArrivalChecks& Pending = PendingArrivalChecks.AddDefaulted_GetRef();
+		Pending.Checks = Checks;
+		Pending.Task = UE::Tasks::Launch(UE_SOURCE_LOCATION, [Checks]()
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_CollisionArrival);
+			for (FArrivalChecks::FPair& Pair : Checks->Pairs)
+			{
+				Pair.Outcome = VoxelCollisionNeighbors::DecideArrival(*Checks, Pair);
+			}
+		}, Decodes, UE::Tasks::ETaskPriority::BackgroundHigh);
 	}
 	if (Noted > 0)
 	{
@@ -686,6 +1134,73 @@ int32 UVoxelCollisionManager::OnChunkVoxelDataAvailable(const FIntVector& ChunkC
 			ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, Noted);
 	}
 	return Noted;
+}
+
+bool UVoxelCollisionManager::ApplyArrivalOutcome(FChunkCollisionData& Data, const FIntVector& NeighborCoord, uint32 Bit, uint8 Outcome)
+{
+	if (Outcome < 2)
+	{
+		++(Outcome == 0 ? TotalNeighborArrivalsSkipped : TotalNeighborArrivalsSkippedSolid);
+		return false;
+	}
+	// Moved from missing to arrived; ProcessNeighborRecooks requests the re-cook once no other missing neighbour is
+	// still being generated. A cook in flight read the air too: the request after it applies re-cooks it.
+	Data.ArrivedNeighborMask |= Bit;
+	PendingNeighborRecooks.Add(NeighborCoord);
+	return true;
+}
+
+int32 UVoxelCollisionManager::GetPendingArrivalCheckCount() const
+{
+	int32 Count = 0;
+	for (const FPendingArrivalChecks& Pending : PendingArrivalChecks)
+	{
+		Count += Pending.Checks.IsValid() ? Pending.Checks->Pairs.Num() : 0;
+	}
+	return Count;
+}
+
+void UVoxelCollisionManager::ApplyArrivalChecks()
+{
+	LastArrivalWaitMs = 0.0f;
+	if (PendingArrivalChecks.Num() == 0)
+	{
+		return;
+	}
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Collision_ApplyArrivalChecks);
+	// In the arrivals' order, all of them: the outcomes land in the tick the arrivals did, as when they were read in the
+	// apply. A task not done yet is waited for (the tick's other sections usually gave it the time).
+	for (FPendingArrivalChecks& Pending : PendingArrivalChecks)
+	{
+		if (!Pending.Task.IsCompleted())
+		{
+			const double WaitStart = FPlatformTime::Seconds();
+			Pending.Task.Wait();
+			LastArrivalWaitMs += static_cast<float>((FPlatformTime::Seconds() - WaitStart) * 1000.0);
+			++TotalArrivalWaits;
+		}
+		for (const FArrivalChecks::FPair& Pair : Pending.Checks->Pairs)
+		{
+			FChunkCollisionData* Data = CollisionData.Find(Pair.NeighborCoord);
+			if (!Data || (Data->PendingArrivalMask & Pair.Bit) == 0)
+			{
+				continue; // its collision left meanwhile
+			}
+			Data->PendingArrivalMask &= ~Pair.Bit;
+			ApplyArrivalOutcome(*Data, Pair.NeighborCoord, Pair.Bit, Pair.Outcome);
+		}
+	}
+	PendingArrivalChecks.Reset();
+}
+
+void UVoxelCollisionManager::NoteChunkMeshSubmitted(const FIntVector& ChunkCoord, int32 LODLevel)
+{
+	double LaunchSeconds = 0.0;
+	if (LODLevel == CollisionLODLevel && CookedBeforeMesh.RemoveAndCopyValue(ChunkCoord, LaunchSeconds))
+	{
+		++CookStats.MeshAfterCook;
+		CookStats.MeshAfterCookSumSeconds += FPlatformTime::Seconds() - LaunchSeconds;
+	}
 }
 
 int32 UVoxelCollisionManager::MarkNeighborsDirtyForEdit(const FIntVector& EditedChunk, const FVector& EditCenter, float EditRadius)
@@ -722,6 +1237,12 @@ int32 UVoxelCollisionManager::MarkNeighborsDirtyForEdit(const FIntVector& Edited
 				continue;
 			}
 		}
+		if (!Data->bNeedsUpdate || Data->bNeighborRecookOnly)
+		{
+			// Once when it turns dirty for the edit (G313), as MarkChunkDirty logs the edited chunk and its face neighbours.
+			UE_LOG(LogVoxelCollision, Log, TEXT("Chunk (%d,%d,%d) dirty collision queued for regeneration (an edit's edge or corner neighbour)"),
+				NeighborCoord.X, NeighborCoord.Y, NeighborCoord.Z);
+		}
 		Data->bNeedsUpdate = true;
 		Data->bNeighborRecookOnly = false;
 		++Marked;
@@ -731,6 +1252,7 @@ int32 UVoxelCollisionManager::MarkNeighborsDirtyForEdit(const FIntVector& Edited
 
 void UVoxelCollisionManager::ProcessNeighborRecooks()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Collision_ProcessNeighborRecooks);
 	if (PendingNeighborRecooks.Num() == 0 || !ChunkManager)
 	{
 		return;
@@ -745,8 +1267,9 @@ void UVoxelCollisionManager::ProcessNeighborRecooks()
 			continue;
 		}
 		// Wait while another missing neighbour is on its way, so the arrivals around the chunk fold into one re-cook. A
-		// neighbour that is not tracked (outside the window) does not hold it.
-		bool bWaiting = false;
+		// neighbour that is not tracked (outside the window) does not hold it. An arrival whose check is still on a worker
+		// holds it too (G310; ApplyArrivalChecks runs first in the update, so none is).
+		bool bWaiting = Data->PendingArrivalMask != 0;
 		for (int32 Index = 0; Index < 27 && !bWaiting; ++Index)
 		{
 			if ((Data->MissingNeighborMask & (1u << Index)) != 0)
@@ -766,9 +1289,249 @@ void UVoxelCollisionManager::ProcessNeighborRecooks()
 			Data->bNeedsUpdate = true;
 			Data->bNeighborRecookOnly = true;
 			++TotalNeighborRecooks;
+			// Once when it turns dirty (G313); ProcessDirtyChunks requests it again each tick it waits, at VeryVerbose.
+			UE_LOG(LogVoxelCollision, Log, TEXT("Chunk (%d,%d,%d) dirty collision queued for regeneration (a neighbour's voxels arrived)"),
+				It->X, It->Y, It->Z);
 		}
 		It.RemoveCurrent();
 	}
+}
+
+// ==================== No surface (G283) ====================
+
+const FVoxelMaterialTable* UVoxelCollisionManager::GetMesherMaterials(const IVoxelMesher& Mesher)
+{
+	// A mesher without a table of its own reads the defaults (the cubic mesher's GetMaterials), where leaves are non-occluding.
+	const TSharedPtr<const FVoxelMaterialTable>& Table = Mesher.GetConfig().Materials;
+	return Table.IsValid() ? Table.Get() : &FVoxelMaterialTable::Defaults();
+}
+
+EVoxelSurfaceSide UVoxelCollisionManager::GetSurfaceSide(const FVoxelData& Voxel, const FVoxelMaterialTable* Materials)
+{
+	// Dual Contouring and Marching Cubes put the surface at 0.5 of 255 (127.5: density 127 is air to them), the cubic
+	// mesher at VOXEL_SURFACE_THRESHOLD (127 is solid to it). Below 127 both read air, from 128 both read solid.
+	static_assert(VOXEL_SURFACE_THRESHOLD == 127, "the meshers' shared air and solid ranges assume the threshold 127");
+	if (Voxel.Density < VOXEL_SURFACE_THRESHOLD)
+	{
+		return EVoxelSurfaceSide::Air;
+	}
+	if (Voxel.Density == VOXEL_SURFACE_THRESHOLD)
+	{
+		return EVoxelSurfaceSide::Mixed;
+	}
+	// The cubic mesher draws a face between two solid voxels when either is non-occluding (leaves, glass).
+	if (Materials && Materials->IsNonOccluding(Voxel.MaterialID))
+	{
+		return EVoxelSurfaceSide::Mixed;
+	}
+	return EVoxelSurfaceSide::Solid;
+}
+
+EVoxelSurfaceSide UVoxelCollisionManager::GetVolumeSide(const TArray<FVoxelData>& Voxels, int32 ChunkSize, const FVoxelMaterialTable* Materials)
+{
+	const int32 Total = ChunkSize * ChunkSize * ChunkSize;
+	if (ChunkSize <= 0 || Voxels.Num() < Total)
+	{
+		return EVoxelSurfaceSide::Mixed;
+	}
+	const EVoxelSurfaceSide Side = GetSurfaceSide(Voxels[0], Materials);
+	if (Side == EVoxelSurfaceSide::Mixed)
+	{
+		return Side;
+	}
+	// The other corners and the centre first: a chunk the surface crosses almost always differs between them, so it costs
+	// a few reads instead of a scan.
+	const int32 L = ChunkSize - 1;
+	const int32 H = ChunkSize / 2;
+	const FIntVector Probes[] = { {L, 0, 0}, {0, L, 0}, {L, L, 0}, {0, 0, L}, {L, 0, L}, {0, L, L}, {L, L, L}, {H, H, H} };
+	for (const FIntVector& P : Probes)
+	{
+		if (GetSurfaceSide(Voxels[P.X + P.Y * ChunkSize + P.Z * ChunkSize * ChunkSize], Materials) != Side)
+		{
+			return EVoxelSurfaceSide::Mixed;
+		}
+	}
+	const FVoxelData* Data = Voxels.GetData();
+	for (int32 Index = 1; Index < Total; ++Index)
+	{
+		if (GetSurfaceSide(Data[Index], Materials) != Side)
+		{
+			return EVoxelSurfaceSide::Mixed;
+		}
+	}
+	return Side;
+}
+
+bool UVoxelCollisionManager::IsNeighborRegionOnSide(const FIntVector& Offset, int32 ChunkSize, int32 Depth, EVoxelSurfaceSide Side,
+	const FVoxelCollisionNeighborView& Neighbor, const FVoxelMaterialTable* Materials)
+{
+	if (Side == EVoxelSurfaceSide::Mixed)
+	{
+		return false;
+	}
+	if (Neighbor.IsMissing())
+	{
+		// Read as air (Dual Contouring and the cubic mesher; Marching Cubes reads the chunk's own voxel, which is on Side
+		// whenever the chunk is, so taking it as air is the safe reading for it too).
+		return Side == EVoxelSurfaceSide::Air;
+	}
+	if (Neighbor.Full && Neighbor.Full->Num() < ChunkSize * ChunkSize * ChunkSize)
+	{
+		return false;
+	}
+	return VoxelCollisionNeighbors::ForEachNeighborRegionVoxel(Offset, ChunkSize, Depth,
+		[&Neighbor, ChunkSize, Side, Materials](int32 X, int32 Y, int32 Z)
+		{
+			return GetSurfaceSide(Neighbor.Get(X, Y, Z, ChunkSize), Materials) == Side;
+		});
+}
+
+bool UVoxelCollisionManager::PredictNoSurface(EVoxelSurfaceSide OwnSide, int32 ChunkSize, int32 Depth,
+	TFunctionRef<FVoxelCollisionNeighborView(const FIntVector&)> GetNeighbor, const FVoxelMaterialTable* Materials)
+{
+	if (OwnSide == EVoxelSurfaceSide::Mixed)
+	{
+		return false;
+	}
+	for (int32 DZ = -1; DZ <= 1; ++DZ)
+	for (int32 DY = -1; DY <= 1; ++DY)
+	for (int32 DX = -1; DX <= 1; ++DX)
+	{
+		const FIntVector Offset(DX, DY, DZ);
+		if (Offset == FIntVector::ZeroValue)
+		{
+			continue;
+		}
+		if (!IsNeighborRegionOnSide(Offset, ChunkSize, Depth, OwnSide, GetNeighbor(Offset), Materials))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool UVoxelCollisionManager::TrySkipCookAtLaunch(const FIntVector& ChunkCoord)
+{
+	if (!ChunkManager)
+	{
+		return false;
+	}
+	const IVoxelMesher* MesherPtr = ChunkManager->GetMesherPtr();
+	const FVoxelMaterialTable* Materials = MesherPtr ? GetMesherMaterials(*MesherPtr) : nullptr;
+	FVoxelData Own;
+	if (!ChunkManager->GetUniformVoxel(ChunkCoord, Own))
+	{
+		return false;
+	}
+	const EVoxelSurfaceSide Side = GetSurfaceSide(Own, Materials);
+	if (Side == EVoxelSurfaceSide::Mixed)
+	{
+		return false;
+	}
+	uint32 MissingMask = 0;
+	for (int32 DZ = -1; DZ <= 1; ++DZ)
+	for (int32 DY = -1; DY <= 1; ++DY)
+	for (int32 DX = -1; DX <= 1; ++DX)
+	{
+		const FIntVector Offset(DX, DY, DZ);
+		if (Offset == FIntVector::ZeroValue)
+		{
+			continue;
+		}
+		const FIntVector NeighborCoord = ChunkCoord + Offset;
+		FVoxelData Value;
+		if (ChunkManager->GetUniformVoxel(NeighborCoord, Value))
+		{
+			if (GetSurfaceSide(Value, Materials) != Side)
+			{
+				return false;
+			}
+			continue;
+		}
+		if (ChunkManager->HasChunkVoxelData(NeighborCoord))
+		{
+			return false; // not uniform: the cook's worker reads its planes (PredictNoSurface)
+		}
+		// Missing: the cook would read it as air, so only an air chunk is still without a surface.
+		if (Side != EVoxelSurfaceSide::Air)
+		{
+			return false;
+		}
+		MissingMask |= GetNeighborBit(Offset);
+	}
+
+	FChunkCollisionData& Data = CollisionData.FindOrAdd(ChunkCoord);
+	Data.ChunkCoord = ChunkCoord;
+	Data.CollisionLODLevel = CollisionLODLevel;
+	Data.bNeedsUpdate = false;
+	Data.bNeighborRecookOnly = false;
+	Data.ArrivedNeighborMask = 0;
+	// As for a cook: a neighbour that arrives later re-cooks the chunk (OnChunkVoxelDataAvailable) unless air on both sides.
+	Data.MissingNeighborMask = MissingMask;
+	++TotalSkippedAtLaunch;
+	++CookStats.SkippedAtLaunch;
+	ApplyEmptyCollisionResult(ChunkCoord);
+	return true;
+}
+
+void UVoxelCollisionManager::NoteFirstReady(const FIntVector& ChunkCoord)
+{
+	if (!Configuration)
+	{
+		return;
+	}
+	const float ChunkWorldSize = Configuration->GetChunkWorldSize();
+	if (ChunkWorldSize <= 0.0f)
+	{
+		return;
+	}
+	const FVector ChunkCenter = Configuration->WorldOrigin + FVector(ChunkCoord) * ChunkWorldSize + FVector(ChunkWorldSize * 0.5f);
+	const float Chunks = GetNearestFocusDistance(ChunkCenter, LastUpdateFocus) / ChunkWorldSize;
+	const int32 Band = Chunks < 1.0f ? 0 : (Chunks < 2.0f ? 1 : (Chunks < 3.0f ? 2 : (Chunks < 5.0f ? 3 : 4)));
+	const double Seconds = FPlatformTime::Seconds() - CookStats.ResetSeconds;
+	++CookStats.BandFirstReady[Band];
+	CookStats.BandFirstReadySumSeconds[Band] += Seconds;
+	CookStats.BandFirstReadyLastSeconds[Band] = FMath::Max(CookStats.BandFirstReadyLastSeconds[Band], Seconds);
+}
+
+bool UVoxelCollisionManager::ShouldWaitForNeighbors(const FCollisionCookRequest& Request, const FVector& FirstFocus, double Now) const
+{
+	if (!ChunkManager || !Configuration || Request.Priority >= VoxelCollisionNoSurface::PathBoost * 0.5f)
+	{
+		return false; // the path coverage's footfalls never wait
+	}
+	const FChunkCollisionData* Data = CollisionData.Find(Request.ChunkCoord);
+	if (Data && Data->HasLiveCollision())
+	{
+		return false; // a re-cook: the old body stands meanwhile, and re-cooks already queue below every first cook
+	}
+	const UVoxelWorldsSettings& Settings = UVoxelWorldsSettings::Get();
+	if (Now - Request.QueuedSeconds > VoxelSettings::Resolve(CVarCollisionNeighborWaitMaxSeconds, Settings.CollisionNeighborWaitMaxSeconds))
+	{
+		return false;
+	}
+	const float ChunkWorldSize = Configuration->GetChunkWorldSize();
+	const FVector ChunkCenter = Configuration->WorldOrigin + FVector(Request.ChunkCoord) * ChunkWorldSize + FVector(ChunkWorldSize * 0.5f);
+	const float NearChunks = FMath::Max(0.0f, VoxelSettings::Resolve(CVarCollisionNeighborWaitChunks, Settings.CollisionNeighborWaitChunks));
+	if (GetNearestFocusDistance(ChunkCenter, FirstFocus) <= NearChunks * ChunkWorldSize)
+	{
+		return false;
+	}
+	for (int32 DZ = -1; DZ <= 1; ++DZ)
+	for (int32 DY = -1; DY <= 1; ++DY)
+	for (int32 DX = -1; DX <= 1; ++DX)
+	{
+		if (DX == 0 && DY == 0 && DZ == 0)
+		{
+			continue;
+		}
+		const EChunkState State = ChunkManager->GetChunkState(Request.ChunkCoord + FIntVector(DX, DY, DZ));
+		if (State == EChunkState::PendingGeneration || State == EChunkState::Generating)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 void UVoxelCollisionManager::AuditNeighborCooks(int32& OutCooked, int32& OutWithMissing, int32& OutStale, int32& OutAwaiting,
@@ -787,12 +1550,12 @@ void UVoxelCollisionManager::AuditNeighborCooks(int32& OutCooked, int32& OutWith
 			continue;
 		}
 		++OutCooked;
-		const bool bAwaiting = (Data.bNeedsUpdate && !Data.bIsCooking) || Data.ArrivedNeighborMask != 0;
+		const bool bAwaiting = (Data.bNeedsUpdate && !Data.bIsCooking) || Data.ArrivedNeighborMask != 0 || Data.PendingArrivalMask != 0;
 		if (bAwaiting)
 		{
 			++OutAwaiting;
 		}
-		if (Data.MissingNeighborMask == 0 && Data.ArrivedNeighborMask == 0)
+		if (Data.MissingNeighborMask == 0 && Data.ArrivedNeighborMask == 0 && Data.PendingArrivalMask == 0)
 		{
 			continue;
 		}
@@ -889,6 +1652,8 @@ FString UVoxelCollisionManager::GetDebugStats() const
 	Stats += FString::Printf(TEXT("Total Removed: %lld\n"), TotalCollisionsRemoved);
 	Stats += FString::Printf(TEXT("Neighbour Re-cooks: %lld (arrivals with no re-cook: %lld air on both sides, %lld solid on both sides)\n"),
 		TotalNeighborRecooks, TotalNeighborArrivalsSkipped, TotalNeighborArrivalsSkippedSolid);
+	Stats += FString::Printf(TEXT("Arrival checks (G310): %lld slabs taken from a uniform value, %lld read on a worker (waited for %lld times), %d pending\n"),
+		TotalArrivalUniformSlabs, TotalArrivalChecksOnWorkers, TotalArrivalWaits, GetPendingArrivalCheckCount());
 
 	return Stats;
 }
@@ -972,10 +1737,12 @@ void UVoxelCollisionManager::DrawDebugVisualization(UWorld* World, const FVector
 
 void UVoxelCollisionManager::UpdateCollisionDecisions(const FVector& ViewerPosition)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Collision_UpdateCollisionDecisions);
 	if (!Configuration || !ChunkManager)
 	{
 		return;
 	}
+	const double SweepStart = FPlatformTime::Seconds();
 
 	const float ChunkWorldSize = Configuration->GetChunkWorldSize();
 	// Tier 0: use the speed-expanded effective radius (CurrentEffectiveRadius is refreshed each
@@ -1023,6 +1790,7 @@ void UVoxelCollisionManager::UpdateCollisionDecisions(const FVector& ViewerPosit
 	}
 
 	// Request collision for chunks that need it but don't have it
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelCollision_SweepRequests);
 	for (const FIntVector& ChunkCoord : ChunksNeedingCollision)
 	{
 		FChunkCollisionData* Data = CollisionData.Find(ChunkCoord);
@@ -1061,24 +1829,63 @@ void UVoxelCollisionManager::UpdateCollisionDecisions(const FVector& ViewerPosit
 		}
 	}
 
+	// Out of every focus's shell: with a tick budget the components go within it, a few a tick (G282); the data at once.
 	for (const FIntVector& ChunkCoord : ChunksToRemove)
 	{
-		RemoveCollision(ChunkCoord);
+		RemoveCollision(ChunkCoord, bDeferSweepDestroys);
+	}
+	// A sweep over 2 ms says what it swept (G282: a teleport taken as speed swept 1,014 chunks in 24 ms).
+	const double SweepMs = (FPlatformTime::Seconds() - SweepStart) * 1000.0;
+	if (SweepMs > 2.0)
+	{
+		UE_LOG(LogVoxelCollision, Log, TEXT("Slow collision sweep: %.2f ms, radius %.0f (speed %.0f), %d loaded, %d need collision, %d removed, queue %d, cooking %d"),
+			SweepMs, EffectiveRadius, SmoothedFocusSpeed, LoadedChunks.Num(), ChunksNeedingCollision.Num(), ChunksToRemove.Num(),
+			CookingQueue.Num(), AsyncCollisionInProgress.Num());
 	}
 }
 
 void UVoxelCollisionManager::ProcessCookingQueue()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Collision_ProcessCookingQueue);
 	// Launch async tasks from the queue up to the concurrency limit (cvar override for Tier 1 headroom).
 	const int32 AsyncOverride = CVarCollisionMaxAsyncTasks.GetValueOnGameThread();
 	const int32 MaxAsync = AsyncOverride > 0 ? FMath::Clamp(AsyncOverride, 1, 8) : MaxAsyncCollisionTasks;
-	while (CookingQueue.Num() > 0 &&
-		AsyncCollisionInProgress.Num() < MaxAsync)
+	// A chunk ready-empty at its launch (TrySkipCookAtLaunch, G283) takes no slot: at most this many a tick, so a queue of
+	// them is not all worked in one.
+	constexpr int32 MaxLaunchesPerTick = 64;
+	const bool bNeighborWait = VoxelSettings::Resolve(CVarCollisionNeighborWait, UVoxelWorldsSettings::Get().bCollisionNeighborWait ? 1 : 0) != 0;
+	const double Now = FPlatformTime::Seconds();
+	int32 Launches = 0;
+	int32 Held = 0;
+	for (int32 Index = CookingQueue.Num() - 1; Index >= 0 && AsyncCollisionInProgress.Num() < MaxAsync && Launches < MaxLaunchesPerTick; --Index)
 	{
-		// Pop highest priority from the back (O(1) — queue sorted ascending, highest at back)
-		FCollisionCookRequest Request = MoveTemp(CookingQueue.Last());
-		CookingQueue.Pop();
+		// A chunk ready-empty at its launch broadcasts OnCollisionReady at once, and a listener may queue or drop requests:
+		// the index stays within the queue (a request it moves past waits for the next tick).
+		Index = FMath::Min(Index, CookingQueue.Num() - 1);
+		if (Index < 0)
+		{
+			break;
+		}
+		// The neighbour wait (G283, D196): a first cook away from every focus waits while a neighbour is being generated.
+		// Held ones stay where they are; at most MaxLaunchesPerTick of them are looked at a tick.
+		if (bNeighborWait && ShouldWaitForNeighbors(CookingQueue[Index], LastUpdateFocus, Now))
+		{
+			++CookStats.NeighborWaitHolds;
+			bool bAlreadyHeld = false;
+			NeighborWaitHeld.Add(CookingQueue[Index].ChunkCoord, &bAlreadyHeld);
+			CookStats.NeighborWaitChunks += bAlreadyHeld ? 0 : 1;
+			if (++Held >= MaxLaunchesPerTick)
+			{
+				break;
+			}
+			continue;
+		}
+
+		// The highest priority left, from the back (the queue is sorted ascending)
+		FCollisionCookRequest Request = MoveTemp(CookingQueue[Index]);
+		CookingQueue.RemoveAt(Index, EAllowShrinking::No);
 		CookingQueueSet.Remove(Request.ChunkCoord);
+		++Launches;
 
 		// Launch async mesh generation + trimesh construction
 		LaunchAsyncCollisionCook(Request);
@@ -1092,6 +1899,27 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 		return;
 	}
 
+	const UVoxelWorldsSettings& Settings = UVoxelWorldsSettings::Get();
+	const bool bSkipNoSurface = VoxelSettings::Resolve(CVarCollisionSkipNoSurface, Settings.bCollisionSkipNoSurface ? 1 : 0) != 0;
+	const bool bAudit = CVarCollisionCookAudit.GetValueOnGameThread() != 0;
+
+	// What this cook is, for the stats (G283): a chunk's first, a neighbour's re-cook or another (an edit's).
+	EVoxelCollisionCookKind Kind = EVoxelCollisionCookKind::First;
+	if (const FChunkCollisionData* Existing = CollisionData.Find(Request.ChunkCoord))
+	{
+		if (Existing->HasLiveCollision())
+		{
+			Kind = Existing->bNeighborRecookOnly ? EVoxelCollisionCookKind::NeighborRecook : EVoxelCollisionCookKind::OtherRecook;
+		}
+	}
+
+	// A chunk and neighbours held uniform on one side have no surface: ready-empty with no cook (G283). Not under the audit,
+	// which meshes every chunk to check the prediction.
+	if (bSkipNoSurface && !bAudit && TrySkipCookAtLaunch(Request.ChunkCoord))
+	{
+		return;
+	}
+
 	// Mark as in-progress (both in collision data and async tracking)
 	FChunkCollisionData& Data = CollisionData.FindOrAdd(Request.ChunkCoord);
 	Data.ChunkCoord = Request.ChunkCoord;
@@ -1099,8 +1927,10 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 	Data.bIsCooking = true;
 	Data.bNeedsUpdate = false;
 	Data.bNeighborRecookOnly = false;
-	// This cook reads every neighbour that has arrived; ProcessNeighborRecooks drops the chunk.
+	// This cook reads every neighbour that has arrived; ProcessNeighborRecooks drops the chunk. The arrivals whose checks are
+	// on a worker too (G310; applied before any launch in the update, so there are none).
 	Data.ArrivedNeighborMask = 0;
+	Data.PendingArrivalMask = 0;
 
 	AsyncCollisionInProgress.Add(Request.ChunkCoord);
 
@@ -1143,6 +1973,20 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 		return;
 	}
 
+	// Where the chunk's drawn mesh and its neighbours' stand now (G296's measure: voxel.Collision.CookStats' reach line).
+	const FVoxelCollisionMeshReach Reach = ChunkManager->GetCollisionMeshReach(Request.ChunkCoord, CollisionLODLevel);
+	const double LaunchSeconds = FPlatformTime::Seconds();
+	if (Reach.Own == EVoxelCollisionOwnMesh::ComingAtLOD)
+	{
+		CookedBeforeMesh.Add(Request.ChunkCoord, LaunchSeconds);
+	}
+	const uint8 ReachOwn = static_cast<uint8>(Reach.Own);
+	const uint8 ReachNeighborsDrawn = static_cast<uint8>(Reach.NeighborsDrawnAtLOD);
+	const uint8 ReachNeighborsTarget = static_cast<uint8>(Reach.NeighborsTargetLOD);
+	const uint8 ReachNeighborsWithVoxels = static_cast<uint8>(Reach.NeighborsWithVoxels);
+	const float ReachOwnMeshAgeSeconds = static_cast<float>(Reach.OwnMeshAgeSeconds);
+	const float QueueWaitSeconds = Request.QueuedSeconds > 0.0 ? static_cast<float>(LaunchSeconds - Request.QueuedSeconds) : 0.0f;
+
 	// Capture data for async task
 	const FIntVector ChunkCoord = Request.ChunkCoord;
 	const int32 LODLevel = Request.LODLevel;
@@ -1152,8 +1996,19 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 	LastPrepMs += static_cast<float>((FPlatformTime::Seconds() - PrepT0) * 1000.0);
 
 	// Launch async task: mesh generation + Chaos trimesh construction on thread pool
-	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(ChunkManager->GetWorkerJobs()), WeakThis, MesherPtr, MeshRequest = MoveTemp(MeshRequest), SharedVoxels = MoveTemp(SharedVoxels), NeighborSnapshots = MoveTemp(NeighborSnapshots), NeighborShells = MoveTemp(NeighborShells), ChunkCoord, LODLevel, ChunkSizeCapture, SnapshotDecodes = MoveTemp(SnapshotDecodes)]() mutable
+	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(ChunkManager->GetWorkerJobs()), WeakThis, MesherPtr, MeshRequest = MoveTemp(MeshRequest), SharedVoxels = MoveTemp(SharedVoxels), NeighborSnapshots = MoveTemp(NeighborSnapshots), NeighborShells = MoveTemp(NeighborShells), ChunkCoord, LODLevel, ChunkSizeCapture, SnapshotDecodes = MoveTemp(SnapshotDecodes), Kind, bSkipNoSurface, bAudit, ReachOwn, ReachNeighborsDrawn, ReachNeighborsTarget, ReachNeighborsWithVoxels, ReachOwnMeshAgeSeconds, QueueWaitSeconds]() mutable
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_Collision);
+		const double CookStart = FPlatformTime::Seconds();
+		double StageStart = CookStart;
+		// A stage's milliseconds, from the last stage's end.
+		auto EndStage = [&StageStart]() -> float
+		{
+			const double Now = FPlatformTime::Seconds();
+			const float Ms = static_cast<float>((Now - StageStart) * 1000.0);
+			StageStart = Now;
+			return Ms;
+		};
 		for (UE::Tasks::FTask& Decode : SnapshotDecodes)
 		{
 			Decode.Wait();
@@ -1161,6 +2016,52 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 		FAsyncCollisionResult Result;
 		Result.ChunkCoord = ChunkCoord;
 		Result.LODLevel = LODLevel;
+		Result.WaitMs = EndStage();
+		Result.Kind = static_cast<uint8>(Kind);
+		Result.ReachOwn = ReachOwn;
+		Result.ReachNeighborsDrawn = ReachNeighborsDrawn;
+		Result.ReachNeighborsTarget = ReachNeighborsTarget;
+		Result.ReachNeighborsWithVoxels = ReachNeighborsWithVoxels;
+		Result.ReachOwnMeshAgeSeconds = ReachOwnMeshAgeSeconds;
+		Result.QueueWaitSeconds = QueueWaitSeconds;
+
+		// No surface (G283): the chunk's voxels and every plane it reads of its neighbours on one side make no triangle in
+		// any mesher. Worked out before the copy, so a skipped cook costs a scan of the snapshot it already holds.
+		if ((bSkipNoSurface || bAudit) && SharedVoxels.IsValid())
+		{
+			const FVoxelMaterialTable* Materials = UVoxelCollisionManager::GetMesherMaterials(*MesherPtr);
+			const EVoxelSurfaceSide OwnSide = UVoxelCollisionManager::GetVolumeSide(*SharedVoxels, ChunkSizeCapture, Materials);
+			const int32 Depth = VoxelNeighborSlices::GetNeighborDepth(LODLevel, ChunkSizeCapture);
+			Result.bPredictedEmpty = UVoxelCollisionManager::PredictNoSurface(OwnSide, ChunkSizeCapture, Depth,
+				[&NeighborShells, &NeighborSnapshots, &ChunkCoord](const FIntVector& Offset)
+				{
+					FVoxelCollisionNeighborView View;
+					const FIntVector NeighborCoord = ChunkCoord + Offset;
+					if (const TSharedPtr<const FVoxelFaceSlabs>* Shell = NeighborShells.Find(NeighborCoord))
+					{
+						View.Shell = Shell->Get();
+					}
+					else if (const TSharedPtr<const TArray<FVoxelData>>* Snapshot = NeighborSnapshots.Find(NeighborCoord))
+					{
+						View.Full = Snapshot->Get();
+					}
+					return View;
+				}, Materials);
+			Result.bPredictionComputed = true;
+			if (Result.bPredictedEmpty && bSkipNoSurface && !bAudit)
+			{
+				Result.bSuccess = true;
+				Result.bEmpty = true;
+				Result.bSkippedMesh = true;
+				Result.MeshMs = EndStage();
+				Result.TotalMs = static_cast<float>((FPlatformTime::Seconds() - CookStart) * 1000.0);
+				if (UVoxelCollisionManager* This = WeakThis.Get())
+				{
+					This->CompletedCollisionQueue.Enqueue(MoveTemp(Result));
+				}
+				return;
+			}
+		}
 
 		// Materialize the shared voxel snapshot into the request off the game thread (the
 		// snapshot outlives cache eviction via this ref; see PrepareCollisionMeshRequest).
@@ -1169,6 +2070,7 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 			MeshRequest.VoxelData = *SharedVoxels;
 			SharedVoxels.Reset();
 		}
+		Result.CopyMs = EndStage();
 
 		// Extract the 26-neighborhood slices from the shared snapshots off the game thread.
 		// Snapshots are already edit-merged; a missing map entry means that neighbor had no
@@ -1213,10 +2115,12 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 			NeighborSnapshots.Empty();
 			NeighborShells.Empty();
 		}
+		Result.SlicesMs = EndStage();
 
 		// Step 1: Generate mesh on background thread (the expensive part, ~2-4ms)
 		FChunkMeshData MeshData;
 		const bool bMeshSuccess = MesherPtr->GenerateMeshCPU(MeshRequest, MeshData);
+		Result.MeshMs = EndStage();
 
 		if (bMeshSuccess && !MeshData.IsValid())
 		{
@@ -1226,6 +2130,7 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 			// re-cooked 11,340 times in a single session, holding a cook slot the whole time).
 			Result.bSuccess = true;
 			Result.bEmpty = true;
+			Result.bHasHash = bAudit; // the empty mesh's hash is 0
 		}
 		else if (bMeshSuccess && MeshData.IsValid())
 		{
@@ -1248,6 +2153,16 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 			// Render winding -> physics winding, without the triangles of no area (see BuildPhysicsTriangles).
 			BuildPhysicsTriangles(Indices, Vertices, ChaosTriangles);
 
+			// The audit's hash of the triangle mesh: a re-cook that builds the same one is counted (G283).
+			if (bAudit)
+			{
+				const uint64 VertexHash = CityHash64(reinterpret_cast<const char*>(ChaosVertices.GetData()),
+					static_cast<uint32>(ChaosVertices.Num() * sizeof(Chaos::TVec3<Chaos::FRealSingle>)));
+				Result.Hash = CityHash64WithSeed(reinterpret_cast<const char*>(ChaosTriangles.GetData()),
+					static_cast<uint32>(ChaosTriangles.Num() * sizeof(Chaos::TVector<int32, 3>)), VertexHash);
+				Result.bHasHash = true;
+			}
+
 			// Create the Chaos trimesh implicit object (thread-safe — pure data construction)
 			TRefCountPtr<Chaos::FTriangleMeshImplicitObject> TriMesh = new Chaos::FTriangleMeshImplicitObject(
 				MoveTemp(ChaosVertices),
@@ -1262,6 +2177,9 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 			}
 		}
 
+		Result.TriMeshMs = EndStage();
+		Result.TotalMs = static_cast<float>((FPlatformTime::Seconds() - CookStart) * 1000.0);
+
 		// Enqueue result for game thread (thread-safe MPSC queue)
 		if (UVoxelCollisionManager* This = WeakThis.Get())
 		{
@@ -1272,6 +2190,7 @@ void UVoxelCollisionManager::LaunchAsyncCollisionCook(const FCollisionCookReques
 
 void UVoxelCollisionManager::ProcessCompletedCollisionCooks()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Collision_ProcessCompletedCollisionCooks);
 	// Tier 1: cvar-tunable applies-per-frame (was a hardcoded 2 — a throughput bottleneck during
 	// sustained traversal). Clamped so a bad value can't stall the game thread.
 	const int32 MaxApplies = FMath::Clamp(VoxelSettings::Resolve(CVarCollisionMaxApplies, UVoxelWorldsSettings::Get().CollisionMaxAppliesPerFrame), 1, 16);
@@ -1284,6 +2203,51 @@ void UVoxelCollisionManager::ProcessCompletedCollisionCooks()
 		// Remove from in-progress tracking
 		AsyncCollisionInProgress.Remove(Result.ChunkCoord);
 
+		++CookStats.Cooks;
+		const bool bResultEmpty = Result.bSuccess && Result.bEmpty;
+		CookStats.EmptyCooks += bResultEmpty ? 1 : 0;
+		const EVoxelCollisionCookKind Kind = static_cast<EVoxelCollisionCookKind>(Result.Kind);
+		CookStats.FirstCooks += Kind == EVoxelCollisionCookKind::First ? 1 : 0;
+		CookStats.FirstEmpty += (Kind == EVoxelCollisionCookKind::First && bResultEmpty) ? 1 : 0;
+		CookStats.NeighborRecooks += Kind == EVoxelCollisionCookKind::NeighborRecook ? 1 : 0;
+		CookStats.OtherRecooks += Kind == EVoxelCollisionCookKind::OtherRecook ? 1 : 0;
+		CookStats.PredictedEmpty += Result.bPredictedEmpty ? 1 : 0;
+		CookStats.SkippedOnWorker += Result.bSkippedMesh ? 1 : 0;
+		CookStats.PredictedEmptyWrong += (Result.bPredictedEmpty && Result.bSuccess && !Result.bEmpty) ? 1 : 0;
+		CookStats.EmptyNotPredicted += (Result.bPredictionComputed && bResultEmpty && !Result.bPredictedEmpty) ? 1 : 0;
+		if (Result.bPredictedEmpty && Result.bSuccess && !Result.bEmpty)
+		{
+			UE_LOG(LogVoxelCollision, Warning, TEXT("Chunk (%d,%d,%d): its cook was predicted to find no surface and made %d triangles (voxel.Collision.CookAudit)"),
+				Result.ChunkCoord.X, Result.ChunkCoord.Y, Result.ChunkCoord.Z, Result.NumTriangles);
+		}
+		CookStats.Triangles += Result.NumTriangles;
+		CookStats.WaitMs += Result.WaitMs;
+		CookStats.CopyMs += Result.CopyMs;
+		CookStats.SlicesMs += Result.SlicesMs;
+		CookStats.MeshMs += Result.MeshMs;
+		CookStats.TriMeshMs += Result.TriMeshMs;
+		CookStats.TotalMs += Result.TotalMs;
+		CookStats.MaxTotalMs = FMath::Max<double>(CookStats.MaxTotalMs, Result.TotalMs);
+		// G296's measure: where the drawn meshes stood for the cooks that found a surface.
+		if (Result.bSuccess && !Result.bEmpty)
+		{
+			const int32 K = Kind == EVoxelCollisionCookKind::First ? 0 : 1;
+			const int32 Own = FMath::Min<int32>(Result.ReachOwn, FVoxelCollisionCookStats::NumReachOwn - 1);
+			const bool bOwnDrawn = Own == static_cast<int32>(EVoxelCollisionOwnMesh::DrawnAtLOD);
+			const bool bOwnComing = Own == static_cast<int32>(EVoxelCollisionOwnMesh::ComingAtLOD);
+			++CookStats.ReachCooks[K];
+			++CookStats.ReachOwn[K][Own];
+			CookStats.ReachAllDrawn[K] += (bOwnDrawn && Result.ReachNeighborsDrawn == Result.ReachNeighborsWithVoxels) ? 1 : 0;
+			CookStats.ReachAllTarget[K] += ((bOwnDrawn || bOwnComing) && Result.ReachNeighborsTarget == Result.ReachNeighborsWithVoxels) ? 1 : 0;
+			if (bOwnDrawn)
+			{
+				CookStats.ReachOwnAgeSumSeconds[K] += Result.ReachOwnMeshAgeSeconds;
+				CookStats.ReachOwnAgeMaxSeconds[K] = FMath::Max<double>(CookStats.ReachOwnAgeMaxSeconds[K], Result.ReachOwnMeshAgeSeconds);
+			}
+			CookStats.QueueWaitSumSeconds[K] += Result.QueueWaitSeconds;
+			CookStats.QueueWaitMaxSeconds[K] = FMath::Max<double>(CookStats.QueueWaitMaxSeconds[K], Result.QueueWaitSeconds);
+		}
+
 		// Check if chunk is still relevant (may have been removed while cooking)
 		FChunkCollisionData* Data = CollisionData.Find(Result.ChunkCoord);
 		if (!Data)
@@ -1292,6 +2256,22 @@ void UVoxelCollisionManager::ProcessCompletedCollisionCooks()
 			UE_LOG(LogVoxelCollision, Verbose, TEXT("Chunk (%d,%d,%d) async collision discarded - chunk removed"),
 				Result.ChunkCoord.X, Result.ChunkCoord.Y, Result.ChunkCoord.Z);
 			return false;
+		}
+
+		// The audit: a re-cook that built the same triangle mesh as the one it replaces was not needed (G283).
+		if (Result.bSuccess && Result.bHasHash)
+		{
+			if (Data->bHasCookHash && Data->LastCookHash == Result.Hash)
+			{
+				CookStats.NeighborRecooksSame += Kind == EVoxelCollisionCookKind::NeighborRecook ? 1 : 0;
+				CookStats.OtherRecooksSame += Kind == EVoxelCollisionCookKind::OtherRecook ? 1 : 0;
+			}
+			Data->LastCookHash = Result.Hash;
+			Data->bHasCookHash = true;
+		}
+		else
+		{
+			Data->bHasCookHash = false;
 		}
 
 		if (Result.bSuccess && Result.bEmpty)
@@ -1355,11 +2335,14 @@ int32 UVoxelCollisionManager::BuildPhysicsTriangles(const TArray<uint32>& Render
 
 void UVoxelCollisionManager::ApplyEmptyCollisionResult(const FIntVector& ChunkCoord)
 {
+	DestroyPendingComponent(ChunkCoord); // an old component of this chunk waiting to go (G282) goes now
+
 	FChunkCollisionData* Data = CollisionData.Find(ChunkCoord);
 	if (!Data)
 	{
 		return;
 	}
+	const bool bFirstReady = !Data->HasLiveCollision();
 
 	// An edit can hollow a chunk out completely: drop the body that described the old surface.
 	if (Data->CollisionComponent)
@@ -1376,6 +2359,10 @@ void UVoxelCollisionManager::ApplyEmptyCollisionResult(const FIntVector& ChunkCo
 	Data->bIsCooking = false;
 	Data->bEmpty = true;
 	Data->EstimatedBytes = 0;
+	if (bFirstReady)
+	{
+		NoteFirstReady(ChunkCoord);
+	}
 
 	// Waiters (spawn settle, NPC ground checks) treat "nothing to collide with" as ready too.
 	OnCollisionReady.Broadcast(ChunkCoord);
@@ -1394,6 +2381,8 @@ void UVoxelCollisionManager::ApplyCollisionResult(FAsyncCollisionResult& Result)
 	{
 		return;
 	}
+
+	const bool bFirstReady = !Data->HasLiveCollision();
 
 	// Create or reuse BodySetup
 	if (!Data->BodySetup)
@@ -1444,15 +2433,24 @@ void UVoxelCollisionManager::ApplyCollisionResult(FAsyncCollisionResult& Result)
 		Data->CollisionComponent = nullptr;
 	}
 
+	// A component of this chunk still waiting to be destroyed (it left the shell and came back, G282) goes first.
+	DestroyPendingComponent(Result.ChunkCoord);
+
 	// Create collision component to register with physics (game thread only, ~0.5ms)
 	Data->CollisionComponent = CreateCollisionComponent(Result.ChunkCoord, BS);
 
 	if (Data->CollisionComponent)
 	{
 		++TotalCollisionsGenerated;
+		if (bFirstReady)
+		{
+			NoteFirstReady(Result.ChunkCoord);
+		}
 		OnCollisionReady.Broadcast(Result.ChunkCoord);
 
-		UE_LOG(LogVoxelCollision, Log, TEXT("Created collision for chunk (%d,%d,%d) (%d verts, %d tris)"),
+		// One line a cook at Verbose (G327: 760 to 1,255 a play session at Log); stream_probe.py raises the category for its
+		// session to time a teleport's cooks, and voxel.Collision.CookStats counts them at every verbosity.
+		UE_LOG(LogVoxelCollision, Verbose, TEXT("Created collision for chunk (%d,%d,%d) (%d verts, %d tris)"),
 			Result.ChunkCoord.X, Result.ChunkCoord.Y, Result.ChunkCoord.Z,
 			Result.NumVertices, Result.NumTriangles);
 	}
@@ -1465,6 +2463,9 @@ void UVoxelCollisionManager::ApplyCollisionResult(FAsyncCollisionResult& Result)
 
 void UVoxelCollisionManager::RequestCollision(const FIntVector& ChunkCoord, float Priority)
 {
+	// Wanted again before its old component went (G282): that one goes now, the chunk is cooked afresh as before.
+	DestroyPendingComponent(ChunkCoord);
+
 	// Already cooking — can't reprioritize an in-flight task.
 	if (AsyncCollisionInProgress.Contains(ChunkCoord))
 	{
@@ -1481,11 +2482,13 @@ void UVoxelCollisionManager::RequestCollision(const FIntVector& ChunkCoord, floa
 			{
 				if (Priority > CookingQueue[i].Priority)
 				{
+					const double QueuedSeconds = CookingQueue[i].QueuedSeconds;
 					CookingQueue.RemoveAt(i);
 					FCollisionCookRequest Bumped;
 					Bumped.ChunkCoord = ChunkCoord;
 					Bumped.LODLevel = CollisionLODLevel;
 					Bumped.Priority = Priority;
+					Bumped.QueuedSeconds = QueuedSeconds;
 					const int32 BumpIdx = Algo::LowerBound(CookingQueue, Bumped);
 					CookingQueue.Insert(Bumped, BumpIdx);
 				}
@@ -1500,6 +2503,7 @@ void UVoxelCollisionManager::RequestCollision(const FIntVector& ChunkCoord, floa
 	Request.ChunkCoord = ChunkCoord;
 	Request.LODLevel = CollisionLODLevel;
 	Request.Priority = Priority;
+	Request.QueuedSeconds = FPlatformTime::Seconds();
 
 	// Add to tracking set
 	CookingQueueSet.Add(ChunkCoord);
@@ -1519,7 +2523,7 @@ void UVoxelCollisionManager::RequestCollision(const FIntVector& ChunkCoord, floa
 		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, Priority, CookingQueue.Num());
 }
 
-void UVoxelCollisionManager::RemoveCollision(const FIntVector& ChunkCoord)
+void UVoxelCollisionManager::RemoveCollision(const FIntVector& ChunkCoord, bool bDeferDestroy)
 {
 	// Remove from queue if pending
 	if (CookingQueueSet.Remove(ChunkCoord))
@@ -1541,15 +2545,24 @@ void UVoxelCollisionManager::RemoveCollision(const FIntVector& ChunkCoord)
 	// Remove collision data and component
 	if (FChunkCollisionData* Data = CollisionData.Find(ChunkCoord))
 	{
-		// Destroy collision component first
-		if (Data->CollisionComponent)
+		// Destroy collision component first (or leave it to DestroyPendingComponents, G282)
+		if (bDeferDestroy && (Data->CollisionComponent || Data->BodySetup))
 		{
-			Data->CollisionComponent->DestroyComponent();
+			DestroyPendingComponent(ChunkCoord);
+			PendingDestroys.Add(ChunkCoord, { Data->CollisionComponent.Get(), Data->BodySetup.Get() });
 			Data->CollisionComponent = nullptr;
 		}
-		if (Data->BodySetup)
+		else
 		{
-			Data->BodySetup->MarkAsGarbage();
+			if (Data->CollisionComponent)
+			{
+				Data->CollisionComponent->DestroyComponent();
+				Data->CollisionComponent = nullptr;
+			}
+			if (Data->BodySetup)
+			{
+				Data->BodySetup->MarkAsGarbage();
+			}
 		}
 		CollisionData.Remove(ChunkCoord);
 		++TotalCollisionsRemoved;
@@ -1587,11 +2600,18 @@ static UPhysicalMaterial* GetSharedVoxelPhysicalMaterial()
 
 UBodySetup* UVoxelCollisionManager::CreateBodySetup(const FIntVector& ChunkCoord)
 {
-	// Create body setup with unique name
-	FString BodySetupName = FString::Printf(TEXT("VoxelCollision_%d_%d_%d"),
-		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+	// The chunk's name. A body setup is kept across re-cooks; one is made again after the chunk was cooked empty or left the
+	// shell, when the one it had may still hold the name (marked as garbage, not yet collected): freed first (G320).
+	const FName BodySetupName(*FString::Printf(TEXT("VoxelCollision_%d_%d_%d"), ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z));
+	const bool bOverOld = MakeRoomForName(this, BodySetupName, CreationStats.BodySetups);
 
-	UBodySetup* NewBodySetup = NewObject<UBodySetup>(this, FName(*BodySetupName));
+#if !UE_BUILD_SHIPPING
+	const double T0 = FPlatformTime::Seconds();
+#endif
+	UBodySetup* NewBodySetup = NewObject<UBodySetup>(this, BodySetupName);
+#if !UE_BUILD_SHIPPING
+	NoteCreation(CreationStats.BodySetups, bOverOld, (FPlatformTime::Seconds() - T0) * 1000.0);
+#endif
 	if (!NewBodySetup)
 	{
 		return nullptr;
@@ -1620,15 +2640,23 @@ UPrimitiveComponent* UVoxelCollisionManager::CreateCollisionComponent(const FInt
 	const float ChunkWorldSize = Configuration->GetChunkWorldSize();
 	const FVector ChunkWorldPos = Configuration->WorldOrigin + FVector(ChunkCoord) * ChunkWorldSize;
 
-	// Create a unique name for this collision component
-	FString ComponentName = FString::Printf(TEXT("VoxelCollision_%d_%d_%d"),
-		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
+	// The chunk's name, the same for every component the chunk has had. The component a re-cook replaces was destroyed just
+	// before and still holds it until a collection: made over, the engine destroys it in place and the game thread waits
+	// for the render thread to pass the old component's detach fence (8 to 20 ms on a -game client). Freed first (G320).
+	const FName ComponentName(*FString::Printf(TEXT("VoxelCollision_%d_%d_%d"), ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z));
+	const bool bOverOld = MakeRoomForName(CollisionContainerActor, ComponentName, CreationStats.Components);
 
 	// Create our custom collision component that properly exposes the BodySetup
-	UVoxelCollisionComponent* CollisionComp = NewObject<UVoxelCollisionComponent>(
-		CollisionContainerActor,
-		FName(*ComponentName)
-	);
+#if !UE_BUILD_SHIPPING
+	const double T0 = FPlatformTime::Seconds();
+#endif
+	UVoxelCollisionComponent* CollisionComp = NewObject<UVoxelCollisionComponent>(CollisionContainerActor, ComponentName);
+#if !UE_BUILD_SHIPPING
+	const double CreateMs = (FPlatformTime::Seconds() - T0) * 1000.0;
+	NoteCreation(CreationStats.Components, bOverOld, CreateMs);
+	CSV_CUSTOM_STAT(VoxelCollision, ComponentCreateMs, static_cast<float>(CreateMs), ECsvCustomStatOp::Accumulate);
+	CSV_CUSTOM_STAT(VoxelCollision, ComponentsOverOld, bOverOld ? 1 : 0, ECsvCustomStatOp::Accumulate);
+#endif
 
 	if (!CollisionComp)
 	{
@@ -1657,7 +2685,8 @@ UPrimitiveComponent* UVoxelCollisionManager::CreateCollisionComponent(const FInt
 		CollisionComp->RecreatePhysicsState();
 	}
 
-	UE_LOG(LogVoxelCollision, Log,
+	// At Verbose, as the cook's own line (G327); a body that was not made is the Warning above.
+	UE_LOG(LogVoxelCollision, Verbose,
 		TEXT("Created collision component for chunk (%d,%d,%d) at (%.0f, %.0f, %.0f) — PhysicsValid=%s, TriMeshCount=%d"),
 		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z,
 		ChunkWorldPos.X, ChunkWorldPos.Y, ChunkWorldPos.Z,

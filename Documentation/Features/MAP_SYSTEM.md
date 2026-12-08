@@ -100,7 +100,7 @@ World subsystem that manages tile generation, caching, and exploration tracking.
 
 ### Exploration and View Requests
 
-Exploration and drawing are apart (MAP_PYRAMID_PLAN.md P1). Tiles are **explored** as chunks generate (`OnChunkGenerated`: the tiles the chunk spans), as the minimap asks (`RequestTilesInRadius`), by `voxel.Map.ExploreAll` and from a save; that draws nothing. Images are **drawn** when a view asks for them (`RequestView`): the minimap and the world map each ask, at every fill, for the tiles they show at their level, nearest their centre first. The generated surface is a function of the world's configuration and needs no loaded chunk, so any tile at any level can be drawn ahead of streaming.
+Exploration and drawing are apart (MAP_PYRAMID_PLAN.md P1). The map resolves its world (the tile frame, the chunk manager's events: chunks generated, edits, conditioning) when its world's `UVoxelChunkManager::OnInitialized` fires, or earlier at the first call that needs it; a map nothing asks for tiles, a dedicated server's, resolves too and records the edits' overlays a save keeps (G272: before it, such a map never resolved). Tiles are **explored** as chunks generate (`OnChunkGenerated`: the tiles the chunk spans; not a chunk nearer another player than the world's own streaming viewer, a listen server's remote players' ground, `IsAnotherPlayersChunk`, G270: each player's map shows where that player has been, a client's world streams around its own player alone, and a dedicated server's map keeps every player's ground), as the minimap asks (`RequestTilesInRadius`), by `voxel.Map.ExploreAll` and from a save (`ExportExploredTiles` / `ImportExploredTiles`, which merges into what is explored; a multiplayer game saves each player's mask from that player's own map and gives it back to that player's world, G271: VoxelCharacterPlugin's `UVCMapExplorationComponent` carries a client's between its world and the server's save); that draws nothing. Images are **drawn** when a view asks for them (`RequestView`): the minimap and the world map each ask, at every fill, for the tiles they show at their level, nearest their centre first. The generated surface is a function of the world's configuration and needs no loaded chunk, so any tile at any level can be drawn ahead of streaming.
 
 ### Async Generation
 
@@ -148,8 +148,10 @@ pixel's local up (below).
 
 Overlays are saved with the world (`ExportEditOverlays` / `ImportEditOverlays`: magic `VMEO`, zlib and base64 in the
 world document), so edits show on the map before their area loads again; a loaded save's tiles whose edited chunks are
-loaded are rebuilt from them, a tile with no edits left is cleared. Only the server saves; a client's map rebuilds its
-overlays as chunks load. `voxel.Map.Redraw [1]` redraws every explored tile (1 rebuilds the overlays too),
+loaded are rebuilt from them, a tile with no edits left is cleared. Only the server saves. A client holds every edit (the
+server sends them, G273: `EDIT_LAYER.md`, "Edits on network clients") and rebuilds the overlays of its loaded chunks;
+for the rest the server sends its overlays when they change and the client's edits are in step (VoxelCharacterPlugin's
+`UVCMapExplorationComponent`, `vc.Map.OverlayPushSeconds`, D193), which its `ImportEditOverlays` reconciles the same way. `voxel.Map.Redraw [1]` redraws every explored tile (1 rebuilds the overlays too),
 `voxel.Map.Capture [radius] [name] [highlight]` writes the cached tiles around the pawn to a PNG (overlay columns tinted
 with highlight 1). Tests: `VoxelWorlds.Map.EditOverlay.*`, `VoxelWorlds.Map.Tiles.*`.
 

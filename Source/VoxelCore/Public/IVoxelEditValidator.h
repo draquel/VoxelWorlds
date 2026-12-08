@@ -34,4 +34,14 @@ public:
 	 * @return False to silently skip this voxel.
 	 */
 	virtual bool CanApplyEdit(const FVector& WorldPos, EEditSource Source) const = 0;
+
+	/**
+	 * Does every edit from Source pass, wherever it is? A write of many voxels then asks no voxel
+	 * (UVoxelEditManager::ApplyPreparedSetVoxelsInChunk, G317). Must agree with CanApplyEdit: true only when CanApplyEdit
+	 * returns true for Source at every position.
+	 *
+	 * @param Source Who is editing (Player / System / Editor).
+	 * @return True when no edit from Source is ever refused; the default, false, has every voxel asked.
+	 */
+	virtual bool AcceptsEveryEdit(EEditSource Source) const { return false; }
 };

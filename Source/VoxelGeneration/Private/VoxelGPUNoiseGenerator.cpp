@@ -12,6 +12,7 @@
 #include "VoxelSeaSurface.h"
 #include "VoxelNoise.h"
 #include "VoxelChunkLineSegments.h"
+#include "VoxelChunkValleySegments.h"
 #include "SphericalPlanetWorldMode.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphResources.h"
@@ -23,6 +24,7 @@
 #include "RenderingThread.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "RHIGPUReadback.h"
+#include "Misc/App.h"
 
 // Flood rounds: repeated bidirectional axis sweeps converge to the same 6-connected fixpoint as the CPU BFS (monotone
 // flag spread). Each round can carry the flood around one more "corner" per axis; ocean-pocket topology converges in
@@ -724,6 +726,14 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	Parameters->ConditioningLineSegmentCount = LineSegments.Num();
 	Parameters->ConditioningLineData = CreateFloat4StructuredSRV(GraphBuilder, LineSegments.Data, TEXT("VoxelConditioningLineData"));
 
+	// The valleys: the chunk's valley segments, the same float4s the CPU generator evaluates (FVoxelChunkValleySegments),
+	// walked by GpuApplyValleys (Valleys.ush) after the island's falloff. A world with none uploads a count of 0.
+	FVoxelChunkValleySegments ValleySegments;
+	FVoxelChunkValleySegments::Build(Request, ValleySegments);
+	Parameters->ValleySegmentCount = ValleySegments.Num();
+	Parameters->ValleySeaLevel = ValleySegments.SeaLevel;
+	Parameters->ValleyData = CreateFloat4StructuredSRV(GraphBuilder, ValleySegments.Data, TEXT("VoxelValleyData"));
+
 	// The chunk's water columns where a lake or a river reach may reach it: the same float4s the CPU generator reads
 	// (FVoxelChunkWaterColumns), a level per column or, on a planet, per down-line (the shift rows first, with the
 	// lines' axis and direction, so the density pass finds a voxel's line). A chunk with one level uploads nothing: the
@@ -812,6 +822,33 @@ FVoxelGPUNoiseGenerator::~FVoxelGPUNoiseGenerator()
 	{
 		Shutdown();
 	}
+}
+
+bool FVoxelGPUNoiseGenerator::CanRunInThisProcess(FString* OutWhyNot)
+{
+	// FApp::CanEverRender is the renderer's own question (the voxel renderer asks it before it draws): false in a
+	// dedicated server process, under -nullrhi and in a commandlet. PIE's dedicated server is a world in the editor's
+	// process, which renders.
+	if (!FApp::CanEverRender())
+	{
+		if (OutWhyNot)
+		{
+			*OutWhyNot = IsRunningDedicatedServer() ? TEXT("a dedicated server process has no renderer")
+				: IsRunningCommandlet() ? TEXT("a commandlet does not render")
+				: TEXT("the process does not render (-nullrhi)");
+		}
+		return false;
+	}
+	// The compute shaders come from the global shader map; GetGlobalShaderMap asserts when it is absent (G289).
+	if (GGlobalShaderMap[GShaderPlatformForFeatureLevel[GMaxRHIFeatureLevel]] == nullptr)
+	{
+		if (OutWhyNot)
+		{
+			*OutWhyNot = TEXT("the process has no global shader map");
+		}
+		return false;
+	}
+	return true;
 }
 
 void FVoxelGPUNoiseGenerator::Initialize()

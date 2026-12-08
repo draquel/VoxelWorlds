@@ -9,7 +9,21 @@
 #include "VoxelWorldModeFactory.h"
 #include "SphericalPlanetWorldMode.h"
 #include "VoxelPolyline.h"
+#include "VoxelValleyNetwork.h"
+#include "HAL/PlatformTime.h"
+#include "Misc/ScopeExit.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include <limits>
+
+// The lakes' cost counters (G318, FVoxelHydrologyLakeCost): outside shipping builds only.
+#define VOXEL_HYDROLOGY_LAKE_COST !UE_BUILD_SHIPPING
+
+static TAutoConsoleVariable<int32> CVarHydrologyLakeFineGrid(
+	TEXT("voxel.Water.Hydrology.LakeFineGrid"), 1,
+	TEXT("1: a lake's second flood on the fine grid (MakeLakeBody) keeps its cells in arrays over the hollow's surroundings and reads the ground once a place ")
+	TEXT("(the shore's ground at the flood's cells and the edge's points taken from them) on a heightmap world (G318). 0: hash maps and sets, every place read, ")
+	TEXT("as until G318. The same bodies either way. Read at each lake. A/B."),
+	ECVF_Default);
 
 namespace VoxelHydrologyPrivate
 {
@@ -90,11 +104,15 @@ FVoxelHydrologyGround FVoxelHydrologyGround::FromConfig(const UVoxelWorldConfigu
 		};
 		Ground.bSea = Sea.bEnabled && Sea.bRadial;
 		Ground.SeaLevel = Sea.Radius - Ground.PlanetRadius;
+		// The valleys are in the planet's altitude already (GetTerrainAltitude); the network gives their rivers (V5)
+		Ground.Valleys = WorldMode->GetValleyNetwork();
 		return Ground;
 	}
 	Ground.bSea = Sea.bEnabled && !Sea.bRadial;
 	Ground.SeaLevel = Sea.PlaneZ;
 	Ground.bBlocks = FVoxelBlockSurface::UsesBlockSurface(Config);
+	// The valleys are in the world mode's height already; the network gives their rivers (the valleys plan's V3)
+	Ground.Valleys = WorldMode->GetValleyNetwork();
 	Ground.BlockOrigin = Config.WorldOrigin;
 	return Ground;
 }
@@ -243,6 +261,53 @@ bool FVoxelHydrologyHeights::GetDownhill(const FIntPoint& Cell, FIntPoint& OutNe
 		}
 	}
 	return bFound;
+}
+
+void FVoxelHydrologyLakeCost::Add(const FVoxelHydrologyLakeCost& Other)
+{
+	CellsOutOfBox += Other.CellsOutOfBox;
+	BoxCells += Other.BoxCells;
+	LargestBox = FMath::Max(LargestBox, Other.LargestBox);
+	Lakes += Other.Lakes;
+	Floods += Other.Floods;
+	FineFloods += Other.FineFloods;
+	KeptLakes += Other.KeptLakes;
+	FineTaken += Other.FineTaken;
+	FineCells += Other.FineCells;
+	FineLookups += Other.FineLookups;
+	FineReads += Other.FineReads;
+	EdgeReads += Other.EdgeReads;
+	ShoreReads += Other.ShoreReads;
+	ReadsShared += Other.ReadsShared;
+	FloodSeconds += Other.FloodSeconds;
+	BodySeconds += Other.BodySeconds;
+	DroppedBodySeconds += Other.DroppedBodySeconds;
+	FineReadSeconds += Other.FineReadSeconds;
+	EdgeReadSeconds += Other.EdgeReadSeconds;
+	ShoreReadSeconds += Other.ShoreReadSeconds;
+	SlowestBodySeconds = FMath::Max(SlowestBodySeconds, Other.SlowestBodySeconds);
+	DomainSeconds += Other.DomainSeconds;
+	FineFloodSeconds += Other.FineFloodSeconds;
+	FootprintSeconds += Other.FootprintSeconds;
+	EdgeSeconds += Other.EdgeSeconds;
+	ShapeSeconds += Other.ShapeSeconds;
+	HollowBodies += Other.HollowBodies;
+	HollowLakes += Other.HollowLakes;
+}
+
+FString FVoxelHydrologyLakeCost::ToString() const
+{
+	const int64 Reads = FineReads + EdgeReads + ShoreReads;
+	const double ReadSeconds = FineReadSeconds + EdgeReadSeconds + ShoreReadSeconds;
+	return FString::Printf(TEXT("%lld lake(s), %lld flood(s) %.0f ms; %lld fine flood(s) (%lld kept) %.0f ms, of which the dropped %.0f ms, the slowest %.1f ms; ")
+		TEXT("fine cells %lld taken, %lld looked at %lld time(s); ground reads %lld fine %.0f ms, %lld edge %.0f ms, %lld shore %.0f ms, %lld shared, %.2f us a read; the rest %.0f ms; ")
+		TEXT("phases (reads in them): domain %.0f ms, flood %.0f, footprint %.0f, edge %.0f, shape %.0f; %lld cell(s) out of a box; boxes %lld cell(s), the largest %lld; ")
+		TEXT("%lld took a hollow's body made before (%lld the whole lake)"),
+		Lakes, Floods, FloodSeconds * 1000.0, FineFloods, KeptLakes, BodySeconds * 1000.0, DroppedBodySeconds * 1000.0, SlowestBodySeconds * 1000.0,
+		FineTaken, FineCells, FineLookups, FineReads, FineReadSeconds * 1000.0, EdgeReads, EdgeReadSeconds * 1000.0, ShoreReads, ShoreReadSeconds * 1000.0, ReadsShared,
+		Reads > 0 ? ReadSeconds * 1.0e6 / Reads : 0.0, (BodySeconds - ReadSeconds) * 1000.0,
+		DomainSeconds * 1000.0, FineFloodSeconds * 1000.0, FootprintSeconds * 1000.0, EdgeSeconds * 1000.0, ShapeSeconds * 1000.0, CellsOutOfBox, BoxCells, LargestBox,
+		HollowBodies, HollowLakes);
 }
 
 // ==================== The setting ====================
@@ -426,6 +491,470 @@ namespace VoxelHydrologyPrivate
 		}
 	};
 
+#if VOXEL_HYDROLOGY_LAKE_COST
+	/** The time from one mark to the next, added to a phase's counter (FVoxelHydrologyLakeCost) */
+	struct FLakePhaseClock
+	{
+		uint64 Mark = FPlatformTime::Cycles64();
+
+		void Lap(double& Into)
+		{
+			const uint64 Now = FPlatformTime::Cycles64();
+			Into += FPlatformTime::ToSeconds64(Now - Mark);
+			Mark = Now;
+		}
+	};
+#define VOXEL_LAKE_PHASE(Field) PhaseClock.Lap(Cost.Field)
+#else
+#define VOXEL_LAKE_PHASE(Field)
+#endif
+
+	/** @return Whether a lake's fine flood runs on the dense grid with its reads shared (a heightmap world's; G318) */
+	bool UsesFineGrid(const FVoxelHydrologyHeights& Heights)
+	{
+		const int32 Value = Heights.GetLakeFineGrid() >= 0 ? Heights.GetLakeFineGrid() : CVarHydrologyLakeFineGrid.GetValueOnAnyThread();
+		return Value != 0 && !Heights.GetGround().bRadial;
+	}
+
+	/**
+	 * MakeLakeBody's fine flood on a heightmap world, smooth or in blocks (G318; voxel.Water.Hydrology.LakeFineGrid): the
+	 * same descent, flood, footprint, edge and shape, read in the same order, so the same body field for field. What
+	 * differs is where the cells are kept and how often the ground is read:
+	 *  - The lake's fine cells (their heights, whether the flood has seen them, whether they are the footprint's) are kept
+	 *    in arrays over the box of the hollow's surroundings, two cells more each way (every cell the flood and the edge
+	 *    read lies in it: the flood takes cells of the surroundings and looks one cell further, the footprint is a cell
+	 *    round the cells it took, the edge one more), not in hash maps and sets: on VoxelDemo's start the hashing was 1.3 s
+	 *    of the floods' 2.6 s and the footprint's set 0.6 s more, over 2.3 million cells. The surroundings are a bit array
+	 *    of the generator's cells over the hollow's box and a cell round it. A cell out of the box (none is expected) is
+	 *    kept in a map, as before.
+	 *  - A place the lake has read the ground at is not read again. The shore's ground (FVoxelWaterLake::WithGround) is
+	 *    read at the footprint's cells' centres, which are the flood's cells, and at their corners, of which the edge's are
+	 *    the edge's reads: on VoxelDemo's start 2.9 million shore reads, half of them places read before. A height is
+	 *    taken again only for a place whose coordinates are the same bits as the place read (the flood's cell's point, or
+	 *    the edge's point itself), so it is the same value the ground gives there; any other place is read.
+	 * Memory: a box cell holds 9 bytes (its height and its flags) for the lake's while; the box is the hollow's box in
+	 * the generator's cells and two more each way, times the fine cells across a generator's cell, plus five, squared
+	 * (VoxelDemo's start: 12,900 cells a lake on average, 116 KB; the largest of a played world's 3,138 lakes 249,000,
+	 * 2.2 MB, where the hash maps held about 45 bytes for each cell looked at). Nothing is kept after the lake.
+	 */
+	void MakeFineBody(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, FVoxelHydrologyLake& Lake, double Margin, double MinDepth)
+	{
+		const FVoxelHydrologyGround& Ground = Heights.GetGround();
+		const double Voxel = FMath::Max(Ground.VoxelSize, 1.0);
+		const bool bBlocks = Ground.bBlocks;
+		check(!Ground.bRadial);
+		const auto LayerTopUnder = [&Ground, Voxel](double Height)
+		{
+			return Ground.BlockOrigin.Z + FMath::FloorToDouble((Height - Ground.BlockOrigin.Z) / Voxel) * Voxel;
+		};
+		FVoxelHydrologyLakeCost& Cost = Heights.GetLakeCost();
+#if VOXEL_HYDROLOGY_LAKE_COST
+		FLakePhaseClock PhaseClock;
+#endif
+
+		const int32 FineVoxels = (!bBlocks && Settings.CellVoxels >= 4 && Settings.CellVoxels % 2 == 0) ? 2 : 1;
+		const int32 PerCell = Settings.CellVoxels / FineVoxels;
+		FLakeFineGrid FineGrid;
+		FineGrid.bRadial = false;
+		FineGrid.Fine = FineVoxels * Voxel;
+		const double Fine = FineGrid.Fine;
+		if (bBlocks)
+		{
+			FineGrid.Offset = FVector2D(FMath::Fmod(Ground.BlockOrigin.X, Voxel), FMath::Fmod(Ground.BlockOrigin.Y, Voxel));
+		}
+
+		// The surroundings: the hollow's cells and their neighbours, on the generator's grid, as bits over their box.
+		FIntPoint CellMin(TNumericLimits<int32>::Max(), TNumericLimits<int32>::Max());
+		FIntPoint CellMax(TNumericLimits<int32>::Lowest(), TNumericLimits<int32>::Lowest());
+		for (const FIntPoint& Cell : Lake.Cells)
+		{
+			CellMin = FIntPoint(FMath::Min(CellMin.X, Cell.X), FMath::Min(CellMin.Y, Cell.Y));
+			CellMax = FIntPoint(FMath::Max(CellMax.X, Cell.X), FMath::Max(CellMax.Y, Cell.Y));
+		}
+		const FIntPoint DomainMin = CellMin - FIntPoint(1, 1);
+		const FIntPoint DomainSize = CellMax - CellMin + FIntPoint(3, 3);
+		TBitArray<> Domain(false, DomainSize.X * DomainSize.Y);
+		for (const FIntPoint& Cell : Lake.Cells)
+		{
+			for (int32 Y = -1; Y <= 1; ++Y)
+			{
+				for (int32 X = -1; X <= 1; ++X)
+				{
+					Domain[(Cell.Y + Y - DomainMin.Y) * DomainSize.X + (Cell.X + X - DomainMin.X)] = true;
+				}
+			}
+		}
+		const auto InDomain = [&Domain, DomainMin, DomainSize, PerCell](const FIntPoint& FineCell)
+		{
+			const int32 X = FMath::RoundToInt32(static_cast<double>(FineCell.X) / PerCell) - DomainMin.X;
+			const int32 Y = FMath::RoundToInt32(static_cast<double>(FineCell.Y) / PerCell) - DomainMin.Y;
+			return X >= 0 && Y >= 0 && X < DomainSize.X && Y < DomainSize.Y && Domain[Y * DomainSize.X + X];
+		};
+
+		// The box of fine cells: the surroundings' fine cells (a generator's cell holds those within half its width of its
+		// place) and two more each way.
+		constexpr uint8 Read = 1, Seen = 2, Foot = 4;
+		const FIntPoint BoxMin(DomainMin.X * PerCell - PerCell - 2, DomainMin.Y * PerCell - PerCell - 2);
+		const FIntPoint BoxSize((DomainSize.X + 1) * PerCell + 5, (DomainSize.Y + 1) * PerCell + 5);
+#if VOXEL_HYDROLOGY_LAKE_COST
+		Cost.BoxCells += static_cast<int64>(BoxSize.X) * BoxSize.Y;
+		Cost.LargestBox = FMath::Max(Cost.LargestBox, static_cast<int64>(BoxSize.X) * BoxSize.Y);
+#endif
+		TArray<double> BoxHeights;
+		BoxHeights.SetNumUninitialized(BoxSize.X * BoxSize.Y);
+		TArray<uint8> BoxFlags;
+		BoxFlags.SetNumZeroed(BoxSize.X * BoxSize.Y);
+		TMap<FIntPoint, double> OutHeights;
+		TMap<FIntPoint, uint8> OutFlags;
+		const auto BoxIndex = [BoxMin, BoxSize](const FIntPoint& FineCell)
+		{
+			const int32 X = FineCell.X - BoxMin.X;
+			const int32 Y = FineCell.Y - BoxMin.Y;
+			return (X >= 0 && Y >= 0 && X < BoxSize.X && Y < BoxSize.Y) ? Y * BoxSize.X + X : INDEX_NONE;
+		};
+		const auto FlagsOf = [&](const FIntPoint& FineCell) -> uint8&
+		{
+			const int32 Index = BoxIndex(FineCell);
+			return Index != INDEX_NONE ? BoxFlags[Index] : OutFlags.FindOrAdd(FineCell);
+		};
+		int64 NumCells = 0;
+		const auto HeightAt = [&](const FIntPoint& FineCell)
+		{
+#if VOXEL_HYDROLOGY_LAKE_COST
+			++Cost.FineLookups;
+#endif
+			const int32 Index = BoxIndex(FineCell);
+			uint8& Flags = Index != INDEX_NONE ? BoxFlags[Index] : OutFlags.FindOrAdd(FineCell);
+			if (Flags & Read)
+			{
+				return Index != INDEX_NONE ? BoxHeights[Index] : OutHeights.FindChecked(FineCell);
+			}
+#if VOXEL_HYDROLOGY_LAKE_COST
+			const uint64 ReadStart = FPlatformTime::Cycles64();
+#endif
+			const double Height = Ground.StandingHeightAt(FineGrid.PlaceOf(FineGrid.PointOf(FineCell)));
+#if VOXEL_HYDROLOGY_LAKE_COST
+			Cost.FineReadSeconds += FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - ReadStart);
+			++Cost.FineReads;
+			if (Cost.FineCellsOut)
+			{
+				Cost.FineCellsOut->Add(FineCell);
+			}
+#endif
+			Flags |= Read;
+			++NumCells;
+			if (Index != INDEX_NONE)
+			{
+				BoxHeights[Index] = Height;
+			}
+			else
+			{
+				OutHeights.Add(FineCell, Height);
+			}
+			return Height;
+		};
+#if VOXEL_HYDROLOGY_LAKE_COST
+		ON_SCOPE_EXIT
+		{
+			Cost.FineCells += NumCells;
+			Cost.CellsOutOfBox += OutFlags.Num();
+		};
+#endif
+		VOXEL_LAKE_PHASE(DomainSeconds);
+
+		// Down from the hollow's lowest cell to the pit under it.
+		FIntPoint Start(Lake.LowestCell.X * PerCell, Lake.LowestCell.Y * PerCell);
+		for (int32 Guard = 4 * PerCell * (Lake.Cells.Num() + 8); Guard > 0; --Guard)
+		{
+			const double Here = HeightAt(Start);
+			double BestFall = 0.0;
+			FIntPoint Best = Start;
+			for (int32 D = 0; D < 8; ++D)
+			{
+				const FIntPoint Neighbour(Start.X + DX[D], Start.Y + DY[D]);
+				const double Fall = (Here - HeightAt(Neighbour)) / (D < 4 ? 1.0 : UE_DOUBLE_SQRT_2);
+				if (Fall > BestFall && InDomain(Neighbour))
+				{
+					BestFall = Fall;
+					Best = Neighbour;
+				}
+			}
+			if (Best == Start)
+			{
+				break;
+			}
+			Start = Best;
+		}
+
+		TArray<FFloodEntry> Heap;
+		TArray<FFloodEntry> Taken;
+		Heap.HeapPush(FFloodEntry{ HeightAt(Start), Start });
+		FlagsOf(Start) |= Seen;
+		double Level = HeightAt(Start);
+		double Lowest = Level;
+		double LowestBeyond = Level;
+		int32 BeyondStart = INDEX_NONE;
+		int32 NumHollow = 0;
+		double Rim = Level;
+		bool bDepthCapped = false;
+		bool bDone = false;
+		while (Heap.Num() > 0)
+		{
+			FFloodEntry Entry;
+			Heap.HeapPop(Entry, EAllowShrinking::No);
+			if (!InDomain(Entry.Cell))
+			{
+				Rim = FMath::Max(Level, Entry.Height);
+				NumHollow = (Entry.Height < Level && BeyondStart != INDEX_NONE) ? BeyondStart : Taken.Num();
+				bDone = true;
+				break;
+			}
+			if (Entry.Height > Level)
+			{
+				if (BeyondStart != INDEX_NONE)
+				{
+					Lowest = FMath::Min(Lowest, LowestBeyond);
+					BeyondStart = INDEX_NONE;
+				}
+				if (Entry.Height - Lowest > Settings.MaxLakeDepth)
+				{
+					Rim = Lowest + Settings.MaxLakeDepth;
+					NumHollow = Taken.Num();
+					bDepthCapped = true;
+					bDone = true;
+					break;
+				}
+				Level = Entry.Height;
+			}
+			else if (Entry.Height < Level)
+			{
+				if (BeyondStart == INDEX_NONE)
+				{
+					BeyondStart = Taken.Num();
+					LowestBeyond = Entry.Height;
+				}
+				LowestBeyond = FMath::Min(LowestBeyond, Entry.Height);
+			}
+			Taken.Add(Entry);
+			for (int32 D = 0; D < 8; ++D)
+			{
+				const FIntPoint Neighbour(Entry.Cell.X + DX[D], Entry.Cell.Y + DY[D]);
+				uint8& Flags = FlagsOf(Neighbour);
+				if (!(Flags & Seen))
+				{
+					Flags |= Seen;
+					Heap.HeapPush(FFloodEntry{ HeightAt(Neighbour), Neighbour });
+				}
+			}
+		}
+#if VOXEL_HYDROLOGY_LAKE_COST
+		Cost.FineTaken += Taken.Num();
+#endif
+		VOXEL_LAKE_PHASE(FineFloodSeconds);
+		if (!bDone)
+		{
+			return;
+		}
+		const double RimCap = bBlocks ? LayerTopUnder(Lake.RimLevel) + Voxel : Lake.RimLevel;
+		if (Rim > RimCap)
+		{
+			Rim = RimCap;
+			bDepthCapped = Lake.Closed == 1;
+			for (int32 Index = 0; Index < NumHollow; ++Index)
+			{
+				if (Taken[Index].Height > Rim)
+				{
+					NumHollow = Index;
+					break;
+				}
+			}
+		}
+
+		// The water: the cells taken under the level, and a cell round each (the footprint, a flag of the box's cells).
+		const double FirstLevel = bBlocks ? LayerTopUnder(Rim) : (bDepthCapped ? Rim : Rim - Margin);
+		int32 NumFoot = 0;
+		FIntPoint FootMin(TNumericLimits<int32>::Max(), TNumericLimits<int32>::Max());
+		FIntPoint FootMax(TNumericLimits<int32>::Lowest(), TNumericLimits<int32>::Lowest());
+		const auto AddFoot = [&](const FIntPoint& Cell)
+		{
+			uint8& Flags = FlagsOf(Cell);
+			NumFoot += (Flags & Foot) ? 0 : 1;
+			Flags |= Foot;
+			FootMin = FIntPoint(FMath::Min(FootMin.X, Cell.X), FMath::Min(FootMin.Y, Cell.Y));
+			FootMax = FIntPoint(FMath::Max(FootMax.X, Cell.X), FMath::Max(FootMax.Y, Cell.Y));
+		};
+		const auto IsFoot = [&](const FIntPoint& Cell)
+		{
+			const int32 Index = BoxIndex(Cell);
+			if (Index != INDEX_NONE)
+			{
+				return (BoxFlags[Index] & Foot) != 0;
+			}
+			const uint8* Flags = OutFlags.Find(Cell);
+			return Flags && (*Flags & Foot) != 0;
+		};
+		double LowestWet = TNumericLimits<double>::Max();
+		for (int32 Index = 0; Index < NumHollow; ++Index)
+		{
+			const FFloodEntry& Entry = Taken[Index];
+			if (Entry.Height >= FirstLevel)
+			{
+				continue;
+			}
+			LowestWet = FMath::Min(LowestWet, Entry.Height);
+			AddFoot(Entry.Cell);
+			for (int32 D = 0; D < 8; ++D)
+			{
+				AddFoot(FIntPoint(Entry.Cell.X + DX[D], Entry.Cell.Y + DY[D]));
+			}
+		}
+		if (NumFoot == 0)
+		{
+			Lake.Depth = 0.0;
+			Lake.Area = 0.0;
+			return;
+		}
+		VOXEL_LAKE_PHASE(FootprintSeconds);
+
+		// The ground at a place of the edge or of the shore, read once: a flood's cell's point gives the flood's height
+		// (off a block world the flood's height is the ground's there), any other place is kept by its coordinates' bits.
+		TMap<TPair<uint64, uint64>, double> PlaceHeights;
+		const auto GroundAt = [&](const FVector2D& Point, double& OutReadSeconds, int64& OutReads)
+		{
+			check(!bBlocks);
+#if !VOXEL_HYDROLOGY_LAKE_COST
+			(void)OutReadSeconds;
+			(void)OutReads;
+#endif
+			const FIntPoint Cell(FMath::RoundToInt32((Point.X - FineGrid.Offset.X) / Fine), FMath::RoundToInt32((Point.Y - FineGrid.Offset.Y) / Fine));
+			const FVector2D CellPoint = FineGrid.PointOf(Cell);
+			if (FMemory::Memcmp(&CellPoint, &Point, sizeof(FVector2D)) == 0)
+			{
+				const int32 Index = BoxIndex(Cell);
+				if (Index != INDEX_NONE && (BoxFlags[Index] & Read))
+				{
+#if VOXEL_HYDROLOGY_LAKE_COST
+					++Cost.ReadsShared;
+#endif
+					return BoxHeights[Index];
+				}
+			}
+			TPair<uint64, uint64> Key;
+			FMemory::Memcpy(&Key.Key, &Point.X, sizeof(uint64));
+			FMemory::Memcpy(&Key.Value, &Point.Y, sizeof(uint64));
+			if (const double* Found = PlaceHeights.Find(Key))
+			{
+#if VOXEL_HYDROLOGY_LAKE_COST
+				++Cost.ReadsShared;
+#endif
+				return *Found;
+			}
+#if VOXEL_HYDROLOGY_LAKE_COST
+			const uint64 ReadStart = FPlatformTime::Cycles64();
+#endif
+			const double Height = Ground.HeightAt(FineGrid.PlaceOf(Point));
+#if VOXEL_HYDROLOGY_LAKE_COST
+			OutReadSeconds += FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - ReadStart);
+			++OutReads;
+#endif
+			PlaceHeights.Add(Key, Height);
+			return Height;
+		};
+
+		// The edge, as MakeLakeBody reads it; its cells taken row by row (the lowest is the same in any order).
+		double LowestEdge = TNumericLimits<double>::Max();
+		const auto EdgeOf = [&](const FIntPoint& Cell)
+		{
+			for (int32 D = 0; D < 4; ++D)
+			{
+				const FIntPoint Beside(Cell.X + DX[D], Cell.Y + DY[D]);
+				if (IsFoot(Beside))
+				{
+					continue;
+				}
+				if (bBlocks)
+				{
+					LowestEdge = FMath::Min(LowestEdge, HeightAt(Beside));
+					continue;
+				}
+				const FVector2D Centre = FineGrid.PointOf(Cell);
+				const FVector2D Out(DX[D], DY[D]);
+				const FVector2D Along(-Out.Y, Out.X);
+				const FVector2D From = Centre + Out * (0.5 * Fine) - Along * (0.5 * Fine);
+				for (int32 Step = 0; Step <= FineVoxels; ++Step)
+				{
+					const FVector2D Point = From + Along * (Fine * Step / FineVoxels);
+					LowestEdge = FMath::Min(LowestEdge, GroundAt(Point, Cost.EdgeReadSeconds, Cost.EdgeReads));
+				}
+			}
+		};
+		for (int32 Y = FootMin.Y; Y <= FootMax.Y; ++Y)
+		{
+			for (int32 X = FootMin.X; X <= FootMax.X; ++X)
+			{
+				const FIntPoint Cell(X, Y);
+				const int32 Index = BoxIndex(Cell);
+				if (Index != INDEX_NONE && (BoxFlags[Index] & Foot))
+				{
+					EdgeOf(Cell);
+				}
+			}
+		}
+		for (const TPair<FIntPoint, uint8>& Entry : OutFlags)
+		{
+			if (Entry.Value & Foot)
+			{
+				EdgeOf(Entry.Key);
+			}
+		}
+		VOXEL_LAKE_PHASE(EdgeSeconds);
+		Lake.WaterLevel = FMath::Min(FirstLevel, bBlocks ? LowestEdge : LowestEdge - Margin);
+		Lake.LoweredForEdge = FirstLevel - Lake.WaterLevel;
+		Lake.NumWetCells = 0;
+		for (int32 Index = 0; Index < NumHollow; ++Index)
+		{
+			Lake.NumWetCells += Taken[Index].Height < Lake.WaterLevel ? 1 : 0;
+		}
+		Lake.Area = Lake.NumWetCells * Fine * Fine;
+		Lake.Depth = FMath::Max(Lake.WaterLevel - LowestWet, 0.0);
+		if (Lake.Depth < MinDepth || Lake.Area < Settings.MinLakeArea)
+		{
+			return;
+		}
+
+		const double BodyLevel = (bBlocks ? Lake.WaterLevel - 0.1 * Voxel : Lake.WaterLevel) + Ground.GetLevelBase();
+		const uint32 BodyId = FVoxelHydrology::MakeLakeId(Ground.Seed, Lake.LowestCell, Lake.Cells.Num());
+		const FIntPoint Size(FootMax.X - FootMin.X + 1, FootMax.Y - FootMin.Y + 1);
+		TBitArray<> Bits(false, Size.X * Size.Y);
+		for (int32 Y = FootMin.Y; Y <= FootMax.Y; ++Y)
+		{
+			for (int32 X = FootMin.X; X <= FootMax.X; ++X)
+			{
+				if (IsFoot(FIntPoint(X, Y)))
+				{
+					Bits[(Y - FootMin.Y) * Size.X + (X - FootMin.X)] = true;
+				}
+			}
+		}
+		const double Lead = bBlocks ? 0.0 : 0.5;
+		const FVector2D Origin(FineGrid.Offset.X + (FootMin.X - Lead) * Fine, FineGrid.Offset.Y + (FootMin.Y - Lead) * Fine);
+		TSharedPtr<const FVoxelWaterLake> Shape = FVoxelWaterLake::Make(Origin, Fine, Size, MoveTemp(Bits));
+		if (!bBlocks)
+		{
+			// The shore's ground, as MakeLakeBody reads it (the ground's height there, the level's base more), from the
+			// places already read where the place is the same.
+			const double LevelBase = Ground.GetLevelBase();
+			Shape = FVoxelWaterLake::WithGround(*Shape, [&](const FVector& Place)
+			{
+				return GroundAt(FVector2D(Place.X, Place.Y), Cost.ShoreReadSeconds, Cost.ShoreReads) + LevelBase;
+			});
+		}
+		Lake.Body = FVoxelWaterBody::MakeLake(BodyId, BodyLevel, Shape.ToSharedRef(), Ground.GetFrame(), Lake.Depth + Ground.ChunkWorldSize, Settings.LakeMinCaveDepth);
+		Lake.bKept = true;
+		VOXEL_LAKE_PHASE(ShapeSeconds);
+	}
+
+
 	/**
 	 * The water of a lake whose hollow the flood on the generator's grid found: its level, its footprint and its
 	 * record, from a second flood on a finer grid (two voxels a cell) inside the hollow and one cell around it.
@@ -446,6 +975,7 @@ namespace VoxelHydrologyPrivate
 	 */
 	void MakeLakeBody(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, FVoxelHydrologyLake& Lake)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_MakeLakeBody);
 		const FVoxelHydrologyGround& Ground = Heights.GetGround();
 		const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
 		const double CellSize = Heights.GetCellSize();
@@ -459,6 +989,19 @@ namespace VoxelHydrologyPrivate
 		{
 			return Ground.BlockOrigin.Z + FMath::FloorToDouble((Height - Ground.BlockOrigin.Z) / Voxel) * Voxel;
 		};
+		FVoxelHydrologyLakeCost& Cost = Heights.GetLakeCost();
+#if VOXEL_HYDROLOGY_LAKE_COST
+		const uint64 BodyStart = FPlatformTime::Cycles64();
+		bool bFineRan = false;
+		ON_SCOPE_EXIT
+		{
+			const double Seconds = FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - BodyStart);
+			Cost.BodySeconds += Seconds;
+			Cost.SlowestBodySeconds = FMath::Max(Cost.SlowestBodySeconds, Seconds);
+			Cost.KeptLakes += Lake.bKept ? 1 : 0;
+			Cost.DroppedBodySeconds += (bFineRan && !Lake.bKept) ? Seconds : 0.0;
+		};
+#endif
 
 		// What the hollow could hold at most, on the generator's grid: too little, and the fine flood is not run.
 		Lake.WaterLevel = Lake.Closed == 1 ? Lake.RimLevel : Lake.RimLevel - Margin;
@@ -468,6 +1011,19 @@ namespace VoxelHydrologyPrivate
 		{
 			return;
 		}
+#if VOXEL_HYDROLOGY_LAKE_COST
+		bFineRan = true;
+		++Cost.FineFloods;
+#endif
+		// On a heightmap world the fine flood keeps its cells in arrays and reads each place once (G318): the same body.
+		if (UsesFineGrid(Heights))
+		{
+			MakeFineBody(Settings, Heights, Lake, Margin, MinDepth);
+			return;
+		}
+#if VOXEL_HYDROLOGY_LAKE_COST
+		FLakePhaseClock PhaseClock;
+#endif
 
 		// The fine grid: two voxels a cell where the generator's cell is a whole number of them; a block world's columns.
 		const int32 FineVoxels = (!bBlocks && Settings.CellVoxels >= 4 && Settings.CellVoxels % 2 == 0) ? 2 : 1;
@@ -511,16 +1067,35 @@ namespace VoxelHydrologyPrivate
 			return Domain.Contains(FIntPoint(FMath::RoundToInt32(static_cast<double>(FineCell.X) / PerCell), FMath::RoundToInt32(static_cast<double>(FineCell.Y) / PerCell)));
 		};
 		TMap<FIntPoint, double> FineHeights;
-		const auto HeightAt = [&FineHeights, &Ground, &FineGrid](const FIntPoint& FineCell)
+		const auto HeightAt = [&FineHeights, &Ground, &FineGrid, &Cost](const FIntPoint& FineCell)
 		{
+#if VOXEL_HYDROLOGY_LAKE_COST
+			++Cost.FineLookups;
+#endif
 			if (const double* Found = FineHeights.Find(FineCell))
 			{
 				return *Found;
 			}
+#if VOXEL_HYDROLOGY_LAKE_COST
+			const uint64 ReadStart = FPlatformTime::Cycles64();
+#endif
 			const double Height = Ground.StandingHeightAt(FineGrid.PlaceOf(FineGrid.PointOf(FineCell)));
+#if VOXEL_HYDROLOGY_LAKE_COST
+			Cost.FineReadSeconds += FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - ReadStart);
+			++Cost.FineReads;
+			if (Cost.FineCellsOut)
+			{
+				Cost.FineCellsOut->Add(FineCell);
+			}
+#endif
 			FineHeights.Add(FineCell, Height);
 			return Height;
 		};
+#if VOXEL_HYDROLOGY_LAKE_COST
+		ON_SCOPE_EXIT { Cost.FineCells += FineHeights.Num(); };
+#endif
+
+		VOXEL_LAKE_PHASE(DomainSeconds);
 
 		// Down from the hollow's lowest cell to the pit under it. A planet's fine grid is centred on that cell.
 		FIntPoint Start = bRadial ? FIntPoint::ZeroValue : FIntPoint(Lake.LowestCell.X * PerCell, Lake.LowestCell.Y * PerCell);
@@ -610,6 +1185,10 @@ namespace VoxelHydrologyPrivate
 				}
 			}
 		}
+#if VOXEL_HYDROLOGY_LAKE_COST
+		Cost.FineTaken += Taken.Num();
+#endif
+		VOXEL_LAKE_PHASE(FineFloodSeconds);
 		if (!bDone)
 		{
 			return;
@@ -665,6 +1244,7 @@ namespace VoxelHydrologyPrivate
 			Lake.Area = 0.0;
 			return;
 		}
+		VOXEL_LAKE_PHASE(FootprintSeconds);
 		// The edge: each side of a footprint cell's square that no other footprint cell shares, read a voxel apart. A
 		// cell's square is centred on its place. On a block world a cell is a column, and the edge the columns beside
 		// the footprint: their block tops.
@@ -690,10 +1270,18 @@ namespace VoxelHydrologyPrivate
 				for (int32 Step = 0; Step <= FineVoxels; ++Step)
 				{
 					const FVector2D Point = From + Along * (Fine * Step / FineVoxels);
+#if VOXEL_HYDROLOGY_LAKE_COST
+					const uint64 ReadStart = FPlatformTime::Cycles64();
+#endif
 					LowestEdge = FMath::Min(LowestEdge, Ground.HeightAt(FineGrid.PlaceOf(Point)));
+#if VOXEL_HYDROLOGY_LAKE_COST
+					Cost.EdgeReadSeconds += FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - ReadStart);
+					++Cost.EdgeReads;
+#endif
 				}
 			}
 		}
+		VOXEL_LAKE_PHASE(EdgeSeconds);
 		Lake.WaterLevel = FMath::Min(FirstLevel, bBlocks ? LowestEdge : LowestEdge - Margin);
 		Lake.LoweredForEdge = FirstLevel - Lake.WaterLevel;
 		Lake.NumWetCells = 0;
@@ -742,11 +1330,24 @@ namespace VoxelHydrologyPrivate
 		if (!bBlocks)
 		{
 			const double LevelBase = Ground.GetLevelBase();
-			Shape = FVoxelWaterLake::WithGround(*Shape, [&Ground, LevelBase](const FVector& Place) { return Ground.HeightAt(Place) + LevelBase; });
+			Shape = FVoxelWaterLake::WithGround(*Shape, [&Ground, LevelBase, &Cost](const FVector& Place)
+			{
+#if VOXEL_HYDROLOGY_LAKE_COST
+				const uint64 ReadStart = FPlatformTime::Cycles64();
+				const double Height = Ground.HeightAt(Place) + LevelBase;
+				Cost.ShoreReadSeconds += FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - ReadStart);
+				++Cost.ShoreReads;
+				return Height;
+#else
+				return Ground.HeightAt(Place) + LevelBase;
+#endif
+			});
 		}
 		Lake.Body = FVoxelWaterBody::MakeLake(BodyId, BodyLevel, Shape.ToSharedRef(), Ground.GetFrame(), Lake.Depth + Ground.ChunkWorldSize, Settings.LakeMinCaveDepth);
 		Lake.bKept = true;
+		VOXEL_LAKE_PHASE(ShapeSeconds);
 	}
+#undef VOXEL_LAKE_PHASE
 }
 
 // ==================== A pit's lake ====================
@@ -754,7 +1355,20 @@ namespace VoxelHydrologyPrivate
 /** One flood from a cell, as MakeLake describes; the lake's body is not made here. */
 static TSharedRef<FVoxelHydrologyLake> FloodFromPit(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_FloodFromPit);
 	using namespace VoxelHydrologyPrivate;
+#if VOXEL_HYDROLOGY_LAKE_COST
+	FVoxelHydrologyLakeCost& Cost = Heights.GetLakeCost();
+	const uint64 FloodStart = FPlatformTime::Cycles64();
+	ON_SCOPE_EXIT
+	{
+		const double Seconds = FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - FloodStart);
+		Cost.FloodSeconds += Seconds;
+		++Cost.Floods;
+		Cost.LastFloodFrom = Pit;
+		Cost.LastFloodSeconds = Seconds;
+	};
+#endif
 	const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
 	const double DepthCap = Settings.MaxLakeDepth;
 	const int32 MaxCells = Settings.MaxLakeCells;
@@ -981,8 +1595,10 @@ static TSharedRef<FVoxelHydrologyLake> FloodFromPit(const FVoxelHydrologySetting
 	return Lake;
 }
 
-TSharedRef<const FVoxelHydrologyLake> FVoxelHydrology::MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit)
+TSharedRef<const FVoxelHydrologyLake> FVoxelHydrology::MakeLake(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Pit,
+	IVoxelHydrologyCache* Cache)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_MakeLake);
 	// A closed lake is the one the flood from its own lowest cell finds (G233). A hollow wider than a lake may be is
 	// closed where the flood found it too wide, and that depends on the pit it started from: two pits of one wide hollow
 	// gave two lakes with their own levels, which overlapped. The flood from the lowest cell of what the first flood found
@@ -990,15 +1606,169 @@ TSharedRef<const FVoxelHydrologyLake> FVoxelHydrology::MakeLake(const FVoxelHydr
 	// flood comes to the same lowest cell gets the same lake. An open lake is one from any of its pits already: it is
 	// left as its flood found it.
 	constexpr int32 MaxFloods = 4;
-	TSharedRef<FVoxelHydrologyLake> Lake = FloodFromPit(Settings, Heights, Pit);
-	for (int32 Flood = 1; Flood < MaxFloods && !Lake->IsOpen() && Lake->LowestCell != Lake->Pit; ++Flood)
+#if VOXEL_HYDROLOGY_LAKE_COST
+	FVoxelHydrologyLakeCost& Cost = Heights.GetLakeCost();
+	++Cost.Lakes;
+#endif
+	// The lake a flood from a cell makes, when one was made from there before (G326): a hollow's lake whose last flood
+	// started at its own lowest cell. The floods are a function of the cell and the ground alone, and that flood ends
+	// the floods whatever came before it (open, or closed at its own lowest cell), so this pit's lake is that one.
+	const auto MadeFrom = [Cache, &Pit](const FIntPoint& Cell) -> TSharedPtr<FVoxelHydrologyLake>
 	{
-		Lake = FloodFromPit(Settings, Heights, Lake->LowestCell);
+		const TSharedPtr<const FVoxelHydrologyHollow> Hollow = Cache ? Cache->FindHollow(Cell, false) : nullptr;
+		if (!Hollow.IsValid() || !Hollow->IsFloodFrom(Cell))
+		{
+			return nullptr;
+		}
+		// Its own record, by its own pit; the body's shape is shared, not copied (FVoxelWaterBody::Lake).
+		TSharedRef<FVoxelHydrologyLake> Copy = MakeShared<FVoxelHydrologyLake>(*Hollow->Lake);
+		Copy->Pit = Pit;
+		return Copy;
+	};
+	FIntPoint From = Pit;
+	TSharedPtr<FVoxelHydrologyLake> Taken = MadeFrom(From);
+	TSharedPtr<FVoxelHydrologyLake> Flooded = Taken.IsValid() ? nullptr : FloodFromPit(Settings, Heights, From).ToSharedPtr();
+	for (int32 Flood = 1; !Taken.IsValid() && Flood < MaxFloods && !Flooded->IsOpen() && Flooded->LowestCell != From; ++Flood)
+	{
+		From = Flooded->LowestCell;
+		Taken = MadeFrom(From);
+		Flooded = Taken.IsValid() ? Flooded : FloodFromPit(Settings, Heights, From).ToSharedPtr();
 	}
+	if (Taken.IsValid())
+	{
+#if VOXEL_HYDROLOGY_LAKE_COST
+		++Cost.HollowBodies;
+		++Cost.HollowLakes;
+#endif
+		return Taken.ToSharedRef();
+	}
+	const TSharedRef<FVoxelHydrologyLake> Lake = Flooded.ToSharedRef();
 	// Kept by the pit asked for: the cache finds it from there.
 	Lake->Pit = Pit;
+
+	// The body of a lake made before for the same hollow, from another pit of it (G326): the same body, made from the
+	// hollow alone. On a thread of a build that works each out once, the hollow is claimed here, or another thread's
+	// claim on it waited for; no lock is held while a body is made.
+	const TSharedPtr<const FVoxelHydrologyHollow> Hollow = Cache ? Cache->FindHollow(Lake->LowestCell, true) : nullptr;
+	if (Hollow.IsValid() && Hollow->Lake.IsValid() && IsSameHollow(*Hollow->Lake, Lake.Get()))
+	{
+		const FVoxelHydrologyLake& Made = *Hollow->Lake;
+		Lake->WaterLevel = Made.WaterLevel;
+		Lake->Depth = Made.Depth;
+		Lake->Area = Made.Area;
+		Lake->NumWetCells = Made.NumWetCells;
+		Lake->LoweredForEdge = Made.LoweredForEdge;
+		Lake->bKept = Made.bKept;
+		Lake->Body = Made.Body;
+#if VOXEL_HYDROLOGY_LAKE_COST
+		++Cost.HollowBodies;
+#endif
+		return Lake;
+	}
 	VoxelHydrologyPrivate::MakeLakeBody(Settings, Heights, Lake.Get());
+	if (Cache && !Hollow.IsValid())
+	{
+		// Ours to keep (and a claim on it to release): a hollow another lake kept with a different hollow stays as it is.
+		const TSharedRef<FVoxelHydrologyHollow> Made = MakeShared<FVoxelHydrologyHollow>();
+		Made->From = From;
+		Made->Lake = Lake;
+		Cache->StoreHollow(Made);
+	}
 	return Lake;
+}
+
+bool FVoxelHydrology::IsSameHollow(const FVoxelHydrologyLake& A, const FVoxelHydrologyLake& B)
+{
+	const auto Same = [](const auto& X, const auto& Y) { return FMemory::Memcmp(&X, &Y, sizeof(X)) == 0; };
+	if (!Same(A.LowestCell, B.LowestCell) || !Same(A.LowestGround, B.LowestGround) || !Same(A.RimLevel, B.RimLevel) || A.Closed != B.Closed
+		|| A.Cells.Num() != B.Cells.Num())
+	{
+		return false;
+	}
+	for (const FIntPoint& Cell : A.Cells)
+	{
+		if (!B.Cells.Contains(Cell))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+FString FVoxelHydrology::FindLakeDifference(const FVoxelHydrologyLake& A, const FVoxelHydrologyLake& B)
+{
+	const auto Same = [](const auto& X, const auto& Y) { return FMemory::Memcmp(&X, &Y, sizeof(X)) == 0; };
+	const auto SameBox = [&Same](const FBox& X, const FBox& Y) { return Same(X.Min, Y.Min) && Same(X.Max, Y.Max) && X.IsValid == Y.IsValid; };
+#define VOXEL_LAKE_FIELD(Field) if (!Same(A.Field, B.Field)) { return TEXT(#Field); }
+	VOXEL_LAKE_FIELD(Pit) VOXEL_LAKE_FIELD(LowestCell) VOXEL_LAKE_FIELD(LowestGround) VOXEL_LAKE_FIELD(RimLevel) VOXEL_LAKE_FIELD(WaterLevel)
+	VOXEL_LAKE_FIELD(Closed) VOXEL_LAKE_FIELD(Saddle) VOXEL_LAKE_FIELD(Outlet) VOXEL_LAKE_FIELD(PreSaddle) VOXEL_LAKE_FIELD(bKept)
+	VOXEL_LAKE_FIELD(NumWetCells) VOXEL_LAKE_FIELD(Area) VOXEL_LAKE_FIELD(Depth) VOXEL_LAKE_FIELD(LoweredForEdge) VOXEL_LAKE_FIELD(NumFlooded)
+#undef VOXEL_LAKE_FIELD
+	if (A.Cells.Num() != B.Cells.Num() || A.Cells.Difference(B.Cells).Num() > 0)
+	{
+		return TEXT("Cells");
+	}
+	if (A.ToSaddle.Num() != B.ToSaddle.Num())
+	{
+		return TEXT("ToSaddle");
+	}
+	for (const TPair<FIntPoint, FIntPoint>& Entry : A.ToSaddle)
+	{
+		const FIntPoint* Other = B.ToSaddle.Find(Entry.Key);
+		if (!Other || *Other != Entry.Value)
+		{
+			return TEXT("ToSaddle");
+		}
+	}
+	const FVoxelWaterBody& BodyA = A.Body;
+	const FVoxelWaterBody& BodyB = B.Body;
+	if (BodyA.Id != BodyB.Id || BodyA.Kind != BodyB.Kind || !Same(BodyA.Level, BodyB.Level) || !Same(BodyA.DrawDistance, BodyB.DrawDistance)
+		|| !SameBox(BodyA.Bounds, BodyB.Bounds) || !Same(BodyA.MinCaveDepth, BodyB.MinCaveDepth) || BodyA.Reach.IsValid() != BodyB.Reach.IsValid()
+		|| BodyA.Lake.IsValid() != BodyB.Lake.IsValid())
+	{
+		return TEXT("Body");
+	}
+	if (!BodyA.Lake.IsValid())
+	{
+		return FString();
+	}
+	const FVoxelWaterLake& ShapeA = *BodyA.Lake;
+	const FVoxelWaterLake& ShapeB = *BodyB.Lake;
+	FVector AxisXA, AxisYA, CentreA, AxisXB, AxisYB, CentreB;
+	ShapeA.GetTangentFrame(AxisXA, AxisYA, CentreA);
+	ShapeB.GetTangentFrame(AxisXB, AxisYB, CentreB);
+	const FBox2D BoundsA = ShapeA.GetBounds2D();
+	const FBox2D BoundsB = ShapeB.GetBounds2D();
+	if (ShapeA.IsRadial() != ShapeB.IsRadial() || !Same(ShapeA.GetCellSize(), ShapeB.GetCellSize()) || ShapeA.GetSize() != ShapeB.GetSize()
+		|| ShapeA.NumCells() != ShapeB.NumCells() || !Same(BoundsA.Min, BoundsB.Min) || !Same(BoundsA.Max, BoundsB.Max)
+		|| !Same(ShapeA.GetGridPlace(0.0, 0.0), ShapeB.GetGridPlace(0.0, 0.0)) || !Same(AxisXA, AxisXB) || !Same(AxisYA, AxisYB) || !Same(CentreA, CentreB)
+		|| ShapeA.HasGround() != ShapeB.HasGround())
+	{
+		return TEXT("Body.Lake");
+	}
+	const FIntPoint Size = ShapeA.GetSize();
+	for (int32 Y = 0; Y <= Size.Y; ++Y)
+	{
+		for (int32 X = 0; X <= Size.X; ++X)
+		{
+			if (X < Size.X && Y < Size.Y)
+			{
+				if (ShapeA.HasCell(X, Y) != ShapeB.HasCell(X, Y))
+				{
+					return FString::Printf(TEXT("Body.Lake cell %d,%d"), X, Y);
+				}
+				if (ShapeA.HasGround() && !Same(ShapeA.GetCentreGround(X, Y), ShapeB.GetCentreGround(X, Y)))
+				{
+					return FString::Printf(TEXT("Body.Lake centre ground %d,%d"), X, Y);
+				}
+			}
+			if (ShapeA.HasGround() && !Same(ShapeA.GetCornerGround(X, Y), ShapeB.GetCornerGround(X, Y)))
+			{
+				return FString::Printf(TEXT("Body.Lake corner ground %d,%d"), X, Y);
+			}
+		}
+	}
+	return FString();
 }
 
 // ==================== A spring's descent ====================
@@ -1006,6 +1776,7 @@ TSharedRef<const FVoxelHydrologyLake> FVoxelHydrology::MakeLake(const FVoxelHydr
 TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Square,
 	IVoxelHydrologyCache* Cache)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_TraceSpring);
 	using namespace VoxelHydrologyPrivate;
 	const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
 	TSharedRef<FVoxelHydrologyTrace> Trace = MakeShared<FVoxelHydrologyTrace>();
@@ -1022,6 +1793,143 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 		Cells.Add(Cell);
 		LakeOf.Add(Lake);
 	};
+	// The valley rivers a descent from this spring may reach (the valleys plan, D179): it ends in the first one whose
+	// water it enters, a river like one that ends in the sea
+	TArray<TSharedRef<const FVoxelHydrologySystem>> ValleyRivers;
+	const FVoxelHydrologyGround& TraceGround = Heights.GetGround();
+	if (TraceGround.Valleys.IsValid())
+	{
+		const double Reach = Settings.MaxRiverLength + Heights.GetCellSize();
+		const FVector SpringAt = Heights.PlaceOf(Trace->Spring);
+		const FVoxelConditioningRegion Near = TraceGround.bRadial
+			? FVoxelConditioningRegion::OfCap(SpringAt, Reach / FMath::Max(TraceGround.PlanetRadius, 1.0))
+			: FVoxelConditioningRegion::OfBox(FBox2D(FVector2D(SpringAt) - FVector2D(Reach), FVector2D(SpringAt) + FVector2D(Reach)));
+		GatherValleyRivers(Settings, TraceGround, Near, Cache, ValleyRivers);
+	}
+	const auto InValleyRiver = [&ValleyRivers, &Heights, &TraceGround](const FIntPoint& At) -> bool
+	{
+		const FVector Place = Heights.PlaceOf(At);
+		for (const TSharedRef<const FVoxelHydrologySystem>& River : ValleyRivers)
+		{
+			for (const FVoxelHydrologyReach& Reach : River->Reaches)
+			{
+				FVoxelWaterReachSample Sample;
+				if (!Reach.Body.Reach.IsValid())
+				{
+					continue;
+				}
+				if (TraceGround.bRadial ? Reach.Body.Reach->SampleOnSphere(Place, TraceGround.PlanetRadius, Sample)
+					: (Reach.Body.Bounds.IsInsideOrOnXY(Place) && Reach.Body.Reach->SampleAt(Place.X, Place.Y, Sample)))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+
+	// A descent that comes onto a valley's floor ends at its valley river, led straight across the floor to the river's
+	// water (G267, G268): on a floor level across, the steepest way on runs down the valley beside the river, and where
+	// floors are dead flat (every node a few metres over the sea has the same floor, MinFloorHeight over it) a descent
+	// wanders and turns back on itself. The way on from a floor cell is the cell's alone: toward the nearest vertex of
+	// the piece of the floor it lies on (FVoxelValleyNetwork::FindFloorAt), so two descents never disagree there.
+	const auto ValleyPieceOf = [&](const FIntPoint& Link) -> TSharedRef<const FVoxelHydrologySystem>
+	{
+		TSharedPtr<const FVoxelHydrologySystem> River = Cache ? Cache->FindValleyRiver(Link) : nullptr;
+		if (!River.IsValid())
+		{
+			const TSharedRef<const FVoxelHydrologySystem> Made = BuildValleyRiver(Settings, TraceGround, Link);
+			River = Cache ? Cache->StoreValleyRiver(Made).ToSharedPtr() : Made.ToSharedPtr();
+		}
+		return River.ToSharedRef();
+	};
+	const auto InPiece = [&Heights, &TraceGround](const FVoxelHydrologySystem& Piece, const FIntPoint& At) -> bool
+	{
+		const FVector Place = Heights.PlaceOf(At);
+		const FVoxelHydrologyReach& Reach = Piece.Reaches[0];
+		FVoxelWaterReachSample Sample;
+		return Reach.Body.Reach.IsValid() && (TraceGround.bRadial ? Reach.Body.Reach->SampleOnSphere(Place, TraceGround.PlanetRadius, Sample)
+			: (Reach.Body.Bounds.IsInsideOrOnXY(Place) && Reach.Body.Reach->SampleAt(Place.X, Place.Y, Sample)));
+	};
+	// The piece of the floor a cell lies on, and the point the way on heads for: its nearest vertex
+	const auto FloorTarget = [&](const FIntPoint& At, TSharedPtr<const FVoxelHydrologySystem>& OutPiece, FVector& OutTarget) -> bool
+	{
+		FVoxelValleySegment Floor;
+		if (!TraceGround.Valleys.IsValid() || !TraceGround.Valleys->FindFloorAt(Grid.PointOf(Heights.PlaceOf(At)), Floor))
+		{
+			return false;
+		}
+		const TSharedRef<const FVoxelHydrologySystem> Piece = ValleyPieceOf(Floor.Link);
+		if (Piece->Reaches.Num() != 1 || !Piece->Reaches[0].Body.Reach.IsValid())
+		{
+			return false;
+		}
+		const FVector From = Grid.PointOf(Heights.PlaceOf(At));
+		double Best = MAX_dbl;
+		for (const FVoxelWaterReachVertex& Vertex : Piece->Reaches[0].Body.Reach->GetVertices())
+		{
+			const FVector Point = Grid.PointOf(Vertex.Position);
+			const double Distance = FVector::DistSquared(From, Point);
+			if (Distance < Best)
+			{
+				Best = Distance;
+				OutTarget = Point;
+			}
+		}
+		OutPiece = Piece.ToSharedPtr();
+		return true;
+	};
+	// The walk across a floor from a cell on it to the river's water: false when it makes no way (the cells then left to the descent)
+	const auto CrossFloor = [&](const FIntPoint& From, TArray<FIntPoint>& OutPath, double& OutLength, FIntPoint& OutEnd) -> bool
+	{
+		TSharedPtr<const FVoxelHydrologySystem> Piece;
+		FVector Target;
+		if (!FloorTarget(From, Piece, Target))
+		{
+			return false;
+		}
+		FIntPoint At = From;
+		for (int32 Guard = 0; Guard < 512; ++Guard)
+		{
+			if (InPiece(*Piece, At) || (ValleyRivers.Num() > 0 && InValleyRiver(At)))
+			{
+				OutEnd = At;
+				return true;
+			}
+			TSharedPtr<const FVoxelHydrologySystem> Here;
+			FVector HereTarget;
+			if (FloorTarget(At, Here, HereTarget))
+			{
+				Piece = Here;
+				Target = HereTarget;
+			}
+			const double Now = FVector::DistSquared(Grid.PointOf(Heights.PlaceOf(At)), Target);
+			FIntPoint Next = At;
+			double Best = Now;
+			for (int32 Index = 0; Index < 8; ++Index)
+			{
+				FIntPoint Neighbour;
+				if (Grid.GetNeighbour(At, Index, Neighbour))
+				{
+					const double Distance = FVector::DistSquared(Grid.PointOf(Heights.PlaceOf(Neighbour)), Target);
+					if (Distance < Best)
+					{
+						Best = Distance;
+						Next = Neighbour;
+					}
+				}
+			}
+			if (Next == At)
+			{
+				return false;
+			}
+			OutPath.Add(At);
+			OutLength += Grid.GetStepLength(At, Next);
+			At = Next;
+		}
+		return false;
+	};
+
 	FIntPoint Cell = Trace->Spring;
 	int32 DescentStart = 0;   // where the descent in hand began: the spring, or the cell past the last lake's saddle
 	double Length = 0.0;
@@ -1035,6 +1943,48 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 			Trace->End = EVoxelHydrologyEnd::Sea;
 			Trace->Mouth = Cell;
 			break;
+		}
+		if (ValleyRivers.Num() > 0 && InValleyRiver(Cell))
+		{
+			Push(Cell, INDEX_NONE);
+			Trace->End = EVoxelHydrologyEnd::ValleyRiver;
+			Trace->Mouth = Cell;
+			break;
+		}
+		if (TraceGround.Valleys.IsValid())
+		{
+			TArray<FIntPoint> Across;
+			double AcrossLength = 0.0;
+			FIntPoint End;
+			if (CrossFloor(Cell, Across, AcrossLength, End))
+			{
+				// A walk that comes back to a cell the descent has been on (a river's water reaches a little past its
+				// floor where its course runs straight into a node, or a hollow's saddle on a flat floor lies in it) ends
+				// the descent at that cell's first visit: a way on is never two ways
+				const int32 Seen = Cells.Find(End);
+				if (Seen != INDEX_NONE)
+				{
+					Cells.SetNum(Seen + 1);
+					LakeOf.SetNum(Seen + 1);
+					Length = 0.0;
+					for (int32 Index = 1; Index < Cells.Num(); ++Index)
+					{
+						Length += Grid.GetStepLength(Cells[Index - 1], Cells[Index]);
+					}
+				}
+				else
+				{
+					for (const FIntPoint& Step : Across)
+					{
+						Push(Step, INDEX_NONE);
+					}
+					Length += AcrossLength;
+					Push(End, INDEX_NONE);
+				}
+				Trace->End = EVoxelHydrologyEnd::ValleyRiver;
+				Trace->Mouth = End;
+				break;
+			}
 		}
 		if (Length > Settings.MaxRiverLength)
 		{
@@ -1056,7 +2006,7 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 		TSharedPtr<const FVoxelHydrologyLake> Lake = Cache ? Cache->FindLake(Cell) : nullptr;
 		if (!Lake.IsValid())
 		{
-			const TSharedRef<const FVoxelHydrologyLake> Made = MakeLake(Settings, Heights, Cell);
+			const TSharedRef<const FVoxelHydrologyLake> Made = MakeLake(Settings, Heights, Cell, Cache);
 			Lake = Cache ? Cache->StoreLake(Made).ToSharedPtr() : Made.ToSharedPtr();
 		}
 		const int32 LakeIndex = Trace->Lakes.Add(Lake);
@@ -1154,7 +2104,8 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 
 	Trace->Length = Length;
 	Trace->Fall = Cells.Num() > 0 ? Heights.At(Trace->Spring) - Heights.At(Cells.Last()) : 0.0;
-	const bool bEndsInWater = Trace->End == EVoxelHydrologyEnd::Sea || (Trace->End == EVoxelHydrologyEnd::ClosedLake && bEndsUnderLake);
+	const bool bEndsInWater = Trace->End == EVoxelHydrologyEnd::Sea || Trace->End == EVoxelHydrologyEnd::ValleyRiver
+		|| (Trace->End == EVoxelHydrologyEnd::ClosedLake && bEndsUnderLake);
 	Trace->bKept = bEndsInWater && Length >= Settings.MinRiverLength && Length <= Settings.MaxRiverLength && Length > 0.0
 		&& Trace->Fall / Length <= Settings.MaxMeanGrade;
 	return Trace;
@@ -1272,6 +2223,7 @@ namespace VoxelHydrologyPrivate
 TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxelHydrologySettings& Settings, FVoxelHydrologyHeights& Heights, const FIntPoint& Mouth,
 	TConstArrayView<TSharedRef<const FVoxelHydrologyTrace>> Rivers)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_BuildSystem);
 	using namespace VoxelHydrologyPrivate;
 	using FShape = FVoxelConditioningLineShape;
 	const FVoxelHydrologyGround& Ground = Heights.GetGround();
@@ -1506,9 +2458,26 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		return System;
 	}
 
-	// The water the reaches meet: the sea and the kept lakes on the rivers' ways.
+	// The water the reaches meet: the sea and the kept lakes on the rivers' ways, and the valley river a system ends in.
 	TArray<FVoxelWaterBody> Bodies;
 	LakeBodies.GenerateValueArray(Bodies);
+	if (Ground.Valleys.IsValid() && Rivers.ContainsByPredicate([](const TSharedRef<const FVoxelHydrologyTrace>& River) { return River->End == EVoxelHydrologyEnd::ValleyRiver; }))
+	{
+		const FVector MouthAt = Heights.PlaceOf(Mouth);
+		const double Near = 4.0 * Heights.GetCellSize();
+		const FVoxelConditioningRegion Region = bRadial
+			? FVoxelConditioningRegion::OfCap(MouthAt, Near / FMath::Max(Ground.PlanetRadius, 1.0))
+			: FVoxelConditioningRegion::OfBox(FBox2D(FVector2D(MouthAt) - FVector2D(Near), FVector2D(MouthAt) + FVector2D(Near)));
+		TArray<TSharedRef<const FVoxelHydrologySystem>> ValleyRivers;
+		GatherValleyRivers(Settings, Ground, Region, nullptr, ValleyRivers);
+		for (const TSharedRef<const FVoxelHydrologySystem>& River : ValleyRivers)
+		{
+			for (const FVoxelHydrologyReach& Reach : River->Reaches)
+			{
+				Bodies.Add(Reach.Body);
+			}
+		}
+	}
 	const FVoxelWaterLevels Water = FVoxelWaterLevels::Make(Ground.GetSea(), Frame, FVoxelWaterLevels::WholeWorld(), MoveTemp(Bodies));
 	const auto GroundAt = [&Ground](const FVector& Place) { return Ground.HeightAt(Place); };
 	const auto BodyLevelAt = [&Water](const FVector& Place, double GroundHeight) { return FVoxelRiverCourse::GetBodyLevelAt(Water, Place, GroundHeight); };
@@ -1620,8 +2589,16 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		{
 			// The reach comes to the water it ends in at that water's level, as it comes to the sea's: ground a little
 			// over a lake's level would else put the surface under the lake's just before it, and the lake's water
-			// would stand over the river's where the footprints meet.
-			ChainParams.MinSurface = FMath::Max(ChainParams.MinSurface, BodyLevels[Num - 1] - ChainParams.BodyTuck);
+			// would stand over the river's where the footprints meet. Water whose level falls along the chain's tail in
+			// it (a valley river the brook runs into downstream) is met at its highest there, where the reach enters
+			// it: the reach is cut a few vertices in, and a bound from the tail's last point, further down the river,
+			// left it under the river's water where it ends (G268)
+			double EndBody = BodyLevels[Num - 1];
+			for (int32 Index = Num - 2; Index >= 0 && !FMath::IsNaN(BodyLevels[Index]); --Index)
+			{
+				EndBody = FMath::Max(EndBody, BodyLevels[Index]);
+			}
+			ChainParams.MinSurface = FMath::Max(ChainParams.MinSurface, EndBody - ChainParams.BodyTuck);
 		}
 		// The banks where the river will have them: the floor narrows at a head, which the taper of a first profile over
 		// level banks gives.
@@ -1813,6 +2790,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 void FVoxelHydrology::BuildRegion(const FVoxelHydrologySettings& InSettings, const FVoxelHydrologyGround& Ground, const FVoxelConditioningRegion& Region,
 	IVoxelHydrologyCache* Cache, FVoxelHydrologyRegion& Out)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelHydrology_BuildRegion);
 	using namespace VoxelHydrologyPrivate;
 	Out = FVoxelHydrologyRegion();
 	// A region of the world's own kind: a cap on a planet, a box on a heightmap world.
@@ -1893,6 +2871,24 @@ void FVoxelHydrology::BuildRegion(const FVoxelHydrologySettings& InSettings, con
 			{
 				Out.Systems.Add(System.ToSharedRef());
 				break;
+			}
+		}
+	}
+
+	// The valley rivers that reach the region (the valleys plan, D179): a piece a valley link, after the brooks' systems
+	if (Ground.Valleys.IsValid())
+	{
+		TArray<TSharedRef<const FVoxelHydrologySystem>> ValleyRivers;
+		GatherValleyRivers(Settings, Ground, Region, Cache, ValleyRivers);
+		for (const TSharedRef<const FVoxelHydrologySystem>& River : ValleyRivers)
+		{
+			for (const FVoxelHydrologyReach& Reach : River->Reaches)
+			{
+				if (MeetsRegion(Reach.Body, Region, Ground) || (Reach.Bed.IsValid() && MeetsRegion(*Reach.Bed, Region, Ground)))
+				{
+					Out.Systems.Add(River);
+					break;
+				}
 			}
 		}
 	}

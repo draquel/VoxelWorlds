@@ -1,6 +1,7 @@
 # Water System Architecture
 
-> State as of 2026-11-19 (G229: a lake's sheet cut to its shore, in "Lakes and river reaches drawn"); 2026-11-16
+> State as of 2026-11-22 (the valleys plan's V3 to V5: "Valley rivers", under "On a Planet"); 2026-11-19 (G229: a lake's
+> sheet cut to its shore, in "Lakes and river reaches drawn"); 2026-11-16
 > (the hydrology plan's H1 to H8: "Lakes and river reaches", "A chunk's water columns",
 > "Lakes and river reaches drawn", "The river and the lake placed by hand" and "Ponds and brooks from the seed", under
 > "On a Planet"; the water plan's W1, 2026-11-13: the material paragraphs; its W2: "The water levels"; the rest as of
@@ -111,6 +112,17 @@ static FVoxelData Water();        // Create water voxel (air + water flag)
 - Solid voxels never have water flags — they represent terrain under water
 - The `VOXEL_FLAG_UNDERGROUND` flag distinguishes cave interiors where water may not propagate
 - GPU generation runs the CPU fill pass's phases as compute shaders (`WaterColumnSeedCS`, `WaterLineSeedCS` on a planet, `WaterFloodSweepCS` / `WaterFloodSweepRadialCS`; `Shaders/Private/VoxelPostPasses.usf`), so both generators flag the same voxels
+- A chunk's descriptor holds, beside its generated voxels, a summary of its six faces for the pull across them (G307:
+  `FVoxelChunkFaceSummary`, `VoxelCore/Public/VoxelChunkFaceSummary.h`): per face a bit a voxel of its dry air (air
+  without the flag) and of its water-flagged voxels, each mask held as none, all or its bits. It describes the voxels
+  only, never the water's level. Generation builds it off the game thread (the CPU generation's worker, the tree
+  injector's, and for a GPU readback a worker once the voxels are stored: `LaunchFaceSummaryBuild`, installed only on the
+  array it read). Every write of the array drops it (`FChunkDescriptor::GetVoxelDataMutable`, `SetVoxel`,
+  `SetVoxelByIndex`, `DetachVoxelArray`, `SetResidentVoxelData` without one, `AllocateVoxelData`, `ClearVoxelData`), and the
+  pull's own flood installs it again with the voxels it flagged (`WithWaterAdded`). The residency changes (a uniform
+  collapse, far compression, their expansions) keep it, since the voxels stay the same. Edits, a save's edits and an
+  edit-driven flood live in the edit layer, which neither the pull nor the summary reads. A chunk without one (generated
+  with `voxel.Water.FaceSummary 0`) gets it built on the game thread at its first pull
 
 ---
 
@@ -147,6 +159,11 @@ Called at each mesh submit of a chunk, before its water tile update. Ensures con
 3. Seed the voxel and BFS flood fill within the chunk
 4. Returns true if any propagation occurred (the faces it flooded and the voxels, on request)
 
+Step 2 reads no voxel since G307: the face's dry air on this side (the chunk's face summary, "Key Semantics" above) is
+ANDed with the water on the neighbour's, and only the bits left are tested against the water's level
+(`VoxelWaterPullFaces::SummaryFace`; reading the voxels is `ScanFace`, the same seeds in the same order: the bit order is
+the scan's, B outer and A inner). A chunk whose summary is still on its way from a worker has its faces scanned.
+
 "Below water level" is the sea's test at the voxel, or, in a chunk a lake or a river reach may reach, the voxel
 against the level over its own column (`UVoxelChunkManager::IsVoxelUnderWater`, "A chunk's water columns" below), so
 the pull floods to the levels generation's fill did.
@@ -168,6 +185,61 @@ chunk queued for a mesh or meshing pulls when that mesh lands, and its voxels ar
 a pull that floods refreshes its water tile and queues on. The flood so reaches every dry air voxel below the sea connected
 to the sea through loaded chunks, whatever the order (before G70 each chunk pulled once). `voxel.Water.Stats` reports the
 second pulls (`GetWaterRepullStats`). Tests: `Streaming.Water.PullOrder.Plane`, `.Planet`.
+
+**What the water costs a mesh submit (G294, 2026-11-26).** The pull and the tile's mask run on the game thread inside
+each submit (`OnChunkMeshingComplete`), and they, not the renderer, were most of what a submit cost: in a traced teleport
+onto fresh ground on VoxelDemo (931 submits, the `VoxelSubmit_*` and `VoxelWater_*` scopes) the submits took 583 to 619
+ms, 390 to 417 of it the water's, and of that 300 to 323 ms the tile's column mask, 0.76 to 0.82 ms at each of the 393
+submits of a chunk under the sea's level. Both walks read a 64-voxel chunk's 1 MB of voxels with a slice's stride (16 KB)
+between steps: the mask walked up each column to its first water, the pull's four side faces along their columns. Both
+walk in the array's order now: the mask a slice at a time, each voxel read as its packed word into a word a column so
+the loop vectorizes, and the face scan a row at a time (the seeds come in another order and flood the same voxels). The
+masks and the flood are the same, voxel for voxel (`Meshing.Water.ColumnMaskOrder`, and
+`Streaming.Water.PullOrder.StridedScansSame`: the plane's sea and a lake streamed with each walk, 48 chunks and 736,658
+and 496,112 flags each, none different); `voxel.Water.StridedScans 1` walks as before, for an A/B. Alternated in one
+editor, three teleports a side: the submits 350 to 366 ms against 583 to 619 (a submit 376 to 393 µs against 627 to
+665), the mask 206 to 222 µs against 763 to 823, the same 931 submits and 393 masks. The face scan gained less (202 to
+205 µs a pull against 235 to 249): its X faces read a cache line a voxel in either order, and it runs about 1,300 times a
+teleport, the submits' pulls and the second pulls' (G307, below). A planet has no water tiles, and its pull costs more (319
+to 337 µs a pull against 406 to 431 before, 2,200 to 2,300 pulls a teleport on `Review_Planet`: its sea is a sphere, so the
+Z clamp of the faces does not apply); a block world's mask and pull as the plane's (`Review_Cubic`: the mask 157 to 166
+µs against 685).
+
+**The faces' summaries (G307, 2026-11-29).** None of those pulls seeded: since G129 and G132 the sea comes with
+generation, so the face scan read about 4,500 faces a VoxelDemo teleport to find nothing. Counted
+(`voxel.Water.PullCensus`): of the 4,467 faces its 1,309 pulls tested, 2,017 held dry air under the water's level on the
+chunk's side (dry caves, and air below the sea's height under land, which the level test cannot tell from the sea's own),
+32 held water across, 7 both, and 75 voxels were tested against the level; on `Review_Planet` 9,363 faces, 4,672, 1,692
+and 876, 20,238 level tests; at a lake 4.5 km out on VoxelDemo (level 6,886, 4.95 ha) 2,939 faces, 1,052, 441, 264; at a
+valley river 5.7 km out one second pull seeded, 14 voxels on one face, a flood of 197. Queueing a second pull only across
+a face whose water changed would have read the face all the same. So the pull now reads no voxel to find its seeds: it
+ANDs the chunk's face summary of dry air with the neighbour's of water ("Key Semantics" above) and tests the level at
+the bits left (`VoxelWaterPullFaces::SummaryFace`), the same seeds in the same order as the scan (`ScanFace`); the flood is
+unchanged. The summaries are 1.06 to 1.56 MB for the 914 to 1,144 chunks VoxelDemo's and the planet's sessions held, 1.2
+to 1.6 KB a chunk (a mask a face held as none, all or its bits; 512 B a mask of bits on a 64-voxel chunk). A build reads
+the six faces, about 0.2 ms a 64-voxel chunk from memory (the X faces a cache line a voxel), on the generation's worker,
+or for a GPU readback on a worker after the install; the game thread waits for none (built in the readbacks' uniformity
+pass, the game thread waited for it there: 95 ms more of that pass a VoxelDemo teleport). A chunk whose summary is still
+on its way has its faces scanned: about 2 % of the faces a teleport (190 of 10,334 on VoxelDemo, 272 of 16,599 on the
+planet). `voxel.Water.FaceSummary 0` scans as before and builds none; `voxel.Water.FaceSummaryVerify 1` compares every pull's
+seeds with the scan's (0 of 3,016 and of 4,099 pulls differed in a teleport, 0 at the lake and the river). The two
+alternated in one editor, three traced teleports a side (`play_trace.py`, `Scripts/qa/water_pulls.py`): on VoxelDemo the
+face scans 155 to 161 ms a teleport (118 to 124 µs a pull) against 4.3 to 5.3 (3.3 to 4.0 µs), `ProcessWaterRepulls` 511 to
+532 µs a tick for about 8 s against 19 to 21, the submits' water 141 to 145 ms against 118 to 120; on the planet 510 to 518
+ms (221 to 224 µs) against 35 to 42 (15 to 18 µs: the faces scanned while a summary was on its way), the second pulls 971
+to 999 µs a tick for about 10 s against 70 to 79, the submits' water 159 to 163 ms against 59 to 65. The readbacks' pass
+the same (18 to 31 ms a teleport either way), the same 931 and 1,053 submits, the same pulls; the frame's P95 over the
+teleport's first ten seconds within the spread (22.2 to 24.6 ms against 22.0 to 25.0). At the lake the face scans 117 to 122 ms
+against 4.6 to 4.7. Walking, a player gains little: on VoxelDemo the scans were 199 to 222 ms a minute (about 0.06 ms
+a frame) and 1.4 to 2.2 % of the frames at or over P99, against 6.4 to 6.9 ms and 0.06 to 0.2 %; on the planet 191 to 198
+against 11; the walk's frame P95 and P99 within their spread either way. Before the change, in a session of
+its own, the scan was 210 to 218 µs a pull on VoxelDemo and 320 to 333 on the planet: its loop now lives in `ScanFace` and
+runs faster in the same reads (118 to 124 and 221 to 224 µs), which the A/B's 0 side measures. The flags are the same
+voxel for voxel (`Streaming.Water.PullOrder.FaceSummarySame`: the plane's sea with a dig that opens the seabed across a
+chunk face, a fill, a sealed basin and the edits' save and load; a sea over caves, whose pulls seed 14,594 voxels; a lake,
+a block world's sea, the planet's sea and a lake on it), and the summaries' seeds the scan's
+(`Streaming.Water.PullFaces.SummaryMatchesScan`: no water across, all water, a waterline, a body above the sea, random
+voxels; `Core.FaceSummary.*`: the bits against the voxels, the flood's update, every write of the descriptor).
 
 ### Edit-Triggered Propagation
 
@@ -452,7 +524,9 @@ drawn by one mesh of its own, made from its record, with an underside; the sea's
   (`OnWaterBodiesChanged`'s cause) and when the viewer has moved an eighth of that distance, a body whose record is
   the same keeps its component, and one beyond the distance loses it. Nothing is made on a dedicated server, in an
   editor world, or with neither material set (`UVoxelChunkManager::DrawsWaterBodies`). `voxel.Water.BodyMeshes 0`
-  hides them; `voxel.Water.Stats` counts them.
+  hides them; `voxel.Water.Stats` counts them. With the chunk manager's tick budget (G282, `voxel.Stream.TickBudgetMs`) a body's mesh is built on the thread
+  pool and its component made within the budget, the nearest first (one valley river's mesh took 10 to 14 ms of a tick on
+  VoxelDemo); without one, in the tick as before.
 - **The tiles stay the sea's.** A tile's column mask takes a chunk's flagged columns; where the chunk has water
   columns of its own (a body may reach it), a column counts only when its level is the sea's
   (`UpdateWaterTileContribution`), so no tile draws under a lake or a river and the sea's tile beside a river mouth is
@@ -595,9 +669,21 @@ world that names none has no generator, no source and no term in its fingerprint
     hollow's surroundings crosses (never over the hollow's own rim); the footprint is the cells it took under the
     level and one fine cell round them; the level is `LakeLevelMarginVoxels` under the rim and under every ground on
     the footprint's edge, read a voxel apart. Off a block world the footprint carries the natural ground at its
-    cells' corners and centres, for the sheet to be cut to the shore (G229, "Lakes and river reaches drawn"). A lake
+    cells' corners and centres, for the sheet to be cut to the shore (G229, "Lakes and river reaches drawn"). On a
+    heightmap world the fine flood keeps the lake's cells in arrays over the box of the hollow's surroundings and reads
+    the ground once a place: the shore's centres are the flood's cells and its corners the edge's points, a height taken
+    again only where the place's coordinates are the same bits (`MakeFineBody`, G318, "What it costs"); a planet's fine
+    grid lies on a tangent plane and its flood keeps hash maps. A lake
     is a body when its water is `MinLakeDepthVoxels` deep and covers
-    `MinLakeArea`. A lake is found by any descent that comes to its pit, a river's or not.
+    `MinLakeArea`. A lake is found by any descent that comes to its pit, a river's or not. A hollow that descents reach
+    at two pits is made once (G326): the network keeps a lake by its pit and the hollow it was made for by its lowest
+    cell (`FVoxelHydrologyHollow`), and a second pit's lake takes the first's: the whole lake when a flood of its
+    chain is to start at a cell a lake's last flood started at, its own lowest cell (the floods are the cell's and
+    the ground's alone, so that flood would find that lake and end the chain), else the body alone once its own floods
+    found the same hollow (`FVoxelHydrology::IsSameHollow`: the lowest cell, its ground, the rim, the closure and every
+    cell; the body reads nothing else), the shape shared, not copied. Every lake is field for field the one its pit
+    makes alone; in a build that works each out once (`voxel.Water.Hydrology.WarmUpOnce`) the hollow is claimed as a
+    lake is by its pit, so two threads make its body once (`voxel.Water.Hydrology.LakeByHollow`, "What it costs").
   - *River systems* (`BuildSystem`, a `FVoxelHydrologySystem`): the rivers that end at one mouth form a tree, and a
     river reach is a chain of it between a spring, a join, a lake and the mouth. A reach's floor is as wide as the
     springs that drain through it (`HalfWidthVoxels`, wider by `HalfWidthGrowth` a doubling, to `MaxHalfWidthVoxels`).
@@ -650,7 +736,8 @@ world that names none has no generator, no source and no term in its fingerprint
     judges the result), and the engine's own check of a line on a block world (`FVoxelConditioningLineLimits::bBlockWorld`)
     refuses a system whose bed still breaks it.
 - **The network** (`FVoxelHydrologyNetwork`, VoxelStreaming) keeps what is worked out: a descent by its spring's
-  square, a lake by its pit, a system by its mouth, and by tile (`TileCells` cells) the bodies and beds that reach it.
+  square, a lake by its pit and its hollow by its lowest cell, a system by its mouth, and by tile (`TileCells` cells)
+  the bodies and beds that reach it.
   It is the world's source of generated bodies (`IVoxelWaterBodySource`) and of their beds (`IVoxelTerrainConditioner`,
   lines only), made by the chunk manager in `Initialize` and registered before `OnInitialized` fires, so a hand-placed
   river meets a generated lake and the game's POI layer reads the generated bodies. A complete gather works a missing
@@ -665,6 +752,15 @@ world that names none has no generator, no source and no term in its fingerprint
   from the viewers): the worker walks the region's tiles itself, so the asking thread does nothing more, and queues
   those that are not kept, the nearest to a place first, up to a limit per ask. `GetLoad` gives the cache's size and
   what is queued without walking the cache (`GetStats` walks every tile), so the asker can wait for an idle worker.
+  A reader about to test many small places it knows ahead has their tiles worked out together
+  (`IVoxelWaterBodySource::PrepareWaterBodies`, G297: the POI layer's road warm-up at a world's start, for the boxes
+  its blocks' sites will ask for): every region's missing tiles, each once, in one parallel build, the springs'
+  descents in batches small enough to spread over every worker (a build waits for its slowest batch, and a few dozen
+  tiles in batches of 16 squares left most workers idle). On VoxelDemo's start the 88 tiles the sites need cost 1.8 s
+  worked out a site's gather at a time on the game thread, about 0.6 s so, and 0.33 to 0.35 s since G318 (the slowest
+  single descent 0.38 s then, 0.09 to 0.10 s now).
+  The default for another source is a complete gather over each region in turn. Regions on a planet are not taken.
+  Such a build is a build that waits, as the start's warm-up is, and works the same way (below, "What it costs").
   On a planet (H8) a tile is a cell of a cube sphere grid of its own, about `TileCells` cells wide, and its region
   the cap round it; the gathers, the warm-up, the announcements and `HoldsWaterBodiesOnSphere` take caps. What costs
   nothing on a plane (the tiles of a box are a rectangle) is a flood through the tiles' neighbours there, so three
@@ -691,9 +787,103 @@ world that names none has no generator, no source and no term in its fingerprint
 - **What it costs.** On the demo at the default lattice a tile (0.15 km2) takes about 0.3 ms of one core to work
   out (the descents, the floods, the systems' profiles), four times that at a spring every 24 cells; the bodies of a
   region depend on the ground 1.6 km round it at the default longest river. A world's start works out the tiles
-  round it and, for the game layer's placement, those within 11 km in parallel: about half a second with the roads'
-  warm-up, which reads the bodies of its searches' boxes. `voxel.Water.Stats` reports the network (tiles, springs, rivers, systems, lakes, who worked the tiles
-  out); `voxel.Water.Hydrology.Survey` works a window out, reads every river reach back against the plan's rules and
+  round it (32 on the demo, the chunk manager's warm-up) and, for the game layer's placement, those within 11 km
+  (2,644, the POI layer's), each in one build that waits, before the roads' warm-up, which reads the bodies of its
+  searches' boxes (prepared regions, above). A build that waits traces the springs' descents first, 16 lattice
+  squares a batch on the task workers, each batch keeping the ground heights it reads, then works out each tile's
+  region, which builds the river systems of the mouths near it; it returns when the last of either is done.
+  *The start's build (G312).* Until G312 every thread that missed a lake, a river system or a valley river piece
+  worked it out and the first stored was kept: the demo's start built its 408 river systems 728 to 769 times (8.2 to
+  11.0 s of the threads in its tiles' pass), and every tile looked its few hundred descents up under the network's
+  one lock (a block world's 2,644 tiles spent 2.9 s of the threads in those lookups, an island's 3.0 s). Now a build
+  that waits works each lake, system and valley river piece out once (the first thread that misses one claims it and
+  the others that want it wait for its store; working one out reads nothing kept, so no thread waits while it holds
+  a claim; `voxel.Water.Hydrology.WarmUpOnce`), and its tiles read the descents it traced from a copy taken when the
+  descents are done, without the lock (`WarmUpTilesUnlocked`, `FTracedCache`). Each record is a pure function of its
+  key and the first stored was always the one kept, so the network is the same, field for field
+  (`voxel.Water.Hydrology.Digest`; `Streaming.Hydrology.BuildOnce`: a plane, a plane with valleys and a planet warmed
+  eleven ways, from 16 a batch on every thread to a square a batch and one thread). With both switches at 0 and 1 by
+  turns in one editor (`Scripts/qa/warmup_ab.py`, fresh worlds): the demo's warm-up 1,275 to 1,451 ms against 1,117 to
+  1,153 (its tiles' pass 450 to 555 against 235 to 248), the pawn standing 2.87 s against 2.60 (medians of five); the
+  review block world's 420 to 460 against 287 to 295, standing 1.26 s against 1.09; the review island's 175 to 181
+  against 19; the review planet's 100 to 105 against 80 to 81 (its first build 89 to 93 against 80 to 89; standing 1.25 s against 1.21). What was left was the descents': on the demo
+  0.8 to 0.9 s, 12.7 to 14.6 s of the threads, of which each lake's second flood on the fine grid (`MakeLakeBody`, a
+  ground height every two voxels) was 10.7 s, and the slowest single descent 0.3 to 0.45 s (G318, below). Smaller batches do
+  not help: 4 squares a batch cost 13 % more of the threads and were slower, and spreading them
+  (`voxel.Water.Hydrology.WarmUpBatchSquares 0`, as prepared regions are) leaves the demo's 2,644 tiles at 16 a batch
+  and gave its small first build nothing (its time is one descent's chain of lakes). A dedicated server process
+  threads no `ParallelFor` (`FApp::ShouldUseThreadingForPerformance`: its task workers stay idle), so it runs its
+  builds that wait on 4 threads of the build's own beside its game thread, made for the build and ended with it
+  (`voxel.Water.Hydrology.WarmUpServerThreads`, 4 since D203; read only in a dedicated server process: PIE, a listen
+  server, a `-game` client and the headless suite build on the task workers whatever it says). The demo's server
+  process (`Scripts/qa/server_process.py`, the default and 0 alternated): its four builds that wait 2.63 to 2.71 s of
+  its start (the warm-up 1.58 to 1.64 s) for 11.0 to 11.3 s of the threads, against 8.37 to 8.45 s (5.66 to 5.73 s)
+  on its game thread alone; its map loaded in 3.47 to 3.57 s against 9.21 to 9.34, so its first player joins 5.7 to
+  5.8 s sooner; the process holds about 40 threads before the build and after it, 4 more while it runs; the same digests
+  of every build and the same survey on the server and its client. 0 gives the serial build back and a deployment
+  sets its own number, both on the server's command line
+  (`-ini:Engine:[ConsoleVariables]:voxel.Water.Hydrology.WarmUpServerThreads=<n>`; 16 threads 2.13 s for 23.2 to
+  23.6 s of the threads, worth it only on a machine that hosts one server).
+  *A lake's second flood (G318).* The demo's start warm-up made 980 lakes, 408 of them deep and wide enough on the
+  generator's grid for the fine flood (192 kept as bodies, the others dropped after it), and the fine floods were 10.4
+  to 11.7 s of the descents' 12.5 to 13.9 s of the threads; the floods on the generator's grid 0.9 s. Counted inside
+  them (`voxel.Water.Hydrology.LakeBench`, below): 85 % ground reads, 5.6 million of them (2.3 million the flood's, 0.4
+  million the edge's, 2.9 million the shore's), each 1.5 µs on the warm-up's 18 workers against 0.4 µs on one thread
+  alone; the rest the flood's hash maps and the footprint's set. Two causes, two changes, neither changing a body. (1)
+  Every ground read of a world with valleys looks up the valleys' reach of its tile (`FVoxelValleyNetwork::ApplyToHeight`),
+  under one read lock and with a reference counted on the shared reach: alone the carve is 0.05 µs a read, with 18
+  workers reading 2.3 µs, the lock's and the count's cache line passed from core to core. A thread now keeps the tile
+  it read last and reads it again with neither (`voxel.World.Valleys.ReachPerThread`; `WORLD_MODES.md`, "Valleys"):
+  0.03 µs with every worker reading, a whole ground read 0.45 µs against 0.9, the same heights to the bit. It speeds
+  every reader of the ground on the workers, the tiles' river systems too. (2) On a heightmap world the fine flood keeps
+  its cells in arrays and reads each place once (`voxel.Water.Hydrology.LakeFineGrid`; above, "A lake's water"): the
+  shore's reads 1.4 million against 2.9, the edge's 0.25 against 0.38, no cell out of its box; a lake holds 9 bytes a
+  cell of its box while it is made (12,900 cells, 116 KB, a lake of the demo's start on average; the largest of a played demo world's 3,138 lakes 249,000 cells, 2.2 MB), nothing
+  after. With both switches at 0 and 1 by turns in one editor (`Scripts/qa/warmup_ab.py`, fresh worlds, four starts a
+  side): the warm-up 1,031 to 1,131 ms against 439 to 470, its descents 807 to 898 ms against 301 to 322 (12.5 to 13.9
+  s of the threads against 4.3 to 4.5; the fine floods 10.4 to 11.7 s against 3.0 to 3.1, the slowest single descent
+  368 to 397 ms against 90 to 99), its tiles' pass 224 to 246 ms against 136 to 148 (3.9 to 4.3 s of the threads
+  against 2.3 to 2.5), the road warm-up's second round of prepared regions 478 to 500 ms against 225 to 240 (its
+  slowest descent 233 to 251 ms against 93 to 101), the roads' warm-up 748 to 783 ms against 410 to 432, and the pawn
+  standing 2.56 s against 1.44 (medians; the PIE start 2.28 s against 1.17). The editor's first start, not counted, stood
+  at 11.2 s on the old path and 9.9 s on the new, its warm-up 1,158 ms against 444. A dedicated server process (`Scripts/qa/server_process.py`, the sides alternated, alone and with a client): its four
+  builds that wait 1.59 to 1.60 s of its start against 2.71 to 2.75 (the warm-up 967 to 971 ms against 1,633 to 1,655,
+  3.1 s of the threads against 5.9 to 6.0), its map loaded in 2.35 to 2.36 s against 3.46 to 3.51. The same
+  network either way: every build's digest at each switch's value, the surveys `AFC8A5F5`, `42F283BE` and `F7C71A2F`,
+  and every lake of the network made again on both paths compared field for field (`LakeBench compare`: VoxelDemo's
+  3,138, the review block world's 1,446, the review planet's 99; `Generation.Hydrology.FineGridBodies`
+  over a plane, a plane with valleys, an island, a block world and a planet, three seeds each).
+  `FVoxelHydrology::Version` stays 2. What is left in the descents is the ground the fine flood must read, 2.3 million
+  places on the demo's start (1.3 s of the threads).
+  *A hollow reached at two pits (G326).* Lakes were kept by pit alone, so a hollow that descents reach at two pits was
+  made twice, both floods, the same body both times. A played demo world's network (3,355 lakes, made again by
+  `LakeBench` with the old path's network) held 63 such repeats, their bodies 1,531 ms of the fine floods' 13,041 ms
+  on the workers (12 %, as G318 counted on a smaller one, 43 of 2,332); their floods on the generator's grid 12 ms of
+  2,932. Where a repeat is known: one before any flood (its pit is the cell a lake's last flood started at), three after
+  their first flood (a closed lake's chain comes to such a cell), 59 only after their own floods (an open lake's flood
+  from another pit counts other cells: the body alone is the same), so what there is to save is the body. Now the
+  second pit takes the first's (above, "A lake's water"; `voxel.Water.Hydrology.LakeByHollow`, 0 the old path, read at
+  each lake). On the demo's start the warm-up's 980 lakes hold 15 repeats (408 fine floods become 395, the bodies 2.8
+  s of the threads against 3.0 to 3.1) and the smaller builds' batches lose the body their two pits made one after the
+  other: alternated in one editor on fresh worlds (`Scripts/qa/warmup_ab.py`, four starts a side), the first warm-up
+  99 to 103 ms against 128 to 130, the road warm-up's second round of prepared regions 150 to 160 ms against 228 to
+  239 (its slowest batch 98 to 107 against 179 to 190), the roads' warm-up 305 to 317 ms against 411 to 422 and the
+  pawn standing 1.29 to 1.31 s against 1.44 to 1.46; the big warm-up 441 to 445 ms against 442 to 455, inside its
+  spread. The repeats' shapes (14.9 MB on a played demo world) are shared, not copied. The same lakes: every lake of
+  the networks played on the demo, the review block world and the review planet field for field with the one its pit
+  makes alone (`LakeBench`, 4,289, 1,882 and 99), the surveys `AFC8A5F5`, `42F283BE` and `F7C71A2F`,
+  `Generation.Hydrology.HollowFromAlone` and `Streaming.Hydrology.HollowNetwork`; `Streaming.Hydrology.HollowThreads`
+  asks for a hollow's two pits from two threads at once. The review block world's start has no repeat, its played
+  network 7 (78 ms); the review planet none. `FVoxelHydrology::Version` stays 2.
+  Each build that waits logs how its time divided
+  ("Hydrology: a build that waited": the descents, the slowest batch and descent, the tiles, the systems built, what
+  was worked out again, the waits) and what its lakes cost ("... its lakes": the floods, the fine floods and their ground
+  reads, outside shipping builds), and `voxel.Water.Hydrology.BuildDigest 1` adds the digests of its tiles and of the
+  cache; `voxel.Water.Hydrology.LakeBench` makes every lake a network keeps again from its pit (`compare`: both fine
+  floods, each field for field with the network's; `probe`: what one ground read costs alone and with every worker
+  reading; with each run, the lakes a network that keeps them by their hollow takes from one made before, checked
+  field for field; `Scripts/qa/lake_bench.py`). `voxel.Water.Stats` reports the network (tiles, springs, rivers, systems, lakes, who worked the tiles
+  out, what was worked out twice); `voxel.Water.Hydrology.Survey` works a window out, reads every river reach back against the plan's rules and
   logs a digest two machines compare; `voxel.Water.Hydrology.TraceSync 1` logs who had a tile worked out on the game
   thread.
 
@@ -702,7 +892,9 @@ into a lower one, the depth, width and span caps, a dip too shallow; no column o
 `.Regions` (rolling ground with a sea: two regions that overlap, a region round both and a run with a cache another
 region filled give each body with the same record; every river reach against the rules; a cap no bed keeps refuses
 every system whole), `.Fingerprint`; `Streaming.Hydrology.Network` (the gathers by need, the worker, the
-announcements, the warm-up, the counters), `.World` (a streamed plane: the network there at the registration, a
+announcements, the warm-up, the counters), `.BuildOnce` (G312: a build that waits makes the same network whatever its
+batching, its threads and its switches, on a plane, a plane with valleys and a planet, and prepared regions the same;
+once-only works nothing out twice), `.World` (a streamed plane: the network there at the registration, a
 generated lake's and a river reach's voxels flagged and sampled, no tile worked out on the game thread along a walk);
 in the POI layer `POI.WaterBodies.Source`. For H8: `Core.CubeSphere.AdjacentCells` (every cell's neighbour has the cell
 among its own, eight of them but seven round a cube's corner; the cap gather against a count of all cells);
@@ -713,6 +905,89 @@ with a cache give each body with the same record; the rules, with river reaches 
 a block a column, beds lowered for it); `Streaming.Hydrology.Planet`, `.Cubic` (a streamed planet and a streamed
 block world: a generated lake's and a river reach's voxels flagged and sampled, a gather over a cap, no tile worked
 out on the game thread along a walk). The gate in a play world is `Scripts/qa/hydrology_gate.py`.
+
+**Valley rivers (the valleys plan's V3, 2026-11-22; D179).** A world with valleys (`WORLD_MODES.md`, "Valleys") and
+hydrology has a river on the floor of every valley, which the brooks run into. A traced river is one system a mouth,
+whole or not at all; a valley has no length bound, so its river is made a link at a time.
+
+- **A piece a link** (`FVoxelHydrology::BuildValleyRiver`, `VoxelHydrologyValleys.cpp`; a system with
+  `bValleyRiver`, its mouth the link's cell, one reach). The link's curve from the network (`FVoxelValleySegment`s,
+  upper node to lower; a head's from half the link on, where its floor is whole) is cut back at both ends to a
+  straight chord into its node, rounded to a radius the winding fits inside, wound across the floor (the room is
+  `RiverWinding` of the floor's half width less the river's and the bank, `RiverHalfWaves` half waves, nothing at the
+  two nodes), and rounded again to the bend bound's turn (`FVoxelConditioningLineShape::RoundCorners`). A node's
+  corner is split between the piece in and the piece out and rounding keeps a line's ends, hence the chords; the
+  footprint and the bed are round at the node and cover the corner's outside. Where the winding still folds on a
+  tight bend and the course breaks the bound, the piece winds over half the room, a quarter, then none: no piece is
+  refused, a valley is never dry. The width is the segment's river half width (by drainage, the network's).
+- **Its surface** is the floor or the ground there, whichever is lower, less `SurfaceBelowGroundVoxels`, held from
+  falling under a tuck under the sea, and never rising: from its upper node's level to its lower node's, so the
+  pieces meet at each node at one place and one level, and a piece into a coast ends a tuck under the sea. A node's
+  level is the same whichever piece asks: its own floor or ground (whichever is lower) less the margin, and no
+  higher than the level of any valley link into it, so it never stands over a node upstream (since V4: taken from the
+  node's own ground alone, a node a neighbouring valley's drowned mouth had cut low left a piece of the demo 1.7 m
+  under the next). A head starts at its own first place and no lower than the node it runs to. A coast's
+  floor lies `MinFloorHeight` under the sea, so a valley comes down to a drowned mouth (a flat at the sea's very level
+  is neither sea nor land, and a river reaching it would end on land), and a piece into a coast keeps only the
+  `BodyVertices` past the shore that a brook keeps inside the body it ends in (and ends at the last of them still under
+  the sea, where the seabed rises over the water again past the shore); a head with no more than two places on land is
+  no river (a valley of one link at a coast, its head half way along where the ground is already under the sea:
+  refused as "a valley river that starts in the sea"). A piece that another comes into is kept however short, at the
+  sea's level from its start, and the piece into it ends at that level (G268: refused, it left the piece above ending
+  on land; kept at its node's level, it dropped to the sea over the sea's own water). A head
+  starts from nothing over `HeadLength`. The bed is the surface less the depth, lowered through the bends as a
+  brook's (rule 8, `FVoxelConditioningLineShape::HoldBedThroughBends`, shared with `MakeRiverProfile`), a lower-only
+  line with the brooks' band and cave depth. The reach's id is `MakeValleyReachId` (the seed and the link), its bed
+  line's `MakeValleyBedLineId`, apart from the brooks'.
+- **The brooks.** A descent that comes into a valley river's water ends there (`EVoxelHydrologyEnd::ValleyRiver`):
+  the river is made as one that ends in the sea, its reaches meeting the valley river's pieces near its mouth as
+  water. `TraceSpring` gathers the pieces within the longest river of the spring. A descent that comes onto a valley's
+  floor (within a segment's `FloorHalfWidth` of its centre curve: `FVoxelValleyNetwork::FindFloorAt`, the point query's
+  buckets) ends at that floor's piece too, led straight across the floor to its water a cell at a time, each step to
+  the neighbour nearest the piece's nearest vertex from the cell it leaves, so the way on from a floor cell is that
+  cell's alone and two descents never disagree there; a walk that comes back to a cell the descent has been on (a
+  hollow's saddle on a flat floor, or the river's water a little past its floor where its course runs straight into
+  a node) ends the descent at that cell's first visit (G267, G268: on a floor level across the steepest way on ran
+  down the valley beside the river for up to a kilometre, and on floors dead flat at `MinFloorHeight` over the sea a
+  descent wandered and turned back on itself, its system refused). A brook ending in water whose level falls along the
+  chain's tail in it, as a valley river's does downstream, is bounded under by the tail's highest level less the tuck,
+  where the reach enters it, not by the level at the tail's last point further down (G268). A cell is the sea's when
+  its ground lies strictly under the sea's level, as the sea covers it (`FVoxelHydrologyHeights::IsSea`; G268: a
+  valley floor falling through the sea's level put a cell's float altitude at the level itself).
+- **The network** keeps the pieces by link (`IVoxelHydrologyCache::FindValleyRiver` / `StoreValleyRiver`) beside
+  the systems; a region (`FVoxelHydrology::GatherValleyRivers`, `BuildRegion`) holds the pieces of the links whose
+  segments reach it. A piece depends on its link alone, so any region, tiling or cache gives it the same record.
+- **Drawn** out to `ValleyRiverDrawDistance` (6 km; `FVoxelWaterBody::DrawDistance`, which a body's source may set
+  and the chunk manager's body meshes read before the kind's distance), a brook's 2.5 km being too short for a river
+  seen from the hills.
+- **On a planet** (the valleys plan's V5) a piece is worked on the datum sphere: the network's points lie on it (its
+  centre's frame), every point of the course is brought back onto it after each sampling, rounding and winding (a mean
+  of points on a sphere lies under it, as a brook's chain is shaped), the winding runs across the course on the plane
+  tangent at each point (up x along), the vertices are directions and the levels the altitude plus the datum radius,
+  the bed a planet line (`bRadial`) whose check reads a segment's sag. A node's neighbours are the lattice's on the
+  sphere (`FVoxelValleyNetwork::GetNeighbour`), so a node's level is the same from both sides of a face's edge. A
+  region is a cap (`GatherValleyRivers` takes the conditioning's region, a box or a cap; a cap's links by the chord
+  round its middle), and a descent ends in a piece's water by `SampleOnSphere`.
+- **On a block world** a piece's bed steps a block a column at most, as a brook's does: after the bends a segment
+  steeper than `GetBlockBedGrade` has its higher end lowered, from the end up and from the start down; the course and
+  the surface are the smooth world's, and the bed's check is the block world's (`bBlockWorld`).
+- **The fingerprint** is the valleys' term (`FVoxelValleyNetwork::Version` 2 since V3, 3 since G268's fix: the same
+  settings make other bodies); a world with no valleys makes the bodies it did.
+
+Tests: `Generation.Hydrology.ValleyRivers.Pieces` (made hills falling to a sea, the network carved: every valley link
+has its piece or would start in the sea, no surface rises, a piece meets the piece below at the node and never under it, a head starts from
+nothing, a piece into a coast ends a tuck under the sea, the course keeps to its valley's floor, no bed breaks a
+line's limits, every head leads to the sea), `.Regions` (two regions that overlap and a run with a cache give each
+valley river the same id and vertices), `.Brooks` (descents end in a valley river, and every brook's end lies in
+water at its level, less at most the tuck, as does every valley river's round three mouths); in the game module
+`VoxelEngine.Valleys.Demo` reads the same rules on VoxelDemo's own valleys within 4 km of its spawn (the joints
+there are what the made hills did not have). On a made planet (`.Planet`): every valley link but those that start in
+the sea has its piece, its vertices directions, no surface rising, the pieces meeting at the nodes (across a face's
+edge too) and never under one another, heads from nothing, mouths a tuck under the sea, no bed note; two caps that
+overlap give the pieces they share the same. On a block world (`.Blocks`): no bed steps more than a block a column, the
+engine's check finds nothing, and the pieces are the smooth world's but for a bed lowered. The survey (`voxel.Water.Hydrology.Survey`) counts the pieces and reads
+them back against the same rules as any reach; `hydrology_gate.py --valleys [--swim=river]` plays a world with
+valleys given in memory, and VoxelDemo has them since V4.
 
 H1 changed no output: no world has a body, a gather with none is the sea's snapshot, and the gates read as the base
 (the plan's H1 result). The cost of the point gather was measured by `Streaming.Water.Bodies.Plane` and `.Planet` in a
@@ -848,7 +1123,9 @@ class FVoxelWaterTiles
 
 **Chunk loads or re-meshes** → `UpdateWaterTileContribution(ChunkCoord)`:
 1. Build partial mask from chunk voxel data via `BuildColumnMask()`: the edit-merged snapshot when the chunk has edits
-   (`GetVoxelSnapshot`; an edit-driven flood's water is in the edit layer, G59), else the generated voxels
+   (`GetVoxelSnapshot`; an edit-driven flood's water is in the edit layer, G59), else the generated voxels. It reads the
+   voxels in the array's order (G294, "What the water costs a mesh submit" above; `BuildColumnMaskByColumn` is the walk
+   before, for `voxel.Water.StridedScans`)
 2. `FVoxelWaterTiles::Contribute` stores it as the tile's `PartialMasks[Z]`, marks the tile dirty and queues it
 
 **Chunk unloads** → `RemoveWaterTileContribution(ChunkCoord)` (`FVoxelWaterTiles::Remove`):

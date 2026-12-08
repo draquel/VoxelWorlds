@@ -9,6 +9,15 @@
 #include "VoxelSeaSurface.h"
 #include "VoxelWaterLevels.h"
 #include "VoxelWorldConfiguration.h"
+#include "Testing/VoxelTestScopedCVar.h"
+#include "Misc/Crc.h"
+#include "Misc/Paths.h"
+#include "HAL/FileManager.h"
+#include "VoxelEditManager.h"
+#include "VoxelEditTypes.h"
+#include "VoxelCaveConfiguration.h"
+#include "VoxelMaterialRegistry.h"
+#include "VoxelWaterPropagation.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -28,6 +37,16 @@
 //   in its place, a footprint 4,800 uu across at the level the sea stood at, so the pull and the flood test a voxel
 //   against the level over its own column (the chunk's water columns): the flags are closed under that flood, and no
 //   voxel holds the flag over its column's level or outside the footprint.
+// - Streaming.Water.PullOrder.StridedScansSame (G294): the plane's sea and the lake's streamed twice, the pull's face scan
+//   in the array's order (the default) and along each face's columns as before G294 (voxel.Water.StridedScans 1): every
+//   chunk loaded in both holds the same water flags, voxel for voxel, and the same chunks are loaded.
+// - Streaming.Water.PullOrder.FaceSummarySame (G307): worlds streamed with the pull's seeds found from the faces' summaries
+//   (voxel.Water.FaceSummary 1, the default) and by reading the faces' voxels (0): the plane's sea (then a dig that opens
+//   the seabed to the sea across a chunk face, a fill plugging the sea and a sealed basin dug under it, and the edits' save
+//   and load), the plane's sea over caves (dry from generation: the pulls flood them across chunk faces, about 14,600
+//   seeds), a lake on the plane, a block world's sea, the planet's sea and a lake on the planet. Every chunk loaded in both
+//   holds the same flags, voxel for voxel; with the summaries every pull's seeds equal the scan's of the same pull, in
+//   order (voxel.Water.FaceSummaryVerify); every summary came with its chunk's generation, none built on the game thread.
 // ---------------------------------------------------------------------------
 
 namespace VoxelWaterPullOrderTestUtils
@@ -183,6 +202,390 @@ namespace VoxelWaterPullOrderTestUtils
 		Test.TestEqual(*FString::Printf(TEXT("%s: no flagged voxel over the water over its column"), Name), Result.Stray, static_cast<int64>(0));
 		Test.TestEqual(*FString::Printf(TEXT("%s: the queue drained"), Name), Result.Repulls.Pending, 0);
 	}
+}
+
+namespace VoxelWaterPullOrderTestUtils
+{
+	/** Per loaded chunk, a CRC of its water flags (one bit a voxel) and how many it holds. */
+	TMap<FIntVector, TPair<uint32, int32>> FlagDigests(VoxelTesting::FTestChunkWorld& W)
+	{
+		TMap<FIntVector, TPair<uint32, int32>> Out;
+		TArray<FIntVector> Loaded;
+		W.Manager->GetLoadedChunks(Loaded);
+		for (const FIntVector& Coord : Loaded)
+		{
+			const TSharedPtr<const TArray<FVoxelData>> Snapshot = W.Manager->GetVoxelSnapshot(Coord);
+			if (!Snapshot.IsValid())
+			{
+				continue;
+			}
+			TArray<uint8> Bits;
+			Bits.SetNumZeroed((Snapshot->Num() + 7) / 8);
+			int32 Flagged = 0;
+			for (int32 Index = 0; Index < Snapshot->Num(); ++Index)
+			{
+				if ((*Snapshot)[Index].HasWaterFlag())
+				{
+					Bits[Index / 8] |= static_cast<uint8>(1u << (Index % 8));
+					++Flagged;
+				}
+			}
+			Out.Add(Coord, TPair<uint32, int32>(FCrc::MemCrc32(Bits.GetData(), Bits.Num()), Flagged));
+		}
+		return Out;
+	}
+
+	/** Stream the world with the pull's scans in one order and take its flags. */
+	TMap<FIntVector, TPair<uint32, int32>> StreamFlags(FAutomationTestBase& Test, const FString& Name, int32 StridedScans,
+		TFunctionRef<void(VoxelTesting::FTestChunkWorld&)> Configure, TFunction<void(VoxelTesting::FTestChunkWorld&)> AddBodies)
+	{
+		const VoxelTesting::FScopedCVar Scans(TEXT("voxel.Water.StridedScans"), StridedScans);
+		VoxelTesting::FTestChunkWorld W;
+		W.Create(TEXT("WaterPullScans"));
+		Configure(W);
+		W.StartManager();
+		if (AddBodies)
+		{
+			AddBodies(W);
+		}
+		W.SetViewer(FVector(0.0, 0.0, -1200.0));
+		Test.TestTrue(*FString::Printf(TEXT("%s, strided scans %d: the pipeline settled"), *Name, StridedScans), W.Settle());
+		for (int32 Tick = 0; Tick < 600 && W.Manager->GetWaterRepullStats().Pending > 0; ++Tick)
+		{
+			W.Manager->TickComponent(1.0f / 60.0f, LEVELTICK_All, nullptr);
+		}
+		TMap<FIntVector, TPair<uint32, int32>> Flags = FlagDigests(W);
+		W.Stop();
+		return Flags;
+	}
+
+	/** The same flags from both scan orders. */
+	void RunScansSame(FAutomationTestBase& Test, const FString& Name, TFunctionRef<void(VoxelTesting::FTestChunkWorld&)> Configure,
+		TFunction<void(VoxelTesting::FTestChunkWorld&)> AddBodies = nullptr)
+	{
+		const TMap<FIntVector, TPair<uint32, int32>> InOrder = StreamFlags(Test, Name, 0, Configure, AddBodies);
+		const TMap<FIntVector, TPair<uint32, int32>> Strided = StreamFlags(Test, Name, 1, Configure, AddBodies);
+		int32 Common = 0;
+		int32 Differ = 0;
+		int64 Flagged = 0;
+		for (const TPair<FIntVector, TPair<uint32, int32>>& Pair : InOrder)
+		{
+			if (const TPair<uint32, int32>* Other = Strided.Find(Pair.Key))
+			{
+				++Common;
+				Flagged += Pair.Value.Value;
+				if (*Other != Pair.Value)
+				{
+					++Differ;
+					Test.AddError(FString::Printf(TEXT("%s: chunk %s holds %d flags in order, %d strided (CRC %08x, %08x)"), *Name,
+						*Pair.Key.ToString(), Pair.Value.Value, Other->Value, Pair.Value.Key, Other->Key));
+				}
+			}
+		}
+		Test.AddInfo(FString::Printf(TEXT("%s: %d chunks in order, %d strided, %d in both, %lld flagged voxels in them, %d differ"),
+			*Name, InOrder.Num(), Strided.Num(), Common, Flagged, Differ));
+		Test.TestEqual(*FString::Printf(TEXT("%s: the same chunks loaded"), *Name), Common, InOrder.Num());
+		Test.TestEqual(*FString::Printf(TEXT("%s: the same chunks loaded (strided)"), *Name), Common, Strided.Num());
+		Test.TestTrue(*FString::Printf(TEXT("%s: the sea floods (non-vacuous)"), *Name), Flagged > 10000);
+		Test.TestEqual(*FString::Printf(TEXT("%s: no chunk's flags differ"), *Name), Differ, 0);
+	}
+}
+
+namespace VoxelWaterPullOrderTestUtils
+{
+	/** Tick until streaming and the edit-driven water propagation have been idle for 90 ticks, and the second pulls drained. */
+	bool SettleAll(VoxelTesting::FTestChunkWorld& W)
+	{
+		if (!W.Settle())
+		{
+			return false;
+		}
+		const UVoxelWaterPropagation* Water = W.Manager->GetWaterPropagation();
+		int32 Idle = 0;
+		for (int32 Tick = 0; Tick < 3000 && Idle < 90; ++Tick)
+		{
+			W.Manager->TickComponent(1.0f / 60.0f, LEVELTICK_All, nullptr);
+			const bool bIdle = W.IsIdle() && W.Manager->GetWaterRepullStats().Pending == 0 && (!Water || !Water->HasPendingWork());
+			Idle = bIdle ? Idle + 1 : 0;
+			FPlatformProcess::Sleep(0.001f);
+		}
+		return Idle >= 90;
+	}
+
+	/** A player's sphere brush at full strength (Subtract digs, Add fills with stone). */
+	void Brush(VoxelTesting::FTestChunkWorld& W, const FVector& Center, float RadiusVoxels, EEditMode Mode)
+	{
+		UVoxelEditManager* Edits = W.Manager->GetEditManager();
+		const EEditSource Previous = Edits->GetEditSource();
+		Edits->SetEditSource(EEditSource::Player);
+		FVoxelBrushParams Params;
+		Params.Shape = EVoxelBrushShape::Sphere;
+		Params.Radius = RadiusVoxels * W.Config->VoxelSize;
+		Params.Strength = 1.0f;
+		Params.FalloffType = EVoxelBrushFalloff::Sharp;
+		Params.DensityDelta = 255;
+		Params.MaterialID = EVoxelMaterial::Stone;
+		Edits->ApplyBrushEdit(Center, Params, Mode);
+		Edits->SetEditSource(Previous);
+	}
+
+	/** The seabed's height under (X, Y) on the plane: the first solid edit-merged voxel down from Top. */
+	double SeabedZ(VoxelTesting::FTestChunkWorld& W, double X, double Y, double Top)
+	{
+		for (double Z = Top; Z > Top - 6000.0; Z -= W.Config->VoxelSize)
+		{
+			if (W.Manager->GetVoxelAt(FVector(X, Y, Z)).IsSolid())
+			{
+				return Z;
+			}
+		}
+		return Top - 6000.0;
+	}
+
+	/** What one world streamed with the face summaries on or off holds. */
+	struct FSummaryRun
+	{
+		TMap<FIntVector, TPair<uint32, int32>> Flags;
+		/** After the edits, and after their save and load. */
+		TMap<FIntVector, TPair<uint32, int32>> EditedFlags;
+		TMap<FIntVector, TPair<uint32, int32>> LoadedFlags;
+		UVoxelChunkManager::FWaterPullStats Pulls;
+		UVoxelChunkManager::FWaterRepullStats Repulls;
+		UVoxelChunkManager::FFaceSummaryMemory Memory;
+	};
+
+	/**
+	 * Stream a world with voxel.Water.FaceSummary at Summary (and with 1, voxel.Water.FaceSummaryVerify 1: every pull's seeds
+	 * from the summaries checked against the scan's), take its flags; with bEdits, then a dig that opens the seabed to the sea
+	 * across a chunk face, a fill that plugs the sea elsewhere and a dig under the plug (a sealed basin), the flags again, and
+	 * again after the edits' save and load.
+	 */
+	FSummaryRun StreamWithSummaries(FAutomationTestBase& Test, const FString& Name, int32 Summary,
+		TFunctionRef<void(VoxelTesting::FTestChunkWorld&)> Configure, TFunction<void(VoxelTesting::FTestChunkWorld&)> AddBodies,
+		const FVector& Viewer, bool bEdits)
+	{
+		const VoxelTesting::FScopedCVar Summaries(TEXT("voxel.Water.FaceSummary"), Summary);
+		const VoxelTesting::FScopedCVar Verify(TEXT("voxel.Water.FaceSummaryVerify"), Summary);
+		FSummaryRun Out;
+		VoxelTesting::FTestChunkWorld W;
+		W.Create(TEXT("WaterPullSummaries"));
+		Configure(W);
+		W.StartManager();
+		if (AddBodies)
+		{
+			AddBodies(W);
+		}
+		W.SetViewer(Viewer);
+		Test.TestTrue(*FString::Printf(TEXT("%s, summaries %d: the pipeline settled"), *Name, Summary), SettleAll(W));
+		Out.Flags = FlagDigests(W);
+		if (bEdits)
+		{
+			// A dig through the seabed on the chunk face X = 0 (it opens the rock under it to the sea), a fill over the seabed
+			// 1,000 uu away and a dig under it (sealed from the sea by the fill: it stays dry).
+			const double Top = W.Config->WaterLevel - 100.0;
+			const FVector DigAt(0.0, 300.0, SeabedZ(W, 0.0, 300.0, Top) - 2.0 * W.Config->VoxelSize);
+			Brush(W, DigAt, 4.0f, EEditMode::Subtract);
+			const FVector PlugAt(1000.0, -700.0, SeabedZ(W, 1000.0, -700.0, Top) + 2.0 * W.Config->VoxelSize);
+			Brush(W, PlugAt, 5.0f, EEditMode::Add);
+			Brush(W, PlugAt - FVector(0.0, 0.0, 5.0 * W.Config->VoxelSize), 2.5f, EEditMode::Subtract);
+			Test.TestTrue(*FString::Printf(TEXT("%s, summaries %d: settles after the edits"), *Name, Summary), SettleAll(W));
+			Out.EditedFlags = FlagDigests(W);
+			UVoxelEditManager* Edits = W.Manager->GetEditManager();
+			const FString Path = FPaths::Combine(FPaths::AutomationTransientDir(), FString::Printf(TEXT("WaterPullSummaries%d.edits.bin"), Summary));
+			Test.TestTrue(*FString::Printf(TEXT("%s, summaries %d: the edits save"), *Name, Summary), Edits->SaveEditsToFile(Path));
+			Test.TestTrue(*FString::Printf(TEXT("%s, summaries %d: the edits load"), *Name, Summary), Edits->LoadEditsFromFile(Path));
+			Test.TestTrue(*FString::Printf(TEXT("%s, summaries %d: settles after the load"), *Name, Summary), SettleAll(W));
+			IFileManager::Get().Delete(*Path);
+			Out.LoadedFlags = FlagDigests(W);
+		}
+		Out.Pulls = W.Manager->GetWaterPullStats();
+		Out.Repulls = W.Manager->GetWaterRepullStats();
+		Out.Memory = W.Manager->GetFaceSummaryMemory();
+		W.Stop();
+		return Out;
+	}
+
+	/** The chunks both maps hold, and how many of them differ (each logged). */
+	int32 CompareFlags(FAutomationTestBase& Test, const FString& What, const TMap<FIntVector, TPair<uint32, int32>>& Off,
+		const TMap<FIntVector, TPair<uint32, int32>>& On, int64& OutFlagged)
+	{
+		int32 Common = 0;
+		int32 Differ = 0;
+		OutFlagged = 0;
+		for (const TPair<FIntVector, TPair<uint32, int32>>& Pair : Off)
+		{
+			if (const TPair<uint32, int32>* Other = On.Find(Pair.Key))
+			{
+				++Common;
+				OutFlagged += Pair.Value.Value;
+				if (*Other != Pair.Value)
+				{
+					++Differ;
+					Test.AddError(FString::Printf(TEXT("%s: chunk %s holds %d flags with the scan, %d with the summaries"), *What,
+						*Pair.Key.ToString(), Pair.Value.Value, Other->Value));
+				}
+			}
+		}
+		Test.TestEqual(*FString::Printf(TEXT("%s: the same chunks loaded"), *What), Common, Off.Num());
+		Test.TestEqual(*FString::Printf(TEXT("%s: the same chunks loaded (summaries)"), *What), Common, On.Num());
+		Test.TestEqual(*FString::Printf(TEXT("%s: no chunk's flags differ"), *What), Differ, 0);
+		return Common;
+	}
+
+	/** The same flags with the summaries off and on; with them on every pull's seeds checked against the scan's. */
+	void RunSummariesSame(FAutomationTestBase& Test, const FString& Name, TFunctionRef<void(VoxelTesting::FTestChunkWorld&)> Configure,
+		TFunction<void(VoxelTesting::FTestChunkWorld&)> AddBodies, const FVector& Viewer, bool bEdits, bool bExpectSeeds)
+	{
+		const FSummaryRun Off = StreamWithSummaries(Test, Name, 0, Configure, AddBodies, Viewer, bEdits);
+		const FSummaryRun On = StreamWithSummaries(Test, Name, 1, Configure, AddBodies, Viewer, bEdits);
+		int64 Flagged = 0;
+		const int32 Common = CompareFlags(Test, Name, Off.Flags, On.Flags, Flagged);
+		Test.TestTrue(*FString::Printf(TEXT("%s: the water floods (non-vacuous)"), *Name), Flagged > 10000);
+		if (bEdits)
+		{
+			int64 Edited = 0;
+			int64 Loaded = 0;
+			CompareFlags(Test, Name + TEXT(" after the edits"), Off.EditedFlags, On.EditedFlags, Edited);
+			CompareFlags(Test, Name + TEXT(" after their save and load"), Off.LoadedFlags, On.LoadedFlags, Loaded);
+			Test.TestTrue(*FString::Printf(TEXT("%s: the edits flooded (non-vacuous)"), *Name), Edited > Flagged);
+		}
+		const UVoxelChunkManager::FWaterPullStats& P = On.Pulls;
+		Test.AddInfo(FString::Printf(TEXT("%s: %d chunks in both, %lld flagged voxels; scan: %lld pulls, %lld faces by the voxels, %lld level tests, %lld seeds in %lld pulls; summaries: %lld pulls, %lld faces by the summaries (%lld empty), %lld by the voxels, %lld level tests, %lld seeds in %lld pulls, %lld built on the game thread, %lld verified, %lld differed; %d summaries, %lld B; second pulls %lld / %lld run"),
+			*Name, Common, Flagged, Off.Pulls.Calls, Off.Pulls.VoxelFaces, Off.Pulls.LevelTests, Off.Pulls.Seeds, Off.Pulls.SeededPulls,
+			P.Calls, P.SummaryFaces, P.SummaryFacesEmpty, P.VoxelFaces, P.LevelTests, P.Seeds, P.SeededPulls, P.SummariesBuilt, P.Verified,
+			P.VerifyMismatches, On.Memory.ChunksWithSummary, On.Memory.Bytes, Off.Repulls.Run, On.Repulls.Run));
+		Test.TestEqual(*FString::Printf(TEXT("%s: the scan tests no face by summaries"), *Name), Off.Pulls.SummaryFaces, static_cast<int64>(0));
+		Test.TestEqual(*FString::Printf(TEXT("%s: the scan builds no summary"), *Name), Off.Memory.ChunksWithSummary, 0);
+		Test.TestTrue(*FString::Printf(TEXT("%s: the summaries test the faces"), *Name), P.SummaryFaces > 0);
+		Test.TestEqual(*FString::Printf(TEXT("%s: no face read by the voxels with the summaries on"), *Name), P.VoxelFaces, static_cast<int64>(0));
+		Test.TestEqual(*FString::Printf(TEXT("%s: no summary built on the game thread (generation built them)"), *Name), P.SummariesBuilt, static_cast<int64>(0));
+		Test.TestTrue(*FString::Printf(TEXT("%s: the pulls were verified"), *Name), P.Verified > 0);
+		// The counts of pulls and seeds follow the order the chunks finish meshing in, which differs run to run; the flags do
+		// not (G70), and each pull's seeds are checked against its own scan above.
+		Test.TestEqual(*FString::Printf(TEXT("%s: no pull's seeds differed from the scan's"), *Name), P.VerifyMismatches, static_cast<int64>(0));
+		if (bExpectSeeds)
+		{
+			Test.TestTrue(*FString::Printf(TEXT("%s: the pulls seeded (non-vacuous)"), *Name), P.Seeds > 0);
+		}
+	}
+}
+
+/**
+ * G307: the pull's seeds from the faces' summaries against the scan's, streamed: the plane's sea (with a dig that opens the
+ * seabed to the sea across a chunk face, a fill and a sealed basin under it, and the edits' save and load), the plane's sea
+ * over caves (which generation leaves dry and the pull floods across chunk faces), a lake on the plane, a block world's
+ * sea, the planet's sea and a lake on the planet. Every chunk holds the same flags, voxel for voxel, and every pull with the
+ * summaries seeded what the scan of the same pull seeded, in the same order (voxel.Water.FaceSummaryVerify).
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelWaterPullFaceSummarySameTest,
+	"VoxelWorlds.Streaming.Water.PullOrder.FaceSummarySame",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelWaterPullFaceSummarySameTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelWaterPullOrderTestUtils;
+	const FVector PlaneViewer(0.0, 0.0, -1200.0);
+	RunSummariesSame(*this, TEXT("Sea on a plane"),
+		[](VoxelTesting::FTestChunkWorld& W)
+		{
+			W.ConfigureSmallPlane();
+			W.Config->bEnableWaterLevel = true;
+			W.Config->WaterLevel = 2900.0f;
+		}, nullptr, PlaneViewer, true, false);
+	// The default cave layers (cheese, spaghetti, noodles) with no depth kept under the water: generation leaves the caves
+	// dry under the sea (a barrier to its fill), and the pull floods a cave a neighbour's water touches across a face.
+	UVoxelCaveConfiguration* Caves = NewObject<UVoxelCaveConfiguration>();
+	Caves->AddToRoot();
+	Caves->bEnableCaves = true;
+	Caves->UnderwaterMinDepth = 0.0f;
+	RunSummariesSame(*this, TEXT("Sea over caves on a plane"),
+		[Caves](VoxelTesting::FTestChunkWorld& W)
+		{
+			W.ConfigureSmallPlane();
+			W.Config->bEnableWaterLevel = true;
+			W.Config->WaterLevel = 2900.0f;
+			W.Config->bEnableCaves = true;
+			W.Config->CaveConfiguration = Caves;
+		}, nullptr, PlaneViewer, false, true);
+	Caves->RemoveFromRoot();
+	RunSummariesSame(*this, TEXT("Lake on a plane"),
+		[](VoxelTesting::FTestChunkWorld& W)
+		{
+			W.ConfigureSmallPlane();
+			W.Config->bEnableWaterLevel = false;
+		},
+		[](VoxelTesting::FTestChunkWorld& W)
+		{
+			const FVoxelWaterFrame Frame = W.Manager->GetWaterLevels().GetFrame();
+			W.Manager->AddWaterBody(FVoxelWaterBody::MakeLake(54, 2900.0,
+				FVoxelWaterLake::Make(FVector2D(-2400.0, -2400.0), 400.0, FIntPoint(12, 12), TBitArray<>(true, 144)), Frame, 6000.0));
+		}, PlaneViewer, false, false);
+	RunSummariesSame(*this, TEXT("Sea on a block world"),
+		[](VoxelTesting::FTestChunkWorld& W)
+		{
+			W.ConfigureSmallPlane();
+			W.Config->MeshingMode = EMeshingMode::Cubic;
+			W.Config->bEnableWaterLevel = true;
+			W.Config->WaterLevel = 2900.0f;
+		}, nullptr, PlaneViewer, false, false);
+	const double Lat = FMath::DegreesToRadians(45.0);
+	const double Lon = FMath::DegreesToRadians(20.0);
+	const FVector Up(FMath::Cos(Lat) * FMath::Cos(Lon), FMath::Cos(Lat) * FMath::Sin(Lon), FMath::Sin(Lat));
+	const FVector PlanetViewer = Up * (20000.0 - 1200.0);
+	RunSummariesSame(*this, TEXT("Sea on a planet"),
+		[](VoxelTesting::FTestChunkWorld& W)
+		{
+			W.ConfigureSmallPlanet();
+			W.Config->bEnableWaterLevel = true;
+			W.Config->WaterRadius = W.Config->WorldRadius + 2300.0f;
+			W.Config->WaterLevel = 1.0e9f;
+		}, nullptr, PlanetViewer, false, false);
+	RunSummariesSame(*this, TEXT("Lake on a planet"),
+		[](VoxelTesting::FTestChunkWorld& W)
+		{
+			W.ConfigureSmallPlanet();
+			W.Config->bEnableWaterLevel = false;
+		},
+		[Up](VoxelTesting::FTestChunkWorld& W)
+		{
+			const FVoxelWaterFrame Frame = W.Manager->GetWaterLevels().GetFrame();
+			W.Manager->AddWaterBody(FVoxelWaterBody::MakeLake(55, Frame.DatumRadius + 2300.0,
+				FVoxelWaterLake::MakeOnSphere(Up, Frame.DatumRadius, 400.0, FIntPoint(12, 12), TBitArray<>(true, 144)), Frame, 6000.0));
+		}, PlanetViewer, false, false);
+	return true;
+}
+
+/**
+ * G294: the pull's face scan in either order floods the same voxels, on the plane under the sea (the PullOrder.Plane
+ * world) and under a lake (PullOrder.LakePlane's).
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelWaterPullStridedScansSameTest,
+	"VoxelWorlds.Streaming.Water.PullOrder.StridedScansSame",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelWaterPullStridedScansSameTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelWaterPullOrderTestUtils;
+	RunScansSame(*this, TEXT("Sea on a plane"),
+		[](VoxelTesting::FTestChunkWorld& W)
+		{
+			W.ConfigureSmallPlane();
+			W.Config->bEnableWaterLevel = true;
+			W.Config->WaterLevel = 2900.0f;
+		});
+	RunScansSame(*this, TEXT("Lake on a plane"),
+		[](VoxelTesting::FTestChunkWorld& W)
+		{
+			W.ConfigureSmallPlane();
+			W.Config->bEnableWaterLevel = false;
+		},
+		[](VoxelTesting::FTestChunkWorld& W)
+		{
+			const FVoxelWaterFrame Frame = W.Manager->GetWaterLevels().GetFrame();
+			W.Manager->AddWaterBody(FVoxelWaterBody::MakeLake(53, 2900.0,
+				FVoxelWaterLake::Make(FVector2D(-2400.0, -2400.0), 400.0, FIntPoint(12, 12), TBitArray<>(true, 144)), Frame, 6000.0));
+		});
+	return true;
 }
 
 /**

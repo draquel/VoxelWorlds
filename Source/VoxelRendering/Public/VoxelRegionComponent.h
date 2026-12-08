@@ -69,6 +69,17 @@ public:
 	 */
 	virtual void GetUsedMaterials(TArray<UMaterialInterface*>& OutMaterials, bool bGetDebugMaterials = false) const override;
 
+	/**
+	 * The terrain, fade and water materials' pipeline states as the chunk meshes draw them (the engine's local vertex
+	 * factory over the voxel vertices), at high priority, for the engine's PSO precaching: without them a cooked game
+	 * created each state at the first draw that needed it (G346). PrecachePSOs runs at registration and when a material
+	 * changes; the origin region's component registers at the world's start, before its first chunk.
+	 *
+	 * @param BasePrecachePSOParams The component's parameters (shadow casting, mobility, passes)
+	 * @param OutParams             Receives one entry per material
+	 */
+	virtual void CollectPSOPrecacheData(const FPSOPrecacheParams& BasePrecachePSOParams, FMaterialInterfacePSOPrecacheParamsList& OutParams) override;
+
 	// ==================== Chunk Management ====================
 
 	/**
@@ -122,10 +133,11 @@ public:
 	 * parameters "FadeAlpha" (dither threshold) and "FadeInvert" (0 = dither in, 1 = dither
 	 * out) driving OpacityMask via DitherTemporalAA.
 	 *
-	 * If never called, the component auto-derives it when SetMaterial runs: base material
-	 * "<Path>/M_Foo" looks for "<Path>/M_Foo_Fade". No fade material = instant swaps (legacy).
-	 * Note: name-derived materials are soft references — packaged games should either assign
-	 * this explicitly or ensure the _Fade asset is cooked.
+	 * If never called, the component finds it when SetMaterial runs: the world's fade material
+	 * (SetWorldFadeMaterial) if it has one, else the base material's companion by name, "<Path>/M_Foo"
+	 * looks for "<Path>/M_Foo_Fade" (GetDerivedFadeMaterialPath). No fade material = instant swaps.
+	 * A name alone is no reference a cook follows: AVoxelWorldActor records the companion as its
+	 * FadeMaterial when its level is cooked, so a packaged game has it (G342).
 	 *
 	 * @param InFadeMaterial Masked fade material, or nullptr to disable crossfading
 	 */
@@ -135,6 +147,24 @@ public:
 	/** Get the active fade material (explicit or auto-derived), null if crossfade unavailable */
 	UFUNCTION(BlueprintPure, Category = "Voxel|LOD")
 	UMaterialInterface* GetFadeMaterial() const { return FadeMaterial; }
+
+	/**
+	 * The world's fade material (AVoxelWorldActor::FadeMaterial; the renderer sets it before registration). It comes
+	 * before the companion found by name, and a cooked world names it this way (G342). Ignored after an explicit
+	 * SetFadeMaterial. A path that does not load logs a warning and the name-derived companion is used.
+	 *
+	 * @param InFadeMaterial The world's fade material, or a null path for the companion by name
+	 */
+	void SetWorldFadeMaterial(const FSoftObjectPath& InFadeMaterial);
+
+	/**
+	 * The fade companion of a terrain material by name: its base material's (the parents of instances walked)
+	 * "<Package>_Fade.<Name>_Fade". Null for an engine material or none. Says nothing of whether the asset exists.
+	 *
+	 * @param Material The terrain material (an instance or a base material)
+	 * @return The companion's path, or a null path
+	 */
+	static FSoftObjectPath GetDerivedFadeMaterialPath(const UMaterialInterface* Material);
 
 	// ==================== Water Tile Management ====================
 
@@ -436,6 +466,30 @@ public:
 	 */
 	void SetNaniteMaterial(const FSoftObjectPath& Material) { NaniteMaterialPath = Material; }
 
+	/**
+	 * The Nanite material a cook recorded for this world (UVoxelWorldConfiguration::CookedNaniteMaterial, G349; the
+	 * renderer sets it): voxel.Render.Nanite.Material's at the cook, a reference the cooker followed. Taken for the cvar's
+	 * material while the cvar is at its default (ResolveNaniteMaterialPath). Read when a Nanite primitive is created.
+	 *
+	 * @param Material The recorded material, or a null path (the editor's and an uncooked game's)
+	 */
+	void SetCookedNaniteMaterial(const FSoftObjectPath& Material) { CookedNaniteMaterialPath = Material; }
+
+	/**
+	 * Which material a world's Nanite meshes draw their opaque section with (G349): the world's own NaniteMaterial; else,
+	 * while voxel.Render.Nanite.Material is at its default, the material a cook recorded for the world; else the cvar's
+	 * value, by its path (a cvar set by anything, the editor's and an uncooked game's way). A null result: the terrain
+	 * material.
+	 *
+	 * @param Own       The world's NaniteMaterial, or a null path
+	 * @param Recorded  The cook's record (UVoxelWorldConfiguration::CookedNaniteMaterial), or a null path
+	 * @param CvarValue voxel.Render.Nanite.Material's value
+	 * @param bCvarSet  Whether anything set the cvar (a console, a command line, an ini), not its default
+	 * @return The material's path, or a null path for the terrain material
+	 */
+	static FSoftObjectPath ResolveNaniteMaterialPath(const FSoftObjectPath& Own, const FSoftObjectPath& Recorded,
+		const FString& CvarValue, bool bCvarSet);
+
 	// ==================== Material Atlas ====================
 
 	/**
@@ -603,6 +657,9 @@ private:
 	/** The world's Nanite material (SetNaniteMaterial); null for voxel.Render.Nanite.Material's */
 	FSoftObjectPath NaniteMaterialPath;
 
+	/** The Nanite material a cook recorded for the world (SetCookedNaniteMaterial); null in the editor and an uncooked game */
+	FSoftObjectPath CookedNaniteMaterialPath;
+
 	/** The world's Nanite setting (SetNaniteTerrain); Off until the renderer sets it */
 	EVoxelNaniteTerrain NaniteTerrain = EVoxelNaniteTerrain::Off;
 
@@ -686,12 +743,18 @@ private:
 
 	// ==================== Mesh-Swap Crossfade State ====================
 
-	/** Masked fade material (explicit via SetFadeMaterial, or auto-derived from the base material name) */
+	/** Masked fade material (explicit via SetFadeMaterial, the world's, or auto-derived from the base material name) */
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInterface> FadeMaterial;
 
 	/** True once SetFadeMaterial was called explicitly — auto-derivation stops overriding it */
 	bool bExplicitFadeMaterial = false;
+
+	/** The world's fade material (SetWorldFadeMaterial); null for the companion by name */
+	FSoftObjectPath WorldFadeMaterialPath;
+
+	/** WorldFadeMaterialPath's warning given once (a path that does not load) */
+	bool bWorldFadeMaterialWarned = false;
 
 	/** MID pools (GC owners). "In" MIDs have FadeInvert=0, "Out" MIDs FadeInvert=1. */
 	UPROPERTY(Transient)
@@ -799,7 +862,7 @@ private:
 	/** Return a fade's MIDs to the cooling lists */
 	void RetireFadeMIDs(FActiveChunkFade& Fade);
 
-	/** Auto-derive FadeMaterial from the current material's base ("M_Foo" -> "M_Foo_Fade") unless explicitly set */
+	/** Resolve FadeMaterial unless explicitly set: the world's (SetWorldFadeMaterial), else the base's ("M_Foo" -> "M_Foo_Fade") */
 	void RefreshDerivedFadeMaterial();
 
 	/** Send the fade material + its relevance to a scene proxy (explicit target — CreateSceneProxy syncs before SceneProxy is assigned) */

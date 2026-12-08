@@ -93,6 +93,33 @@ a camera cut of more than a chunk it updates the far field and runs the streamin
 frame renders with (F4.3, MP1). Each step is
 timed into `FVoxelTimingStats`, which the streaming bench reports.
 
+**The tick budget** (G282, `FVoxelTickBudget`, `voxel.Stream.TickBudgetMs`, 4 ms; 0 = the tick before G282). Each
+section has a cap of its own, and after a teleport onto fresh ground they added up: on VoxelDemo the tick averaged 8 ms
+in the first second and its longest was 27 to 37 ms, made of single pieces of work. The work the player stands on and
+sees is not held: the collision cooks' applies and launches and the cooks under and ahead of the pawn, and the meshes'
+submits to the renderer, which keep their own caps (the submits 4 ms, the applies `voxel.Collision.MaxAppliesPerFrame`).
+What can wait a tick draws on what is left of the tick's budget, at least one piece a section a tick and nearest first,
+so the world settles as it does without it: the far field's build launches (each gathers its patch's conditioning and
+water on the game thread, 1 to 2 ms a patch; six at once were updates of 5 to 13 ms about once a second, also at rest),
+the far field's components of removed patches (hidden at once, destroyed later: a teleport removes the place left's 500
+patches, 12 ms of one update), the lakes' and river reaches' meshes (built on the thread pool, their components made
+within the budget: one valley river's mesh alone took 10 to 14 ms of a tick) and the collision components of chunks that
+left the shell (their data dropped at once); since G295 also the scatter's distance pass (its releases of the place
+left, which one pass made all at once: 1.6 to 10.4 ms a teleport on VoxelDemo, 15.7 to 28.3 on the block world; its
+hand-offs at the horizon and its launches) and the applies of its extractions, nearest first, a pass cut short resuming
+on the next tick (`SCATTER_SYSTEM.md`, "Distance Streaming Cleanup"; `voxel.Scatter.TickBudget`). The collision manager also takes a jump of more than a chunk in one tick
+as a cut, not speed (Collision cooking, below). Measured with the old and the new path alternated in one editor, six
+teleports a side between two sites 90 km apart (`Scripts/qa/stream_probe.py`): in the first two seconds the longest tick
+11 to 18 ms against 27 to 34, the mean tick 5.4 to 6.2 ms against 6.4 to 7.0, the time in frames over 33.3 ms 0 to 7 %
+against 5 to 12 %; collision under the pawn after 0.26 to 0.32 s against 0.31 to 0.39, 216 to 227 cooks a teleport
+against 282 to 307, the last cook after 7.5 to 8.3 s against 7.6 to 8.7, no fall-through. The ten seconds after are
+unchanged (a tick of 3.3 to 3.8 ms: the submits, the seams, the far field's walk of its tree), and so is when the window
+is full: their submits arrive at the rate the workers make them, and the submits' budget (`voxel.Stream.SubmitBudgetMs`) at
+1, 2 or 4 ms changed nothing, so a cap there measured as no trade (G282; a submit's own cost is G294 in
+`Documentation/FINDINGS.md`). `voxel.Stream.Probe` records per tick what waited; tests
+`VoxelWorlds.Streaming.TickBudget.*` and `VoxelWorlds.FarField.Plane.LaunchBudget` (the held far field settles to the
+free one's selection).
+
 ### Generation
 
 `ProcessGenerationQueue` builds a request per chunk (`BuildChunkGenerationRequest`: the world mode, the conditioning
@@ -100,7 +127,8 @@ over the chunk, `FVoxelConditioning`) and launches it within `voxel.Stream.MaxAs
 
 - **CPU**: a thread-pool task runs `FVoxelCPUNoiseGenerator`, injects voxel trees on the same worker, and queues the
   result.
-- **GPU** (`bUseGPUGeneration` and `voxel.Stream.GPUGeneration` 1; `-VoxelForceCPU` forces the CPU): the compute
+- **GPU** (`bUseGPUGeneration` and `voxel.Stream.GPUGeneration` 1 in a process that can run it; `-VoxelForceCPU` forces
+  the CPU, and a dedicated server process generates on the CPU by itself, G289, `GPU_PIPELINE.md`): the compute
   dispatch goes to the render thread with an async readback (`FVoxelGPUNoiseGenerator`), polled each tick in
   `ProcessPendingGPUReadbacks`; the CPU post-passes run after it (`LaunchPostReadbackProcessing`).
 
@@ -196,8 +224,11 @@ bump it (the water pull drops the chunk's cached snapshot instead).
 
 Only ready seams (every participant resident) enter the scan rotation. Each tick `TickSeamScheduler`:
 
-1. every 64 ticks evicts snapshots and face slabs unread for `voxel.Snapshot.MaxAgeTicks` (128) ticks (workers keep
-   what they hold alive through their own references);
+1. every 64 ticks evicts snapshots and face slabs unread for `voxel.Snapshot.MaxAgeTicks` (128) ticks
+   (`SweepSnapshotCaches`; workers keep what they hold alive through their own references). The evicted arrays and
+   shells go to one worker task, chained after the previous sweep's, which drops them
+   (`voxel.Snapshot.ReleaseOnWorker`, 1): a sweep that held the last reference to 50 to 180 MB of 1 MB arrays spent
+   10 to 30 ms of the game thread freeing them in a packaged game (G344; the result in `STREAMING_PERFORMANCE.md`);
 2. drains finished jobs (`ProcessCompletedSeamMeshes`, at most `voxel.Seam.MaxSubmitsPerTick`), storing each in its
    owner's slot and submitting the merged bucket;
 3. schedules dirty ready seams, nearest first (`ScheduleReadySeams`, `ComputeSeamPriority`: the near tier within
@@ -292,15 +323,157 @@ a point read of a uniform chunk reads its value. `voxel.FarCompression.Stats` lo
 ahead and below a falling pawn first; the `voxel.Collision.*` tuning in `Documentation/EDITOR_CONSOLE_GUIDE.md` §3.7)
 and cooks them on workers. The focus is the first player's pawn; on a server every other player's pawn is a further
 focus with a shell of its own (Further viewers and their ground windows, below). `PrepareCollisionMeshRequest` hands a cook the chunk's snapshot and its 26 neighbours'
-face slabs; the cook meshes the whole chunk with the main mesher at the collision LOD.
+face slabs; the cook meshes the whole chunk with the main mesher at the collision LOD. On VoxelDemo (64-voxel
+chunks, Dual Contouring, LOD 0, four cooks at once) a cook takes 20 to 21 ms on its worker, 13.6 to 14.3 of them the
+mesh and 5 to 6 the Chaos triangle mesh (`voxel.Collision.CookStats`; 75 to 80 ms before G275's fix of the mesher's
+working memory, `DUAL_CONTOURING.md`, "Cost"). A teleport onto fresh ground launches about 335 of them (G283, below).
+
+The shell's radius grows with the focus's speed (`voxel.Collision.LeadSeconds`), and a focus that moves more than a chunk
+in one tick has jumped (a teleport, a respawn) and gives it no speed (`voxel.Collision.JumpIsCut`, G282). Taken as
+speed, a teleport of 90 km grew the radius to 877,518 uu for about a second: the sweep queued every chunk still loaded at
+the place left (776 sorted inserts, 24 ms of one tick), cooks were launched there, and the next sweep dropped them and
+destroyed the old place's components (13 ms). Now the old place loses its collision data in the jump's tick and its
+components go within the tick budget (above); a teleport launches about a quarter fewer cooks and the ground under the
+pawn arrives sooner. Tests `TickBudget.Collision.Jump`, `TickBudget.Collision.DeferredDestroys`.
 
 A neighbour without voxel data at cook time is read as air. The cook records those neighbours
 (`FChunkCollisionData::MissingNeighborMask`); when one arrives (`OnChunkVoxelDataAvailable`, from
 `OnChunkGenerationComplete`) the chunk re-cooks unless both sides of that boundary are all air (exact) or all solid (a
 buried wall). Arrivals around a chunk fold into one re-cook once no other missing neighbour is still generating, and
-re-cooks queue below every first cook; the old body stays live until the new one replaces it (G32; tests
+re-cooks queue below every first cook, except within 2 chunk widths of a focus, where a re-cook queues as a first cook
+would ("Neighbour re-cooks on a server process", below, D201); the old body stays live until the new one replaces it (G32; tests
 `Collision.{NeighborArrival,EditNeighbors}`). `voxel.Collision.AuditNeighbors`
 lists cooks that read a neighbour as air and are stale.
+
+A chunk to cook again is dirty (`FChunkCollisionData::bNeedsUpdate`): an edit marks the chunk and its face neighbours
+(`MarkChunkDirty`) and the edge and corner neighbours it reaches (`MarkNeighborsDirtyForEdit`), and a neighbour's arrival
+marks the chunk once its arrivals are folded (`ProcessNeighborRecooks`). Every tick, `ProcessDirtyChunks` requests each
+dirty chunk that is not cooking again at its priority now (`GetDirtyPriority`), which moves it up the queue when the
+focus came nearer; the chunk stays dirty until its cook launches. The chunk's turning dirty is logged once, at Log, with
+why (`LogVoxelCollision`: `Chunk (X,Y,Z) dirty collision queued for regeneration (an edit)`, `(an edit's edge or corner
+neighbour)`, `(a neighbour's voxels arrived)`); each tick's request is logged at VeryVerbose only (G313). Logged at Log
+on every request, a dedicated server process, whose re-cooks wait behind its first cooks, wrote the line 48,000 to
+53,000 times in a session of `Scripts/qa/server_process.py` (two thirds of its log, up to 972 a second) and spent 5.9 s
+of its game thread in `ProcessDirtyChunks` doing it (1.2 ms a tick on average, against 7 µs with the line not written).
+
+**The arrival check off the generation's apply** (G310). The check runs in `OnChunkGenerationComplete`, inside the
+chunk manager's apply of completed generations, once for every cooked neighbour that read the arrived chunk as air: it
+read the arrived chunk's slab and the neighbour's, and a far-compressed neighbour's snapshot was decoded for it on the
+game thread (the meshing queue's prefetch had launched that decode a moment before). Walking on VoxelDemo that was 3 to
+4.5 ms of the longest apply stages, eight applies a tick. Now a uniform chunk's slab is its value, and the slabs to read
+are read by one worker task an arrival (`VoxelWorker_CollisionArrival`, after the decodes it reads), whose outcomes the
+collision manager applies first in its `Update` of the same tick (`ApplyArrivalChecks`, waiting for a task not done):
+the same arrivals skipped, the same re-cooks requested in the same tick, before anything in the update reads them. A
+neighbour with edits is read on the game thread as before (its snapshot would be an edit-merged copy). `voxel.Collision.ArrivalShortcuts 0`
+is the old path; test `Collision.ArrivalShortcuts`.
+
+**A chunk with no surface is not meshed** (G283). A cook that would read no surface, the chunk's voxels and every plane
+it reads of its 26 neighbours on one side, is ready-empty without the mesher: on the game thread when the chunk and its
+neighbours are held uniform with no edits (`TrySkipCookAtLaunch`), else on the cook's worker before the voxel copy
+(`UVoxelCollisionManager::PredictNoSurface`); `voxel.Collision.SkipNoSurface` (setting `bCollisionSkipNoSurface`, 0 = the
+old path). The side is the one every mesher reads: air below density 127, solid from 128. Density 127 itself (air to Dual
+Contouring and Marching Cubes, solid to the cubic mesher) and a solid voxel of a non-occluding material (the cubic mesher
+draws faces against leaves) are neither, and a missing neighbour is read as air, so a rock chunk beside one is cooked. A
+chunk that gains a surface later is cooked as before: an edit marks it dirty, and a neighbour's arrival re-cooks it unless
+both sides of the boundary are air. On VoxelDemo, teleports between G282's two sites with the old and the new path
+alternated in one editor (`Scripts/qa/stream_probe.py`, four a side): a teleport's ~335 cooks are ~236 first cooks, ~107
+of them empty, and ~98 neighbour re-cooks; 86 to 90 of the empty ones are not meshed (all on the worker: none had itself
+and all its neighbours held uniform), 6.4 to 6.9 thread-seconds a teleport against 7.0 to
+7.1; collision under the pawn after 0.27 to 0.31 s against 0.26 to 0.30, the same last cook, generations, mesh submits and
+moment the window is full. The prediction is never wrong: with `voxel.Collision.CookAudit 1` every cook is meshed anyway
+and compared, and no chunk predicted empty had a triangle; the 18 to 36 empty cooks a teleport it does not predict read a
+voxel of the other side (in a neighbour's plane, or of density 127) with no crossing the chunk's cells own. Tests `Collision.NoSurface.Prediction` (the
+three meshers on fixed cases and 300 random neighbourhoods) and `Collision.NoSurface.SameCollision` (a plane, a block
+world, a plane of Marching Cubes and a planet: every chunk's triangle mesh the same with the skip as without, and an edit
+that raises ground in a skipped chunk gives it a body).
+
+**The neighbour re-cooks are needed; waiting for the neighbours is a choice** (G283, D196). The audit hashes each cook's
+triangle mesh: 0 to 2 of a teleport's ~98 neighbour re-cooks built the mesh they replaced, so none can be dropped at the
+arrival. A rule that took an arrival whose planes are exactly the air read in their place (every density 0) was measured
+and dropped: 7 to 11 such arrivals a teleport, no re-cook fewer, each of those chunks having another neighbour to come.
+The re-cooks are cooks run before the neighbours had voxels, and only waiting saves them: with `voxel.Collision.NeighborWait`
+(off by default; decision D196, `Documentation/FINDINGS.md`) a first cook more than `voxel.Collision.NeighborWaitChunks`
+(2) chunk widths from every focus waits while a neighbour is being generated, at most `voxel.Collision.NeighborWaitMaxSeconds`
+(3 s) from its queueing; the path coverage, the re-cooks and the chunks near a focus (a server's other players are foci)
+never wait. On, alternated with off: 35 to 49 re-cooks a teleport against 98 to 99, 4.6 to 5.6 thread-seconds against 6.6
+to 7.0; the first collision within 2 chunk widths when it was, 2 to 3 widths out after 4.6 to 4.8 s on average against 2.7
+to 2.8, 3 to 5 widths out after 6.6 to 7.1 s against 4.5 to 5.0; the frame (19.7 to 20.8 ms) and the chunk manager's tick
+the same, and the same when the window is full. Running at 1,500 uu/s the re-cooks fall from 113 to 114 to 33 to 37 with
+no fall-through either way. Test `Collision.NeighborWait` (the same collision with the wait as without).
+
+**A cook meshes its chunk itself, at LOD 0, from the voxels and its neighbours' slices** (G296, measured and narrowed
+2026-11-27). The drawn mesh cannot stand in for it on a smooth world. `voxel.Collision.CookStats`' reach lines record at
+each launch where the chunk's own drawn mesh stands against the cook's LOD and how many of its neighbours with voxels are
+drawn there (`UVoxelChunkManager::GetCollisionMeshReach`). On `VoxelDemo` (Dual Contouring, LOD 0 to 7,000 uu, the shell
+20,000 uu: four chunk widths) the shell's cooks are of chunks drawn at LOD 1 and 2: of a teleport's 119 to 131 first cooks
+with a surface, 9 to 12 had their own mesh drawn at LOD 0 and 0 to 3 every neighbour too; of its 84 to 93 neighbour
+re-cooks, 6 to 11 and none; walking, 0 of 77, and running at 1,440 uu/s, 0 of 332 (the cooks are at the shell's edge); the island and the planet the same (6 to 10 of 128 to 133, 0 to 3 with
+their neighbours, 0 walking). And the drawn mesh is not the cook's: the Interior domain clamps its gradient taps at the
+chunk's faces and the seam meshers geomorph at mixed LOD, so the collision would change near every boundary, and change
+with the drawn LOD, which a server decides from its first player (a further player's chunks are meshed at the coarsest
+LOD there and at LOD 0 on that player's own client): the two machines would cook different ground. A cook almost never
+waits for anything but generation: a first cook launches 0.16 to 0.19 s after it is queued on average (0.6 s at most),
+a re-cook 0.03 to 0.05 s, and 20 ms faster cooks would not bring the collision visibly sooner. On a block world it would
+be reachable and the same collision: the cubic mesher's WholeChunk mesh is its Interior mesh and the six boundary slices
+(the same quads, slice by slice), every chunk is drawn at LOD 0 (no LOD), and on `Review_Cubic` every cook with a surface
+had its own mesh drawn there, 0.7 to 0.8 s old at a teleport's first cooks, 2.2 to 2.5 s at its re-cooks, 36 s on
+average (61 at most) while walking and 32 s (81) running at 1,240 uu/s, so a kept Interior mesh would wait that long for its cook. Its cooks are the
+mesher's: 25 to 29 ms a cook, 23 to 27 of them the mesh, 8.2 to 9.9 thread-seconds a teleport; but the same mesher's
+mesh jobs are 26.4 to 26.6 thread-seconds of the same teleport (G311), and a cheaper cubic mesh speeds both with no
+second path through collision. What is left is in `Documentation/FINDINGS.md`, G296 and G311. Test `Collision.MeshReach`
+(on a settled block world every re-cooked chunk is drawn at LOD 0 with its neighbours; the counts add up on a plane).
+
+**Neighbour re-cooks on a server process** (G299, decision D201, `Documentation/FINDINGS.md`). A neighbour re-cook of a
+chunk within 2 chunk widths of a focus queues as a first cook at its distance would (`GetDirtyPriority`); farther out it
+queues below every first cook, as every re-cook did before D201. On a machine whose first cooks run out within a frame
+or two (a client, a standalone game, the editor's PIE) the order changes nothing: the re-cooks ran right after the first
+cooks already. A dedicated server process has four task workers and generates its window on the CPU (G289): while its
+player walks, first cooks keep queueing (each waited 11.5 s on average on `VoxelDemo`, against 0.01 s on a client), and
+a re-cook below them never launched. The server kept, under the walking player, cooks that read a missing neighbour as
+air: at every chunk face the walk crossed, both chunks cooked once with a re-cook waiting, 3,400 to 4,000 vertices more
+than the client's cook of the same chunk, the server's floor 2 to 8 uu off the client's, and a correction at most faces.
+The rule is one for every process and every world mode, with no rule per net mode. The distance is
+`UVoxelWorldsSettings::CollisionRecookNearChunks` (2); `voxel.Collision.RecookNearChunks` overrides it once set, and 0
+puts every re-cook below every first cook again (the A/B switch).
+
+Measured with `Scripts/qa/server_process_ab.py` (a dedicated server process on the CPU and a `-game` client on the GPU,
+a 60 s walk of 300 m from the start), 2026-11-28, the default against `voxel.Collision.RecookNearChunks=0` on both
+processes, the sides alternated. Along `vox.AutoRun 1 0.1 0`, ten runs a side: the server sent 2 to 7 corrections a walk
+against 12 to 18, none at a chunk face against 10 to 13 a walk, and every run passed `server_process.py`'s limit of 10
+against none. In 8 of the 10 default runs every correction came when the walk stopped (2 to 5 in its last 0.3 s, the
+largest 6 to 23 uu: `vox.AutoRun 0 0 0` zeroes the client's velocity, which the server does not do); in the other two
+the client also crossed the spruce at x 21,590 that G299 found it walking up (1 correction of 22 uu, and 4 of 7 to
+23 uu). Along `-1 0.1 0` (west, on land the whole walk), three runs a side: 2 to 3 corrections, all at the stop, against
+14 to 39 (79 at a face), every run passed against none. `server_process.py` with no arguments, five runs: 3 to 5
+corrections, all at the stop, every run passed.
+
+What it costs the server is its outer shell. Its stats a few seconds before the walk's end (the second A/B along
+`1 0.1 0`, five runs a side): 457 to 477 first cooks (470 on average) against 498 to 531 (515), 65 to 68 neighbour
+re-cooks against 9 to 12, and 19 to 23 cooks stale (a re-cook waiting) against 77 to 83. The first collision within
+2 widths of the player came the same: 65 or 66 chunks, on average 19.8 to 20.1 s and 30.5 to 31.0 s after the server's
+start at 0 to 1 and 1 to 2 widths both ways, the last of them at 1 to 2 widths 0.6 to 1.4 s later (48.8 to 49.6 s
+against 47.6 to 48.2). At 2 to 3 widths 134 to 174 chunks against 132 to 135, in 3 of 5 default runs the last arriving
+at the walk's end (140 s, against 64 to 67 s); at 3 to 5 widths 218 to 278 against 299 to 331. Along the west heading
+472 to 486 first cooks against 524 to 537. The ground under and ahead of the player is the path coverage's, which
+outranks both kinds of cook.
+
+On a client alone it changes nothing measurable, alternated in one editor (0, 2, 2, 0, 0, 2, 2, 0). On `VoxelDemo`, four
+teleports a side between G282's sites (`stream_probe.py`): 93 to 95 neighbour re-cooks a teleport at 0 against 93 at 2,
+the collision under the pawn after 0.23 to 0.29 s both ways, the first collision by band within 0.1 s of each other
+(within 2 widths the last at 1.09 to 2.14 s both ways), the frame 17.47 to 17.62 ms (P95 21.9 to 22.3) against 17.50
+to 17.55 (21.8 to 22.1), no fall-through. The chord (`bench_gate.py --only=chord`, four a side): 605 chunks generated
+and 1,093 to 1,094 mesh jobs in every run, 852 to 854 first cooks, 118 to 127 neighbour re-cooks against 119 to 128,
+the frame's P95 22.8 to 23.5 ms against 22.5 to 23.3. A planet (`gc`, two a side): 1,030 to 1,033 first cooks, 308 to
+334 re-cooks against 307 to 316, P95 24.3 and 30.9 ms against 23.7 to 23.8. A block world (`cubic`, two a side): 618
+chunks generated and meshed in every run, 863 to 865 first cooks, 118 to 124 re-cooks both ways, P95 17.9 to 18.4 both
+ways. PIE's dedicated server (`server_ground.py`, and with `--listen --walk=100`; `poi_roads.py walk --net`: 0
+corrections along the 0.93 km road, 1 at its stop) passes. D196's wait (`voxel.Collision.NeighborWait 1` on the server)
+does not help with these corrections (13 to 15, 11 to 12 at a face, G299's work): the chunks under a walking player are
+the ones it never holds. Test `Collision.RecookNear` (the priorities with nothing set, with the setting at 0, and with
+the variable over the setting both ways).
+
+`voxel.Collision.CookStats` reports the cooks by kind, the skips, the wait's holds, per distance band from the nearest
+focus when the first collision arrived, and where the cooked chunks' drawn meshes stood (the reach lines, G296).
 
 **A chunk's collision is a static component.** Each cooked chunk is one `UVoxelCollisionComponent` at the chunk's
 corner, on the `VoxelCollisionContainer` actor the collision manager spawns (transient, not replicated: every machine
@@ -316,6 +489,27 @@ floor there. Tests `Collision.StaticBase` (a plane, a block world and a planet: 
 the static root, at its chunk's corner and no dynamic base, across a re-cook) and, in the editor, the game module's
 `VoxelEngine.Replication.TerrainBase` (a dedicated server and a client on `VoxelDemo`: the client walks, the server
 moves and teleports its pawn, the client follows).
+
+**A re-cook's component frees its name first** (G320). Every component a chunk has is named after it,
+`VoxelCollision_X_Y_Z`, in the container, and its body setup likewise in the manager. A re-cook destroys the chunk's
+component and makes the new one at once, so the destroyed one still held the name: `NewObject` then made the new
+component over it, and the engine destroys an object it overwrites in place, waiting for its cleanup
+(`StaticAllocateObject`: for a primitive component, the render thread's pass of the detach fence its `BeginDestroy`
+queued). The game thread waited for the render thread to catch up: on `Scripts/qa/server_process.py`'s `-game` client 77
+to 83 times a session, one a neighbour re-cook, a median 8.6 to 9.0 ms and up to 19 (the engine logs `Gamethread hitch
+waiting for resource cleanup` only outside the editor); in the editor's PIE, capped near 60 fps with its render thread
+seldom a frame behind, 70 to 121 a teleport at a median 0.1 to 1.5 ms and up to 8, and in a listen session 206 to 217 a
+world, up to 15.5 ms; a dedicated server process has no render thread to wait for. The same for a body setup made again
+after its chunk left the shell before a collection (no fence: no wait). Now `MakeRoomForName` renames an object still
+holding the name out of the way (`<name>_Replaced_N`, in the same outer, 0.03 ms) before the new one is made: the live
+component keeps the chunk's name, the same body, triangles, settings, owner and attachment in the same tick, and the old
+one is collected by the next garbage collection like a stream-out's (no reference holds it: two collections in a row
+after a teleport found 192 waiting, then none). A `-game` client's collection finds about 95 destroyed components
+waiting against 15, a listen session's 210 to 240 against 135 to 140, one collection a minute. Nothing reads the name to
+find a component: no reference to the terrain goes over the network (G221) and the scripts take the container's name;
+the name is what a log or `vc.Net.TraceMoves` (`floor=`) shows. `voxel.Collision.FreeNames 0` makes the new object over
+the old one, as before (the A/B switch); `voxel.Collision.NameStats` counts both ways, and a CSV profile has the
+`VoxelCollision` columns per frame. Tests `Collision.ReplacedName.FreeNames`, `.OldPath` and `.LiveName`.
 
 ## Further viewers and their ground windows
 

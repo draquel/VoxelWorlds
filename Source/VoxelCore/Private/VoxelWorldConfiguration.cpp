@@ -7,8 +7,11 @@
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelTreeTypes.h"
 #include "HAL/IConsoleManager.h"
+#include "Materials/MaterialInterface.h"
 #include "Misc/CommandLine.h"
+#include "Misc/PackageName.h"
 #include "Misc/Parse.h"
+#include "UObject/ObjectSaveContext.h"
 
 /** Editor-side half of UVoxelWorldConfiguration::GetOverridePath (the command line wins). */
 static TAutoConsoleVariable<FString> CVarVoxelConfigOverride(
@@ -281,6 +284,72 @@ void UVoxelWorldConfiguration::PostLoad()
 			UE_LOG(LogVoxelCore, Warning, TEXT("VoxelWorldConfiguration %s: %s"), *GetPathName(), *Warning);
 		}
 	}
+}
+
+void UVoxelWorldConfiguration::PreSave(FObjectPreSaveContext SaveContext)
+{
+	Super::PreSave(SaveContext);
+
+	// Only a cook records; an editor save clears what a cook in this process may have left, so no asset on disk holds one
+	if (SaveContext.IsCooking())
+	{
+		RecordNaniteMaterialForCook();
+	}
+	else
+	{
+		CookedNaniteMaterial.Reset();
+	}
+}
+
+bool UVoxelWorldConfiguration::NeedsNaniteMaterialAtCook() const
+{
+	// Read by name: the cvars are VoxelRendering's and the engine's renderer's, registered in a cooking process too
+	IConsoleManager& Console = IConsoleManager::Get();
+	const IConsoleVariable* Override = Console.FindConsoleVariable(TEXT("voxel.Render.Nanite"));
+	bool bVirtualShadows = false;
+	switch (ShadowMethod)
+	{
+	case EVoxelShadowMethod::VirtualShadowMaps:
+		bVirtualShadows = true;
+		break;
+	case EVoxelShadowMethod::ShadowMaps:
+		bVirtualShadows = false;
+		break;
+	case EVoxelShadowMethod::Project:
+	default:
+	{
+		const IConsoleVariable* VirtualShadows = Console.FindConsoleVariable(TEXT("r.Shadow.Virtual.Enable"));
+		bVirtualShadows = VirtualShadows && VirtualShadows->GetInt() != 0;
+		break;
+	}
+	}
+	return ResolveVoxelNaniteSetting(NaniteTerrain, Override ? Override->GetInt() : -1, bVirtualShadows);
+}
+
+bool UVoxelWorldConfiguration::RecordNaniteMaterialForCook()
+{
+	CookedNaniteMaterial.Reset();
+	if (!NaniteMaterial.IsNull() || !NeedsNaniteMaterialAtCook())
+	{
+		return false;
+	}
+	const IConsoleVariable* MaterialVar = IConsoleManager::Get().FindConsoleVariable(TEXT("voxel.Render.Nanite.Material"));
+	const FString Path = MaterialVar ? MaterialVar->GetString().TrimStartAndEnd() : FString();
+	if (Path.IsEmpty())
+	{
+		// The cvar's empty value: the terrain material for both sections, nothing more to cook
+		return false;
+	}
+	const FSoftObjectPath Material(Path);
+	if (Material.IsNull() || !FPackageName::DoesPackageExist(Material.GetLongPackageName()))
+	{
+		UE_LOG(LogVoxelCore, Warning, TEXT("VoxelWorldConfiguration %s: its terrain is on Nanite, and voxel.Render.Nanite.Material's %s is no asset: the cook records none, the cooked world draws Nanite with the terrain material (G349)"),
+			*GetPathName(), *Path);
+		return false;
+	}
+	CookedNaniteMaterial = TSoftObjectPtr<UMaterialInterface>(Material);
+	UE_LOG(LogVoxelCore, Log, TEXT("VoxelWorldConfiguration %s: the cook records the Nanite material %s (G349)"), *GetPathName(), *Material.ToString());
+	return true;
 }
 
 FVector UVoxelWorldConfiguration::GetPlanetSpawnPosition() const

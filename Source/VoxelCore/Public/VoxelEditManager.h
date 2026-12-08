@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "VoxelEditTypes.h"
+#include "VoxelEditWire.h"
 #include "VoxelEditManager.generated.h"
 
 class UVoxelWorldConfiguration;
@@ -23,6 +24,46 @@ DECLARE_MULTICAST_DELEGATE_FourParams(FOnChunkEdited, const FIntVector& /*ChunkC
  * Delegate fired when undo/redo state changes.
  */
 DECLARE_MULTICAST_DELEGATE(FOnUndoRedoStateChanged);
+
+/**
+ * One chunk's part of a replicated change (G273): the voxels it changed with the edits they now hold, and the chunk's
+ * replicated revision before and after it. A client that holds PreviousRevision can take Wire as a delta; one that does
+ * not gets the chunk whole.
+ */
+struct FVoxelReplicatedChunkChange
+{
+	FVoxelEditWireChunk Wire;
+	uint32 PreviousRevision = 0;
+	uint32 Revision = 0;
+
+	/** True when the change has no delta to send (a clear, a load): every client gets the chunk whole. */
+	bool bResendWhole = false;
+};
+
+/** One voxel of a chunk's write (UVoxelEditManager::ApplySetVoxelsInChunk, G291): where it is in the chunk and what it is set to. */
+struct FVoxelChunkSetVoxel
+{
+	/** The voxel's position in the chunk (0 to ChunkSize-1 on each axis) */
+	FIntVector LocalPosition = FIntVector::ZeroValue;
+
+	/** The voxel it is set to (an absolute edit, EEditMode::Set) */
+	FVoxelData Voxel;
+};
+
+/** A replicated change on the server: what the client's OnChunkEdited broadcasts, and the chunks it changed. */
+struct FVoxelReplicatedChange
+{
+	EEditSource Source = EEditSource::System;
+	FVector EditCenter = FVector::ZeroVector;
+	float EditRadius = 0.0f;
+	TArray<FVoxelReplicatedChunkChange> Chunks;
+};
+
+/**
+ * Delegate fired when a replicated operation, or the undo, redo or clear of one, has changed the edit layer: the network
+ * transport (UVoxelEditReplicationComponent) sends it to the clients. Broadcast before OnChunkEdited, only when bound.
+ */
+DECLARE_MULTICAST_DELEGATE_OneParam(FOnReplicatedChange, const FVoxelReplicatedChange& /*Change*/);
 
 /**
  * Voxel Edit Manager.
@@ -125,6 +166,17 @@ public:
 	EEditSource GetEditSource() const { return CurrentEditSource; }
 
 	/**
+	 * Set whether subsequent edit operations are sent to network clients (G273, D189). Replicated is the default; a caller
+	 * whose edits every machine makes for itself from the seed (the POI bridge's dungeon stamp) sets Local around them and
+	 * restores the previous value, as it does the source.
+	 * @param Replication The class of the operations begun from now on
+	 */
+	void SetEditReplication(EVoxelEditReplication Replication) { CurrentEditReplication = Replication; }
+
+	/** @return The class of the operations begun from now on */
+	EVoxelEditReplication GetEditReplication() const { return CurrentEditReplication; }
+
+	/**
 	 * Install an edit validator — a pluggable veto consulted per voxel (see IVoxelEditValidator).
 	 * Non-owning, like SetTerrainConditioner: the game-level owner must outlive this manager or
 	 * clear it. Null disables validation.
@@ -172,6 +224,84 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Voxel|Edit")
 	int32 ApplyBrushEdit(const FVector& WorldPos, const FVoxelBrushParams& Brush, EEditMode Mode);
+
+	/**
+	 * Set many voxels of one chunk in one call (G291): the edit layer, the Local rule, the validator and the broadcasts end
+	 * as ApplyEdit with EEditMode::Set at each voxel's centre, in order, would leave them, inside the open operation (or one
+	 * the call begins and ends, "Chunk Set", in the undo history). The chunk's layer is looked up once and reserved, each
+	 * voxel takes one lookup, and the operation's bounds and chunks grow once for the call. A dungeon stamp's chunk (G280)
+	 * is the caller: four to five times faster than its voxels one at a time.
+	 *
+	 * The validator is asked at each voxel's centre with the current source, and refuses voxel by voxel
+	 * (GetLastRejectedEditCount then counts the call's refusals, as a brush's). A Local operation leaves a voxel a replicated
+	 * one changed as it is (G273); a replicated one marks each voxel it writes.
+	 *
+	 * voxel.Edit.ChunkSetWrite 0 runs the voxels through ApplyEdit one at a time (the A/B), in the same single operation.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param Voxels The chunk's voxels, each a Set; a position given twice ends with its last voxel. A position outside the
+	 *        chunk is refused (a warning), never written into a neighbour
+	 * @param bKeepChangeRecord False for a write nothing will take back: an operation outside the undo history and Local (a
+	 *        dungeon's stamp) then keeps no 112-byte change record per voxel, only a count, so it cannot be cancelled
+	 *        (CancelEditOperation leaves these voxels written, an error). Ignored, the record kept, for an operation in the
+	 *        history (undo and redo read it) or a replicated one (its change is sent from it)
+	 * @return The voxels taken: written, or left by the Local rule (ApplyEdit's true); a voxel the validator refused or one
+	 *         outside the chunk is not
+	 */
+	int32 ApplySetVoxelsInChunk(const FIntVector& ChunkCoord, TConstArrayView<FVoxelChunkSetVoxel> Voxels, bool bKeepChangeRecord = true);
+
+	/**
+	 * Make a chunk's Set voxels into its layer's map ahead of their write (G317): the map ApplySetVoxelsInChunk would build
+	 * in an empty layer from the same voxels, in their order, reserved for their count. Touches no manager: any thread.
+	 *
+	 * @param ChunkSize The world's chunk size (voxels per edge)
+	 * @param Voxels The chunk's voxels, each a Set, each position once (as a planned stamp gives them); a position outside
+	 *        the chunk is left out and counted
+	 * @param OutPrepared The map, its bounds and counts (replaced)
+	 */
+	static void PrepareChunkSetVoxels(int32 ChunkSize, TConstArrayView<FVoxelChunkSetVoxel> Voxels, FVoxelPreparedChunkSet& OutPrepared);
+
+	/**
+	 * Whether a caller should prepare its chunks' maps (voxel.Edit.ChunkSetWrite 2, the default): read on any thread, so a
+	 * planning worker builds them only when the write will move them.
+	 * @return True when ApplyPreparedSetVoxelsInChunk moves a prepared map
+	 */
+	static bool ShouldPrepareChunkSets();
+
+	/**
+	 * Write a chunk's prepared Set voxels (G317), ending as ApplySetVoxelsInChunk on the same voxels in the same order would:
+	 * the same layer, counts, bounds and broadcast. When nothing could tell the two apart, the prepared map is moved into the
+	 * chunk's layer instead of being built there: the chunk's layer absent or empty with no marked voxel, an operation
+	 * outside the history and Local whose caller drops the record (a dungeon's stamp), the prepared chunk size the world's,
+	 * and the validator letting every voxel through (asked per voxel unless IVoxelEditValidator::AcceptsEveryEdit says it
+	 * lets every edit of the source through). Otherwise, or with voxel.Edit.ChunkSetWrite below 2, the map's voxels go
+	 * through ApplySetVoxelsInChunk. Either way the map is spent (Prepared is left unprepared).
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param Prepared The chunk's voxels (PrepareChunkSetVoxels with this world's chunk size)
+	 * @param bKeepChangeRecord As ApplySetVoxelsInChunk's (true keeps the record, and the map is then written voxel by voxel)
+	 * @return The voxels taken, as ApplySetVoxelsInChunk's
+	 */
+	int32 ApplyPreparedSetVoxelsInChunk(const FIntVector& ChunkCoord, FVoxelPreparedChunkSet& Prepared, bool bKeepChangeRecord = true);
+
+	/**
+	 * Whether ApplyPreparedSetVoxelsInChunk would move a prepared map into the chunk's layer rather than write its voxels in
+	 * one pass (G334): the rule the write itself asks, so a caller that prices the write ahead of it (a dungeon stamp's
+	 * tick, whose moves cost a few hundredths of a millisecond and whose one-pass writes milliseconds) cannot disagree with
+	 * it. True when voxel.Edit.ChunkSetWrite is 2 or more, no record is kept, the map holds voxels of the world's chunk
+	 * size, the chunk's layer is absent or empty with no marked voxel (a chunk a player dug, or whose replicated dig reached
+	 * this machine, is written), and the validator lets every voxel through (asked per voxel unless
+	 * IVoxelEditValidator::AcceptsEveryEdit says it lets every edit of the source through). Game thread.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param Prepared The chunk's voxels (PrepareChunkSetVoxels)
+	 * @param bRecord Whether the write keeps a change record: its bKeepChangeRecord, or its operation in the undo history
+	 *        or not Local (ApplyPreparedSetVoxelsInChunk's own rule; with no operation open the write begins one in the
+	 *        history, so true)
+	 * @param Source The edit source the write runs with (the validator is asked with it)
+	 * @return True when the map would be moved, false when its voxels would be written
+	 */
+	bool WouldMovePreparedSet(const FIntVector& ChunkCoord, const FVoxelPreparedChunkSet& Prepared, bool bRecord, EEditSource Source) const;
 
 	// ==================== Undo/Redo ====================
 
@@ -321,6 +451,41 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Voxel|Edit")
 	bool LoadEditsFromFile(const FString& FilePath);
 
+	// ==================== Replication (G273) ====================
+
+	/**
+	 * The chunk's replicated revision: bumped by every replicated change to it (an operation, its undo or redo, a clear,
+	 * a load). 0 for a chunk no replicated change has reached.
+	 * @param ChunkCoord The chunk
+	 * @return The revision
+	 */
+	uint32 GetReplicatedRevision(const FIntVector& ChunkCoord) const { return ReplicatedRevisions.FindRef(ChunkCoord); }
+
+	/** @return Every chunk a replicated change has reached, with its revision (the server's catch-up reads it) */
+	const TMap<FIntVector, uint32>& GetReplicatedRevisions() const { return ReplicatedRevisions; }
+
+	/**
+	 * A chunk's whole replicated state, for a client that lacks it or holds an older revision: every marked voxel with the
+	 * edit it holds (or none), in parts of at most MaxVoxelsPerPart, the first FullFirst and the rest FullMore. A chunk
+	 * with no marked voxel gives one empty FullFirst part (the client removes what it had marked there).
+	 * @param ChunkCoord The chunk
+	 * @param MaxVoxelsPerPart The most voxels a part holds (at least 1)
+	 * @param OutParts Receives the parts (replaced)
+	 */
+	void GatherReplicatedChunk(const FIntVector& ChunkCoord, int32 MaxVoxelsPerPart, TArray<FVoxelEditWireChunk>& OutParts) const;
+
+	/**
+	 * A client writes an edit message from the server into its layer (D187): each voxel takes the server's edit or none and
+	 * is marked; a FullFirst part first removes the chunk's marked voxels. No history, no validator. Each chunk is
+	 * broadcast with the message's source, centre and radius, so the client's readers do what the server's did.
+	 * @param Message The decoded message
+	 * @return The number of voxels written
+	 */
+	int32 ApplyReplicatedMessage(const FVoxelEditWireMessage& Message);
+
+	/** Fired when a replicated change has changed the layer (see FOnReplicatedChange) */
+	FOnReplicatedChange OnReplicatedChange;
+
 	// ==================== Events ====================
 
 	/** Called when a chunk's edits are modified */
@@ -421,6 +586,31 @@ protected:
 	void BroadcastChunkEdited(const FIntVector& ChunkCoord, EEditSource Source, const FVector& EditCenter, float EditRadius,
 		const FVoxelEditedVoxelBounds& Bounds);
 
+	/**
+	 * Bump the revisions of the chunks a replicated change reached and, when OnReplicatedChange is bound, gather the
+	 * voxels' current edits and broadcast it. The voxels are marked by the caller.
+	 * @param ChunkVoxels Each chunk's changed voxels (linear indices); an empty set has no delta and every client gets the
+	 *        chunk whole (a clear, a load)
+	 * @param Source The source the change is broadcast with
+	 * @param EditCenter The brush centre, or the zero vector
+	 * @param EditRadius The brush radius, or 0
+	 */
+	void PublishReplicatedChange(const TMap<FIntVector, TSet<int32>>& ChunkVoxels, EEditSource Source, const FVector& EditCenter,
+		float EditRadius);
+
+	/**
+	 * The voxels an operation changed, per chunk (linear indices), for its replicated change.
+	 * @param Operation The operation
+	 * @param OutChunkVoxels Receives each chunk's voxels
+	 */
+	void CollectOperationVoxels(const FVoxelEditOperation& Operation, TMap<FIntVector, TSet<int32>>& OutChunkVoxels) const;
+
+	/**
+	 * Mark voxels as changed by a replicated operation (an undo or redo of one, after a clear took the marks).
+	 * @param ChunkVoxels Each chunk's voxels (linear indices)
+	 */
+	void MarkReplicatedVoxels(const TMap<FIntVector, TSet<int32>>& ChunkVoxels);
+
 protected:
 	// ==================== Configuration ====================
 
@@ -433,6 +623,12 @@ protected:
 
 	/** Current edit source - determines how scatter and other systems respond */
 	EEditSource CurrentEditSource = EEditSource::Player;
+
+	/** Whether operations begun from now on are sent to clients (SetEditReplication) */
+	EVoxelEditReplication CurrentEditReplication = EVoxelEditReplication::Replicated;
+
+	/** Each chunk's replicated revision (GetReplicatedRevision); never removed while the manager lives */
+	TMap<FIntVector, uint32> ReplicatedRevisions;
 
 	/** Pluggable per-voxel edit veto (non-owning; see SetEditValidator). */
 	const class IVoxelEditValidator* EditValidator = nullptr;

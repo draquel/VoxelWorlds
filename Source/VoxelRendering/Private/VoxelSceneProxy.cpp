@@ -189,23 +189,18 @@ namespace VoxelFadeDebug
 
 // ==================== Helper Function Implementation ====================
 
-void InitVoxelLocalVertexFactory(
-	FRHICommandListBase& RHICmdList,
-	FLocalVertexFactory* VertexFactory,
+void FillVoxelLocalVertexFactoryData(
 	const FVertexBuffer* VertexBuffer,
 	bool bPositionOnly,
 	FRHIShaderResourceView* ColorSRV,
 	FRHIShaderResourceView* TangentsSRV,
-	FRHIShaderResourceView* TexCoordSRV)
+	FRHIShaderResourceView* TexCoordSRV,
+	FLocalVertexFactory::FDataType& NewData)
 {
-	check(IsInRenderingThread());
-	check(VertexFactory != nullptr);
 	check(VertexBuffer != nullptr);
 
 	const uint32 Stride = bPositionOnly ? sizeof(FVector3f) : sizeof(FVoxelLocalVertex);
-
-	// Build FDataType for FLocalVertexFactory
-	FLocalVertexFactory::FDataType NewData;
+	NewData = FLocalVertexFactory::FDataType();
 
 	// Position stream component - reads from the vertex buffer via vertex input (offset 0 in both layouts)
 	NewData.PositionComponent = FVertexStreamComponent(
@@ -255,6 +250,22 @@ void InitVoxelLocalVertexFactory(
 	// Light map coordinate index
 	NewData.LightMapCoordinateIndex = 0;
 	NewData.NumTexCoords = 2;
+}
+
+void InitVoxelLocalVertexFactory(
+	FRHICommandListBase& RHICmdList,
+	FLocalVertexFactory* VertexFactory,
+	const FVertexBuffer* VertexBuffer,
+	bool bPositionOnly,
+	FRHIShaderResourceView* ColorSRV,
+	FRHIShaderResourceView* TangentsSRV,
+	FRHIShaderResourceView* TexCoordSRV)
+{
+	check(IsInRenderingThread());
+	check(VertexFactory != nullptr);
+
+	FLocalVertexFactory::FDataType NewData;
+	FillVoxelLocalVertexFactoryData(VertexBuffer, bPositionOnly, ColorSRV, TangentsSRV, TexCoordSRV, NewData);
 
 	// Set the data on the vertex factory
 	VertexFactory->SetData(RHICmdList, NewData);
@@ -1148,13 +1159,13 @@ void FVoxelSceneProxy::GetDynamicMeshElements(
 		FVoxelBatchCounters::Add(Counts);
 	}
 
-	// Debug logging (every 60 frames)
-	static int32 LogCounter = 0;
-	LogCounter++;
-	if (LogCounter >= 60)
+	// This call's counts every 60th call of this proxy, at Verbose (`log LogVoxelRendering Verbose`; the bench's batch
+	// columns above sum them every frame). The count is the proxy's own, under ChunkDataLock; nothing is counted while the
+	// line is off. At Log behind one counter shared by every proxy and view on the render thread and its tasks, unguarded,
+	// it was a sixth to a quarter of a play session's log (G319).
+	if (UE_LOG_ACTIVE(LogVoxelRendering, Verbose) && ++CountsLogCalls % 60 == 0)
 	{
-		LogCounter = 0;
-		UE_LOG(LogVoxelRendering, Log, TEXT("GetDynamicMeshElements: Added %d meshes (limit=%d, water=%d), Skipped: %d invisible, %d frustum, %d over-limit, %d too fine for a far cascade"),
+		UE_LOG(LogVoxelRendering, Verbose, TEXT("GetDynamicMeshElements: Added %d meshes (limit=%d, water=%d), Skipped: %d invisible, %d frustum, %d over-limit, %d too fine for a far cascade"),
 			TotalMeshesAdded, MaxMeshBatchesPerFrame, WaterTileRenderData.Num(), SkippedInvisible, SkippedFrustum, SkippedOverLimit, SkippedTooFine);
 	}
 }

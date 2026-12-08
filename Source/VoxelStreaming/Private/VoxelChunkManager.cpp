@@ -1,7 +1,9 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelChunkManager.h"
+#include "VoxelWaterPullFaces.h"
 #include "VoxelWorkerJobGuard.h"
+#include "Diagnostics/VoxelStreamProbe.h"
 #include "VoxelStreamingBenchmark.h"
 #include "VoxelWorldsSettings.h"
 #include "VoxelChunkManagerPrivate.h"
@@ -218,6 +220,27 @@ static TAutoConsoleVariable<float> CVarFarFieldDistance(
 	TEXT("field is built."),
 	ECVF_Default);
 
+// G293: the far field's update skipped when it would change nothing, and its covered tests run only over the chunks that
+// changed state (A/B against the full walk of every update), and a checking mode for tests and gates.
+static TAutoConsoleVariable<int32> CVarFarFieldIncremental(
+	TEXT("voxel.World.FarFieldIncremental"),
+	1,
+	TEXT("G293: the far field's update skipped when it would change nothing (the camera, the viewer, the chunk states and the\n")
+	TEXT("builds as at the last update, which changed nothing, and no time rule due), and on a chunk-state change only the edge\n")
+	TEXT("patches over the chunks that changed test their cover again. The selection is the same either way.\n")
+	TEXT("  1 = on (default)\n")
+	TEXT("  0 = every update walks the trees and every edge patch tests its cover again at each change (as before G293; A/B)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarFarFieldCheck(
+	TEXT("voxel.World.FarFieldCheck"),
+	0,
+	TEXT("G293's checking mode (tests and gates): every far-field update walks the trees and tests every cover in full, and\n")
+	TEXT("counts and logs (Warning) an update voxel.World.FarFieldIncremental would have skipped whose walk changed the selection,\n")
+	TEXT("and a cover it would have kept whose test changed it (vox.Planet / voxel.World.FarFieldStats show the counts).\n")
+	TEXT("0 = off (default)."),
+	ECVF_Default);
+
 static TAutoConsoleVariable<int32> CVarFarFieldTrace(
 	TEXT("voxel.World.FarFieldTrace"),
 	0,
@@ -261,6 +284,85 @@ static TAutoConsoleVariable<int32> CVarStreamGroundWindows(
 	TEXT("collision shell cooks from are loaded and kept around it, the shell is cooked there and scatter measures from the\n")
 	TEXT("nearest viewer. 0: the first player only, as before G217 (a comparison: a second player far from the first has no\n")
 	TEXT("ground on the server). A client and a standalone game have one viewer either way."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarStreamTickBudgetMs(
+	TEXT("voxel.Stream.TickBudgetMs"),
+	4.0f,
+	TEXT("G282: milliseconds a chunk manager tick may take before the work that can wait a tick waits: the far field's build ")
+	TEXT("launches, the lakes' and river reaches' meshes, the collision components of chunks that left the shell (each at least ")
+	TEXT("one a tick, nearest first), and since G295 the scatter's distance pass and applies (voxel.Scatter.TickBudget). The ")
+	TEXT("collision cooks and the meshes' submits are not held by it. 0 = no budget, every ")
+	TEXT("section as before G282. The project's value is UVoxelWorldsSettings::StreamTickBudgetMs; the cvar overrides it once set."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarScatterHandOffSnapshot(
+	TEXT("voxel.Scatter.HandOffSnapshot"),
+	1,
+	TEXT("A/B (G295): 1 (the default) hands a chunk's voxels to scatter at its mesh submit as its shared snapshot ")
+	TEXT("(GetVoxelSnapshot: a resident chunk's own array, copy-on-write), so a queued extraction keeps no copy. 0 = a copy ")
+	TEXT("of the chunk's voxels a hand-off within the scatter horizon (1 MB for a 64-voxel chunk), as before G295."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarMeshPrepareRenderVertices(
+	TEXT("voxel.Mesh.PrepareRenderVertices"),
+	1,
+	TEXT("A/B (G294): 1 (the default) converts a chunk mesh to the renderer's vertices on its mesh worker, beside its Lumen ")
+	TEXT("cards, so the submit on the game thread moves them in; 0 converts them at the submit, as before G294. The same ")
+	TEXT("vertices and bounds either way. Never on a dedicated server (nothing draws there) nor for a renderer that reads the ")
+	TEXT("mesher's attributes (IVoxelMeshRenderer::TakesPreparedVertices). Read when a mesh job launches."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarWaterStridedScans(
+	TEXT("voxel.Water.StridedScans"),
+	0,
+	TEXT("A/B (G294): 1 walks a chunk's voxels for its water as before G294: the water tile's column mask up each column and ")
+	TEXT("the water pull's faces along each face's columns, a slice (16 KB on a 64-voxel chunk) apart per step. 0 (the default) ")
+	TEXT("walks them in the array's order: the same masks and the same flood, at a fraction of the cost on the game thread at ")
+	TEXT("each mesh submit under the sea's level."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarWaterFaceSummary(
+	TEXT("voxel.Water.FaceSummary"),
+	1,
+	TEXT("A/B (G307): 1 (the default) builds a summary of each generated chunk's six faces off the game thread (a bit a voxel ")
+	TEXT("of its dry air and of its water-flagged voxels, FVoxelChunkFaceSummary), and the water pull ANDs its faces' bits with ")
+	TEXT("its neighbours' and tests the water's level only at the voxels left. 0 reads the six faces' voxels at every pull and ")
+	TEXT("builds no summary, as before G307. The same seeds, in the same order. Read at a generation's launch and at each pull; ")
+	TEXT("voxel.Water.StridedScans 1 scans the voxels whatever this says."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarWaterFaceSummaryVerify(
+	TEXT("voxel.Water.FaceSummaryVerify"),
+	0,
+	TEXT("Diagnostic (G307): 1 also scans the voxels at each pull the face summaries answered and compares the seeds, in order; ")
+	TEXT("a difference is a Warning, and both counts are in voxel.Water.Stats. Costs the scan it checks."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarWaterPullCensus(
+	TEXT("voxel.Water.PullCensus"),
+	0,
+	TEXT("Diagnostic (G307): 1 counts, of the faces the pull tests by their summaries, those holding dry air under the water ")
+	TEXT("on the chunk's side (every dry voxel tested against the level), water on the neighbour's, and both; in voxel.Water.Stats. ")
+	TEXT("Costs a level test a dry voxel."),
+	ECVF_Default);
+
+namespace VoxelChunkManagerFaceSummary
+{
+	/** A generated chunk's face summary (G307), built where its voxels are final (a worker, or the readbacks' ParallelFor). */
+	TSharedPtr<const FVoxelChunkFaceSummary> BuildGenerated(const TArray<FVoxelData>& Voxels, int32 ChunkSize, bool bUniform,
+		const FVoxelData& UniformValue)
+	{
+		return bUniform ? FVoxelChunkFaceSummary::BuildUniform(UniformValue, ChunkSize) : FVoxelChunkFaceSummary::Build(Voxels, ChunkSize);
+	}
+}
+
+static TAutoConsoleVariable<float> CVarStreamSubmitBudgetMs(
+	TEXT("voxel.Stream.SubmitBudgetMs"),
+	4.0f,
+	TEXT("Milliseconds a tick may spend submitting finished chunk meshes to the renderer (at least one a tick); ")
+	TEXT("the rest wait for the next tick. Before G282 a fixed 4 ms. A lower value spreads a burst's submits over more ticks, at ")
+	TEXT("the cost of the terrain showing later; at 1, 2 or 4 ms a teleport's burst measured the same (G282; the submits' own cost is G294)."),
 	ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarStreamMaxLoadPerFrame(
@@ -482,6 +584,14 @@ static TAutoConsoleVariable<int32> CVarSnapshotMaxAgeTicks(
 	     "every 64 ticks (world modes review G69)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarSnapshotReleaseOnWorker(
+	TEXT("voxel.Snapshot.ReleaseOnWorker"),
+	1,
+	TEXT("1 = the snapshot cache's age sweep hands the arrays and shells it evicts to a worker task, which drops them (a "
+	     "sweep's frees took 10 to 30 ms of the game thread in a packaged game, G344); 0 = they are freed in the sweep, on "
+	     "the game thread, as before. What is evicted, and when, is the same either way."),
+	ECVF_Default);
+
 static TAutoConsoleVariable<int32> CVarFarCompressionCodec(
 	TEXT("voxel.FarCompression.Codec"),
 	3, // Oodle — bake-off winner (best ratio + fastest encode/decode; de-interleave hurts on
@@ -610,6 +720,7 @@ void UVoxelChunkManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ChunkManager);
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
 	if (!bIsInitialized)
@@ -637,8 +748,12 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 
 	RecoverLostRenderData();
 
+	VoxelStreamProbe::BeginTick(*this);
 	const double TickStartTime = FPlatformTime::Seconds();
 	FVoxelTimingStats Timing;
+	// The tick's budget (G282): what can wait a tick draws on what is left of it, after what the player stands on and sees.
+	Timing.TickBudgetMs = VoxelSettings::Resolve(CVarStreamTickBudgetMs, UVoxelWorldsSettings::Get().StreamTickBudgetMs);
+	TickBudget = FVoxelTickBudget(Timing.TickBudgetMs);
 
 	// === Adaptive Throttling: update smoothed frame time ===
 	{
@@ -748,11 +863,11 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	}
 	LastViewerPosForSpeed = CurrentViewerPosition;
 
-	// Debug: Log viewer position periodically
-	static int32 ViewerLogCounter = 0;
-	if (++ViewerLogCounter % 120 == 0)
+	// The viewer's position every 120th tick of this manager, at Verbose (G319: at Log, behind one counter every manager
+	// shared, a line every two seconds of every play session); nothing is counted while the line is off.
+	if (UE_LOG_ACTIVE(LogVoxelStreaming, Verbose) && ++ViewerLogTicks % 120 == 0)
 	{
-		UE_LOG(LogVoxelStreaming, Log, TEXT("Viewer position: (%.0f, %.0f, %.0f)"),
+		UE_LOG(LogVoxelStreaming, Verbose, TEXT("Viewer position: (%.0f, %.0f, %.0f)"),
 			Context.ViewerPosition.X, Context.ViewerPosition.Y, Context.ViewerPosition.Z);
 	}
 
@@ -767,6 +882,7 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	// the balanced LOD cache over the whole candidate volume and sat outside every section (§13.11).
 	if (LODStrategy)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_LODStrategyUpdate);
 		const double LODUpdateStart = FPlatformTime::Seconds();
 		LODStrategy->Update(Context, DeltaTime);
 		Timing.LODUpdateMs = VoxelTickTiming::MsSince(LODUpdateStart);
@@ -847,7 +963,10 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	Timing.GenPollMs = VoxelTickTiming::MsBetween(SubStart, SubEnd);
 	SubStart = SubEnd;
 	ProcessCompletedAsyncGenerations(Timing);
+	const double FaceSumStart = FPlatformTime::Seconds();
+	ProcessCompletedFaceSummaries();
 	SubEnd = FPlatformTime::Seconds();
+	Timing.GenFaceSumMs = VoxelTickTiming::MsBetween(FaceSumStart, SubEnd);
 	Timing.GenApplyMs = VoxelTickTiming::MsBetween(SubStart, SubEnd);
 	Timing.GenerationMs = VoxelTickTiming::MsBetween(SectionStart, SubEnd);
 
@@ -873,7 +992,8 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	SubmitWaterSecondsThisTick = 0.0;
 	SubmitsThisTick = 0;
 	const int32 MaxRenderSubmitsPerFrame = ResolveMaxLoadPerFrame();
-	constexpr double RenderSubmitBudgetSec = 0.004; // 4ms budget — leaves headroom for other systems
+	// 4 ms by default, leaving headroom for other systems (voxel.Stream.SubmitBudgetMs; a fixed 4 ms before G282).
+	const double RenderSubmitBudgetSec = FMath::Max(0.0f, CVarStreamSubmitBudgetMs.GetValueOnGameThread()) / 1000.0;
 	if (PendingMeshQueue.Num() > 0)
 	{
 		int32 RenderSubmitCount = 0;
@@ -898,6 +1018,11 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	Timing.RenderSubScatterMs = static_cast<float>(SubmitScatterSecondsThisTick * 1000.0);
 	Timing.RenderSubWaterMs = static_cast<float>(SubmitWaterSecondsThisTick * 1000.0);
 	Timing.RenderSubmitCount = SubmitsThisTick;
+	// From a generation's completion to its chunk's first mesh submit (G310), every submit since the last tick's report.
+	Timing.GenToMeshMs = static_cast<float>(GenerationToMeshSecondsThisTick * 1000.0);
+	Timing.GenToMeshCount = GenerationToMeshCountThisTick;
+	GenerationToMeshSecondsThisTick = 0.0;
+	GenerationToMeshCountThisTick = 0;
 
 	SubStart = SubEnd;
 	const int32 MaxUnloadsPerFrame = Configuration ? Configuration->MaxChunksToUnloadPerFrame : 8;
@@ -927,18 +1052,36 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 
 	// === Generated hydrology (the hydrology plan's H7) ===
 	// The worker works ahead around the viewers; tiles that arrived late are announced. A world without it pays one test.
+	SectionStart = FPlatformTime::Seconds();
 	UpdateHydrology();
+	Timing.HydrologyMs = VoxelTickTiming::MsSince(SectionStart);
 
 	// === Lakes and river reaches (the hydrology plan's H3) ===
 	// One mesh a body, made when the bodies change or the viewer has moved far; a world with none pays one test.
+	SectionStart = FPlatformTime::Seconds();
 	UpdateWaterBodyMeshes();
+	Timing.WaterBodyMeshMs = VoxelTickTiming::MsSince(SectionStart);
+	Timing.WaterBodiesPending = WaterBodiesToFinish.Num();
 
 	// === Planet far field (spherical Phase 6, WM-BP9) ===
 	// After this tick's generation results, meshes and unloads: an edge patch shows in the tick its chunks leave and
 	// hides once they have been drawn a moment. Timed into FarFieldStats.UpdateMs (the bench's FarFieldMs).
 	if (FarField)
 	{
+		SectionStart = FPlatformTime::Seconds();
 		UpdateFarField(CurrentCameraPosition, CurrentViewerPosition, Context.FieldOfView);
+		Timing.FarFieldMs = VoxelTickTiming::MsSince(SectionStart);
+		Timing.FarFieldSelectMs = FarFieldStats.SelectMs;
+		Timing.FarFieldApplyMs = FarFieldStats.ApplyMs;
+		Timing.FarFieldCoveredTests = FarFieldStats.CoveredTests;
+		Timing.FarFieldCoveredLookups = FarFieldStats.CoveredChunkLookups;
+		Timing.FarFieldLaunchesHeld = FarField->GetLaunchesHeld();
+		Timing.bFarFieldSkipped = FarFieldStats.bSkipped;
+		Timing.FarFieldCoveredKept = FarFieldStats.CoveredKept;
+		Timing.FarFieldPatches = FarFieldStats.Patches;
+		Timing.FarFieldDrawn = FarFieldStats.DrawnPatches;
+		Timing.FarFieldComponents = FarFieldStats.Components;
+		Timing.FarFieldCheckDifferences = FarFieldStats.CheckSkipDifferences + FarFieldStats.CheckCoveredDifferences;
 	}
 
 	// === Water propagation (bounded BFS per frame) ===
@@ -999,9 +1142,11 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	SectionStart = FPlatformTime::Seconds();
 	if (CollisionManager && Configuration && Configuration->bGenerateCollision)
 	{
-		CollisionManager->Update(Context.ViewerPosition, DeltaTime);
+		CollisionManager->Update(Context.ViewerPosition, DeltaTime, &TickBudget);
 		Timing.CollisionPrepMs = CollisionManager->LastPrepMs;
 		Timing.CollisionApplyMs = CollisionManager->LastApplyMs;
+		Timing.CollArrivalWaitMs = CollisionManager->LastArrivalWaitMs;
+		Timing.CollisionDestroysPending = CollisionManager->GetPendingDestroyCount();
 	}
 	Timing.CollisionMs = VoxelTickTiming::MsSince(SectionStart);
 
@@ -1015,7 +1160,8 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	{
 		ProcessEditScatterReaders();
 		Timing.ScatterEditMs = VoxelTickTiming::MsSince(SectionStart);
-		ScatterManager->Update(Context.ViewerPosition, DeltaTime);
+		// The distance pass and the applies draw on what is left of the tick's budget (G295)
+		ScatterManager->Update(Context.ViewerPosition, DeltaTime, &TickBudget);
 		const UVoxelScatterManager::FUpdateTimings& ScatterSteps = ScatterManager->GetLastUpdateTimings();
 		Timing.ScatterApplyMs = ScatterSteps.ApplyMs;
 		Timing.ScatterLaunchMs = ScatterSteps.RegrowMs + ScatterSteps.LaunchMs;
@@ -1023,6 +1169,26 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 		Timing.ScatterFlushMs = ScatterSteps.FlushMs;
 		Timing.ScatterApplied = ScatterSteps.Applied;
 		Timing.ScatterLaunched = ScatterSteps.Launched;
+		Timing.ScatterApplyHeld = ScatterSteps.ApplyHeld;
+		Timing.ScatterDistanceHeld = ScatterSteps.DistanceHeld;
+		Timing.ScatterReleased = ScatterSteps.Released;
+		Timing.ScatterOutstanding = ScatterManager->GetOutstandingWorkCount();
+		if (const UVoxelScatterRenderer* ScatterRendererForStats = ScatterManager->GetScatterRenderer())
+		{
+			Timing.ScatterAddsPending = ScatterRendererForStats->GetPendingInstanceAddCount();
+			Timing.ScatterWritesPending = ScatterRendererForStats->GetPendingHISMWriteCount();
+			const UVoxelScatterRenderer::FTickStats& Flush = ScatterRendererForStats->GetLastTickStats();
+			Timing.ScatterAddsMs = Flush.AddsMs;
+			Timing.ScatterWritesMs = Flush.WritesMs;
+			Timing.ScatterTrimMs = Flush.TrimMs;
+			Timing.ScatterAdded = Flush.InstancesQueued;
+			Timing.ScatterHISMsMade = Flush.HISMsMade;
+			Timing.ScatterBatches = Flush.Batches;
+			Timing.ScatterReleaseBatches = Flush.ReleaseBatches;
+			Timing.ScatterBatchesLeft = Flush.BatchesLeft;
+			Timing.ScatterPlacesHeld = ScatterRendererForStats->GetHeldPlacementHISMCount();
+			Timing.ScatterNearestPlaced = Flush.NearestPlacedDistance;
+		}
 
 		if (Configuration->bScatterDebugVisualization)
 		{
@@ -1034,15 +1200,52 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	// Flush all pending render operations as a single batched command
 	if (MeshRenderer)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_RenderFlush);
 		const double FlushStart = FPlatformTime::Seconds();
 		MeshRenderer->FlushPendingOperations();
 		Timing.RenderFlushMs = VoxelTickTiming::MsSince(FlushStart);
 	}
 	Timing.TotalMs = VoxelTickTiming::MsSince(TickStartTime);
 	LastTimingStats = Timing;
+	VoxelStreamProbe::EndTick(*this);
 }
 
 // ==================== Initialization ====================
+
+EVoxelGeneratorChoice UVoxelChunkManager::ChooseGenerator(bool bConfigAllowsGPU, bool bForceCPUSwitch, bool bCVarAllowsGPU,
+	bool bProcessCanRunGPU)
+{
+	if (!bConfigAllowsGPU)
+	{
+		return EVoxelGeneratorChoice::CPUConfigured;
+	}
+	if (bForceCPUSwitch)
+	{
+		return EVoxelGeneratorChoice::CPUForcedBySwitch;
+	}
+	if (!bCVarAllowsGPU)
+	{
+		return EVoxelGeneratorChoice::CPUForcedByCVar;
+	}
+	if (!bProcessCanRunGPU)
+	{
+		return EVoxelGeneratorChoice::CPUProcessCannotRunGPU;
+	}
+	return EVoxelGeneratorChoice::GPU;
+}
+
+const TCHAR* UVoxelChunkManager::GeneratorChoiceToString(EVoxelGeneratorChoice Choice)
+{
+	switch (Choice)
+	{
+	case EVoxelGeneratorChoice::GPU: return TEXT("GPU");
+	case EVoxelGeneratorChoice::CPUConfigured: return TEXT("CPU (configured)");
+	case EVoxelGeneratorChoice::CPUForcedBySwitch: return TEXT("CPU (-VoxelForceCPU)");
+	case EVoxelGeneratorChoice::CPUForcedByCVar: return TEXT("CPU (voxel.Stream.GPUGeneration 0)");
+	case EVoxelGeneratorChoice::CPUProcessCannotRunGPU: return TEXT("CPU (the process cannot run the GPU path)");
+	}
+	return TEXT("?");
+}
 
 void UVoxelChunkManager::Initialize(
 	UVoxelWorldConfiguration* InConfig,
@@ -1130,6 +1333,7 @@ void UVoxelChunkManager::Initialize(
 	// Clear any existing state
 	ChunkStates.Empty();
 	++ChunkStateVersion;
+	NoteFarFieldChunksUnknown();
 	BenchCounters.EverMeshed.Empty();
 	LoadedChunkCoords.Empty();
 	GenerationQueue.Empty();
@@ -1177,16 +1381,17 @@ void UVoxelChunkManager::Initialize(
 	// context set, so its continentalness-modulated height matches generation.
 	WorldMode = FVoxelWorldModeFactory::Create(*Configuration);
 
-	// -VoxelForceCPU (headless/benchmark, e.g. under -nullrhi where GPU compute can't dispatch) forces
-	// BOTH the CPU generator and the CPU mesher. Evaluated once here and reused for the mesher below.
+	// Select the voxel data generator. Every world mode generates on the GPU when allowed: planets too since spherical
+	// Phase 2 (SP-B4). -VoxelForceCPU (headless and benchmark runs) and the cvar voxel.Stream.GPUGeneration 0 force the
+	// CPU by hand; a process that cannot run the GPU path (a dedicated server process: no renderer, no global shader map)
+	// generates on the CPU by itself, where the first dispatch would assert (G289). The CPU's voxels are the GPU's
+	// (the GPUvsCPU*Parity tests), so a server on the CPU and its clients on the GPU stand on the same terrain.
 	const bool bForceCPU = FParse::Param(FCommandLine::Get(), TEXT("VoxelForceCPU"));
-
-	// Select the voxel data generator. bUseGPUGeneration was historically a dead flag — this is where it
-	// becomes real. The runtime cvar voxel.Stream.GPUGeneration can force CPU without an editor restart.
-	// Every world mode generates on the GPU when allowed: planets too since spherical Phase 2 (SP-B4).
-	const bool bUseGPUGen = Configuration->ShouldUseGPUGeneration() && !bForceCPU
-		&& CVarGPUGenerationEnable.GetValueOnGameThread() != 0;
-	if (bUseGPUGen)
+	FString WhyNotGPU;
+	const bool bProcessCanRunGPU = FVoxelGPUNoiseGenerator::CanRunInThisProcess(&WhyNotGPU);
+	GeneratorChoice = ChooseGenerator(Configuration->ShouldUseGPUGeneration(), bForceCPU,
+		CVarGPUGenerationEnable.GetValueOnGameThread() != 0, bProcessCanRunGPU);
+	if (GeneratorChoice == EVoxelGeneratorChoice::GPU)
 	{
 		TUniquePtr<FVoxelGPUNoiseGenerator> GPUGen = MakeUnique<FVoxelGPUNoiseGenerator>();
 		GPUGen->Initialize();
@@ -1201,13 +1406,21 @@ void UVoxelChunkManager::Initialize(
 		NoiseGenerator->Initialize();
 		GPUGeneratorPtr = nullptr;
 		bUseGPUGenerationActive = false;
-		UE_LOG(LogVoxelStreaming, Log, TEXT("Using CPU noise generator (bUseGPUGeneration=%s, ForceCPU=%s)"),
-			Configuration->bUseGPUGeneration ? TEXT("true") : TEXT("false"),
-			bForceCPU ? TEXT("true") : TEXT("false"));
-	}
-	if (bForceCPU)
-	{
-		UE_LOG(LogVoxelStreaming, Warning, TEXT("VoxelForceCPU: forcing CPU generation"));
+		switch (GeneratorChoice)
+		{
+		case EVoxelGeneratorChoice::CPUForcedBySwitch:
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("Using CPU noise generator: -VoxelForceCPU"));
+			break;
+		case EVoxelGeneratorChoice::CPUForcedByCVar:
+			UE_LOG(LogVoxelStreaming, Log, TEXT("Using CPU noise generator: voxel.Stream.GPUGeneration 0"));
+			break;
+		case EVoxelGeneratorChoice::CPUProcessCannotRunGPU:
+			UE_LOG(LogVoxelStreaming, Display, TEXT("Using CPU noise generator: the world allows the GPU, but %s (G289)"), *WhyNotGPU);
+			break;
+		default:
+			UE_LOG(LogVoxelStreaming, Log, TEXT("Using CPU noise generator: the world's configuration (bUseGPUGeneration=false)"));
+			break;
+		}
 	}
 
 	// Create mesher based on configuration
@@ -1486,8 +1699,10 @@ void UVoxelChunkManager::HandleChunkEdited(const FIntVector& ChunkCoord, EEditSo
 		// and redo the operation's own source, centre and radius (G60).
 	}
 
-	// Notify water propagation system of the edit
-	if (WaterPropagation)
+	// Notify water propagation system of the edit. A network client floods nothing of its own: the server's flood is a
+	// replicated operation and reaches it with the dig that let the water in (G273, D189).
+	const UWorld* EditWorld = GetWorld();
+	if (WaterPropagation && !(EditWorld && EditWorld->GetNetMode() == NM_Client))
 	{
 		WaterPropagation->OnChunkEdited(ChunkCoord, Source, EditCenter, EditRadius);
 	}
@@ -1597,6 +1812,7 @@ void UVoxelChunkManager::Shutdown()
 	// Clear state
 	ChunkStates.Empty();
 	++ChunkStateVersion;
+	NoteFarFieldChunksUnknown();
 	BenchCounters.EverMeshed.Empty();
 	LoadedChunkCoords.Empty();
 	EditScatterReaderChunks.Empty();
@@ -1639,6 +1855,11 @@ void UVoxelChunkManager::Shutdown()
 	{
 		FAsyncGenerationResult DiscardedGenResult;
 		while (CompletedGenerationQueue.Dequeue(DiscardedGenResult)) {}
+	}
+	{
+		FFaceSummaryBuildResult DiscardedSummary;
+		while (CompletedFaceSummaries.Dequeue(DiscardedSummary)) {}
+		FaceSummaryBuildsInFlight.Empty();
 	}
 
 	// Clear async meshing state
@@ -1728,6 +1949,7 @@ void UVoxelChunkManager::Shutdown()
 	DestroyFarField();
 	PlanetOcean.Destroy();
 	WaterBodyMeshes.Destroy();
+	WaterBodiesToFinish.Reset();
 	bWaterBodyMeshesGathered = false;
 	bWaterBodyMeshesDirty = false;
 	StopHydrology();
@@ -2033,6 +2255,18 @@ TSharedPtr<const TArray<FVoxelData>> UVoxelChunkManager::GetVoxelSnapshot(const 
 	return GetVoxelSnapshot(ChunkCoord, *State);
 }
 
+TSharedPtr<const TArray<FVoxelData>> UVoxelChunkManager::GetVoxelSnapshotNoWait(const FIntVector& ChunkCoord, UE::Tasks::FTask& OutReady)
+{
+	OutReady = UE::Tasks::FTask();
+	const VoxelResidencyStats::FReadScope ResidencyReadScope(TEXT("snapshot"));
+	FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
+	if (!bIsInitialized || !State || !State->Descriptor.HasVoxelDataAvailable())
+	{
+		return nullptr;
+	}
+	return GetVoxelSnapshot(ChunkCoord, *State, &OutReady);
+}
+
 bool UVoxelChunkManager::HasChunkVoxelData(const FIntVector& ChunkCoord) const
 {
 	const FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
@@ -2043,6 +2277,23 @@ bool UVoxelChunkManager::IsChunkFarCompressed(const FIntVector& ChunkCoord) cons
 {
 	const FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
 	return State && State->Descriptor.Residency == EVoxelDataResidency::Compressed;
+}
+
+bool UVoxelChunkManager::GetUniformVoxel(const FIntVector& ChunkCoord, FVoxelData& OutValue) const
+{
+	const FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
+	if (!State || State->Descriptor.Residency != EVoxelDataResidency::Uniform)
+	{
+		return false;
+	}
+	// Edits are kept beside the base voxels and merged into what readers get (GetVoxelSnapshot): an edited chunk is not
+	// its uniform value.
+	if (EditManager && EditManager->ChunkHasEdits(ChunkCoord))
+	{
+		return false;
+	}
+	OutValue = State->Descriptor.UniformValue;
+	return true;
 }
 
 bool UVoxelChunkManager::IsChunkWaterSettled(const FIntVector& ChunkCoord) const
@@ -2686,6 +2937,7 @@ float UVoxelChunkManager::GetNearestViewerDistance(const FVector& Point, float S
 
 void UVoxelChunkManager::UpdateGroundWindows(const FLODQueryContext& Context)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_UpdateGroundWindows);
 	GatherFurtherViewers(FurtherViewers);
 
 	// The collision shell and the scatter follow the same viewers (the hand-over is skipped while there never were any).
@@ -2959,6 +3211,7 @@ bool UVoxelChunkManager::IsVoxelWindowSuspended() const
 
 void UVoxelChunkManager::UpdateLoadDecisions(const FLODQueryContext& Context)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_UpdateLoadDecisions);
 	if (!LODStrategy)
 	{
 		return;
@@ -3077,6 +3330,7 @@ void UVoxelChunkManager::UpdateLoadDecisions(const FLODQueryContext& Context)
 
 void UVoxelChunkManager::UpdateUnloadDecisions(const FLODQueryContext& Context)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_UpdateUnloadDecisions);
 	if (!LODStrategy)
 	{
 		return;
@@ -3145,6 +3399,7 @@ void UVoxelChunkManager::UpdateUnloadDecisions(const FLODQueryContext& Context)
 
 void UVoxelChunkManager::ProcessGenerationQueue(float TimeSliceMS)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessGenerationQueue);
 	if (GenerationQueue.Num() == 0 || !NoiseGenerator || !Configuration)
 	{
 		return;
@@ -3221,6 +3476,8 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	OutRequest.NoiseParams = Configuration->GetNoiseParams();
 	// World mode, origin, terrain params and the island / planet params, from the one builder (WM-A1).
 	FVoxelWorldModeFactory::FillGenerationRequest(*Configuration, OutRequest);
+	// The valleys: the world mode's network, so the generators and the analytic surface read the same tiles
+	OutRequest.Valleys = WorldMode.IsValid() ? WorldMode->GetValleyNetwork() : nullptr;
 
 	// Biome configuration (contains biome definitions, blend settings, height rules)
 	OutRequest.bEnableBiomes = Configuration->bEnableBiomes;
@@ -3640,6 +3897,7 @@ void UVoxelChunkManager::StopHydrology()
 
 void UVoxelChunkManager::UpdateHydrology()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_UpdateHydrology);
 	if (!HydrologyNetwork.IsValid())
 	{
 		return;
@@ -4218,12 +4476,14 @@ void UVoxelChunkManager::SetWaterBodyMeshesVisible(bool bVisible)
 
 void UVoxelChunkManager::UpdateWaterBodyMeshes()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_UpdateWaterBodyMeshes);
 	// The sea alone: nothing to draw here (the tiles, the far seas and the shell draw the sea).
 	if (WaterBodySources.IsEmpty())
 	{
 		if (WaterBodyMeshes.Num() > 0)
 		{
 			WaterBodyMeshes.Destroy();
+			WaterBodiesToFinish.Reset();
 		}
 		return;
 	}
@@ -4238,6 +4498,7 @@ void UVoxelChunkManager::UpdateWaterBodyMeshes()
 		if (WaterBodyMeshes.Num() > 0)
 		{
 			WaterBodyMeshes.Destroy();
+			WaterBodiesToFinish.Reset();
 			bWaterBodyMeshesGathered = false;
 		}
 		return;
@@ -4256,13 +4517,30 @@ void UVoxelChunkManager::UpdateWaterBodyMeshes()
 	{
 		LakeReach = FMath::Min(Reach, static_cast<double>(HydrologyNetwork->GetSettings().LakeDrawDistance));
 		RiverReach = FMath::Min(Reach, static_cast<double>(HydrologyNetwork->GetSettings().ReachDrawDistance));
-		Reach = FMath::Max(LakeReach, RiverReach);
+		// A valley river asks for its own distance (FVoxelWaterBody::DrawDistance): the gather reaches it
+		const double ValleyReach = FMath::Min(Reach, static_cast<double>(HydrologyNetwork->GetSettings().ValleyRiverDrawDistance));
+		Reach = FMath::Max3(LakeReach, RiverReach, WorldMode.IsValid() && WorldMode->GetValleyNetwork().IsValid() ? ValleyReach : 0.0);
 	}
 	const bool bMovedFar = bWaterBodyMeshesGathered
 		&& FVector::DistSquared(CurrentViewerPosition, WaterBodyMeshGatherPosition) > FMath::Square(FMath::Min(LakeReach, RiverReach) / 8.0);
-	if (bWaterBodyMeshesDirty || !bWaterBodyMeshesGathered || bMovedFar)
+	if (!bWaterBodyMeshesDirty && bWaterBodyMeshesGathered && !bMovedFar && WaterBodiesToFinish.Num() > 0)
+	{
+		// The last gather's bodies not built yet (the tick budget ran out, G282): the same list again, the nearest first.
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWaterBody_Finish);
+		const FVoxelWaterBodyMeshOwner::FUpdateResult Result = WaterBodyMeshes.Update(Owner, WaterBodiesToFinish, GetWaterLevels().GetFrame(),
+			Configuration->VoxelSize, LakeMaterial ? LakeMaterial : RiverMaterial, RiverMaterial, CVarWaterBodyMeshes.GetValueOnGameThread() != 0,
+			CurrentCameraPosition, &TickBudget);
+		if (Result.Pending == 0)
+		{
+			UE_LOG(LogVoxelStreaming, Log, TEXT("Water body meshes: %d drawn, the last %d of the gather built (%d quads)"),
+				WaterBodyMeshes.Num(), Result.Built, WaterBodyMeshes.GetNumQuads());
+			WaterBodiesToFinish.Reset();
+		}
+	}
+	else if (bWaterBodyMeshesDirty || !bWaterBodyMeshesGathered || bMovedFar)
 	{
 		const double StartTime = FPlatformTime::Seconds();
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWaterBody_GatherAndUpdate);
 		const FVoxelWaterFrame Frame = GetWaterLevels().GetFrame();
 		// The bodies at hand within the reach: a source that works one out later announces it, and they are gathered again.
 		TArray<FVoxelWaterBody> Bodies;
@@ -4293,7 +4571,8 @@ void UVoxelChunkManager::UpdateWaterBodyMeshes()
 				{
 					return false;
 				}
-				const double Limit = Body.Kind == EVoxelWaterBodyKind::Reach ? RiverReach : LakeReach;
+				const double Limit = Body.DrawDistance > 0.0f ? FMath::Min(Reach, static_cast<double>(Body.DrawDistance))
+					: Body.Kind == EVoxelWaterBodyKind::Reach ? RiverReach : LakeReach;
 				if (Frame.bRadial)
 				{
 					// A planet body's bounds are a box round its water in the world: the straight distance to it.
@@ -4322,16 +4601,24 @@ void UVoxelChunkManager::UpdateWaterBodyMeshes()
 				Bodies.RemoveAt(Index);
 			}
 		}
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWaterBody_Owner);
 		const FVoxelWaterBodyMeshOwner::FUpdateResult Result = WaterBodyMeshes.Update(Owner, Bodies, Frame, Configuration->VoxelSize,
-			LakeMaterial ? LakeMaterial : RiverMaterial, RiverMaterial, CVarWaterBodyMeshes.GetValueOnGameThread() != 0, CurrentCameraPosition);
+			LakeMaterial ? LakeMaterial : RiverMaterial, RiverMaterial, CVarWaterBodyMeshes.GetValueOnGameThread() != 0, CurrentCameraPosition,
+			&TickBudget);
+		// Some left for the next ticks (G282): kept to hand over again.
+		WaterBodiesToFinish.Reset();
+		if (Result.Pending > 0)
+		{
+			WaterBodiesToFinish = MoveTemp(Bodies);
+		}
 		bWaterBodyMeshesDirty = false;
 		bWaterBodyMeshesGathered = true;
 		WaterBodyMeshGatherPosition = CurrentViewerPosition;
 		if (Result.Built > 0 || Result.Removed > 0)
 		{
 			UE_LOG(LogVoxelStreaming, Log,
-				TEXT("Water body meshes: %d drawn (%d built, %d removed, %d kept; %d quads) within %.0f uu of the viewer, in %.2f ms"),
-				WaterBodyMeshes.Num(), Result.Built, Result.Removed, Result.Kept, WaterBodyMeshes.GetNumQuads(), Reach,
+				TEXT("Water body meshes: %d drawn (%d built, %d removed, %d kept, %d to build in the next ticks; %d quads) within %.0f uu of the viewer, in %.2f ms"),
+				WaterBodyMeshes.Num(), Result.Built, Result.Removed, Result.Kept, Result.Pending, WaterBodyMeshes.GetNumQuads(), Reach,
 				(FPlatformTime::Seconds() - StartTime) * 1000.0);
 		}
 	}
@@ -4434,6 +4721,8 @@ void UVoxelChunkManager::RebuildFarField(bool bEnabled)
 	}
 
 	FarField = MakeUnique<FVoxelFarField>();
+	// No chunk change was recorded without it: its first update tests every cover (G293).
+	NoteFarFieldChunksUnknown();
 	FarField->Initialize(Settings, Surface);
 	FarField->SetMaxBuildsInFlight(VoxelSettings::Resolve(CVarFarFieldMaxBuilds, Configuration->FarFieldMaxBuilds));
 	// The cut-over is in force only with a far field (D38, every mode since G78): told now, not at the next Update.
@@ -4656,6 +4945,7 @@ bool UVoxelChunkManager::UpdateStreamingForCamera(const FVector& CameraPosition)
 
 void UVoxelChunkManager::UpdateFarField(const FVector& CameraPosition, const FVector& ViewerPosition, float FieldOfView)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_UpdateFarField);
 	if (!FarField || !Configuration)
 	{
 		return;
@@ -4720,33 +5010,72 @@ void UVoxelChunkManager::UpdateFarField(const FVector& CameraPosition, const FVe
 	static IConsoleVariable* FadeDuration = IConsoleManager::Get().FindConsoleVariable(TEXT("voxel.MeshFade.Duration"));
 	View.HideDelay = FMath::Max(0.0f, VoxelSettings::IsOverridden(FadeDuration) ? FadeDuration->GetFloat() : UVoxelWorldsSettings::Get().MeshFadeDuration) + 0.1;
 	View.ChunkStateVersion = ChunkStateVersion;
+	// The build launches gather on the game thread: within what is left of the tick (G282).
+	View.Budget = &TickBudget;
+	// G293: an update that would change nothing is skipped, and the covered tests run over the chunks that changed.
+	const bool bIncremental = CVarFarFieldIncremental.GetValueOnGameThread() != 0;
+	View.bSkipUnchanged = bIncremental;
+	View.ChangedChunks = bIncremental && !bFarFieldChangesUnknown ? &FarFieldChangedChunks : nullptr;
+	View.bCheck = CVarFarFieldCheck.GetValueOnGameThread() != 0;
 
 	FarField->SetMaxBuildsInFlight(VoxelSettings::Resolve(CVarFarFieldMaxBuilds, Configuration->FarFieldMaxBuilds));
 	FVoxelFarFieldChanges Changes;
+	const double SelectStart = FPlatformTime::Seconds();
 	FarField->Update(View, [this](const FIntVector& Coord) { return IsChunkDrawnForFarField(Coord); }, Changes);
+	const double ApplyStart = FPlatformTime::Seconds();
+	// The changes it read are its now (a skipped update reads none: the chunk states have not changed since the last one).
+	if (!FarField->WasLastUpdateSkipped())
+	{
+		FarFieldChangedChunks.Reset();
+		bFarFieldChangesUnknown = false;
+	}
 
 	// Apply: components go with their patches, are (re)filled when a patch is built, and show what the selection drew.
 	AActor* Owner = GetOwner();
 	UMaterialInterface* TerrainMaterial = MeshRenderer ? MeshRenderer->GetSurfaceMaterial() : nullptr;
 	UMaterialInterface* WaterMaterial = Configuration->WaterMeshMaterial.Get();
 	const bool bUnderSea = Settings.bSea && FarField->GetFrame().IsUnderSea(CameraPosition);
-	FarFieldPresenter.Apply(*FarField, Changes, Owner, TerrainMaterial, WaterMaterial, bUnderSea);
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelFarField_Present);
+		FarFieldPresenter.Apply(*FarField, Changes, Owner, TerrainMaterial, WaterMaterial, bUnderSea, &TickBudget);
+	}
 
 	// Figures for the bench and vox.Planet.
 	FVoxelFarFieldStats& Stats = FarFieldStats;
+	Stats.SelectMs = static_cast<float>((ApplyStart - SelectStart) * 1000.0);
+	Stats.ApplyMs = static_cast<float>((FPlatformTime::Seconds() - ApplyStart) * 1000.0);
+	Stats.CoveredTests = FarField->GetCoveredTests();
+	Stats.CoveredChunkLookups = FarField->GetCoveredChunkLookups();
+	Stats.bSkipped = FarField->WasLastUpdateSkipped();
+	Stats.CoveredKept = FarField->GetCoveredKept();
+	Stats.SkippedUpdates = FarField->GetSkippedUpdates();
+	Stats.CheckSkipDifferences = FarField->GetSkipDifferences();
+	Stats.CheckCoveredDifferences = FarField->GetCoveredDifferences();
+	Stats.CheckSkips = FarField->GetSkipChecks();
+	Stats.CheckCovered = FarField->GetCoveredChecks();
 	Stats.bActive = true;
 	Stats.bDrawsSea = Settings.bSea;
 	Stats.Patches = FarField->GetPatchCount();
 	Stats.DrawnPatches = FarField->GetDrawnPatchCount();
-	Stats.DrawnTerrain = 0;
-	Stats.DrawnSea = 0;
-	Stats.HiddenEdge = 0;
-	FarField->ForEachPatch([&Stats, &Settings](const FVoxelFarField::FPatchState& Patch)
+	if (bIncremental)
 	{
-		Stats.DrawnTerrain += Patch.bDrawTerrain ? 1 : 0;
-		Stats.DrawnSea += Patch.bDrawSea ? 1 : 0;
-		Stats.HiddenEdge += (Patch.Key.Level >= Settings.EdgeLevel && !Patch.bDrawTerrain && Patch.bCovered) ? 1 : 0;
-	});
+		// Counted by the update's own pass over the patches (G293), and unchanged by a skipped one.
+		Stats.DrawnTerrain = FarField->GetDrawnTerrainCount();
+		Stats.DrawnSea = FarField->GetDrawnSeaCount();
+		Stats.HiddenEdge = FarField->GetHiddenEdgeCount();
+	}
+	else
+	{
+		Stats.DrawnTerrain = 0;
+		Stats.DrawnSea = 0;
+		Stats.HiddenEdge = 0;
+		FarField->ForEachPatch([&Stats, &Settings](const FVoxelFarField::FPatchState& Patch)
+		{
+			Stats.DrawnTerrain += Patch.bDrawTerrain ? 1 : 0;
+			Stats.DrawnSea += Patch.bDrawSea ? 1 : 0;
+			Stats.HiddenEdge += (Patch.Key.Level >= Settings.EdgeLevel && !Patch.bDrawTerrain && Patch.bCovered) ? 1 : 0;
+		});
+	}
 	Stats.PatchesBuilt = FarField->ConsumeBuiltCount();
 	Stats.BuildsPending = FarField->GetBuildsPending();
 	Stats.TotalBuilt = FarField->GetTotalBuilt();
@@ -4794,12 +5123,13 @@ FString UVoxelChunkManager::GetFarFieldDebugString() const
 		const FVoxelFarField::FPatchState* Root = FarField->FindPatch(Key);
 		RootsBuilt += Root && Root->bResident ? 1 : 0;
 	}
-	return FString::Printf(TEXT("%spatches=%d drawn=%d (terrain %d, sea %d) hidden by the voxel window=%d components=%d builds pending=%d built=%lld (%.2f ms each) update %.2f ms, %.1f MB; band level %d (%.0f uu), sink %.0f, sea %s; stand-ins over the window %lld in %lld updates; roots built %d of %d; updates for the frame's camera after a cut %lld"),
+	return FString::Printf(TEXT("%spatches=%d drawn=%d (terrain %d, sea %d) hidden by the voxel window=%d components=%d builds pending=%d built=%lld (%.2f ms each) update %.2f ms, %.1f MB; band level %d (%.0f uu), sink %.0f, sea %s; stand-ins over the window %lld in %lld updates; roots built %d of %d; updates for the frame's camera after a cut %lld; skipped %lld (G293); checked skips %lld and kept covers %lld, differences: skip %lld, covered %lld"),
 		Settings.bHeightmap ? *FString::Printf(TEXT("heightmap (root tiles of %d chunks, out to %.0f uu) "), Settings.RootChunks, Settings.FarDistance) : TEXT(""),
 		Stats.Patches, Stats.DrawnPatches, Stats.DrawnTerrain, Stats.DrawnSea, Stats.HiddenEdge, Stats.Components, Stats.BuildsPending,
 		Stats.TotalBuilt, Stats.BuildMsMean, Stats.UpdateMs, Stats.MemoryMB, Settings.EdgeLevel, Settings.GetPatchArc(Settings.EdgeLevel),
 		Settings.Sink, Settings.bSea ? TEXT("far field") : (Settings.bHeightmap ? TEXT("tiles / far ocean / none") : TEXT("ocean shell / none")),
-		Stats.TotalStandIns, Stats.StandInUpdates, RootsBuilt, Roots, FarFieldCameraUpdates);
+		Stats.TotalStandIns, Stats.StandInUpdates, RootsBuilt, Roots, FarFieldCameraUpdates, Stats.SkippedUpdates,
+		Stats.CheckSkips, Stats.CheckCovered, Stats.CheckSkipDifferences, Stats.CheckCoveredDifferences);
 }
 
 FString UVoxelChunkManager::GetFarOceanDebugString() const
@@ -5265,13 +5595,16 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 	}
 
 	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
+	// The water pull's face summary is built with the voxels, on this worker (G307).
+	const bool bBuildFaceSummary = CVarWaterFaceSummary.GetValueOnGameThread() != 0;
 
 	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, GeneratorPtr, GenRequest = MoveTemp(GenRequest), ChunkCoord, DispatchSerial,
-		bInjectTrees, CapturedTreeTemplates = MoveTemp(CapturedTreeTemplates),
+		bInjectTrees, bBuildFaceSummary, CapturedTreeTemplates = MoveTemp(CapturedTreeTemplates),
 		CapturedTreeDensity, CapturedWorldSeed, CapturedWorldOrigin,
 		CapturedNoiseParams, CapturedWorldMode,
 		CapturedBiomeConfig, CapturedEnableWaterLevel, CapturedWaterLevel, TreeConditioning = MoveTemp(TreeConditioning), TreeWaterOver]() mutable
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_Generate);
 		// Generate voxel data on background thread
 		TArray<FVoxelData> VoxelData;
 		const bool bSuccess = GeneratorPtr->GenerateChunkCPU(GenRequest, VoxelData);
@@ -5307,8 +5640,14 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 			{
 				// Uniform (G67): the scan stops at the first voxel that differs, so it costs a surface chunk nothing.
 				Result.bUniform = FChunkDescriptor::ComputeUniformValue(VoxelData, Result.UniformValue);
+				if (bBuildFaceSummary)
+				{
+					Result.FaceSummary = VoxelChunkManagerFaceSummary::BuildGenerated(VoxelData, GenRequest.ChunkSize, Result.bUniform,
+						Result.UniformValue);
+				}
 				Result.VoxelData = MoveTemp(VoxelData);
 			}
+			Result.CompletedSeconds = FPlatformTime::Seconds();
 			This->CompletedGenerationQueue.Enqueue(MoveTemp(Result));
 		}
 	});
@@ -5316,11 +5655,19 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 
 void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Timing)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessCompletedAsyncGenerations);
 	int32 ProcessedCount = 0;
 	const int32 MaxProcessPerFrame = 8;
 
 	double StoreSeconds = 0.0;
 	double NotifySeconds = 0.0;
+	double CollapseSeconds = 0.0;
+	double WaitMaxSeconds = 0.0;
+	int32 UniformCount = 0;
+	ApplyMeshQueueSecondsThisTick = 0.0;
+	ApplySeamsSecondsThisTick = 0.0;
+	ApplyCollArrivalSecondsThisTick = 0.0;
+	ApplyBroadcastSecondsThisTick = 0.0;
 
 	// Bounded drain: results beyond this tick's budget stay queued (see VoxelDrainBounded).
 	VoxelDrainBounded(CompletedGenerationQueue, MaxProcessPerFrame, [&](FAsyncGenerationResult& Result) -> bool
@@ -5350,12 +5697,33 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 			if (State)
 			{
 				double T0 = FPlatformTime::Seconds();
-				State->Descriptor.SetResidentVoxelData(MoveTemp(Result.VoxelData));
+				if (Result.CompletedSeconds > 0.0)
+				{
+					WaitMaxSeconds = FMath::Max(WaitMaxSeconds, T0 - Result.CompletedSeconds);
+				}
+				State->GenerationCompleteSeconds = Result.CompletedSeconds;
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Store);
+					State->Descriptor.SetResidentVoxelData(MoveTemp(Result.VoxelData), MoveTemp(Result.FaceSummary));
+				}
 				// A uniform chunk is collapsed now rather than after far compression's idle wait (G67): its readers take
 				// the shared uniform snapshot (G69) and point queries its value, so nothing expands it again.
-				if (Result.bUniform && State->Descriptor.CollapseToUniform(Result.UniformValue))
+				if (Result.bUniform)
 				{
-					++UniformAtGenerationCount;
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Collapse);
+					const double C0 = FPlatformTime::Seconds();
+					if (State->Descriptor.CollapseToUniform(Result.UniformValue))
+					{
+						++UniformAtGenerationCount;
+						++UniformCount;
+					}
+					CollapseSeconds += FPlatformTime::Seconds() - C0;
+				}
+				// The water pull's face summary (G307), where the generation did not build it (a GPU readback's voxels).
+				if (!State->Descriptor.FaceSummary.IsValid() && CVarWaterFaceSummary.GetValueOnGameThread() != 0)
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_FaceSummaryLaunch);
+					LaunchFaceSummaryBuild(Result.ChunkCoord, *State);
 				}
 				double T1 = FPlatformTime::Seconds();
 				OnChunkGenerationComplete(Result.ChunkCoord);
@@ -5383,10 +5751,19 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 	Timing.GenStoreMs = static_cast<float>(StoreSeconds * 1000.0);
 	Timing.GenNotifyMs = static_cast<float>(NotifySeconds * 1000.0);
 	Timing.GenApplyCount = ProcessedCount;
+	Timing.GenCollapseMs = static_cast<float>(CollapseSeconds * 1000.0);
+	Timing.GenUniformCount = UniformCount;
+	Timing.GenMeshQueueMs = static_cast<float>(ApplyMeshQueueSecondsThisTick * 1000.0);
+	Timing.GenSeamsMs = static_cast<float>(ApplySeamsSecondsThisTick * 1000.0);
+	Timing.GenCollArrivalMs = static_cast<float>(ApplyCollArrivalSecondsThisTick * 1000.0);
+	Timing.GenBroadcastMs = static_cast<float>(ApplyBroadcastSecondsThisTick * 1000.0);
+	Timing.GenApplyLeft = CompletedGenerationQueue.IsEmpty() ? 0 : 1;
+	Timing.GenWaitMaxMs = static_cast<float>(WaitMaxSeconds * 1000.0);
 }
 
 void UVoxelChunkManager::ProcessPendingGPUReadbacks()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessPendingGPUReadbacks);
 	if (PendingGPUReadbacks.Num() == 0 || !GPUGeneratorPtr)
 	{
 		return;
@@ -5457,6 +5834,8 @@ void UVoxelChunkManager::ProcessPendingGPUReadbacks()
 	// worker hop held the slot for another tick and slowed generation). The chunks that landed together are scanned across
 	// workers, so the game thread waits for about the slowest one, not their sum: a fully uniform chunk reads its whole
 	// megabyte, a chunk with any surface stops at its first block that differs. The tree injector scans after injecting.
+	// The water pull's face summary (G307) is not built here, where the game thread waits: about 0.2 ms a 64-voxel chunk from
+	// memory (the X faces read a cache line a voxel), so a worker builds it once the voxels are stored (LaunchFaceSummaryBuild).
 	if (Ready.Num() > 0 && !WillInjectTreesAfterReadback())
 	{
 		ParallelFor(Ready.Num(), [&Ready](int32 Index)
@@ -5494,11 +5873,13 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 		FAsyncGenerationResult Result;
 		Result.ChunkCoord = ChunkCoord;
 		Result.bSuccess = true;
-		// Uniform (G67): scanned as the readbacks landed (ProcessPendingGPUReadbacks).
+		// Uniform (G67): scanned as the readbacks landed (ProcessPendingGPUReadbacks). The face summary (G307) is built on a
+		// worker once the voxels are stored (LaunchFaceSummaryBuild).
 		Result.bUniform = bUniform;
 		Result.UniformValue = UniformValue;
 		Result.VoxelData = MoveTemp(VoxelData);
 		Result.DispatchSerial = DispatchSerial;
+		Result.CompletedSeconds = FPlatformTime::Seconds();
 		CompletedGenerationQueue.Enqueue(MoveTemp(Result));
 		return;
 	}
@@ -5523,14 +5904,16 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 	const TSharedPtr<const FVoxelWaterLevels> TreeWaterOver = GatherTreeWater(FBox2D(FVector2D(TreeBox.Min.X, TreeBox.Min.Y), FVector2D(TreeBox.Max.X, TreeBox.Max.Y)));
 
 	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
+	const bool bBuildFaceSummary = CVarWaterFaceSummary.GetValueOnGameThread() != 0;
 
-	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, DispatchSerial,
+	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, DispatchSerial, bBuildFaceSummary,
 		GenRequest = MoveTemp(GenRequest), VoxelData = MoveTemp(VoxelData),
 		CapturedTreeTemplates = MoveTemp(CapturedTreeTemplates),
 		CapturedTreeDensity, CapturedWorldSeed, CapturedWorldOrigin,
 		CapturedNoiseParams, CapturedWorldMode,
 		CapturedBiomeConfig, CapturedEnableWaterLevel, CapturedWaterLevel, TreeConditioning = MoveTemp(TreeConditioning), TreeWaterOver]() mutable
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_InjectTrees);
 		FVoxelTreeInjector::InjectTrees(
 			ChunkCoord,
 			GenRequest.ChunkSize,
@@ -5553,8 +5936,14 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 			Result.ChunkCoord = ChunkCoord;
 			Result.bSuccess = true;
 			Result.bUniform = FChunkDescriptor::ComputeUniformValue(VoxelData, Result.UniformValue);
+			if (bBuildFaceSummary)
+			{
+				Result.FaceSummary = VoxelChunkManagerFaceSummary::BuildGenerated(VoxelData, GenRequest.ChunkSize, Result.bUniform,
+					Result.UniformValue);
+			}
 			Result.VoxelData = MoveTemp(VoxelData);
 			Result.DispatchSerial = DispatchSerial;
+			Result.CompletedSeconds = FPlatformTime::Seconds();
 			This->CompletedGenerationQueue.Enqueue(MoveTemp(Result));
 		}
 	});
@@ -5562,6 +5951,7 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 
 void UVoxelChunkManager::ProcessMeshingQueue(float TimeSliceMS, FVoxelTimingStats& Timing)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessMeshingQueue);
 	if (MeshingQueue.Num() == 0 || !Mesher || !Configuration)
 	{
 		return;
@@ -5788,14 +6178,20 @@ void UVoxelChunkManager::LaunchAsyncMeshGeneration(const FChunkLODRequest& Reque
 	IVoxelMesher* MesherPtr = Mesher.Get();
 	const FIntVector ChunkCoord = Request.ChunkCoord;
 	const int32 LODLevel = Request.LODLevel;
+	// The renderer's vertices made on the worker (G294), where a renderer takes them, never on a dedicated server (it
+	// draws nothing; its renderer converts at the submit as before)
+	const UWorld* World = GetWorld();
+	const bool bPrepareRenderVertices = CVarMeshPrepareRenderVertices.GetValueOnGameThread() != 0 && MeshRenderer
+		&& MeshRenderer->TakesPreparedVertices() && !IsRunningDedicatedServer() && !(World && World->GetNetMode() == NM_DedicatedServer);
 
 	// Use a weak pointer to safely check if ChunkManager is still valid
 	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
 
 	// Dispatch to a thread-pool worker
 	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, MesherPtr, MeshRequest = MoveTemp(MeshRequest), ChunkCoord, LODLevel, DispatchSerial,
-		DeferredVoxels = MoveTemp(DeferredVoxels), DeferredDecode = MoveTemp(DeferredDecode)]() mutable
+		DeferredVoxels = MoveTemp(DeferredVoxels), DeferredDecode = MoveTemp(DeferredDecode), bPrepareRenderVertices]() mutable
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_Mesh);
 		// Generate mesh on background thread
 		FChunkMeshData MeshData;
 		const double WorkerStart = FPlatformTime::Seconds();
@@ -5806,6 +6202,14 @@ void UVoxelChunkManager::LaunchAsyncMeshGeneration(const FChunkLODRequest& Reque
 		if (bSuccess)
 		{
 			MeshData.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(MeshData);
+			// The renderer's vertices and bounds, here rather than at the submit on the game thread (G294); the attributes
+			// they came from go (the cards above were their last reader). A result superseded or discarded before its
+			// submit frees them with the rest of its mesh.
+			if (bPrepareRenderVertices && MeshData.IsValid())
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_PrepareRenderVertices);
+				MeshData.PrepareRenderVertices(/*bDropConverted*/ true);
+			}
 		}
 
 		// Queue result for game thread (thread-safe MPSC queue)
@@ -5828,6 +6232,7 @@ void UVoxelChunkManager::LaunchAsyncMeshGeneration(const FChunkLODRequest& Reque
 
 void UVoxelChunkManager::ProcessCompletedAsyncMeshes()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessCompletedAsyncMeshes);
 	const int32 MaxProcessPerFrame = 8; // Limit how many we process to spread render uploads
 
 	// Bounded drain: results beyond this tick's budget stay queued. The old
@@ -6077,6 +6482,7 @@ bool UVoxelChunkManager::IsChunkBeyondUnloadDistance(const FIntVector& ChunkCoor
 
 void UVoxelChunkManager::ProcessUnloadQueue(int32 MaxChunks)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessUnloadQueue);
 	int32 ProcessedCount = 0;
 
 	while (UnloadQueue.Num() > 0 && ProcessedCount < MaxChunks)
@@ -6126,6 +6532,7 @@ void UVoxelChunkManager::ProcessUnloadQueue(int32 MaxChunks)
 		if (MeshRenderer)
 		{
 			MeshRenderer->RemoveChunk(ChunkCoord);
+			NoteFarFieldChunkChanged(ChunkCoord);
 			// Seam-ownership: drop this chunk's owned seam buckets with it — SeamSlots 0-2 (faces
 			// +X/+Y/+Z), 3-5 (edges parallel to X/Y/Z), 6 (corner). Cheap no-ops when absent.
 			for (uint8 SeamSlot = 0; SeamSlot <= 6; ++SeamSlot)
@@ -6141,6 +6548,7 @@ void UVoxelChunkManager::ProcessUnloadQueue(int32 MaxChunks)
 
 		// Remove from loaded set
 		LoadedChunkCoords.Remove(ChunkCoord);
+		NoteFarFieldChunkChanged(ChunkCoord);
 
 		// Remove water tile contribution before state is cleared
 		if (UsesWaterTiles())
@@ -6170,6 +6578,7 @@ void UVoxelChunkManager::ProcessUnloadQueue(int32 MaxChunks)
 
 int32 UVoxelChunkManager::EvaluateLODLevelChanges(const FLODQueryContext& Context, int32& OutQueued, bool& OutCapReached)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_EvaluateLODLevelChanges);
 	OutQueued = 0;
 	OutCapReached = false;
 
@@ -6274,9 +6683,10 @@ int32 UVoxelChunkManager::EvaluateLODLevelChanges(const FLODQueryContext& Contex
 	// used to run HERE, at the LOD decision, before the chunk had re-meshed — so neighbours
 	// re-meshed against the stale rendered LOD and were redone post-mesh anyway. That premature
 	// cascade was pure churn (~the bulk of the LOD-transition thrash) and is removed.
+	// A line a frame that queues one, at Verbose (G319); the same counts are the bench's LODCand and LODQueued columns.
 	if (QueuedThisFrame > 0)
 	{
-		UE_LOG(LogVoxelStreaming, Log, TEXT("LOD level changes: %d candidates, queued %d/%d this frame"),
+		UE_LOG(LogVoxelStreaming, Verbose, TEXT("LOD level changes: %d candidates, queued %d/%d this frame"),
 			RemeshCandidates.Num(), QueuedThisFrame, MaxLODRemeshThisFrame);
 	}
 
@@ -6556,6 +6966,7 @@ void UVoxelChunkManager::SetChunkState(const FIntVector& ChunkCoord, EChunkState
 		State->Descriptor.State = NewState;
 		State->LastStateChangeFrame = CurrentFrame;
 		++ChunkStateVersion;
+		NoteFarFieldChunkChanged(ChunkCoord);
 	}
 }
 
@@ -6563,6 +6974,7 @@ void UVoxelChunkManager::RemoveChunkState(const FIntVector& ChunkCoord)
 {
 	ChunkStates.Remove(ChunkCoord);
 	++ChunkStateVersion;
+	NoteFarFieldChunkChanged(ChunkCoord);
 	// Its next mesh, after a reload, is a first mesh again (G14).
 	BenchCounters.EverMeshed.Remove(ChunkCoord);
 	// Release any in-flight generation / mesh slot: its result belongs to the residency that just
@@ -6587,6 +6999,7 @@ void UVoxelChunkManager::RemoveChunkState(const FIntVector& ChunkCoord)
 
 void UVoxelChunkManager::TickSeamScheduler()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_TickSeamScheduler);
 	if (!SeamRegistry.IsValid())
 	{
 		return;
@@ -6598,32 +7011,7 @@ void UVoxelChunkManager::TickSeamScheduler()
 	++SeamTickCounter;
 	if ((SeamTickCounter & 63) == 0)
 	{
-		const uint64 MaxAge = static_cast<uint64>(FMath::Max(1, CVarSnapshotMaxAgeTicks.GetValueOnGameThread()));
-		for (auto It = FaceSlabsCache.CreateIterator(); It; ++It)
-		{
-			if (SeamTickCounter - It->Value.LastUsedTick > MaxAge)
-			{
-				It.RemoveCurrent();
-			}
-		}
-		for (auto It = RecentlyEvictedSnapshots.CreateIterator(); It; ++It)
-		{
-			if (SeamTickCounter - It->Value > 600)
-			{
-				It.RemoveCurrent();
-			}
-		}
-		for (auto It = VoxelSnapshotCache.CreateIterator(); It; ++It)
-		{
-			if (SeamTickCounter - It->Value.LastUsedTick > MaxAge)
-			{
-				RecentlyEvictedSnapshots.Add(It->Key, SeamTickCounter);
-				++SnapshotCounters.EvictedByAge;
-				SnapshotCounters.EvictedByAgeUnread += (It->Value.Hits == 0) ? 1 : 0;
-				SnapshotCounters.EvictedAgeTicksSum += static_cast<int64>(SeamTickCounter - It->Value.CreatedTick);
-				It.RemoveCurrent();
-			}
-		}
+		SweepSnapshotCaches();
 	}
 
 	// Instrumentation: the frame time this tick runs in, so cap sweeps can see their frame cost.
@@ -6636,7 +7024,10 @@ void UVoxelChunkManager::TickSeamScheduler()
 	}
 
 	// Drain finished async seam meshes first — frees in-flight slots for this tick's dispatches.
-	ProcessCompletedSeamMeshes();
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_ProcessCompleted);
+		ProcessCompletedSeamMeshes();
+	}
 
 	// Enable/debug flags were synced early in TickComponent so this tick's generation/meshing
 	// completions already registered into the registry. Here we only schedule + process.
@@ -6644,7 +7035,10 @@ void UVoxelChunkManager::TickSeamScheduler()
 	// the job processor. Both are budget-capped so the per-tick cost stays bounded.
 	const FIntVector ViewerChunk = WorldToChunkCoord(CurrentViewerPosition);
 	const int32 NearRadius = FMath::Max(0, CVarSeamNearChunkRadius.GetValueOnGameThread());
-	SeamRegistry->ScheduleReadySeams(ViewerChunk, NearRadius, FMath::Max(0, CVarSeamMaxSchedulePerTick.GetValueOnGameThread()));
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Schedule);
+		SeamRegistry->ScheduleReadySeams(ViewerChunk, NearRadius, FMath::Max(0, CVarSeamMaxSchedulePerTick.GetValueOnGameThread()));
+	}
 
 	const int32 MaxJobs = FMath::Max(0, CVarSeamMaxJobsPerTick.GetValueOnGameThread());
 	// Pop jobs (bounded by the free in-flight slots) and run the mode-matched seam mesher on the
@@ -6660,6 +7054,7 @@ void UVoxelChunkManager::TickSeamScheduler()
 	}
 	if (DrainBudget > 0)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Dispatch);
 		TArray<FVoxelSeamJob> Jobs;
 		SeamRegistry->DrainSeamJobs(Jobs, DrainBudget);
 		for (const FVoxelSeamJob& Job : Jobs)
@@ -6671,8 +7066,12 @@ void UVoxelChunkManager::TickSeamScheduler()
 	// Release LOD transitions whose seams have all landed (results were submitted at the top
 	// of this tick, deferred buckets just below), or that hit the hold cap (R24). Everything released here
 	// starts fading on one clock.
-	FlushDueSeamBuckets();
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_FlushBuckets);
+		FlushDueSeamBuckets();
+	}
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_HoldReleases);
 		FVoxelSeamTransitionHolds::FRelease Released;
 		const double HoldSeconds = FMath::Max(0, CVarSeamHoldMs.GetValueOnGameThread()) / 1000.0;
 		SeamHolds.CollectReleases(SeamRegistry->NowSeconds(), HoldSeconds, Released);
@@ -6906,6 +7305,7 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 		SeamInFlightPeak = FMath::Max(SeamInFlightPeak, SeamJobsInFlight.Num());
 		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = FaceLODLevel, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes]() mutable
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SeamFace);
 			WaitForSnapshotDecodes(SnapshotDecodes);
 			FChunkMeshData MeshData;
 			const double WorkerStart = FPlatformTime::Seconds();
@@ -6957,6 +7357,7 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 		SeamInFlightPeak = FMath::Max(SeamInFlightPeak, SeamJobsInFlight.Num());
 		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes]() mutable
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SeamEdge);
 			WaitForSnapshotDecodes(SnapshotDecodes);
 			FChunkMeshData MeshData;
 			const double WorkerStart = FPlatformTime::Seconds();
@@ -7007,6 +7408,7 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 		SeamInFlightPeak = FMath::Max(SeamInFlightPeak, SeamJobsInFlight.Num());
 		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes]() mutable
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SeamCorner);
 			WaitForSnapshotDecodes(SnapshotDecodes);
 			FChunkMeshData MeshData;
 			const double WorkerStart = FPlatformTime::Seconds();
@@ -7200,6 +7602,116 @@ void UVoxelChunkManager::SubmitSeamOwnerBucket(const FIntVector& Owner)
 		MeshRenderer->SetSeamFadeHold(Owner, true);
 	}
 	MeshRenderer->UpdateSeamMeshFromCPU(Owner, 0, MinLOD, MoveTemp(Merged), /*bCrossfade*/ true);
+}
+
+void UVoxelChunkManager::SweepSnapshotCaches()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_SnapshotSweep);
+	const double SweepStart = FPlatformTime::Seconds();
+	const uint64 MaxAge = static_cast<uint64>(FMath::Max(1, CVarSnapshotMaxAgeTicks.GetValueOnGameThread()));
+	// G344: an evicted entry is often the last holder of its array (a 64^3 chunk's snapshot is 1 MB), and freeing a
+	// sweep's arrays took 10 to 30 ms of the game thread in a packaged game. They are handed to a worker that drops them.
+	const bool bReleaseOnWorker = CVarSnapshotReleaseOnWorker.GetValueOnGameThread() != 0;
+	TArray<TSharedPtr<const TArray<FVoxelData>>> ArraysToRelease;
+	TArray<TSharedPtr<const FVoxelFaceSlabs>> ShellsToRelease;
+	int32 ShellsEvicted = 0, ShellsLast = 0, SnapsEvicted = 0, SnapsLast = 0;
+	int64 ShellBytesLast = 0, SnapBytesLast = 0;
+	const int32 ShellsSeen = FaceSlabsCache.Num();
+	for (auto It = FaceSlabsCache.CreateIterator(); It; ++It)
+	{
+		if (SeamTickCounter - It->Value.LastUsedTick > MaxAge)
+		{
+			++ShellsEvicted;
+			if (It->Value.Shell.IsValid() && It->Value.Shell.IsUnique())
+			{
+				++ShellsLast;
+				ShellBytesLast += It->Value.Shell->GetAllocatedSize();
+			}
+			if (bReleaseOnWorker && It->Value.Shell.IsValid())
+			{
+				ShellsToRelease.Add(MoveTemp(It->Value.Shell));
+			}
+			It.RemoveCurrent();
+		}
+	}
+	for (auto It = RecentlyEvictedSnapshots.CreateIterator(); It; ++It)
+	{
+		if (SeamTickCounter - It->Value > 600)
+		{
+			It.RemoveCurrent();
+		}
+	}
+	const int32 SnapsSeen = VoxelSnapshotCache.Num();
+	for (auto It = VoxelSnapshotCache.CreateIterator(); It; ++It)
+	{
+		if (SeamTickCounter - It->Value.LastUsedTick > MaxAge)
+		{
+			++SnapsEvicted;
+			if (It->Value.Data.IsValid() && It->Value.Data.IsUnique())
+			{
+				++SnapsLast;
+				SnapBytesLast += It->Value.Data->GetAllocatedSize();
+			}
+			if (bReleaseOnWorker && It->Value.Data.IsValid())
+			{
+				ArraysToRelease.Add(MoveTemp(It->Value.Data));
+			}
+			RecentlyEvictedSnapshots.Add(It->Key, SeamTickCounter);
+			++SnapshotCounters.EvictedByAge;
+			SnapshotCounters.EvictedByAgeUnread += (It->Value.Hits == 0) ? 1 : 0;
+			SnapshotCounters.EvictedAgeTicksSum += static_cast<int64>(SeamTickCounter - It->Value.CreatedTick);
+			It.RemoveCurrent();
+		}
+	}
+
+	// Where the sweep's last references were dropped (G344; voxel.Snapshot.Stats)
+	const int64 LastRefs = SnapsLast + ShellsLast;
+	const int64 LastBytes = SnapBytesLast + ShellBytesLast;
+	if (bReleaseOnWorker)
+	{
+		SnapshotCounters.SweepReleasedOnWorker += LastRefs;
+		SnapshotCounters.SweepReleasedOnWorkerBytes += LastBytes;
+	}
+	else
+	{
+		SnapshotCounters.SweepFreedOnGameThread += LastRefs;
+		SnapshotCounters.SweepFreedOnGameThreadBytes += LastBytes;
+	}
+	if (ArraysToRelease.Num() > 0 || ShellsToRelease.Num() > 0)
+	{
+		// Each release waits for the one before, so waiting for the last waits for all (WaitForSnapshotReleases). The task
+		// holds no reference to the manager: what it drops outlives a world torn down meanwhile.
+		LastSnapshotRelease = UE::Tasks::Launch(UE_SOURCE_LOCATION,
+			[Arrays = MoveTemp(ArraysToRelease), Shells = MoveTemp(ShellsToRelease)]() mutable
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SnapshotRelease);
+				Arrays.Empty();
+				Shells.Empty();
+			},
+			UE::Tasks::Prerequisites(LastSnapshotRelease), UE::Tasks::ETaskPriority::BackgroundNormal);
+	}
+
+	// A sweep of a millisecond or more, with what it evicted and the last references it dropped (G344)
+	const double SweepMs = (FPlatformTime::Seconds() - SweepStart) * 1000.0;
+	++SnapshotCounters.Sweeps;
+	SnapshotCounters.SweepMaxLastBytes = FMath::Max(SnapshotCounters.SweepMaxLastBytes, LastBytes);
+	SnapshotCounters.SweepMaxMs = FMath::Max(SnapshotCounters.SweepMaxMs, SweepMs);
+	if (SweepMs >= 1.0)
+	{
+		UE_LOG(LogVoxelStreaming, Log,
+			TEXT("[SnapSweep] t=%.1f ms=%.2f %s | shells %d of %d evicted, %d last %.1f MB | snapshots %d of %d evicted, %d last %.1f MB"),
+			GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f, SweepMs, bReleaseOnWorker ? TEXT("released on a worker") : TEXT("freed here"),
+			ShellsEvicted, ShellsSeen, ShellsLast, ShellBytesLast / (1024.0 * 1024.0),
+			SnapsEvicted, SnapsSeen, SnapsLast, SnapBytesLast / (1024.0 * 1024.0));
+	}
+}
+
+void UVoxelChunkManager::WaitForSnapshotReleases()
+{
+	if (LastSnapshotRelease.IsValid())
+	{
+		LastSnapshotRelease.Wait();
+	}
 }
 
 void UVoxelChunkManager::FlushDueSeamBuckets()
@@ -7854,19 +8366,26 @@ FString UVoxelChunkManager::DescribeSnapshotCache() const
 			ShellN[3], FaceSlabsMade[0], FaceSlabsMade[1], FaceSlabsMade[2], FaceSlabsMade[3], ShellHits);
 	}
 	const FSnapshotCacheCounters& C = SnapshotCounters;
-	Out += FString::Printf(TEXT("session: made copied %lld, with edits %lld, decoded compressed %lld, decoded uniform %lld, shared ")
+	// One count per ESnapshotKind, in its order (G350: a sixth label read past the array)
+	static_assert(static_cast<int32>(ESnapshotKind::Num) == 5, "the session line names each snapshot kind");
+	Out += FString::Printf(TEXT("session: made copied %lld, with edits %lld, decoded compressed %lld, shared ")
 		TEXT("uniform %lld, shared resident %lld; reads after ")
 		TEXT("the first %lld; replaced %lld; evicted by age %lld (%lld never read again, mean life %.0f ticks); removed on unload %lld, on ")
 		TEXT("water %lld"),
-		C.Made[0], C.Made[1], C.Made[2], C.Made[3], C.Made[4], C.Made[5], C.Hits, C.Replaced, C.EvictedByAge, C.EvictedByAgeUnread,
+		C.Made[0], C.Made[1], C.Made[2], C.Made[3], C.Made[4], C.Hits, C.Replaced, C.EvictedByAge, C.EvictedByAgeUnread,
 		C.EvictedByAge > 0 ? static_cast<double>(C.EvictedAgeTicksSum) / C.EvictedByAge : 0.0, C.RemovedOnUnload, C.RemovedOnWater);
 	Out += FString::Printf(TEXT("\nsession: made again within 600 ticks of an eviction %lld (max age %d ticks); a cook's own dropped ")
 		TEXT("after the cook %lld"), C.RemadeAfterEviction, CVarSnapshotMaxAgeTicks.GetValueOnGameThread(), C.ReleasedAfterCook);
+	Out += FString::Printf(TEXT("\nsession: %lld age sweeps, the longest %.2f ms, the most one dropped %.0f MB; their last references dropped ")
+		TEXT("on a worker %lld (%.0f MB), freed in the sweep %lld (%.0f MB) (voxel.Snapshot.ReleaseOnWorker %d, G344)"), C.Sweeps, C.SweepMaxMs,
+		C.SweepMaxLastBytes * ToMB, C.SweepReleasedOnWorker, C.SweepReleasedOnWorkerBytes * ToMB,
+		C.SweepFreedOnGameThread, C.SweepFreedOnGameThreadBytes * ToMB, CVarSnapshotReleaseOnWorker.GetValueOnGameThread());
 	return Out;
 }
 
 void UVoxelChunkManager::ProcessFarCompressionSweep(const FLODQueryContext& Context, FVoxelTimingStats& Timing)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessFarCompressionSweep);
 	const bool bEnabled = CVarFarCompression.GetValueOnGameThread() != 0;
 	const int32 MinStride = FMath::Max(1, CVarFarCompressionMinStride.GetValueOnGameThread());
 	const int64 IdleFrames = FMath::Max(0, CVarFarCompressionIdleFrames.GetValueOnGameThread());
@@ -7992,6 +8511,7 @@ void UVoxelChunkManager::DispatchFarCompression(const FIntVector& ChunkCoord, FC
 	UE::Tasks::Launch(UE_SOURCE_LOCATION,
 		[Results = FarCompressResults, ChunkCoord, Ticket, Codec, ChunkSize = Descriptor.ChunkSize, Shared = MoveTemp(Shared)]() mutable
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_FarCompress);
 			FFarCompressResult Done;
 			Done.ChunkCoord = ChunkCoord;
 			Done.Ticket = Ticket;
@@ -8005,8 +8525,19 @@ void UVoxelChunkManager::DispatchFarCompression(const FIntVector& ChunkCoord, FC
 
 // ==================== Generation/Meshing Callbacks ====================
 
+void UVoxelChunkManager::NoteGenerationToMesh(FVoxelChunkState& State)
+{
+	if (State.GenerationCompleteSeconds > 0.0)
+	{
+		GenerationToMeshSecondsThisTick += State.MeshSubmitSeconds - State.GenerationCompleteSeconds;
+		++GenerationToMeshCountThisTick;
+		State.GenerationCompleteSeconds = 0.0;
+	}
+}
+
 void UVoxelChunkManager::OnChunkGenerationComplete(const FIntVector& ChunkCoord)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Notify);
 	FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
 	if (!State || State->State != EChunkState::Generating)
 	{
@@ -8021,8 +8552,15 @@ void UVoxelChunkManager::OnChunkGenerationComplete(const FIntVector& ChunkCoord)
 	Request.LODLevel = State->LODLevel;
 	Request.Priority = State->Priority;
 
-	AddToMeshingQueue(Request);
-	SetChunkState(ChunkCoord, EChunkState::PendingMeshing);
+	double PartStart = FPlatformTime::Seconds();
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_MeshQueue);
+		AddToMeshingQueue(Request);
+		SetChunkState(ChunkCoord, EChunkState::PendingMeshing);
+	}
+	double PartEnd = FPlatformTime::Seconds();
+	ApplyMeshQueueSecondsThisTick += PartEnd - PartStart;
+	PartStart = PartEnd;
 
 	// No neighbour re-meshes: chunk meshes never read neighbour data. This chunk's arrival restales
 	// the seams it participates in, through the registry below.
@@ -8031,21 +8569,33 @@ void UVoxelChunkManager::OnChunkGenerationComplete(const FIntVector& ChunkCoord)
 	// seams). ContentVersion is the seam-invalidation key; rendered LOD is not set yet (mesh follows).
 	if (SeamRegistry.IsValid())
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Seams);
 		SeamRegistry->RegisterChunk(ChunkCoord, State->Descriptor.ContentVersion, State->MeshedLODLevel);
 	}
+	PartEnd = FPlatformTime::Seconds();
+	ApplySeamsSecondsThisTick += PartEnd - PartStart;
+	PartStart = PartEnd;
 
 	// Collision is cooked whole-chunk with its 26 neighbours' voxels, a missing one read as air: re-cook the neighbours
 	// that were cooked before this chunk had data (G32: stale collision strips along chunk faces).
 	if (CollisionManager)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_CollisionArrival);
 		CollisionManager->OnChunkVoxelDataAvailable(ChunkCoord);
 	}
+	PartEnd = FPlatformTime::Seconds();
+	ApplyCollArrivalSecondsThisTick += PartEnd - PartStart;
+	PartStart = PartEnd;
 
 	// New voxel data has no water pulled from the neighbours yet: its first mesh submit does that (G58).
 	State->bWaterSettled = false;
 
 	// Fire event
-	OnChunkGenerated.Broadcast(ChunkCoord);
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_Broadcast);
+		OnChunkGenerated.Broadcast(ChunkCoord);
+	}
+	ApplyBroadcastSecondsThisTick += FPlatformTime::Seconds() - PartStart;
 
 	UE_LOG(LogVoxelStreaming, Verbose, TEXT("Chunk (%d, %d, %d) generation complete"),
 		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z);
@@ -8061,7 +8611,16 @@ void UVoxelChunkManager::HandOffChunkScatter(const FIntVector& ChunkCoord, FVoxe
 	// Scatter must classify against the terrain the player actually sees. When the chunk has edits (player dig/build, POI,
 	// editor), merge them into a scratch copy so scatter extracts from edit-merged voxels: otherwise grass can cover a dug
 	// cave opening or mushrooms can appear on a carved-flat surface.
-	if (EditManager && EditManager->ChunkHasEdits(ChunkCoord))
+	if (CVarScatterHandOffSnapshot.GetValueOnGameThread() != 0)
+	{
+		// The chunk's snapshot (G295): its own array shared copy-on-write (G71), its edit-merged copy built once per content
+		// version and shared with the seams, or a far-compressed chunk's decode (G65). The extraction queued keeps it
+		// instead of a copy of the voxels; a write to the chunk meanwhile (the water pull's flags) clones the array, so
+		// scatter reads what it was handed, as with the copy.
+		ScatterManager->HandOffChunkVoxels(ChunkCoord, GetVoxelSnapshot(ChunkCoord, State), State.Descriptor.ChunkSize,
+			Configuration->VoxelSize);
+	}
+	else if (EditManager && EditManager->ChunkHasEdits(ChunkCoord))
 	{
 		TArray<FVoxelData> EditMergedVoxels = State.Descriptor.GetVoxelDataForRead();
 		EditManager->ApplyEditsToVoxelData(ChunkCoord, EditMergedVoxels);
@@ -8083,6 +8642,7 @@ void UVoxelChunkManager::HandOffChunkScatter(const FIntVector& ChunkCoord, FVoxe
 
 void UVoxelChunkManager::ProcessEditScatterReaders()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessEditScatterReaders);
 	if (EditScatterReaderChunks.Num() == 0)
 	{
 		EditScatterEditedChunks.Reset();
@@ -8116,6 +8676,7 @@ void UVoxelChunkManager::ProcessEditScatterReaders()
 
 void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_OnChunkMeshingComplete);
 	FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
 	if (!State || State->State != EChunkState::Meshing)
 	{
@@ -8159,8 +8720,15 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 						ChunkCoord,
 						PendingMeshQueue[i].LODLevel,
 						MoveTemp(PendingMeshQueue[i].MeshData));
+					NoteFarFieldChunkChanged(ChunkCoord);
 					SubmitRendererSecondsThisTick += FPlatformTime::Seconds() - RendT0;
 					State->MeshedLODLevel = PendingMeshQueue[i].LODLevel;
+					State->MeshSubmitSeconds = FPlatformTime::Seconds();
+					NoteGenerationToMesh(*State);
+					if (CollisionManager)
+					{
+						CollisionManager->NoteChunkMeshSubmitted(ChunkCoord, State->MeshedLODLevel);
+					}
 					// Rendered LOD known — refresh the seam registry (no-op if unchanged).
 					if (SeamRegistry.IsValid())
 					{
@@ -8195,6 +8763,7 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 				TEXT("Chunk (%d,%d,%d) mesh submitted but chunk in unexpected state %d — forcing to Loaded"),
 				ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, static_cast<int32>(State->State));
 			LoadedChunkCoords.Add(ChunkCoord);
+			NoteFarFieldChunkChanged(ChunkCoord);
 			State->Descriptor.bIsDirty = false;
 			SetChunkState(ChunkCoord, EChunkState::Loaded);
 			OnChunkLoaded.Broadcast(ChunkCoord);
@@ -8208,12 +8777,15 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 
 	// Find mesh in pending queue (search from back since we pop from back)
 	int32 PendingIndex = INDEX_NONE;
-	for (int32 i = PendingMeshQueue.Num() - 1; i >= 0; --i)
 	{
-		if (PendingMeshQueue[i].ChunkCoord == ChunkCoord)
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_FindPending);
+		for (int32 i = PendingMeshQueue.Num() - 1; i >= 0; --i)
 		{
-			PendingIndex = i;
-			break;
+			if (PendingMeshQueue[i].ChunkCoord == ChunkCoord)
+			{
+				PendingIndex = i;
+				break;
+			}
 		}
 	}
 
@@ -8227,16 +8799,21 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 		// chunk's max faces, which belong to its seams (world modes review G27).
 		if (ScatterManager && Configuration && Configuration->bEnableScatter)
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_Scatter);
 			const double ScatT0 = FPlatformTime::Seconds();
 			HandOffChunkScatter(ChunkCoord, *State);
 			SubmitScatterSecondsThisTick += FPlatformTime::Seconds() - ScatT0;
 		}
 
 		// An LOD change (or a faded-in first appearance, P3) holds the swap until its seams land (see BeginSeamHold; R24).
-		const bool bHoldForSeams = ShouldHoldForSeams(ChunkCoord, PreviousMeshedLOD, PendingMesh.LODLevel, PendingMesh.MeshData);
-		if (bHoldForSeams)
+		bool bHoldForSeams = false;
 		{
-			MeshRenderer->SetChunkFadeHold(ChunkCoord, true);
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_SeamHold);
+			bHoldForSeams = ShouldHoldForSeams(ChunkCoord, PreviousMeshedLOD, PendingMesh.LODLevel, PendingMesh.MeshData);
+			if (bHoldForSeams)
+			{
+				MeshRenderer->SetChunkFadeHold(ChunkCoord, true);
+			}
 		}
 
 		// Send mesh to renderer (entry is discarded below — move the mesh data in)
@@ -8246,19 +8823,29 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 			PendingMesh.LODLevel,
 			MoveTemp(PendingMesh.MeshData)
 		);
+		NoteFarFieldChunkChanged(ChunkCoord);
 		SubmitRendererSecondsThisTick += FPlatformTime::Seconds() - RendT0;
 
 		// Track which LOD is actually rendered so neighbors can read the correct
 		// LOD level for MergeLODBoundaryCells and transition face setup.
 		State->MeshedLODLevel = PendingMesh.LODLevel;
-		// Rendered LOD known — refresh the seam registry (no-op if unchanged).
-		if (SeamRegistry.IsValid())
+		State->MeshSubmitSeconds = FPlatformTime::Seconds();
+		NoteGenerationToMesh(*State);
+		if (CollisionManager)
 		{
-			SeamRegistry->UpdateChunkRenderedLOD(ChunkCoord, State->MeshedLODLevel);
+			CollisionManager->NoteChunkMeshSubmitted(ChunkCoord, State->MeshedLODLevel);
 		}
-		if (bHoldForSeams)
 		{
-			BeginSeamHold(ChunkCoord);
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_SeamRegistry);
+			// Rendered LOD known — refresh the seam registry (no-op if unchanged).
+			if (SeamRegistry.IsValid())
+			{
+				SeamRegistry->UpdateChunkRenderedLOD(ChunkCoord, State->MeshedLODLevel);
+			}
+			if (bHoldForSeams)
+			{
+				BeginSeamHold(ChunkCoord);
+			}
 		}
 		BenchCounters.EverMeshed.Add(ChunkCoord);
 
@@ -8266,9 +8853,13 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 		// so caves connected across chunk boundaries receive consistent water flags.
 		if (Configuration && (GetWaterLevels().HasWater() || HasWaterBodies()))
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_Water);
 			const double WaterT0 = FPlatformTime::Seconds();
 			uint8 FloodedFaces = 0;
-			PropagateWaterFromNeighbors(ChunkCoord, &FloodedFaces);
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_Pull);
+				PropagateWaterFromNeighbors(ChunkCoord, &FloodedFaces);
+			}
 
 			// The chunk's water is in place, the first time since its voxel data arrived: an edit that reached it before (a
 			// POI's terraform or a dungeon stamp at stream-in, a save's edits) is scanned for voxels it opened to the sea now
@@ -8277,22 +8868,29 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 			State->bWaterSettled = true;
 			if (WaterPropagation && bWaterArrived)
 			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_Settled);
 				WaterPropagation->OnChunkWaterSettled(ChunkCoord);
 			}
 
 			// Its neighbours that pulled before its water was there pull again (G70): across every face the first time (its
 			// generated water arrived with it), else across the faces this pull flooded.
-			QueueWaterRepulls(ChunkCoord, bWaterArrived ? 0x3F : FloodedFaces);
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_Repulls);
+				QueueWaterRepulls(ChunkCoord, bWaterArrived ? 0x3F : FloodedFaces);
+			}
 
 			// Update this chunk's contribution to its 2D water tile
 			if (UsesWaterTiles())
 			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_Tile);
 				UpdateWaterTileContribution(ChunkCoord);
 			}
 			SubmitWaterSecondsThisTick += FPlatformTime::Seconds() - WaterT0;
 		}
 
-		// Remove from pending queue — O(1) swap since order doesn't matter (accessed by coord)
+		// Remove from pending queue — O(1) swap since order doesn't matter (accessed by coord); the mesh's arrays the
+		// renderer did not take are freed here
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_FreeMesh);
 		PendingMeshQueue.RemoveAtSwap(PendingIndex, EAllowShrinking::No);
 	}
 	else if (PendingIndex == INDEX_NONE)
@@ -8313,7 +8911,9 @@ void UVoxelChunkManager::OnChunkMeshingComplete(const FIntVector& ChunkCoord)
 	}
 
 	// Mark as loaded
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_Loaded);
 	LoadedChunkCoords.Add(ChunkCoord);
+	NoteFarFieldChunkChanged(ChunkCoord);
 	State->Descriptor.bIsDirty = false;
 	SetChunkState(ChunkCoord, EChunkState::Loaded);
 
@@ -8350,6 +8950,7 @@ bool UVoxelChunkManager::UsesWaterTiles() const
 bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoord, uint8* OutFloodedFaces, int32* OutFloodedVoxels)
 {
 	const VoxelResidencyStats::FReadScope ResidencyReadScope(TEXT("water pull"));
+	++WaterPullStats.Calls;
 	if (OutFloodedFaces)
 	{
 		*OutFloodedFaces = 0;
@@ -8377,14 +8978,8 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 
 	const int32 CS = Configuration->ChunkSize;
 	const float VS = Configuration->VoxelSize;
-	const int32 VolumeSize = CS * CS * CS;
 	const int32 SliceSize = CS * CS;
 	const FVector ChunkWorldPos = FVoxelCoordinates::ChunkToWorld(ChunkCoord, CS, VS);
-
-	if (!State->Descriptor.HasVoxelDataAvailable())
-	{
-		return false;
-	}
 
 	// "Below the water" as generation's fill pass tests it: under the surface of the body over the voxel (the sea's
 	// plane, or a planet's sea sphere, SP-B8), in world space (the chunk grid is relative to WorldOrigin; a plane's
@@ -8404,6 +8999,7 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 	{
 		return false;
 	}
+	++WaterPullStats.Scanned;
 
 	// World Z levels: voxels above the highest water level over the chunk never seed — clamp the Z iteration up front
 	// instead of rejecting them one by one. For the X/Y faces, loop axis B is Z. A sphere checks every voxel.
@@ -8424,12 +9020,33 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 		}
 		return ReadState.Descriptor.GetVoxelDataForRead();
 	};
+
+	// The faces' summaries (G307): two faces' bits ANDed, the dry air on this side and the water across, and the level
+	// tested only at the voxels left, instead of reading every voxel of the six faces. The same seeds in the same order as
+	// the scan (bit A + B * CS: B outer, A inner). voxel.Water.FaceSummary 0, or voxel.Water.StridedScans 1, scans.
+	const bool bStridedScans = CVarWaterStridedScans.GetValueOnGameThread() != 0;
+	const bool bUseSummaries = !bStridedScans && CVarWaterFaceSummary.GetValueOnGameThread() != 0
+		&& FVoxelChunkFaceSummary::SupportsChunkSize(CS);
+	const bool bVerify = bUseSummaries && CVarWaterFaceSummaryVerify.GetValueOnGameThread() != 0;
+	const bool bCensus = bUseSummaries && CVarWaterPullCensus.GetValueOnGameThread() != 0;
+	const TSharedPtr<const FVoxelChunkFaceSummary> OwnSummary = bUseSummaries ? GetOrBuildFaceSummary(ChunkCoord, *State) : nullptr;
+
 	TSharedPtr<const TArray<FVoxelData>> OwnHold;
-	const TArray<FVoxelData>& OwnVoxels = ReadVoxels(ChunkCoord, *State, OwnHold);
+	const TArray<FVoxelData>* OwnVoxels = nullptr;
+	auto GetOwnVoxels = [&]() -> const TArray<FVoxelData>&
+	{
+		if (!OwnVoxels)
+		{
+			OwnVoxels = &ReadVoxels(ChunkCoord, *State, OwnHold);
+		}
+		return *OwnVoxels;
+	};
 
 	// Collect seed voxels from 6 face neighbors
-	TArray<int32> Seeds;
-	TSet<int32> SeedSet;
+	VoxelWaterPullFaces::FSeeds Found;
+	// voxel.Water.FaceSummaryVerify: the scan's seeds beside the summaries', compared in order at the end.
+	VoxelWaterPullFaces::FSeeds Verify;
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_PullFaces);
 
 	static const FIntVector FaceOffsets[6] = {
 		{1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
@@ -8444,12 +9061,7 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 			continue;
 		}
 
-		TSharedPtr<const TArray<FVoxelData>> NeighborHold;
-		const TArray<FVoxelData>& NeighborData = ReadVoxels(NeighborCoord, *NeighborState, NeighborHold);
-
-		// Determine which boundary face to check on each chunk
-		// For face direction F, check our boundary face and the neighbor's opposite face
-		// e.g. +X neighbor: our X=CS-1 face vs neighbor's X=0 face
+		// For face direction F, our boundary face against the neighbour's opposite one (e.g. +X: our X=CS-1, its X=0).
 		const int32 MaxIdx = CS - 1;
 
 		// +Z face: the whole plane sits at Z=MaxIdx — skip it when that plane is above water
@@ -8457,97 +9069,97 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 		{
 			continue;
 		}
+		++WaterPullStats.Faces;
 
 		// X/Y faces iterate Z on axis B — only the underwater band can seed
 		const int32 MaxB = (F < 4) ? MaxSeedZ : MaxIdx;
+		const int32 SeedsBefore = Found.Order.Num();
 
-		// Iterate boundary face voxels (2D loop over the two axes perpendicular to this face)
-		for (int32 A = 0; A < CS; ++A)
+		const TSharedPtr<const FVoxelChunkFaceSummary> NeighborSummary = OwnSummary.IsValid()
+			? GetOrBuildFaceSummary(NeighborCoord, *NeighborState) : nullptr;
+		if (OwnSummary.IsValid() && NeighborSummary.IsValid() && OwnSummary->ChunkSize == CS && NeighborSummary->ChunkSize == CS)
 		{
-			for (int32 B = 0; B <= MaxB; ++B)
+			++WaterPullStats.SummaryFaces;
+			const int64 Tests = VoxelWaterPullFaces::SummaryFace(*OwnSummary, *NeighborSummary, F, MaxB, IsBelowSea, Found);
+			WaterPullStats.LevelTests += Tests;
+			const int32 Opposite = FVoxelChunkFaceSummary::OppositeFace(F);
+			if (OwnSummary->GetKind(F, FVoxelChunkFaceSummary::Dry) == FVoxelChunkFaceSummary::EMaskKind::None
+				|| NeighborSummary->GetKind(Opposite, FVoxelChunkFaceSummary::Water) == FVoxelChunkFaceSummary::EMaskKind::None)
 			{
-				int32 OurX, OurY, OurZ;
-				int32 NbrX, NbrY, NbrZ;
-
-				switch (F)
+				++WaterPullStats.SummaryFacesEmpty;
+			}
+			if (bCensus)
+			{
+				bool bDryUnder = false;
+				bool bWaterAcross = false;
+				VoxelWaterPullFaces::CensusFace(*OwnSummary, *NeighborSummary, F, MaxB, IsBelowSea, bDryUnder, bWaterAcross);
+				WaterPullStats.CensusDryUnderFaces += bDryUnder ? 1 : 0;
+				WaterPullStats.CensusWaterFaces += bWaterAcross ? 1 : 0;
+				WaterPullStats.CensusBothFaces += (bDryUnder && bWaterAcross) ? 1 : 0;
+			}
+			if (bVerify)
+			{
+				TSharedPtr<const TArray<FVoxelData>> NeighborHold;
+				VoxelWaterPullFaces::ScanFace(GetOwnVoxels(), ReadVoxels(NeighborCoord, *NeighborState, NeighborHold), CS, F, MaxB,
+					false, IsBelowSea, Verify);
+			}
+		}
+		else
+		{
+			++WaterPullStats.VoxelFaces;
+			if (bUseSummaries)
+			{
+				++WaterPullStats.SummaryPendingFaces;
+			}
+			TSharedPtr<const TArray<FVoxelData>> NeighborHold;
+			WaterPullStats.LevelTests += VoxelWaterPullFaces::ScanFace(GetOwnVoxels(), ReadVoxels(NeighborCoord, *NeighborState, NeighborHold),
+				CS, F, MaxB, bStridedScans, IsBelowSea, Found);
+			if (bVerify)
+			{
+				// A face scanned is its own check.
+				for (int32 I = SeedsBefore; I < Found.Order.Num(); ++I)
 				{
-				case 0: // +X neighbor: our X=MaxIdx, neighbor X=0
-					OurX = MaxIdx; OurY = A; OurZ = B;
-					NbrX = 0;      NbrY = A; NbrZ = B;
-					break;
-				case 1: // -X neighbor: our X=0, neighbor X=MaxIdx
-					OurX = 0;      OurY = A; OurZ = B;
-					NbrX = MaxIdx; NbrY = A; NbrZ = B;
-					break;
-				case 2: // +Y neighbor: our Y=MaxIdx, neighbor Y=0
-					OurX = A; OurY = MaxIdx; OurZ = B;
-					NbrX = A; NbrY = 0;      NbrZ = B;
-					break;
-				case 3: // -Y neighbor: our Y=0, neighbor Y=MaxIdx
-					OurX = A; OurY = 0;      OurZ = B;
-					NbrX = A; NbrY = MaxIdx; NbrZ = B;
-					break;
-				case 4: // +Z neighbor: our Z=MaxIdx, neighbor Z=0
-					OurX = A; OurY = B; OurZ = MaxIdx;
-					NbrX = A; NbrY = B; NbrZ = 0;
-					break;
-				case 5: // -Z neighbor: our Z=0, neighbor Z=MaxIdx
-					OurX = A; OurY = B; OurZ = 0;
-					NbrX = A; NbrY = B; NbrZ = MaxIdx;
-					break;
-				default:
-					continue;
-				}
-
-				const int32 NbrIdx = NbrX + NbrY * CS + NbrZ * SliceSize;
-				const FVoxelData& NbrVoxel = NeighborData[NbrIdx];
-
-				const int32 OurIdx = OurX + OurY * CS + OurZ * SliceSize;
-				const FVoxelData& OurVoxel = OwnVoxels[OurIdx];
-
-				// Our voxel must be dry air below the sea
-				if (OurVoxel.IsSolid() || OurVoxel.HasWaterFlag())
-				{
-					continue;
-				}
-
-				if (!IsBelowSea(OurX, OurY, OurZ))
-				{
-					continue;
-				}
-
-				// Only propagate water from neighbors that already have water flags.
-				// No special-casing for +Z face — the column scan in
-				// ApplyWaterFillPass handles seeding for the water-level chunk.
-				if (!NbrVoxel.HasWaterFlag())
-				{
-					continue;
-				}
-
-				// Seed this voxel (once: a voxel on a chunk edge faces two neighbours)
-				bool bAlreadySeeded = false;
-				SeedSet.Add(OurIdx, &bAlreadySeeded);
-				if (!bAlreadySeeded)
-				{
-					Seeds.Add(OurIdx);
+					Verify.Add(Found.Order[I]);
 				}
 			}
 		}
+		if (Found.Order.Num() > SeedsBefore)
+		{
+			++WaterPullStats.SeedFaces;
+		}
 	}
+
+	if (bVerify)
+	{
+		++WaterPullStats.Verified;
+		if (Verify.Order != Found.Order)
+		{
+			++WaterPullStats.VerifyMismatches;
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("Chunk (%d,%d,%d): the water pull's face summaries gave %d seeds, the scan %d (voxel.Water.FaceSummaryVerify)"),
+				ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, Found.Order.Num(), Verify.Order.Num());
+		}
+	}
+
+	TArray<int32> Seeds = MoveTemp(Found.Order);
 
 	if (Seeds.Num() == 0)
 	{
 		return false;
 	}
+	++WaterPullStats.SeededPulls;
+	WaterPullStats.Seeds += Seeds.Num();
 
 	// The flags go into the voxel array without a ContentVersion bump (GetVoxelDataMutable): an edit-merged snapshot
 	// built before them would lack them, and the water tile reads one for a chunk with edits (G59). Dropped before the
 	// write, so a snapshot sharing the resident array (G71) does not make the write clone it unless a job still holds it.
 	OwnHold.Reset();
+	OwnVoxels = nullptr;
 	SnapshotCounters.RemovedOnWater += VoxelSnapshotCache.Remove(ChunkCoord);
 	FaceSlabsCache.Remove(ChunkCoord);
 
-	// Water flows in: write the seeds' flags into the chunk's own array, and flood from them.
+	// Water flows in: write the seeds' flags into the chunk's own array, and flood from them. The write drops the array's
+	// face summary; the one it held before is brought up to date with the voxels flagged after the flood (G307).
+	const TSharedPtr<const FVoxelChunkFaceSummary> SummaryBefore = State->Descriptor.FaceSummary;
 	TArray<FVoxelData>& VoxelData = State->Descriptor.GetVoxelDataMutable();
 	for (const int32 SeedIdx : Seeds)
 	{
@@ -8555,6 +9167,7 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 	}
 
 	// BFS flood fill from seeds (same algorithm as ApplyWaterFillPass Phase 2)
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_PullFlood);
 	const int32 NumSeeds = Seeds.Num();
 	TArray<int32> BFSQueue = MoveTemp(Seeds);
 	int32 QueueHead = 0;
@@ -8598,6 +9211,10 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 			BFSQueue.Add(NeighborIdx);
 		}
 	}
+	if (SummaryBefore.IsValid())
+	{
+		State->Descriptor.SetFaceSummary(SummaryBefore->WithWaterAdded(BFSQueue));
+	}
 
 	UE_LOG(LogVoxelStreaming, Verbose, TEXT("Chunk (%d,%d,%d): PropagateWaterFromNeighbors — %d seeds, %d total propagated"),
 		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, NumSeeds, BFSQueue.Num());
@@ -8626,6 +9243,149 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 	}
 
 	return true;
+}
+
+TSharedPtr<const FVoxelChunkFaceSummary> UVoxelChunkManager::GetOrBuildFaceSummary(const FIntVector& ChunkCoord, FVoxelChunkState& State)
+{
+	if (State.Descriptor.FaceSummary.IsValid())
+	{
+		return State.Descriptor.FaceSummary;
+	}
+	const int32 CS = State.Descriptor.ChunkSize;
+	if (!FVoxelChunkFaceSummary::SupportsChunkSize(CS) || !State.Descriptor.HasVoxelDataAvailable())
+	{
+		return nullptr;
+	}
+	// On its way from a worker (LaunchFaceSummaryBuild): the pull scans this chunk's faces meanwhile.
+	if (FaceSummaryBuildsInFlight.Contains(ChunkCoord))
+	{
+		return nullptr;
+	}
+	// The voxels the pull reads (G65): a far-compressed chunk without edits through its snapshot, else its own array (the
+	// generated voxels either way; the summary describes them, and the descriptor keeps it until a write).
+	TSharedPtr<const FVoxelChunkFaceSummary> Built;
+	if (State.Descriptor.Residency == EVoxelDataResidency::Uniform && State.Descriptor.bUniformValueValid)
+	{
+		Built = FVoxelChunkFaceSummary::BuildUniform(State.Descriptor.UniformValue, CS);
+	}
+	else if (State.Descriptor.IsCompact() && !(EditManager && EditManager->ChunkHasEdits(ChunkCoord)))
+	{
+		if (const TSharedPtr<const TArray<FVoxelData>> Snapshot = GetVoxelSnapshot(ChunkCoord, State))
+		{
+			Built = FVoxelChunkFaceSummary::Build(*Snapshot, CS);
+		}
+	}
+	else
+	{
+		Built = FVoxelChunkFaceSummary::Build(State.Descriptor.GetVoxelDataForRead(), CS);
+	}
+	if (Built.IsValid())
+	{
+		++WaterPullStats.SummariesBuilt;
+		State.Descriptor.SetFaceSummary(Built);
+	}
+	return Built;
+}
+
+void UVoxelChunkManager::LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State)
+{
+	FChunkDescriptor& D = State.Descriptor;
+	const int32 CS = D.ChunkSize;
+	if (!FVoxelChunkFaceSummary::SupportsChunkSize(CS))
+	{
+		return;
+	}
+	// A uniform chunk's summary reads no voxel.
+	if (D.Residency == EVoxelDataResidency::Uniform && D.bUniformValueValid)
+	{
+		D.SetFaceSummary(FVoxelChunkFaceSummary::BuildUniform(D.UniformValue, CS));
+		return;
+	}
+	if (!D.IsVoxelDataResident())
+	{
+		return; // a compact chunk: built when a pull needs it (GetOrBuildFaceSummary)
+	}
+	// The worker holds the resident array (shared copy-on-write, G71): a write before its summary is installed clones the
+	// array, so the summary is installed only while the chunk's array is still the one it read.
+	const TSharedPtr<const TArray<FVoxelData>> Shared = D.ShareVoxelData();
+	if (!Shared.IsValid())
+	{
+		return;
+	}
+	++FaceSummaryBuildsInFlight.FindOrAdd(ChunkCoord);
+	++WaterPullStats.SummariesLaunched;
+	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
+	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, CS, Shared]()
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_FaceSummary);
+		FFaceSummaryBuildResult Result;
+		Result.ChunkCoord = ChunkCoord;
+		Result.Voxels = Shared;
+		Result.Summary = FVoxelChunkFaceSummary::Build(*Shared, CS);
+		if (UVoxelChunkManager* This = WeakThis.Get())
+		{
+			This->CompletedFaceSummaries.Enqueue(MoveTemp(Result));
+		}
+	});
+}
+
+void UVoxelChunkManager::ProcessCompletedFaceSummaries()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessFaceSummaries);
+	FFaceSummaryBuildResult Result;
+	while (CompletedFaceSummaries.Dequeue(Result))
+	{
+		if (int32* InFlight = FaceSummaryBuildsInFlight.Find(Result.ChunkCoord))
+		{
+			if (--*InFlight <= 0)
+			{
+				FaceSummaryBuildsInFlight.Remove(Result.ChunkCoord);
+			}
+		}
+		// Installed only on the array it was built from: a write since cloned the array (the result holds it), a new
+		// generation or a residency change replaced it. A summary already there (the flood's) is kept.
+		FVoxelChunkState* State = ChunkStates.Find(Result.ChunkCoord);
+		if (State && Result.Summary.IsValid() && !State->Descriptor.FaceSummary.IsValid()
+			&& State->Descriptor.SharesVoxelArray(Result.Voxels.Get()))
+		{
+			State->Descriptor.SetFaceSummary(MoveTemp(Result.Summary));
+			++WaterPullStats.SummariesInstalled;
+		}
+		else
+		{
+			++WaterPullStats.SummariesDiscarded;
+		}
+	}
+}
+
+UVoxelChunkManager::FFaceSummaryMemory UVoxelChunkManager::GetFaceSummaryMemory() const
+{
+	FFaceSummaryMemory Out;
+	for (const TPair<FIntVector, FVoxelChunkState>& Pair : ChunkStates)
+	{
+		const FChunkDescriptor& D = Pair.Value.Descriptor;
+		if (!D.HasVoxelDataAvailable())
+		{
+			continue;
+		}
+		++Out.ChunksWithData;
+		if (!D.FaceSummary.IsValid())
+		{
+			continue;
+		}
+		++Out.ChunksWithSummary;
+		Out.Bytes += static_cast<int64>(D.FaceSummary->GetAllocatedSize());
+		for (int32 Slot = 0; Slot < FVoxelChunkFaceSummary::NumFaces * 2; ++Slot)
+		{
+			switch (D.FaceSummary->Kinds[Slot])
+			{
+			case FVoxelChunkFaceSummary::EMaskKind::None: ++Out.MasksNone; break;
+			case FVoxelChunkFaceSummary::EMaskKind::All: ++Out.MasksAll; break;
+			default: ++Out.MasksBits; break;
+			}
+		}
+	}
+	return Out;
 }
 
 // ==================== 2D Water Tile System ====================
@@ -8672,6 +9432,7 @@ void UVoxelChunkManager::QueueWaterRepulls(const FIntVector& ChunkCoord, uint8 F
 
 void UVoxelChunkManager::ProcessWaterRepulls()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessWaterRepulls);
 	// About a millisecond a tick, at least one pull: a pull without seeds reads only its six faces, one that floods a chunk
 	// runs a BFS over it. First in, first out, so a flood spreads ring by ring.
 	const double Deadline = FPlatformTime::Seconds() + 0.001;
@@ -8693,6 +9454,7 @@ void UVoxelChunkManager::ProcessWaterRepulls()
 			continue;
 		}
 		++WaterRepullStats.Run;
+		++WaterPullStats.RepullCalls;
 		uint8 FloodedFaces = 0;
 		int32 FloodedVoxels = 0;
 		if (PropagateWaterFromNeighbors(ChunkCoord, &FloodedFaces, &FloodedVoxels))
@@ -8732,6 +9494,7 @@ void UVoxelChunkManager::UpdateWaterTileContribution(const FIntVector& ChunkCoor
 		}
 	}
 
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_TileMask);
 	TArray<bool> PartialMask;
 	PartialMask.SetNumZeroed(CS * CS);
 
@@ -8748,8 +9511,10 @@ void UVoxelChunkManager::UpdateWaterTileContribution(const FIntVector& ChunkCoor
 		// A far-compressed chunk reads its snapshot (the generated voxels, no edits), decoded on a worker (G65).
 		EditMerged = GetVoxelSnapshot(ChunkCoord, *State);
 	}
-	bool bAnyWater = FVoxelWaterMesher::BuildColumnMask(
-		EditMerged.IsValid() ? *EditMerged : State->Descriptor.GetVoxelDataForRead(), CS, PartialMask);
+	const TArray<FVoxelData>& MaskVoxels = EditMerged.IsValid() ? *EditMerged : State->Descriptor.GetVoxelDataForRead();
+	bool bAnyWater = CVarWaterStridedScans.GetValueOnGameThread() != 0
+		? FVoxelWaterMesher::BuildColumnMaskByColumn(MaskVoxels, CS, PartialMask)
+		: FVoxelWaterMesher::BuildColumnMask(MaskVoxels, CS, PartialMask);
 
 	// The tiles are the sea's (the hydrology plan's section 5.5): a column whose level is not the sea's, a lake's or a
 	// river reach's, adds nothing to the mask. Its water is drawn by the body's own mesh. Only a chunk a body may reach
@@ -9127,6 +9892,7 @@ void UVoxelChunkManager::TickWhilePaused()
 
 void UVoxelChunkManager::ProcessDirtyWaterTiles(int32 MaxTilesPerFrame)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_ProcessDirtyWaterTiles);
 	if (!Configuration || !MeshRenderer)
 	{
 		return;
@@ -9520,4 +10286,60 @@ bool UVoxelChunkManager::PrepareCollisionMeshRequest(
 	}
 
 	return true;
+}
+
+FVoxelCollisionMeshReach UVoxelChunkManager::GetCollisionMeshReach(const FIntVector& ChunkCoord, int32 LODLevel) const
+{
+	FVoxelCollisionMeshReach Reach;
+	// A mesh of the chunk queued or on a worker (set lookups only: this runs for every cook and its 26 neighbours). A finished
+	// mesh waiting for its submit leaves the chunk Meshing, which the state checks below read as coming.
+	auto IsMeshComing = [this](const FIntVector& Coord)
+	{
+		return MeshingQueueSet.Contains(Coord) || AsyncMeshingInProgress.Contains(Coord);
+	};
+	// Drawn at the LOD, of the current voxels: loaded with that LOD submitted and nothing newer coming.
+	auto IsDrawnAt = [](const FVoxelChunkState& S, int32 LOD, bool bComing)
+	{
+		return S.State == EChunkState::Loaded && S.MeshedLODLevel == LOD && S.MeshSubmitSeconds > 0.0 && !bComing;
+	};
+
+	const FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
+	if (!State)
+	{
+		return Reach;
+	}
+	const bool bOwnComing = IsMeshComing(ChunkCoord);
+	if (IsDrawnAt(*State, LODLevel, bOwnComing))
+	{
+		Reach.Own = EVoxelCollisionOwnMesh::DrawnAtLOD;
+		Reach.OwnMeshAgeSeconds = FPlatformTime::Seconds() - State->MeshSubmitSeconds;
+	}
+	else if (bOwnComing || State->State == EChunkState::PendingMeshing || State->State == EChunkState::Meshing)
+	{
+		Reach.Own = State->LODLevel == LODLevel ? EVoxelCollisionOwnMesh::ComingAtLOD : EVoxelCollisionOwnMesh::OtherLOD;
+	}
+	else if (State->MeshSubmitSeconds > 0.0)
+	{
+		Reach.Own = EVoxelCollisionOwnMesh::OtherLOD;
+	}
+
+	for (int32 DZ = -1; DZ <= 1; ++DZ)
+	for (int32 DY = -1; DY <= 1; ++DY)
+	for (int32 DX = -1; DX <= 1; ++DX)
+	{
+		if (DX == 0 && DY == 0 && DZ == 0)
+		{
+			continue;
+		}
+		const FIntVector NCoord = ChunkCoord + FIntVector(DX, DY, DZ);
+		const FVoxelChunkState* NState = ChunkStates.Find(NCoord);
+		if (!NState || !NState->Descriptor.HasVoxelDataAvailable())
+		{
+			continue;
+		}
+		++Reach.NeighborsWithVoxels;
+		Reach.NeighborsTargetLOD += NState->LODLevel == LODLevel ? 1 : 0;
+		Reach.NeighborsDrawnAtLOD += IsDrawnAt(*NState, LODLevel, IsMeshComing(NCoord)) ? 1 : 0;
+	}
+	return Reach;
 }

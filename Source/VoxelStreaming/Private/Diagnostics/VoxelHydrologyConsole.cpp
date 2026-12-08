@@ -8,6 +8,7 @@
 #include "Diagnostics/VoxelConsoleHelpers.h"
 #include "VoxelHydrologyNetwork.h"
 #include "VoxelRiverCourse.h"
+#include "VoxelValleyNetwork.h"
 #include "VoxelWorldConfiguration.h"
 #include "Async/ParallelFor.h"
 #include "Engine/World.h"
@@ -125,12 +126,20 @@ namespace VoxelHydrologyConsole
 			Bodies.Add(Lake->Body);
 		}
 		int32 NumReaches = 0;
+		int32 NumValleyRivers = 0;
+		double ValleyRiverLength = 0.0;
 		for (const TSharedRef<const FVoxelHydrologySystem>& System : Region.Systems)
 		{
 			for (const FVoxelHydrologyReach& Reach : System->Reaches)
 			{
 				Bodies.Add(Reach.Body);
 				++NumReaches;
+				if (System->bValleyRiver)
+				{
+					// A valley river's pieces (the valleys plan's V3): one reach a valley link
+					++NumValleyRivers;
+					ValleyRiverLength += Reach.Length;
+				}
 			}
 		}
 		const FVoxelSeaSurface Sea = Ground.GetSea();
@@ -380,9 +389,9 @@ namespace VoxelHydrologyConsole
 			Ground.bRadial ? Window.East.X : 1.0, Ground.bRadial ? Window.East.Y : 0.0, Ground.bRadial ? Window.East.Z : 0.0,
 			Ground.bRadial ? Window.North.X : 0.0, Ground.bRadial ? Window.North.Y : 1.0, Ground.bRadial ? Window.North.Z : 0.0,
 			Grid.GetCellSize(), Grid.GetCellsPerEdge());
-		Json += FString::Printf(TEXT(" \"squares\": %d, \"springs\": %d, \"rivers\": %d, \"systems\": %d, \"refused\": %d, \"reaches\": %d, \"reach_km\": %.3f, \"longest_river_m\": %.1f, \"longest_reach_m\": %.1f, \"most_flow\": %d, \"deepest_cut_voxels\": %.2f,\n"),
+		Json += FString::Printf(TEXT(" \"squares\": %d, \"springs\": %d, \"rivers\": %d, \"systems\": %d, \"refused\": %d, \"reaches\": %d, \"reach_km\": %.3f, \"longest_river_m\": %.1f, \"longest_reach_m\": %.1f, \"most_flow\": %d, \"deepest_cut_voxels\": %.2f, \"valley_rivers\": %d, \"valley_river_km\": %.3f,\n"),
 			Region.NumSquares, Region.NumSprings, Region.NumRivers, Region.Systems.Num(), Region.NumRefused, NumReaches, ReachLength / 1.0e5, LongestRiver / 100.0,
-			LongestReach / 100.0, MostFlow, DeepestCut / Voxel);
+			LongestReach / 100.0, MostFlow, DeepestCut / Voxel, NumValleyRivers, ValleyRiverLength / 1.0e5);
 		Json += FString::Printf(TEXT(" \"lakes\": %d, \"lake_ha\": %.3f, \"largest_lake_ha\": %.3f, \"deepest_lake_m\": %.2f,\n"), Region.Lakes.Num(), LakeArea / 1.0e8, LargestLake / 1.0e8, DeepestLake / 100.0);
 		Json += FString::Printf(TEXT(" \"violations\": %d, \"rises\": %d, \"ends_on_land\": %d, \"ends_over_body\": %d, \"bad_heads\": %d, \"line_warnings\": %d, \"conflicts\": %d, \"digest\": \"%08X\",\n"),
 			Violations, Rises, EndsOnLand, EndsOverBody, BadHeads, LineWarnings, Conflicts, Digest);
@@ -420,9 +429,10 @@ namespace VoxelHydrologyConsole
 				const FVoxelWaterReachVertex& Last = Vertices.Last();
 				const FVector2D FirstAt = Window.ToWindow(First.Position), MiddleAt = Window.ToWindow(Middle.Position), LastAt = Window.ToWindow(Last.Position);
 				const FVector FirstWorld = WorldAt(First.Position, First.SurfaceLevel), MiddleWorld = WorldAt(Middle.Position, Middle.SurfaceLevel), LastWorld = WorldAt(Last.Position, Last.SurfaceLevel);
-				Json += FString::Printf(TEXT("%s\n  {\"id\": %u, \"mouth\": [%d, %d], \"flow\": %d, \"length\": %.0f, \"fall\": %.1f, \"cut\": %.1f, \"grade_holds\": %d, \"join\": %s, \"head\": %s, \"first\": [%.0f, %.0f, %.1f], \"middle\": [%.0f, %.0f, %.1f], \"last\": [%.0f, %.0f, %.1f], \"first_world\": [%.1f, %.1f, %.1f], \"middle_world\": [%.1f, %.1f, %.1f], \"last_world\": [%.1f, %.1f, %.1f]}"),
+				Json += FString::Printf(TEXT("%s\n  {\"id\": %u, \"mouth\": [%d, %d], \"flow\": %d, \"length\": %.0f, \"fall\": %.1f, \"cut\": %.1f, \"grade_holds\": %d, \"join\": %s, \"head\": %s, \"valley\": %s, \"half_width\": %.1f, \"first\": [%.0f, %.0f, %.1f], \"middle\": [%.0f, %.0f, %.1f], \"last\": [%.0f, %.0f, %.1f], \"first_world\": [%.1f, %.1f, %.1f], \"middle_world\": [%.1f, %.1f, %.1f], \"last_world\": [%.1f, %.1f, %.1f]}"),
 					bFirst ? TEXT("") : TEXT(","), Reach.Body.Id, System->Mouth.X, System->Mouth.Y, Reach.Flow, Reach.Length, Reach.Profile.Fall, Reach.Profile.DeepestCut,
 					Reach.Profile.NumGradeHolds, Reach.bEndsAtJoin ? TEXT("true") : TEXT("false"), Reach.Profile.bStartsInBody ? TEXT("false") : TEXT("true"),
+					System->bValleyRiver ? TEXT("true") : TEXT("false"), Middle.HalfWidth,
 					FirstAt.X, FirstAt.Y, First.SurfaceLevel - LevelBase, MiddleAt.X, MiddleAt.Y, Middle.SurfaceLevel - LevelBase, LastAt.X, LastAt.Y, Last.SurfaceLevel - LevelBase,
 					FirstWorld.X, FirstWorld.Y, FirstWorld.Z, MiddleWorld.X, MiddleWorld.Y, MiddleWorld.Z, LastWorld.X, LastWorld.Y, LastWorld.Z);
 				bFirst = false;
@@ -439,10 +449,10 @@ namespace VoxelHydrologyConsole
 		FFileHelper::SaveStringToFile(Json, *(Base + TEXT(".json")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 
 		UE_LOG(LogVoxelStreaming, Warning,
-			TEXT("voxel.Water.Hydrology.Survey [%s]: net=%s: (%.0f, %.0f) +- %.0f uu, %.2f km2 of land: %d spring(s), %d river(s), %d system(s) (%d refused), %d river reach(es) of %.2f km (the longest river %.0f m, most springs through one %d, deepest cut %.1f voxels), %d lake(s) of %.2f ha (the largest %.2f ha, the deepest %.1f m); violations=%d (%d rise(s), %d end(s) on land, %d end(s) over the body, %d head(s), %d line warning(s), %d cell(s) with two ways on); digest=%08X; %.0f ms -> %s.json"),
+			TEXT("voxel.Water.Hydrology.Survey [%s]: net=%s: (%.0f, %.0f) +- %.0f uu, %.2f km2 of land: %d spring(s), %d river(s), %d system(s) (%d refused), %d river reach(es) of %.2f km (the longest river %.0f m, most springs through one %d, deepest cut %.1f voxels), %d lake(s) of %.2f ha (the largest %.2f ha, the deepest %.1f m), %d valley river piece(s) of %.2f km; violations=%d (%d rise(s), %d end(s) on land, %d end(s) over the body, %d head(s), %d line warning(s), %d cell(s) with two ways on); digest=%08X; %.0f ms -> %s.json"),
 			*World->GetName(), NetName(World), Centre.X, Centre.Y, Half, LandKm2, Region.NumSprings, Region.NumRivers, Region.Systems.Num(), Region.NumRefused, NumReaches,
 			ReachLength / 1.0e5, LongestRiver / 100.0, MostFlow, DeepestCut / Voxel, Region.Lakes.Num(), LakeArea / 1.0e8, LargestLake / 1.0e8, DeepestLake / 100.0,
-			Violations, Rises, EndsOnLand, EndsOverBody, BadHeads, LineWarnings, Conflicts, Digest, SurveyMs, *Base);
+			NumValleyRivers, ValleyRiverLength / 1.0e5, Violations, Rises, EndsOnLand, EndsOverBody, BadHeads, LineWarnings, Conflicts, Digest, SurveyMs, *Base);
 		if (!FirstWarning.IsEmpty())
 		{
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Hydrology.Survey [%s]: the first fault: %s"), *World->GetName(), *FirstWarning);
@@ -511,6 +521,345 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelHydrologySurveyCmd(
 		if (Surveyed == 0)
 		{
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Hydrology.Survey: no play world generates hydrology (its world configuration names no hydrology configuration)"));
+		}
+	}));
+
+// Console: voxel.Water.Hydrology.Digest
+static FAutoConsoleCommandWithWorldAndArgs GVoxelHydrologyDigestCmd(
+	TEXT("voxel.Water.Hydrology.Digest"),
+	TEXT("A digest of what the hydrology network of every play world keeps (G312): every kept tile's bodies and beds, every descent, lake, river system and valley river piece, ")
+	TEXT("each field that decides the water, and the last build that waited (voxel.Water.Stats' counters). Two networks that keep the same hydrology log the same; ")
+	TEXT("the worker adds tiles as the viewers move, so compare at the same moment of a start (or voxel.Water.Hydrology.BuildDigest 1: each waited build's own). Diagnostic."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		int32 Done = 0;
+		for (TObjectIterator<UVoxelChunkManager> It; It; ++It)
+		{
+			const UWorld* PlayWorld = It->GetWorld();
+			if (!PlayWorld || !PlayWorld->IsGameWorld())
+			{
+				continue;
+			}
+			if (const TSharedPtr<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = It->GetHydrologyNetwork())
+			{
+				const double Start = FPlatformTime::Seconds();
+				const FVoxelHydrologyNetwork::FDigest Digest = Network->ComputeDigest();
+				const FVoxelHydrologyStats Stats = Network->GetStats();
+				UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Water.Hydrology.Digest [%s]: net=%s: %s (%.1f ms); %lld build(s) waited, the last: %s"),
+					*PlayWorld->GetName(), VoxelHydrologyConsole::NetName(PlayWorld), *Digest.ToString(), (FPlatformTime::Seconds() - Start) * 1000.0,
+					Stats.WaitedBuilds, *Stats.LastWaitedBuild.ToString());
+				++Done;
+			}
+		}
+		if (Done == 0)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Hydrology.Digest: no play world generates hydrology"));
+		}
+	}));
+
+namespace VoxelHydrologyConsole
+{
+	/** One lake made again by voxel.Water.Hydrology.LakeBench: what it cost and what decides its body. */
+	struct FBenchLake
+	{
+		FIntPoint Pit = FIntPoint::ZeroValue;
+		double Seconds = 0.0;
+		FVoxelHydrologyLakeCost Cost;
+		TArray<FIntPoint> FineCells;
+		TSharedPtr<const FVoxelHydrologyLake> Lake;
+	};
+
+	/**
+	 * What one ground read costs alone and with every worker reading (G318): the whole read (the world mode's height:
+	 * the noise, the continentalness, the valleys' carve) and the valleys' carve alone, over the same places, on the
+	 * game thread and then over the task workers.
+	 */
+	void ProbeReads(const UWorld& PlayWorld, const FVoxelHydrologyGround& Ground, const FVector2D& Centre)
+	{
+		if (Ground.bRadial || !Ground.Height)
+		{
+			return;
+		}
+		constexpr int32 Side = 400;
+		const double Step = 2.0 * Ground.VoxelSize;
+		TArray<FVector2D> Places;
+		Places.Reserve(Side * Side);
+		for (int32 Y = 0; Y < Side; ++Y)
+		{
+			for (int32 X = 0; X < Side; ++X)
+			{
+				Places.Add(Centre + FVector2D((X - Side / 2) * Step, (Y - Side / 2) * Step));
+			}
+		}
+		const int32 Workers = FMath::Max(FTaskGraphInterface::Get().GetNumWorkerThreads(), 1);
+		const auto Time = [&](bool bParallel, bool bValleysOnly)
+		{
+			TArray<double> Sinks;
+			Sinks.SetNumZeroed(Workers);
+			TArray<double> Seconds;
+			Seconds.SetNumZeroed(Workers);
+			const int32 Per = FMath::DivideAndRoundUp(Places.Num(), Workers);
+			const double Start = FPlatformTime::Seconds();
+			ParallelFor(Workers, [&](int32 Part)
+			{
+				const double PartStart = FPlatformTime::Seconds();
+				double Sink = 0.0;
+				for (int32 Index = Part * Per; Index < FMath::Min((Part + 1) * Per, Places.Num()); ++Index)
+				{
+					const FVector2D& P = Places[Index];
+					Sink += bValleysOnly ? (Ground.Valleys.IsValid() ? Ground.Valleys->ApplyToHeight(P.X, P.Y, 1.0e5) : 0.0) : Ground.Height(P.X, P.Y);
+				}
+				Sinks[Part] = Sink;
+				Seconds[Part] = FPlatformTime::Seconds() - PartStart;
+			}, bParallel ? EParallelForFlags::None : EParallelForFlags::ForceSingleThread);
+			const double Wall = FPlatformTime::Seconds() - Start;
+			double Thread = 0.0;
+			for (const double S : Seconds)
+			{
+				Thread += S;
+			}
+			return FVector2D(Thread * 1.0e6 / Places.Num(), Wall * 1000.0);
+		};
+		const FVector2D SerialAll = Time(false, false);
+		const FVector2D ParallelAll = Time(true, false);
+		const FVector2D SerialValleys = Time(false, true);
+		const FVector2D ParallelValleys = Time(true, true);
+		UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Water.Hydrology.LakeBench [%s]: a ground read (%d places every %.0f uu): alone %.3f us, %d workers at once %.3f us of a thread (%.0f ms against %.0f); ")
+			TEXT("the valleys' carve alone %.3f us, at once %.3f us (%s)"),
+			*PlayWorld.GetName(), Places.Num(), Step, SerialAll.X, Workers, ParallelAll.X, ParallelAll.Y, SerialAll.Y, SerialValleys.X, ParallelValleys.X,
+			Ground.Valleys.IsValid() ? TEXT("the world has valleys") : TEXT("no valleys"));
+	}
+
+	/**
+	 * Every lake a network keeps made again from its pit, each with a set of heights of its own (G318), on the calling
+	 * thread or over the task workers: what the floods and the fine floods cost, where the fine flood's time goes, which
+	 * lakes are made more than once (from two pits of one hollow) and which fine cells are read by more than one lake.
+	 */
+	void BenchLakes(const UWorld& PlayWorld, const FVoxelHydrologyNetwork& Network, bool bParallel, int32 MaxLakes, int32 Path)
+	{
+		const FVoxelHydrologySettings& Settings = Network.GetSettings();
+		const FVoxelHydrologyGround& Ground = Network.GetGround();
+		TArray<TSharedRef<const FVoxelHydrologyLake>> Kept = Network.GetLakes();
+		Kept.Sort([](const TSharedRef<const FVoxelHydrologyLake>& A, const TSharedRef<const FVoxelHydrologyLake>& B)
+		{
+			return A->Pit.X != B->Pit.X ? A->Pit.X < B->Pit.X : A->Pit.Y < B->Pit.Y;
+		});
+		if (MaxLakes > 0 && Kept.Num() > MaxLakes)
+		{
+			Kept.SetNum(MaxLakes);
+		}
+		TArray<FBenchLake> Made;
+		Made.SetNum(Kept.Num());
+		const double Start = FPlatformTime::Seconds();
+		ParallelFor(Kept.Num(), [&](int32 Index)
+		{
+			FBenchLake& Out = Made[Index];
+			Out.Pit = Kept[Index]->Pit;
+			FVoxelHydrologyHeights Heights(Ground, Settings);
+			Heights.SetLakeFineGrid(Path);
+			Heights.GetLakeCost().FineCellsOut = &Out.FineCells;
+			const double LakeStart = FPlatformTime::Seconds();
+			Out.Lake = FVoxelHydrology::MakeLake(Settings, Heights, Out.Pit).ToSharedPtr();
+			Out.Seconds = FPlatformTime::Seconds() - LakeStart;
+			Out.Cost = Heights.GetLakeCost();
+			Out.Cost.FineCellsOut = nullptr;
+		}, bParallel ? EParallelForFlags::None : EParallelForFlags::ForceSingleThread);
+		const double Wall = FPlatformTime::Seconds() - Start;
+
+		FVoxelHydrologyLakeCost Total;
+		int32 Different = 0;
+		FString FirstDifference;
+		TArray<double> BodyMs;
+		double SlowestMs = 0.0;
+		FIntPoint SlowestPit = FIntPoint::ZeroValue;
+		// The lakes made from more than one pit: the same lowest cell, hollow, rim and closure make the same body.
+		TMap<FString, int32> Inputs;
+		int32 Repeats = 0;
+		double RepeatSeconds = 0.0;
+		double RepeatBodySeconds = 0.0;
+		// The repeats as a network that keeps lakes by their hollow finds them (G326), the lakes taken in pit order: a lake
+		// whose last flood starts at a hollow's lowest cell that a lake made before started its own last flood at takes
+		// that whole lake (before any flood when that cell is its pit, after its first flood otherwise); a lake whose
+		// floods find a hollow a lake was made for takes that lake's body. Each checked field for field.
+		TMap<FIntPoint, int32> ByLowest;
+		int32 WholeLakes = 0, WholeBeforeFlood = 0, BodiesTaken = 0, TakenDiffer = 0, SameLowestOtherHollow = 0;
+		double SavedFloodSeconds = 0.0, SavedBodySeconds = 0.0, AllFloodSeconds = 0.0, AllBodySeconds = 0.0;
+		int64 SharedShapeBytes = 0;
+		FString FirstTakenDifference;
+		const auto ShapeBytes = [](const FVoxelHydrologyLake& Lake) -> int64
+		{
+			if (!Lake.Body.Lake.IsValid())
+			{
+				return 0;
+			}
+			const FIntPoint Size = Lake.Body.Lake->GetSize();
+			const int64 Cells = static_cast<int64>(Size.X) * Size.Y;
+			return Cells / 8 + (Lake.Body.Lake->HasGround() ? (static_cast<int64>(Size.X + 1) * (Size.Y + 1) + Cells) * sizeof(float) : 0);
+		};
+		TMap<FIntPoint, int32> ReadBy;
+		int64 CellsOnCoarse = 0;
+		const int32 FineVoxels = (!Ground.bBlocks && Settings.CellVoxels >= 4 && Settings.CellVoxels % 2 == 0) ? 2 : 1;
+		const int32 PerCell = FMath::Max(Settings.CellVoxels / FineVoxels, 1);
+		for (int32 Index = 0; Index < Made.Num(); ++Index)
+		{
+			const FBenchLake& Lake = Made[Index];
+			const FVoxelHydrologyLake& Remade = *Lake.Lake;
+			const FVoxelHydrologyLake& Old = *Kept[Index];
+			Total.Add(Lake.Cost);
+			// Field for field against the network's own (made by the warm-up with voxel.Water.Hydrology.LakeFineGrid's path)
+			const FString Difference = FVoxelHydrology::FindLakeDifference(Remade, Old);
+			if (!Difference.IsEmpty())
+			{
+				FirstDifference = FirstDifference.IsEmpty() ? FString::Printf(TEXT(" (the first: pit %d,%d, %s)"), Lake.Pit.X, Lake.Pit.Y, *Difference) : FirstDifference;
+				++Different;
+			}
+			if (Lake.Cost.FineFloods > 0)
+			{
+				BodyMs.Add(Lake.Cost.BodySeconds * 1000.0);
+			}
+			if (Lake.Cost.BodySeconds * 1000.0 > SlowestMs)
+			{
+				SlowestMs = Lake.Cost.BodySeconds * 1000.0;
+				SlowestPit = Lake.Pit;
+			}
+			AllFloodSeconds += Lake.Cost.FloodSeconds;
+			AllBodySeconds += Lake.Cost.BodySeconds;
+			{
+				const FIntPoint From = Lake.Cost.LastFloodFrom;
+				const int32* Whole = ByLowest.Find(From);
+				const int32* Same = ByLowest.Find(Remade.LowestCell);
+				const FVoxelHydrologyLake* WholeLake = Whole ? Made[*Whole].Lake.Get() : nullptr;
+				const bool bWhole = WholeLake && Made[*Whole].Cost.LastFloodFrom == From && WholeLake->LowestCell == From;
+				if (bWhole)
+				{
+					// The whole lake: the copy by this pit, field for field the lake made from it.
+					FVoxelHydrologyLake Copy = *WholeLake;
+					Copy.Pit = Remade.Pit;
+					const FString TakenDifference = FVoxelHydrology::FindLakeDifference(Copy, Remade);
+					FirstTakenDifference = (FirstTakenDifference.IsEmpty() && !TakenDifference.IsEmpty()) ? FString::Printf(TEXT(" (the first: pit %d,%d, the whole lake, %s)"), Lake.Pit.X, Lake.Pit.Y, *TakenDifference) : FirstTakenDifference;
+					TakenDiffer += TakenDifference.IsEmpty() ? 0 : 1;
+					++WholeLakes;
+					const bool bBefore = From == Lake.Pit;
+					WholeBeforeFlood += bBefore ? 1 : 0;
+					SavedFloodSeconds += bBefore ? Lake.Cost.FloodSeconds : Lake.Cost.LastFloodSeconds;
+					SavedBodySeconds += Lake.Cost.BodySeconds;
+					SharedShapeBytes += ShapeBytes(Remade);
+				}
+				else if (Same && FVoxelHydrology::IsSameHollow(*Made[*Same].Lake, Remade))
+				{
+					// The body alone, on this lake's own floods.
+					const FVoxelHydrologyLake& Donor = *Made[*Same].Lake;
+					FVoxelHydrologyLake Copy = Remade;
+					Copy.WaterLevel = Donor.WaterLevel;
+					Copy.Depth = Donor.Depth;
+					Copy.Area = Donor.Area;
+					Copy.NumWetCells = Donor.NumWetCells;
+					Copy.LoweredForEdge = Donor.LoweredForEdge;
+					Copy.bKept = Donor.bKept;
+					Copy.Body = Donor.Body;
+					const FString TakenDifference = FVoxelHydrology::FindLakeDifference(Copy, Remade);
+					FirstTakenDifference = (FirstTakenDifference.IsEmpty() && !TakenDifference.IsEmpty()) ? FString::Printf(TEXT(" (the first: pit %d,%d, the body, %s)"), Lake.Pit.X, Lake.Pit.Y, *TakenDifference) : FirstTakenDifference;
+					TakenDiffer += TakenDifference.IsEmpty() ? 0 : 1;
+					++BodiesTaken;
+					SavedBodySeconds += Lake.Cost.BodySeconds;
+					SharedShapeBytes += ShapeBytes(Remade);
+				}
+				else if (Same)
+				{
+					++SameLowestOtherHollow;
+				}
+				if (!Same)
+				{
+					ByLowest.Add(Remade.LowestCell, Index);
+				}
+			}
+			uint64 RimBits = 0;
+			FMemory::Memcpy(&RimBits, &Remade.RimLevel, sizeof(RimBits));
+			const FString Key = FString::Printf(TEXT("%d,%d:%d:%d:%llx"), Remade.LowestCell.X, Remade.LowestCell.Y, Remade.Cells.Num(), Remade.Closed, RimBits);
+			if (Inputs.Contains(Key))
+			{
+				++Repeats;
+				RepeatSeconds += Lake.Seconds;
+				RepeatBodySeconds += Lake.Cost.BodySeconds;
+				continue;
+			}
+			Inputs.Add(Key, Index);
+			if (!Ground.bRadial)
+			{
+				for (const FIntPoint& Cell : Lake.FineCells)
+				{
+					++ReadBy.FindOrAdd(Cell);
+					CellsOnCoarse += (!Ground.bBlocks && Cell.X % PerCell == 0 && Cell.Y % PerCell == 0) ? 1 : 0;
+				}
+			}
+		}
+		BodyMs.Sort();
+		int64 ReadMore = 0;
+		int64 ReadsOfShared = 0;
+		for (const TPair<FIntPoint, int32>& Entry : ReadBy)
+		{
+			ReadMore += Entry.Value > 1 ? 1 : 0;
+			ReadsOfShared += Entry.Value > 1 ? Entry.Value : 0;
+		}
+		const auto Pct = [&BodyMs](double P) { return BodyMs.Num() > 0 ? BodyMs[FMath::Min(BodyMs.Num() - 1, static_cast<int32>(P * BodyMs.Num()))] : 0.0; };
+		UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Water.Hydrology.LakeBench [%s]: net=%s: %d lake(s) made again %s, fine grid %s, in %.0f ms (%d differ from the network's, field for field%s); %s"),
+			*PlayWorld.GetName(), NetName(&PlayWorld), Made.Num(), bParallel ? TEXT("on the task workers") : TEXT("on one thread"),
+			Path < 0 ? TEXT("as the cvar says") : (Path > 0 ? TEXT("1") : TEXT("0")), Wall * 1000.0, Different, *FirstDifference, *Total.ToString());
+		UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Water.Hydrology.LakeBench [%s]: the fine floods' bodies: median %.2f ms, P90 %.2f, P99 %.2f, the slowest %.1f ms (pit %d,%d); ")
+			TEXT("made again from another pit of the same hollow: %d lake(s), %.0f ms (bodies %.0f ms); fine cells read once a hollow: %d, by more than one hollow: %lld (%lld reads), on the generator's grid: %lld"),
+			*PlayWorld.GetName(), Pct(0.5), Pct(0.9), Pct(0.99), SlowestMs, SlowestPit.X, SlowestPit.Y, Repeats, RepeatSeconds * 1000.0, RepeatBodySeconds * 1000.0,
+			ReadBy.Num(), ReadMore, ReadsOfShared, CellsOnCoarse);
+		UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Water.Hydrology.LakeBench [%s]: kept by the hollow (G326; pit order): %d lake(s) take a lake made before: %d the whole lake (%d before any flood, the rest after their first), ")
+			TEXT("%d its body after their own floods; %d differ field for field%s; %d lowest cell(s) shared by another hollow; saved: floods %.0f ms of %.0f, bodies %.0f ms of %.0f; their shapes %.1f MB shared"),
+			*PlayWorld.GetName(), WholeLakes + BodiesTaken, WholeLakes, WholeBeforeFlood, BodiesTaken, TakenDiffer, *FirstTakenDifference, SameLowestOtherHollow,
+			SavedFloodSeconds * 1000.0, AllFloodSeconds * 1000.0, SavedBodySeconds * 1000.0, AllBodySeconds * 1000.0, SharedShapeBytes / (1024.0 * 1024.0));
+	}
+}
+
+// Console: voxel.Water.Hydrology.LakeBench
+static FAutoConsoleCommandWithWorldAndArgs GVoxelHydrologyLakeBenchCmd(
+	TEXT("voxel.Water.Hydrology.LakeBench"),
+	TEXT("[parallel=1|0|probe|compare] [max=0]: every lake the hydrology network of each play world keeps, made again from its pit (G318): what the floods and the fine floods cost, ")
+	TEXT("their ground reads and the rest, the lakes kept and dropped, the lakes made from more than one pit and the fine cells read by more than one hollow. ")
+	TEXT("parallel 0 runs on the game thread (the cost of a read without the other threads); probe times one ground read alone and with every worker reading; compare makes them on the task workers ")
+	TEXT("with voxel.Water.Hydrology.LakeFineGrid's two paths in turn, each compared with the network's field for field. max limits the lakes, the first by pit. Holds the game thread while it runs. Diagnostic."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		const bool bProbe = Args.Num() >= 1 && Args[0] == TEXT("probe");
+		const bool bCompare = Args.Num() >= 1 && Args[0] == TEXT("compare");
+		const bool bParallel = Args.Num() < 1 || FCString::Atoi(*Args[0]) != 0;
+		const int32 MaxLakes = Args.Num() >= 2 ? FCString::Atoi(*Args[1]) : 0;
+		int32 Done = 0;
+		for (TObjectIterator<UVoxelChunkManager> It; It; ++It)
+		{
+			const UWorld* PlayWorld = It->GetWorld();
+			if (!PlayWorld || !PlayWorld->IsGameWorld())
+			{
+				continue;
+			}
+			if (const TSharedPtr<FVoxelHydrologyNetwork, ESPMode::ThreadSafe> Network = It->GetHydrologyNetwork())
+			{
+				if (bProbe)
+				{
+					const APlayerController* Controller = PlayWorld->GetFirstPlayerController();
+					const APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+					VoxelHydrologyConsole::ProbeReads(*PlayWorld, Network->GetGround(), Pawn ? FVector2D(Pawn->GetActorLocation()) : FVector2D::ZeroVector);
+				}
+				else if (bCompare)
+				{
+					VoxelHydrologyConsole::BenchLakes(*PlayWorld, *Network, true, MaxLakes, 0);
+					VoxelHydrologyConsole::BenchLakes(*PlayWorld, *Network, true, MaxLakes, 1);
+				}
+				else
+				{
+					VoxelHydrologyConsole::BenchLakes(*PlayWorld, *Network, bParallel, MaxLakes, -1);
+				}
+				++Done;
+			}
+		}
+		if (Done == 0)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Hydrology.LakeBench: no play world generates hydrology"));
 		}
 	}));
 

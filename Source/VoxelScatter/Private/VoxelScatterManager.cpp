@@ -20,8 +20,10 @@
 #include "VoxelMaterialRegistry.h"
 #include "VoxelBiomeRegistry.h"
 #include "VoxelScatter.h"
+#include "VoxelTickBudget.h"
 #include "DrawDebugHelpers.h"
 #include "Algo/BinarySearch.h"
+#include "Algo/StableSort.h"
 #include "Async/Async.h"
 #include "Async/ParallelFor.h"
 #include "Engine/World.h"
@@ -39,8 +41,60 @@ static TAutoConsoleVariable<int32> CVarVoxelScatterRegionChunks(
 	TEXT("(voxel.Render.RegionChunks); N > 0 = regions of N chunks. Read when the scatter manager initializes."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarVoxelScatterDenseRegionChunks(
+	TEXT("voxel.Scatter.DenseRegionChunks"),
+	2,
+	TEXT("Scatter HISMs of the dense types (G292, D198): N > 0 = a static type whose density over a chunk's surface points is\n")
+	TEXT("at least voxel.Scatter.DenseMinPerChunk keeps its HISMs in regions of N chunks, so each holds fewer instances and each\n")
+	TEXT("write copies fewer (more components). 0 = every type in the regions of voxel.Scatter.RegionChunks (before D198).\n")
+	TEXT("The world's value is UVoxelWorldConfiguration::ScatterDenseRegionChunks (2); the variable overrides it once set.\n")
+	TEXT("Read when the scatter manager initializes."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarVoxelScatterDenseMinPerChunk(
+	TEXT("voxel.Scatter.DenseMinPerChunk"),
+	256.0f,
+	TEXT("Scatter HISMs (G292, D198): a type is dense (voxel.Scatter.DenseRegionChunks) when its Density times a chunk's surface\n")
+	TEXT("points ((chunk size / surface point spacing)^2) is at least this. The world's value is\n")
+	TEXT("UVoxelWorldConfiguration::ScatterDenseMinPerChunk (256); the variable overrides it once set. Read when the scatter\n")
+	TEXT("manager initializes."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarVoxelScatterTickBudget(
+	TEXT("voxel.Scatter.TickBudget"),
+	1,
+	TEXT("G295: 1 = the scatter's distance pass (its releases beyond each type's distance, its hand-offs at the horizon, its\n")
+	TEXT("launches) and the applies of its completed extractions and distance results draw on the chunk manager's tick budget\n")
+	TEXT("(voxel.Stream.TickBudgetMs): each at least one piece a tick, the nearest a viewer first, the rest on the next tick (a\n")
+	TEXT("pass cut short resumes there). 0 = every piece in the tick it comes up (before G295; an A/B)."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarVoxelScatterLaunchNearest(
+	TEXT("voxel.Scatter.LaunchNearest"),
+	1,
+	TEXT("G299: 1 = each extraction launched from the pending queue is the chunk nearest a viewer now (the streaming viewer or,\n")
+	TEXT("on a server, any other player). 0 = the queue's order, its chunks' distances when they were queued (before G299; an\n")
+	TEXT("A/B): a machine whose extractions lag (a dedicated server process) worked through the chunks queued around where\n")
+	TEXT("the player was, while the chunks under the player waited. A queue that is not behind launches the same chunks either way."),
+	ECVF_Default);
+
 /** The scatter HISM regions by default (voxel.Scatter.RegionChunks -1), every world mode: a quarter of the render regions' edge. */
 static constexpr int32 DefaultScatterRegionChunks = 4;
+
+namespace VoxelScatterManagerPrivate
+{
+	/**
+	 * A chunk's spawn points in a fixed order: by scatter type, each type's in the order it placed them (a stable sort).
+	 * A type is placed on a chunk once, but whether two types arrive in one pass or the second in a supplemental pass
+	 * (its spawn distance reached later) hangs on the viewer's timing; appended as they came, the cache's order varied
+	 * from one play session to the next with the same points (G265: the scatter digest's CRC of a chunk took one of two
+	 * values). Nothing reads a point by its index: edits and felled trees remove points by position.
+	 */
+	void OrderByType(TArray<FScatterSpawnPoint>& Points)
+	{
+		Algo::StableSortBy(Points, [](const FScatterSpawnPoint& Point) { return Point.ScatterTypeID; });
+	}
+}
 
 namespace
 {
@@ -49,12 +103,13 @@ namespace
 	 * "file", also write one line per chunk (X,Y,Z,count,crc) to Saved/VoxelAudit/ScatterDigest_<world>_<time>.csv, to
 	 * see which chunks two builds disagree on. A second line checks the caches against each other and the renderer
 	 * (ComputeCacheResidency, world modes review G30), with up to five chunks whose instances differ from their spawn
-	 * points; "file" writes all of them to ScatterCaches_<world>_<time>.csv.
+	 * points; "file" writes all of them to ScatterCaches_<world>_<time>.csv. "file X Y Z" also writes the points of chunk
+	 * (X, Y, Z) in the cache's order to ScatterPoints_<world>_<X>_<Y>_<Z>_<time>.csv (G265).
 	 */
 	FAutoConsoleCommand GVoxelScatterDigestCmd(
 		TEXT("voxel.Scatter.Digest"),
 		TEXT("Log a digest of the cached scatter spawn points (counts and a CRC per type) for every game world, to compare builds. ")
-		TEXT("'voxel.Scatter.Digest file' also writes a per-chunk CSV to Saved/VoxelAudit."),
+		TEXT("'voxel.Scatter.Digest file' also writes a per-chunk CSV to Saved/VoxelAudit; 'file X Y Z' also writes that chunk's points in the cache's order."),
 		FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
 		{
 			const bool bFile = Args.Num() > 0 && Args[0].Equals(TEXT("file"), ESearchCase::IgnoreCase);
@@ -82,6 +137,18 @@ namespace
 						*World->GetName(), *FDateTime::Now().ToString(TEXT("%Y%m%d-%H%M%S")));
 					MismatchLines.Insert(TEXT("X,Y,Z,spawnPoints,instances,surface,types"), 0);
 					FFileHelper::SaveStringArrayToFile(MismatchLines, *Path);
+				}
+				if (bFile && Args.Num() >= 4)
+				{
+					const FIntVector Chunk(FCString::Atoi(*Args[1]), FCString::Atoi(*Args[2]), FCString::Atoi(*Args[3]));
+					TArray<FString> PointLines;
+					PointLines.Add(TEXT("index,type,x,y,z,yaw,scale,upx,upy,upz"));
+					const bool bCached = It->DumpChunkPoints(Chunk, PointLines);
+					const FString Path = FPaths::ProjectSavedDir() / TEXT("VoxelAudit") / FString::Printf(TEXT("ScatterPoints_%s_%d_%d_%d_%s.csv"),
+						*World->GetName(), Chunk.X, Chunk.Y, Chunk.Z, *FDateTime::Now().ToString(TEXT("%Y%m%d-%H%M%S")));
+					FFileHelper::SaveStringArrayToFile(PointLines, *Path);
+					UE_LOG(LogVoxelScatter, Display, TEXT("voxel.Scatter.Digest [%s]: chunk (%d, %d, %d) %s, %d point(s) written to %s"), *World->GetName(),
+						Chunk.X, Chunk.Y, Chunk.Z, bCached ? TEXT("cached") : TEXT("not cached"), PointLines.Num() - 1, *FPaths::ConvertRelativePathToFull(Path));
 				}
 				if (bFile)
 				{
@@ -374,11 +441,16 @@ void UVoxelScatterManager::Initialize(UVoxelWorldConfiguration* Config, UWorld* 
 		ScatterRegions.RegionChunks = DefaultScatterRegionChunks;
 	}
 	ScatterRenderer->SetRenderRegions(ScatterRegions);
+	// The dense types' smaller regions (D198, decided by the user 2026-11-26: regions of 2 chunks by default)
+	ScatterRenderer->SetDenseTypeRegions(
+		FMath::Max(0, VoxelSettings::Resolve(CVarVoxelScatterDenseRegionChunks, Config->ScatterDenseRegionChunks)),
+		FMath::Max(0.0f, VoxelSettings::Resolve(CVarVoxelScatterDenseMinPerChunk, Config->ScatterDenseMinPerChunk)));
 	UE_LOG(LogVoxelScatter, Log, TEXT("Scatter HISM regions: %d chunks along an edge (0 = one region)"), ScatterRegions.RegionChunks);
 	ScatterRenderer->Initialize(this, World);
 
-	// The skeletal definitions' meshes and assembly parts start loading now, asynchronously (the foliage and bolt plan's
-	// D68): a region's first instance never loads them on the game thread
+	// Every definition's assets start loading now, asynchronously (the foliage and bolt plan's D68 for the skeletal ones,
+	// G287 for the static ones, voxel.Scatter.PreloadAssets): a type's first instances never load them on the game thread,
+	// they wait in the renderer's add queue until the assets are in
 	for (const FScatterDefinition& Def : ScatterDefinitions)
 	{
 		ScatterRenderer->PreloadDefinition(Def);
@@ -467,6 +539,7 @@ void UVoxelScatterManager::Shutdown()
 		FAsyncScatterResult DiscardedResult;
 		while (CompletedScatterQueue.Dequeue(DiscardedResult)) {}
 	}
+	ReadyScatterResults.Empty();
 	AsyncScatterInProgress.Empty();
 
 	// Drain distance stream queue
@@ -474,7 +547,10 @@ void UVoxelScatterManager::Shutdown()
 		FDistanceStreamResult DiscardedResult;
 		while (DistanceStreamQueue.Dequeue(DiscardedResult)) {}
 	}
+	ReadyDistanceResults.Empty();
 	DistanceStreamInProgress.Empty();
+	PendingDistanceReleases.Empty();
+	bDistancePassCutShort = false;
 
 	// Clear pending queue and deferred upgrades
 	PendingGenerationQueue.Empty();
@@ -513,8 +589,9 @@ float UVoxelScatterManager::GetViewerDistance(const FVector& Point) const
 	return Distance;
 }
 
-void UVoxelScatterManager::Update(const FVector& ViewerPosition, float DeltaTime)
+void UVoxelScatterManager::Update(const FVector& ViewerPosition, float DeltaTime, const FVoxelTickBudget* Budget)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelTick_Scatter);
 	if (!bIsInitialized)
 	{
 		return;
@@ -533,8 +610,15 @@ void UVoxelScatterManager::Update(const FVector& ViewerPosition, float DeltaTime
 		StepStart = Now;
 	};
 
+	// Under a limited budget (G295) the applies and the distance pass's pieces draw on what is left of the chunk manager's
+	// tick, each part its first piece always; these count this tick's
+	ReleasesThisTick = 0;
+	HandOffsThisTick = 0;
+	DistanceLaunchesThisTick = 0;
+	DistancePiecesHeld = 0;
+
 	// Process completed async scatter results (game thread only: cache + HISM update)
-	ProcessCompletedAsyncScatter();
+	Timings.ApplyHeld = ProcessCompletedAsyncScatter(Budget);
 	EndStep(Timings.ApplyMs);
 
 	// Launch regrow placements for chunks uncovered by an unregistered exclusion volume
@@ -549,14 +633,24 @@ void UVoxelScatterManager::Update(const FVector& ViewerPosition, float DeltaTime
 	// Distance-based scatter streaming — fully decoupled from chunk generation.
 	// Uses its own async pipeline (DistanceStreamQueue / DistanceStreamInProgress).
 	// Process completed results every frame; launch new tasks periodically.
-	ProcessCompletedDistanceStream();
+	Timings.ApplyHeld += ProcessCompletedDistanceStream(Budget);
+
+	// The releases an earlier pass left to the budget (G295; none without one)
+	ProcessPendingDistanceReleases(Budget);
 
 	TimeSinceLastDistanceCheck += DeltaTime;
 	if (TimeSinceLastDistanceCheck >= DistanceStreamingInterval)
 	{
 		TimeSinceLastDistanceCheck = 0.0f;
-		PerformDistanceSpawn();
+		PerformDistanceSpawn(Budget);
 	}
+	else if (bDistancePassCutShort)
+	{
+		// A pass the budget cut short goes on where it stopped, before its next interval (G295)
+		PerformDistanceSpawnPass(Budget, /*bResume=*/true);
+	}
+	Timings.Released = ReleasesThisTick;
+	Timings.DistanceHeld = PendingDistanceReleases.Num() + DistancePiecesHeld;
 	EndStep(Timings.DistanceMs);
 
 	// Tick the scatter renderer to flush pending HISM rebuilds
@@ -670,6 +764,40 @@ bool UVoxelScatterManager::HasScatterData(const FIntVector& ChunkCoord) const
 void UVoxelScatterManager::HandOffChunkVoxels(const FIntVector& ChunkCoord, const TArray<FVoxelData>& VoxelData,
 	int32 ChunkSize, float VoxelSize)
 {
+	HandOffChunkVoxelsImpl(ChunkCoord, VoxelData.Num(), [&VoxelData]() -> TSharedPtr<const TArray<FVoxelData>>
+	{
+		// The copy the queued extraction keeps (the hand-off's cost before G295: 1 MB for a 64-voxel chunk)
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_HandOffCopy);
+		return MakeShared<TArray<FVoxelData>>(VoxelData);
+	}, ChunkSize, VoxelSize);
+}
+
+void UVoxelScatterManager::HandOffChunkVoxels(const FIntVector& ChunkCoord, TSharedPtr<const TArray<FVoxelData>> VoxelData,
+	int32 ChunkSize, float VoxelSize)
+{
+	HandOffChunkVoxelsImpl(ChunkCoord, VoxelData.IsValid() ? VoxelData->Num() : 0,
+		[&VoxelData]() { return VoxelData; }, ChunkSize, VoxelSize);
+}
+
+int32 UVoxelScatterManager::TakeArrivedResults()
+{
+	FAsyncScatterResult Arrived;
+	while (CompletedScatterQueue.Dequeue(Arrived))
+	{
+		ReadyScatterResults.Add(MoveTemp(Arrived));
+	}
+	return ReadyScatterResults.Num();
+}
+
+int32 UVoxelScatterManager::GetOutstandingWorkCount() const
+{
+	return PendingGenerationQueue.Num() + AsyncScatterInProgress.Num() + DeferredSupplementalPasses.Num()
+		+ DistanceStreamInProgress.Num() + PendingDistanceReleases.Num();
+}
+
+void UVoxelScatterManager::HandOffChunkVoxelsImpl(const FIntVector& ChunkCoord, int32 NumVoxels,
+	TFunctionRef<TSharedPtr<const TArray<FVoxelData>>()> TakeVoxels, int32 ChunkSize, float VoxelSize)
+{
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_OnChunkMeshDataReady);
 	if (!bIsInitialized || !Configuration)
 	{
@@ -677,10 +805,10 @@ void UVoxelScatterManager::HandOffChunkVoxels(const FIntVector& ChunkCoord, cons
 	}
 
 	// Extraction reads the chunk's voxels (always full resolution, LOD-independent)
-	if (VoxelData.Num() != ChunkSize * ChunkSize * ChunkSize)
+	if (NumVoxels != ChunkSize * ChunkSize * ChunkSize)
 	{
 		UE_LOG(LogVoxelScatter, Warning, TEXT("Chunk (%d,%d,%d): No voxel data for scatter extraction (expected %d, got %d)"),
-			ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, ChunkSize * ChunkSize * ChunkSize, VoxelData.Num());
+			ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, ChunkSize * ChunkSize * ChunkSize, NumVoxels);
 		return;
 	}
 
@@ -754,7 +882,7 @@ void UVoxelScatterManager::HandOffChunkVoxels(const FIntVector& ChunkCoord, cons
 		Req.ChunkCoord = ChunkCoord;
 		Req.DistanceToViewer = ChunkDistance;
 		Req.CapturedDefinitions = DefsToGenerate;
-		Req.ChunkVoxelData = VoxelData;
+		Req.ChunkVoxelData = TakeVoxels();
 		Req.ChunkSize = ChunkSize;
 		Req.VoxelSize = VoxelSize;
 		return Req;
@@ -835,8 +963,9 @@ void UVoxelScatterManager::OnChunkUnloaded(const FIntVector& ChunkCoord)
 	// A queued exclusion regrow is obsolete too: the reload's first pass reads the current volume set
 	PendingExclusionRegrow.Remove(ChunkCoord);
 
-	// An unloaded chunk waits for nothing (G79)
+	// An unloaded chunk waits for nothing (G79), and its instances all go below: a queued release has nothing left (G295)
 	ChunksAwaitingFirstExtraction.Remove(ChunkCoord);
+	PendingDistanceReleases.Remove(ChunkCoord);
 
 	RemoveChunkScatter(ChunkCoord);
 }
@@ -868,8 +997,10 @@ void UVoxelScatterManager::RegenerateChunkScatter(const FIntVector& ChunkCoord)
 	ClearedVolumesPerChunk.Remove(ChunkCoord);
 	CompletedScatterTypes.Remove(ChunkCoord);
 
-	// The hand-off that follows a regeneration decides again whether the chunk waits (G79)
+	// The hand-off that follows a regeneration decides again whether the chunk waits (G79); its re-extraction replaces every
+	// type it had, so a release queued for it has nothing to do (G295)
 	ChunksAwaitingFirstExtraction.Remove(ChunkCoord);
+	PendingDistanceReleases.Remove(ChunkCoord);
 
 	// Drop cached surface/scatter data so the re-extraction is treated as a fresh first pass (a full
 	// replace, not a supplemental append). Deliberately keep the rendered HISM instances: the completed
@@ -1291,6 +1422,7 @@ void UVoxelScatterManager::ProcessPendingExclusionRegrow()
 			[WeakThis, ChunkCoord, ChunkSeed, SurfaceCopy = MoveTemp(SurfaceCopy),
 			 Definitions = MoveTemp(Definitions)]() mutable
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_ScatterPlacement);
 			// === THREAD POOL: placement-only relaunch from cached surface data ===
 			FAsyncScatterResult Result;
 			Result.ChunkCoord = ChunkCoord;
@@ -1426,7 +1558,11 @@ int64 UVoxelScatterManager::GetTotalMemoryUsage() const
 	Total += PendingGenerationQueue.GetAllocatedSize();
 	for (const auto& Pending : PendingGenerationQueue)
 	{
-		Total += Pending.ChunkVoxelData.GetAllocatedSize();
+		// A shared snapshot is the chunk's own array (G295): only a copy of the queue's own counts here
+		if (Pending.ChunkVoxelData.IsValid() && Pending.ChunkVoxelData.IsUnique())
+		{
+			Total += Pending.ChunkVoxelData->GetAllocatedSize();
+		}
 	}
 	Total += PendingQueueSet.GetAllocatedSize();
 
@@ -1490,10 +1626,11 @@ FString UVoxelScatterManager::GetDebugStats() const
 		TEXT("Initialized: %s\n")
 		TEXT("Definitions: %d\n")
 		TEXT("Chunks with Scatter: %d\n")
-		TEXT("Pending Queue: %d\n")
+		TEXT("Pending Queue: %d (the nearest %.0f uu from a viewer; %lld launched out of the queue's order, G299)\n")
 		TEXT("Async In-Flight: %d / %d\n")
 		TEXT("Distance Stream In-Flight: %d / %d\n")
 		TEXT("Awaiting First Extraction: %d (handed off by the distance pass: %lld, horizon %.0f)\n")
+		TEXT("Waiting for an apply: %d extractions, %d distance results; distance releases queued: %d chunks%s (G295)\n")
 		TEXT("Total Surface Points: %lld\n")
 		TEXT("Total Spawn Points: %lld\n")
 		TEXT("Avg Surface/Chunk: %.1f\n")
@@ -1506,9 +1643,14 @@ FString UVoxelScatterManager::GetDebugStats() const
 		ScatterDefinitions.Num(),
 		Stats.ChunksWithScatter,
 		PendingGenerationQueue.Num(),
+		PendingGenerationQueue.Num() > 0 ? GetViewerDistance(GetChunkWorldOrigin(PendingGenerationQueue[FindNearestPendingIndex()].ChunkCoord)
+			+ FVector(Configuration ? Configuration->GetChunkWorldSize() * 0.5 : 0.0)) : 0.0f,
+		LaunchedOutOfQueueOrder,
 		AsyncScatterInProgress.Num(), MaxAsyncScatterTasks,
 		DistanceStreamInProgress.Num(), MaxDistanceStreamTasks,
 		ChunksAwaitingFirstExtraction.Num(), TotalDeferredFirstExtractions, GetScatterHorizon(),
+		ReadyScatterResults.Num(), ReadyDistanceResults.Num(), PendingDistanceReleases.Num(),
+		bDistancePassCutShort ? TEXT(", a distance pass cut short") : TEXT(""),
 		Stats.TotalSurfacePoints,
 		Stats.TotalSpawnPoints,
 		Stats.GetAverageSurfacePointsPerChunk(),
@@ -1621,6 +1763,7 @@ void UVoxelScatterManager::ProcessPendingGenerationQueue()
 	}
 
 	int32 LaunchedCount = 0;
+	const bool bLaunchNearest = CVarVoxelScatterLaunchNearest.GetValueOnGameThread() != 0;
 
 	// Launch from back of queue (closest chunks are at back, due to reversed sort)
 	for (int32 i = 0; i < NumToLaunch; ++i)
@@ -1630,10 +1773,16 @@ void UVoxelScatterManager::ProcessPendingGenerationQueue()
 			break;
 		}
 
-		// Take last item (closest chunk — O(1) pop from back)
-		FPendingScatterGeneration Request = MoveTemp(PendingGenerationQueue.Last());
-		PendingGenerationQueue.Pop(EAllowShrinking::No);
+		// The chunk nearest a viewer now (G299), or the last item: the nearest when it was queued (O(1) pop from back). The
+		// queue keeps its sorted insertion, so the search starts from the back, where the nearest usually still is.
+		const int32 Index = bLaunchNearest ? FindNearestPendingIndex() : PendingGenerationQueue.Num() - 1;
+		FPendingScatterGeneration Request = MoveTemp(PendingGenerationQueue[Index]);
+		PendingGenerationQueue.RemoveAt(Index, EAllowShrinking::No);
 		PendingQueueSet.Remove(Request.ChunkCoord);
+		if (Index != PendingGenerationQueue.Num())
+		{
+			++LaunchedOutOfQueueOrder;
+		}
 
 		// Launch async scatter generation on thread pool
 		LaunchAsyncScatterGeneration(MoveTemp(Request));
@@ -1645,6 +1794,25 @@ void UVoxelScatterManager::ProcessPendingGenerationQueue()
 		UE_LOG(LogVoxelScatter, Verbose, TEXT("Launched %d async scatter tasks (%d queued, %d in-flight)"),
 			LaunchedCount, PendingGenerationQueue.Num(), AsyncScatterInProgress.Num());
 	}
+}
+
+int32 UVoxelScatterManager::FindNearestPendingIndex() const
+{
+	check(PendingGenerationQueue.Num() > 0);
+	const double HalfChunk = Configuration ? Configuration->GetChunkWorldSize() * 0.5 : 0.0;
+	int32 Best = PendingGenerationQueue.Num() - 1;
+	float BestDistance = TNumericLimits<float>::Max();
+	for (int32 Index = PendingGenerationQueue.Num() - 1; Index >= 0; --Index)
+	{
+		const float Distance = GetViewerDistance(GetChunkWorldOrigin(PendingGenerationQueue[Index].ChunkCoord) + FVector(HalfChunk));
+		// Strictly nearer: of equal distances the one further back (the queue's own choice) is kept.
+		if (Distance < BestDistance)
+		{
+			BestDistance = Distance;
+			Best = Index;
+		}
+	}
+	return Best;
 }
 
 bool UVoxelScatterManager::PassesTreeModeRule(const FScatterDefinition& Def, float ChunkDistance) const
@@ -1674,9 +1842,9 @@ float UVoxelScatterManager::GetScatterHorizon() const
 	return Horizon;
 }
 
-void UVoxelScatterManager::ProcessDeferredFirstExtractions()
+void UVoxelScatterManager::ProcessDeferredFirstExtractions(const FVoxelTickBudget* Budget)
 {
-	if (ChunksAwaitingFirstExtraction.Num() == 0 || !Configuration)
+	if (ChunksAwaitingFirstExtraction.Num() == 0 || !Configuration || DistancePassHandOffsLeft <= 0)
 	{
 		return;
 	}
@@ -1712,11 +1880,22 @@ void UVoxelScatterManager::ProcessDeferredFirstExtractions()
 	}
 	Candidates.Sort([](const FCandidate& A, const FCandidate& B) { return A.Distance < B.Distance; });
 
+	// The pass's quota (MaxDistanceSpawnChunksPerPass, what is left of it when a pass the budget cut short resumes), and
+	// under a limited budget the first hand-off of the tick always, the others while time is left (G295)
+	const bool bBudgeted = IsBudgeted(Budget);
+	const int32 Limit = DistancePassHandOffsLeft;
 	int32 Launched = 0;
-	for (const FCandidate& Candidate : Candidates)
+	for (int32 CandidateIndex = 0; CandidateIndex < Candidates.Num(); ++CandidateIndex)
 	{
-		if (Launched >= MaxDistanceSpawnChunksPerPass)
+		const FCandidate& Candidate = Candidates[CandidateIndex];
+		if (Launched >= Limit)
 		{
+			break;
+		}
+		if (bBudgeted && !Budget->MayContinue(HandOffsThisTick))
+		{
+			bDistancePassCutShort = true;
+			DistancePiecesHeld += FMath::Min(Candidates.Num() - CandidateIndex, Limit - Launched);
 			break;
 		}
 		// The hand-off runs HandOffChunkVoxels, which queues the extraction and takes the chunk out of the set; a chunk
@@ -1732,6 +1911,8 @@ void UVoxelScatterManager::ProcessDeferredFirstExtractions()
 		if (HandOff != EVoxelScatterHandOff::Gone)
 		{
 			++Launched;
+			++HandOffsThisTick;
+			--DistancePassHandOffsLeft;
 		}
 	}
 	if (Launched > 0)
@@ -1741,7 +1922,7 @@ void UVoxelScatterManager::ProcessDeferredFirstExtractions()
 	}
 }
 
-void UVoxelScatterManager::PerformDistanceSpawn()
+void UVoxelScatterManager::PerformDistanceSpawn(const FVoxelTickBudget* Budget)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_DistanceSpawn);
 	if (!Configuration)
@@ -1749,9 +1930,24 @@ void UVoxelScatterManager::PerformDistanceSpawn()
 		return;
 	}
 
+	// A new pass: its own quotas. A pass the budget cut short gives up what it had left; this one finds it again (G295).
+	DistancePassHandOffsLeft = MaxDistanceSpawnChunksPerPass;
+	DistancePassLaunchesLeft = MaxDistanceSpawnChunksPerPass;
+	PerformDistanceSpawnPass(Budget, /*bResume=*/false);
+}
+
+void UVoxelScatterManager::PerformDistanceSpawnPass(const FVoxelTickBudget* Budget, bool bResume)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_DistancePass);
+	bDistancePassCutShort = false;
+	if (!Configuration)
+	{
+		return;
+	}
+
 	// The chunks that arrived beyond every type's reach, once within the scatter horizon (before the cache check: they
 	// have nothing cached yet; G79)
-	ProcessDeferredFirstExtractions();
+	ProcessDeferredFirstExtractions(Budget);
 
 	if (SurfaceCache.Num() == 0)
 	{
@@ -1796,62 +1992,50 @@ void UVoxelScatterManager::PerformDistanceSpawn()
 	// 1. Clear from CompletedScatterTypes (allows regeneration on return)
 	// 2. Remove spawn points from SpawnCache (prevents data bloat)
 	// 3. Release instances in renderer (zero-scaled, returned to pool — no flicker)
-
-	for (auto& CompletedPair : CompletedScatterTypes)
+	// The pass finds them (a cheap scan) and queues them; ProcessPendingDistanceReleases makes them: all of them at once
+	// without a budget, as before G295, or within it (after a teleport the place left's chunks are all beyond, 651
+	// releases and 2.2 ms of one pass on VoxelDemo). A pass that resumes finds nothing new: its releases are queued.
+	if (!bResume)
 	{
-		const FIntVector& ChunkCoord = CompletedPair.Key;
-		TSet<int32>& CompletedTypeIDs = CompletedPair.Value;
-
-		const FVector ChunkCenter = GetChunkWorldOrigin(ChunkCoord) +
-			FVector(ChunkWorldSize * 0.5f);
-		const float ChunkDistance = GetViewerDistance(ChunkCenter);
-
-		TArray<int32> TypesToRemove;
-		for (const FDistanceLimitedDef& Limited : DistanceLimitedDefs)
+		for (const auto& CompletedPair : CompletedScatterTypes)
 		{
-			const float CleanupDistance = Limited.SpawnDistance * (1.0f + DistanceCleanupHysteresis);
-			if (ChunkDistance > CleanupDistance && CompletedTypeIDs.Contains(Limited.Def->ScatterID))
+			const FIntVector& ChunkCoord = CompletedPair.Key;
+			const TSet<int32>& CompletedTypeIDs = CompletedPair.Value;
+			if (CompletedTypeIDs.Num() == 0)
 			{
-				TypesToRemove.Add(Limited.Def->ScatterID);
+				continue;
 			}
-		}
 
-		if (TypesToRemove.Num() == 0)
-		{
-			continue;
-		}
+			const FVector ChunkCenter = GetChunkWorldOrigin(ChunkCoord) +
+				FVector(ChunkWorldSize * 0.5f);
+			const float ChunkDistance = GetViewerDistance(ChunkCenter);
 
-		// Clear from completed tracking (allows regeneration when player returns)
-		for (int32 TypeID : TypesToRemove)
-		{
-			CompletedTypeIDs.Remove(TypeID);
-		}
-
-		// Release instances directly — zero-scaled, returned to pool
-		if (ScatterRenderer && ScatterRenderer->IsInitialized())
-		{
-			for (int32 TypeID : TypesToRemove)
+			TArray<TPair<int32, float>>* Queued = nullptr;
+			for (const FDistanceLimitedDef& Limited : DistanceLimitedDefs)
 			{
-				ScatterRenderer->ReleaseChunkScatterType(ChunkCoord, TypeID);
+				const float CleanupDistance = Limited.SpawnDistance * (1.0f + DistanceCleanupHysteresis);
+				if (ChunkDistance > CleanupDistance && CompletedTypeIDs.Contains(Limited.Def->ScatterID))
+				{
+					if (!Queued)
+					{
+						Queued = &PendingDistanceReleases.FindOrAdd(ChunkCoord);
+					}
+					const int32 TypeID = Limited.Def->ScatterID;
+					if (!Queued->ContainsByPredicate([TypeID](const TPair<int32, float>& Entry) { return Entry.Key == TypeID; }))
+					{
+						Queued->Emplace(TypeID, CleanupDistance);
+					}
+				}
 			}
-		}
-
-		// Remove spawn points for these types from the scatter data cache
-		FChunkScatterData* ScatterData = SpawnCache.Find(ChunkCoord);
-		if (ScatterData && ScatterData->bIsValid)
-		{
-			TSet<int32> TypeIDSet(TypesToRemove);
-			ScatterData->SpawnPoints.RemoveAll([&TypeIDSet](const FScatterSpawnPoint& Point)
-			{
-				return TypeIDSet.Contains(Point.ScatterTypeID);
-			});
 		}
 	}
+	ProcessPendingDistanceReleases(Budget);
 
 	// --- Spawn pass ---
-	// Don't launch more if our dedicated pipeline is saturated
+	// Don't launch more if our dedicated pipeline is saturated, or the pass has used its quota (G295: a pass the budget cut
+	// short resumes with what it has left)
 	const int32 AvailableSlots = MaxDistanceStreamTasks - DistanceStreamInProgress.Num();
-	if (AvailableSlots <= 0)
+	if (AvailableSlots <= 0 || DistancePassLaunchesLeft <= 0)
 	{
 		return;
 	}
@@ -1939,14 +2123,24 @@ void UVoxelScatterManager::PerformDistanceSpawn()
 		return A.Distance < B.Distance;
 	});
 
-	// Launch async tasks on thread pool — dedicated pipeline, no competition with chunk generation
+	// Launch async tasks on thread pool — dedicated pipeline, no competition with chunk generation. Each launch copies the
+	// chunk's surface points for its task; under a limited budget the first launch of the tick always, the others while
+	// time is left, the rest on the next tick (G295).
+	const bool bBudgeted = IsBudgeted(Budget);
 	int32 ChunksLaunched = 0;
-	const int32 MaxToLaunch = FMath::Min(MaxDistanceSpawnChunksPerPass, AvailableSlots);
+	const int32 MaxToLaunch = FMath::Min(DistancePassLaunchesLeft, AvailableSlots);
 
-	for (const FSpawnCandidate& Candidate : Candidates)
+	for (int32 CandidateIndex = 0; CandidateIndex < Candidates.Num(); ++CandidateIndex)
 	{
+		const FSpawnCandidate& Candidate = Candidates[CandidateIndex];
 		if (ChunksLaunched >= MaxToLaunch)
 		{
+			break;
+		}
+		if (bBudgeted && !Budget->MayContinue(DistanceLaunchesThisTick))
+		{
+			bDistancePassCutShort = true;
+			DistancePiecesHeld += FMath::Min(Candidates.Num() - CandidateIndex, MaxToLaunch - ChunksLaunched);
 			break;
 		}
 
@@ -1984,6 +2178,7 @@ void UVoxelScatterManager::PerformDistanceSpawn()
 			 DefsToGenerate = MoveTemp(DefsToGenerate),
 			 TypeIDs = MoveTemp(TypeIDs)]() mutable
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_ScatterDistance);
 			FDistanceStreamResult Result;
 			Result.ChunkCoord = ChunkCoord;
 
@@ -2004,6 +2199,8 @@ void UVoxelScatterManager::PerformDistanceSpawn()
 		});
 
 		++ChunksLaunched;
+		++DistanceLaunchesThisTick;
+		--DistancePassLaunchesLeft;
 	}
 
 	if (ChunksLaunched > 0)
@@ -2013,16 +2210,155 @@ void UVoxelScatterManager::PerformDistanceSpawn()
 	}
 }
 
-void UVoxelScatterManager::ProcessCompletedDistanceStream()
+void UVoxelScatterManager::ProcessPendingDistanceReleases(const FVoxelTickBudget* Budget)
+{
+	if (PendingDistanceReleases.Num() == 0 || !Configuration)
+	{
+		return;
+	}
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_DistanceRelease);
+	const float ChunkWorldSize = Configuration->GetChunkWorldSize();
+	const bool bBudgeted = IsBudgeted(Budget);
+
+	// One chunk's queued types, checked again now: still on the chunk and still beyond their cleanup distance (in the pass
+	// that found them, the same check; a later tick's viewers may have come back)
+	auto ReleaseChunk = [this, ChunkWorldSize](const FIntVector& ChunkCoord, const TArray<TPair<int32, float>>& Queued)
+	{
+		TSet<int32>* CompletedTypeIDs = CompletedScatterTypes.Find(ChunkCoord);
+		if (!CompletedTypeIDs)
+		{
+			return;
+		}
+		const float ChunkDistance = GetViewerDistance(GetChunkWorldOrigin(ChunkCoord) + FVector(ChunkWorldSize * 0.5f));
+		TArray<int32> TypesToRemove;
+		for (const TPair<int32, float>& Entry : Queued)
+		{
+			if (ChunkDistance > Entry.Value && CompletedTypeIDs->Contains(Entry.Key))
+			{
+				TypesToRemove.Add(Entry.Key);
+			}
+		}
+		if (TypesToRemove.Num() == 0)
+		{
+			return;
+		}
+
+		// Clear from completed tracking (allows regeneration when player returns)
+		for (int32 TypeID : TypesToRemove)
+		{
+			CompletedTypeIDs->Remove(TypeID);
+		}
+
+		// Release instances directly — zero-scaled, returned to pool
+		if (ScatterRenderer && ScatterRenderer->IsInitialized())
+		{
+			for (int32 TypeID : TypesToRemove)
+			{
+				ScatterRenderer->ReleaseChunkScatterType(ChunkCoord, TypeID);
+			}
+		}
+
+		// Remove spawn points for these types from the scatter data cache
+		FChunkScatterData* ScatterData = SpawnCache.Find(ChunkCoord);
+		if (ScatterData && ScatterData->bIsValid)
+		{
+			TSet<int32> TypeIDSet(TypesToRemove);
+			ScatterData->SpawnPoints.RemoveAll([&TypeIDSet](const FScatterSpawnPoint& Point)
+			{
+				return TypeIDSet.Contains(Point.ScatterTypeID);
+			});
+		}
+	};
+
+	if (!bBudgeted)
+	{
+		// Every one now, in the order the pass found them (the release before G295)
+		for (const auto& Pair : PendingDistanceReleases)
+		{
+			ReleaseChunk(Pair.Key, Pair.Value);
+			++ReleasesThisTick;
+		}
+		PendingDistanceReleases.Reset();
+		return;
+	}
+
+	// The tick's first always, the others while time is left; the rest wait for the next tick (out of range, where no
+	// viewer sees them: the order does not matter)
+	for (auto It = PendingDistanceReleases.CreateIterator(); It; ++It)
+	{
+		if (!Budget->MayContinue(ReleasesThisTick))
+		{
+			break;
+		}
+		const FIntVector ChunkCoord = It.Key();
+		const TArray<TPair<int32, float>> Queued = MoveTemp(It.Value());
+		It.RemoveCurrent();
+		ReleaseChunk(ChunkCoord, Queued);
+		++ReleasesThisTick;
+	}
+	if (PendingDistanceReleases.Num() == 0)
+	{
+		PendingDistanceReleases.Reset();
+	}
+}
+
+bool UVoxelScatterManager::IsBudgeted(const FVoxelTickBudget* Budget)
+{
+	return Budget && Budget->IsLimited() && CVarVoxelScatterTickBudget.GetValueOnGameThread() != 0;
+}
+
+int32 UVoxelScatterManager::FindNearestIndex(int32 Count, TFunctionRef<FIntVector(int32)> ChunkOf) const
+{
+	if (Count <= 0)
+	{
+		return INDEX_NONE;
+	}
+	if (!Configuration)
+	{
+		return 0;
+	}
+	const float HalfChunk = Configuration->GetChunkWorldSize() * 0.5f;
+	int32 Best = 0;
+	float BestDistance = TNumericLimits<float>::Max();
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		const float Distance = GetViewerDistance(GetChunkWorldOrigin(ChunkOf(Index)) + FVector(HalfChunk));
+		if (Distance < BestDistance)
+		{
+			Best = Index;
+			BestDistance = Distance;
+		}
+	}
+	return Best;
+}
+
+int32 UVoxelScatterManager::ProcessCompletedDistanceStream(const FVoxelTickBudget* Budget)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_DistanceApply);
-	FDistanceStreamResult Result;
-	int32 ProcessedCount = 0;
-
-	// Count check BEFORE dequeue — see ProcessCompletedAsyncScatter: dequeue-first
-	// drops one result on the exiting iteration and leaks its in-progress entry.
-	while (ProcessedCount < MaxDistanceStreamResultsPerFrame && DistanceStreamQueue.Dequeue(Result))
+	// Every arrived result is taken off the workers' queue and waits here, in the order it arrived, for its apply (G295)
 	{
+		FDistanceStreamResult Arrived;
+		while (DistanceStreamQueue.Dequeue(Arrived))
+		{
+			ReadyDistanceResults.Add(MoveTemp(Arrived));
+		}
+	}
+
+	// MaxDistanceStreamResultsPerFrame a tick in the order they arrived; under a limited budget the nearest a viewer first,
+	// the first always and the others while time is left (G295)
+	const bool bBudgeted = IsBudgeted(Budget);
+	int32 ProcessedCount = 0;
+	while (ProcessedCount < MaxDistanceStreamResultsPerFrame && ReadyDistanceResults.Num() > 0)
+	{
+		if (bBudgeted && !Budget->MayContinue(ProcessedCount))
+		{
+			break;
+		}
+		const int32 Index = bBudgeted
+			? FindNearestIndex(ReadyDistanceResults.Num(), [this](int32 I) { return ReadyDistanceResults[I].ChunkCoord; })
+			: 0;
+		FDistanceStreamResult Result = MoveTemp(ReadyDistanceResults[Index]);
+		ReadyDistanceResults.RemoveAt(Index, EAllowShrinking::No);
 		++ProcessedCount;
 
 		// Remove from distance stream tracking
@@ -2056,14 +2392,16 @@ void UVoxelScatterManager::ProcessCompletedDistanceStream()
 		if (ExistingScatter && ExistingScatter->bIsValid)
 		{
 			ExistingScatter->SpawnPoints.Append(Result.ScatterData.SpawnPoints);
+			VoxelScatterManagerPrivate::OrderByType(ExistingScatter->SpawnPoints);
 		}
 		else
 		{
-			SpawnCache.Add(Result.ChunkCoord, MoveTemp(Result.ScatterData));
+			VoxelScatterManagerPrivate::OrderByType(SpawnCache.Add(Result.ChunkCoord, MoveTemp(Result.ScatterData)).SpawnPoints);
 		}
 
 		TotalSpawnPointsGenerated += SpawnCount;
 	}
+	return ReadyDistanceResults.Num();
 }
 
 void UVoxelScatterManager::LaunchAsyncScatterGeneration(FPendingScatterGeneration PendingData)
@@ -2112,6 +2450,7 @@ void UVoxelScatterManager::LaunchAsyncScatterGeneration(FPendingScatterGeneratio
 		 CapturedClearedVolumes = MoveTemp(CapturedClearedVolumes),
 		 ExtractionContext, bCubicExtraction]() mutable
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_ScatterExtract);
 		// === THREAD POOL: Voxel-based surface extraction + placement ===
 
 		FAsyncScatterResult Result;
@@ -2120,7 +2459,7 @@ void UVoxelScatterManager::LaunchAsyncScatterGeneration(FPendingScatterGeneratio
 
 		// Validate voxel data
 		const int32 ExpectedVoxels = PendingData.ChunkSize * PendingData.ChunkSize * PendingData.ChunkSize;
-		if (PendingData.ChunkVoxelData.Num() != ExpectedVoxels)
+		if (!PendingData.ChunkVoxelData.IsValid() || PendingData.ChunkVoxelData->Num() != ExpectedVoxels)
 		{
 			if (UVoxelScatterManager* This = WeakThis.Get())
 			{
@@ -2132,7 +2471,7 @@ void UVoxelScatterManager::LaunchAsyncScatterGeneration(FPendingScatterGeneratio
 		// Extract surface points from voxel data (LOD-independent)
 		FChunkSurfaceData SurfaceData;
 		const double ExtractStart = FPlatformTime::Seconds();
-		ExtractChunkSurfacePoints(bCubicExtraction, PendingData.ChunkVoxelData, ChunkCoord, ChunkWorldOrigin, PendingData.ChunkSize,
+		ExtractChunkSurfacePoints(bCubicExtraction, *PendingData.ChunkVoxelData, ChunkCoord, ChunkWorldOrigin, PendingData.ChunkSize,
 			PendingData.VoxelSize, CapturedSurfacePointSpacing, CapturedClearedVolumes, ExtractionContext, SurfaceData);
 		const double PlaceStart = FPlatformTime::Seconds();
 		Result.ExtractSeconds = PlaceStart - ExtractStart;
@@ -2177,18 +2516,29 @@ void UVoxelScatterManager::LaunchAsyncScatterGeneration(FPendingScatterGeneratio
 	});
 }
 
-void UVoxelScatterManager::ProcessCompletedAsyncScatter()
+int32 UVoxelScatterManager::ProcessCompletedAsyncScatter(const FVoxelTickBudget* Budget)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelScatter_Apply);
-	FAsyncScatterResult Result;
+	// Every arrived result is taken off the workers' queue and waits here, in the order it arrived, for its apply (G295).
+	// A result waiting is still in AsyncScatterInProgress, so an unload or a regeneration meanwhile discards it as before.
+	TakeArrivedResults();
+
+	// MaxProcessPerFrame a tick in the order they arrived; under a limited budget the nearest a viewer first (a chunk's
+	// results keep their order: the earliest of equal distances), the first always and the others while time is left (G295)
+	const bool bBudgeted = IsBudgeted(Budget);
 	int32 ProcessedCount = 0;
 	const int32 MaxProcessPerFrame = 2;
-
-	// Count check BEFORE dequeue: dequeuing first would pop a result on the
-	// iteration that exits the loop and silently drop it, leaving its chunk
-	// stuck in AsyncScatterInProgress forever.
-	while (ProcessedCount < MaxProcessPerFrame && CompletedScatterQueue.Dequeue(Result))
+	while (ProcessedCount < MaxProcessPerFrame && ReadyScatterResults.Num() > 0)
 	{
+		if (bBudgeted && !Budget->MayContinue(ProcessedCount))
+		{
+			break;
+		}
+		const int32 Index = bBudgeted
+			? FindNearestIndex(ReadyScatterResults.Num(), [this](int32 I) { return ReadyScatterResults[I].ChunkCoord; })
+			: 0;
+		FAsyncScatterResult Result = MoveTemp(ReadyScatterResults[Index]);
+		ReadyScatterResults.RemoveAt(Index, EAllowShrinking::No);
 		++ProcessedCount;
 		++ExtractionTiming.Chunks;
 		ExtractionTiming.Points += Result.ExtractedPoints;
@@ -2245,6 +2595,7 @@ void UVoxelScatterManager::ProcessCompletedAsyncScatter()
 			// guarantees this pass only generated types NOT already on the chunk, so the render
 			// update below is append-only and never disturbs existing instances.
 			ExistingScatter->SpawnPoints.Append(Result.ScatterData.SpawnPoints);
+			VoxelScatterManagerPrivate::OrderByType(ExistingScatter->SpawnPoints);
 
 			UE_LOG(LogVoxelScatter, Verbose, TEXT("Chunk (%d,%d,%d): Supplemental scatter appended (+%d spawn, total %d)"),
 				Result.ChunkCoord.X, Result.ChunkCoord.Y, Result.ChunkCoord.Z,
@@ -2254,7 +2605,7 @@ void UVoxelScatterManager::ProcessCompletedAsyncScatter()
 		{
 			// First pass: cache new data
 			SurfaceCache.Add(Result.ChunkCoord, MoveTemp(Result.SurfaceData));
-			SpawnCache.Add(Result.ChunkCoord, MoveTemp(Result.ScatterData));
+			VoxelScatterManagerPrivate::OrderByType(SpawnCache.Add(Result.ChunkCoord, MoveTemp(Result.ScatterData)).SpawnPoints);
 		}
 
 		TotalSurfacePointsExtracted += SurfacePointCount;
@@ -2303,6 +2654,7 @@ void UVoxelScatterManager::ProcessCompletedAsyncScatter()
 			}
 		}
 	}
+	return ReadyScatterResults.Num();
 }
 
 void UVoxelScatterManager::ExtractSurfacePointsByColumn(
@@ -3183,6 +3535,22 @@ void UVoxelScatterManager::ExtractSurfacePointsByBlockTop(
 
 	OutSurfaceData.SurfaceAreaEstimate = OutSurfaceData.SurfacePoints.Num() * VoxelSize * VoxelSize;
 	OutSurfaceData.bIsValid = true;
+}
+
+bool UVoxelScatterManager::DumpChunkPoints(const FIntVector& Chunk, TArray<FString>& OutLines) const
+{
+	const auto* Cached = SpawnCache.Find(Chunk);
+	if (!Cached)
+	{
+		return false;
+	}
+	int32 Index = 0;
+	for (const FScatterSpawnPoint& Point : Cached->SpawnPoints)
+	{
+		OutLines.Add(FString::Printf(TEXT("%d,%d,%.1f,%.1f,%.1f,%.2f,%.3f,%.4f,%.4f,%.4f"), Index++, Point.ScatterTypeID,
+			Point.Position.X, Point.Position.Y, Point.Position.Z, Point.RotationYaw, Point.Scale, Point.LocalUp.X, Point.LocalUp.Y, Point.LocalUp.Z));
+	}
+	return true;
 }
 
 FString UVoxelScatterManager::ComputeScatterDigest(TArray<FString>* OutChunkLines) const

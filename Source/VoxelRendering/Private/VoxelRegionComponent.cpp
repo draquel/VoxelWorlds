@@ -15,6 +15,7 @@
 #include "ObjectCacheEventSink.h"
 #endif
 #include "VoxelRendering.h"
+#include "VoxelPSOPrecache.h"
 #include "VoxelMaterialAtlas.h"
 #include "VoxelBiomeLookup.h"
 #include "Engine/Texture2D.h"
@@ -30,6 +31,7 @@
 #include "Engine/Engine.h"
 #include "Async/Async.h"
 #include "RenderingThread.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "UObject/UObjectIterator.h"
 #include "Engine/Texture.h"
 #include "Engine/Texture2D.h"
@@ -395,6 +397,14 @@ void UVoxelRegionComponent::GetUsedMaterials(TArray<UMaterialInterface*>& OutMat
 	}
 }
 
+void UVoxelRegionComponent::CollectPSOPrecacheData(const FPSOPrecacheParams& BasePrecachePSOParams, FMaterialInterfacePSOPrecacheParamsList& OutParams)
+{
+	// The chunk meshes and the water tiles draw through the same vertex factory; the crossfade's instances share their
+	// parent's shaders. The Nanite primitives (runtime Nanite, a world's option) are left out: another vertex factory.
+	VoxelPSOPrecache::AddMaterials({ VoxelMaterial.Get(), FadeMaterial.Get(), WaterMaterial.Get() },
+		VoxelPSOPrecache::GetChunkVertexFactoryDataList(), BasePrecachePSOParams, EPSOPrecachePriority::High, OutParams);
+}
+
 UMaterialInterface* UVoxelRegionComponent::GetMaterial(int32 ElementIndex) const
 {
 	return VoxelMaterial;
@@ -440,6 +450,12 @@ void UVoxelRegionComponent::SetMaterial(int32 ElementIndex, UMaterialInterface* 
 		RefreshDerivedFadeMaterial();
 
 		MarkRenderStateDirtyAndNotify();
+
+		// The new material's pipeline states (G346); an unregistered component requests at registration
+		if (IsRegistered())
+		{
+			PrecachePSOs();
+		}
 	}
 }
 
@@ -453,6 +469,7 @@ void UVoxelRegionComponent::UpdateChunkBuffersFromCPUData(
 	const FBox& LocalBounds,
 	const TSharedPtr<const FVoxelPrebuiltChunkMeshCards, ESPMode::ThreadSafe>& PrebuiltCards)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_RegionChunk);
 	check(IsInGameThread());
 	EnsureChunkPrimitiveMode();
 
@@ -468,6 +485,7 @@ void UVoxelRegionComponent::UpdateChunkBuffersFromCPUData(
 	// Update game thread tracking
 	bool bChunkExisted = false;
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_ChunkInfo);
 		FScopeLock Lock(&ChunkInfoLock);
 
 		bChunkExisted = ChunkInfoMap.Contains(ChunkCoord);
@@ -487,7 +505,11 @@ void UVoxelRegionComponent::UpdateChunkBuffersFromCPUData(
 	// into the batched swap; the fade-state attach lands BEFORE the flush, so a held fade's flag is
 	// in place when the swap retires the old mesh.
 	const FIntVector4 FadeKey = FVoxelFadeScheduler::ChunkKey(ChunkCoord);
-	const bool bCrossfade = StartChunkMeshFade(FadeKey, bChunkExisted);
+	bool bCrossfade = false;
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_StartFade);
+		bCrossfade = StartChunkMeshFade(FadeKey, bChunkExisted);
+	}
 
 	if (bUseChunkPrimitives)
 	{
@@ -495,9 +517,13 @@ void UVoxelRegionComponent::UpdateChunkBuffersFromCPUData(
 		SubmitChunkPrimitive(FadeKey, MoveTemp(Vertices), MoveTemp(Indices), LODLevel, LocalBounds, ChunkWorldPos, bCrossfade, PrebuiltCards);
 		if (!bCrossfade && ActiveFades.Contains(FadeKey))
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_CancelFade);
 			CancelFade(FadeKey, /*bClearRenderState=*/true);
 		}
-		UpdateBounds();
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_Bounds);
+			UpdateBounds();
+		}
 		RequestRenderBoundsRefresh();
 		return;
 	}
@@ -619,7 +645,12 @@ void UVoxelRegionComponent::SetWaterMaterial(UMaterialInterface* InMaterial)
 {
 	check(IsInGameThread());
 
+	const bool bWaterMaterialChanged = WaterMaterial != InMaterial;
 	WaterMaterial = InMaterial;
+	if (bWaterMaterialChanged && InMaterial && IsRegistered())
+	{
+		PrecachePSOs(); // G346
+	}
 
 	FVoxelSceneProxy* Proxy = GetVoxelSceneProxy();
 	if (Proxy && InMaterial)
@@ -970,6 +1001,10 @@ void UVoxelRegionComponent::SetFadeMaterial(UMaterialInterface* InFadeMaterial)
 	CoolingFadeOutMIDs.Empty();
 
 	FadeMaterial = InFadeMaterial;
+	if (InFadeMaterial && IsRegistered())
+	{
+		PrecachePSOs(); // G346
+	}
 	PushFadeMaterialToProxy(GetVoxelSceneProxy());
 
 	UE_LOG(LogVoxelRendering, Log, TEXT("UVoxelRegionComponent: Fade material set to %s (crossfade %s)"),
@@ -1833,6 +1868,45 @@ void UVoxelRegionComponent::RetireFadeMIDs(FActiveChunkFade& Fade)
 	}
 }
 
+void UVoxelRegionComponent::SetWorldFadeMaterial(const FSoftObjectPath& InFadeMaterial)
+{
+	check(IsInGameThread());
+	if (WorldFadeMaterialPath == InFadeMaterial)
+	{
+		return;
+	}
+	WorldFadeMaterialPath = InFadeMaterial;
+	bWorldFadeMaterialWarned = false;
+	RefreshDerivedFadeMaterial();
+}
+
+FSoftObjectPath UVoxelRegionComponent::GetDerivedFadeMaterialPath(const UMaterialInterface* Material)
+{
+	// The active material is usually the runtime atlas MID — walk instance parents to the
+	// base asset material, whose package name can derive the companion asset path.
+	const UMaterialInterface* Base = Material;
+	while (const UMaterialInstance* Instance = Cast<UMaterialInstance>(Base))
+	{
+		if (!Instance->Parent)
+		{
+			break;
+		}
+		Base = Instance->Parent;
+	}
+
+	const UMaterial* BaseMaterial = Cast<UMaterial>(Base);
+	if (!BaseMaterial)
+	{
+		return FSoftObjectPath();
+	}
+	const FString PackageName = BaseMaterial->GetOutermost()->GetName();
+	if (PackageName.StartsWith(TEXT("/Engine/")))
+	{
+		return FSoftObjectPath();
+	}
+	return FSoftObjectPath(FString::Printf(TEXT("%s_Fade.%s_Fade"), *PackageName, *BaseMaterial->GetName()));
+}
+
 void UVoxelRegionComponent::RefreshDerivedFadeMaterial()
 {
 	if (bExplicitFadeMaterial)
@@ -1842,25 +1916,25 @@ void UVoxelRegionComponent::RefreshDerivedFadeMaterial()
 
 	UMaterialInterface* NewFadeMaterial = nullptr;
 
-	// The active material is usually the runtime atlas MID — walk instance parents to the
-	// base asset material, whose package name can derive the companion asset path.
-	UMaterialInterface* Base = VoxelMaterial;
-	while (UMaterialInstance* Instance = Cast<UMaterialInstance>(Base))
+	// The world's fade material first: a cooked world names it (AVoxelWorldActor records the companion at the cook,
+	// G342), so a packaged game has it; a name alone is no reference the cooker follows
+	if (!WorldFadeMaterialPath.IsNull())
 	{
-		if (!Instance->Parent)
+		NewFadeMaterial = Cast<UMaterialInterface>(WorldFadeMaterialPath.TryLoad());
+		if (!NewFadeMaterial && !bWorldFadeMaterialWarned)
 		{
-			break;
+			bWorldFadeMaterialWarned = true;
+			UE_LOG(LogVoxelRendering, Warning, TEXT("UVoxelRegionComponent: the world's fade material %s does not load; the companion by name is used"),
+				*WorldFadeMaterialPath.ToString());
 		}
-		Base = Instance->Parent;
 	}
 
-	if (UMaterial* BaseMaterial = Cast<UMaterial>(Base))
+	if (!NewFadeMaterial)
 	{
-		const FString PackageName = BaseMaterial->GetOutermost()->GetName();
-		if (!PackageName.StartsWith(TEXT("/Engine/")))
+		const FSoftObjectPath DerivedPath = GetDerivedFadeMaterialPath(VoxelMaterial);
+		if (!DerivedPath.IsNull())
 		{
-			const FString FadeObjectPath = FString::Printf(TEXT("%s_Fade.%s_Fade"), *PackageName, *BaseMaterial->GetName());
-			NewFadeMaterial = Cast<UMaterialInterface>(FSoftObjectPath(FadeObjectPath).TryLoad());
+			NewFadeMaterial = Cast<UMaterialInterface>(DerivedPath.TryLoad());
 		}
 	}
 
@@ -2547,6 +2621,8 @@ void UVoxelRegionComponent::CreateChunkPrimitiveRenderState(const FIntVector4& K
 void UVoxelRegionComponent::OnRegister()
 {
 	Super::OnRegister();
+	// The materials' pipeline states, before the first chunk draws (G346): UPrimitiveComponent requests nothing itself
+	PrecachePSOs();
 	// A component holding nothing takes the mode now; one that holds meshes keeps its mode until the flush's
 	// EnsureChunkPrimitiveMode, which has the owner send them again in the new one
 	FScopeLock Lock(&ChunkInfoLock);
@@ -2635,22 +2711,45 @@ FVoxelChunkSceneProxy* UVoxelRegionComponent::FChunkPrimitive::GetChunkProxy() c
 	return bNanite ? nullptr : static_cast<FVoxelChunkSceneProxy*>(Proxy);
 }
 
+FSoftObjectPath UVoxelRegionComponent::ResolveNaniteMaterialPath(const FSoftObjectPath& Own, const FSoftObjectPath& Recorded,
+	const FString& CvarValue, bool bCvarSet)
+{
+	// The world's own Nanite material first (a tessellated one, D163)
+	if (!Own.IsNull())
+	{
+		return Own;
+	}
+	// The cvar's material as the cook named it (G349): only while nothing set the cvar, which stays the runtime's override
+	if (!bCvarSet && !Recorded.IsNull())
+	{
+		return Recorded;
+	}
+	return CvarValue.IsEmpty() ? FSoftObjectPath() : FSoftObjectPath(CvarValue);
+}
+
 UMaterialInterface* UVoxelRegionComponent::GetNaniteMaterial()
 {
 	UMaterialInterface* Terrain = VoxelMaterial ? VoxelMaterial.Get() : UMaterial::GetDefaultMaterial(MD_Surface);
-	static const TConsoleVariableData<FString>* MaterialPath =
-		IConsoleManager::Get().FindTConsoleVariableDataString(TEXT("voxel.Render.Nanite.Material"));
-	// The world's own Nanite material first (a tessellated one, D163), then the cvar's
-	const FString Path = !NaniteMaterialPath.IsNull() ? NaniteMaterialPath.ToString()
-		: (MaterialPath ? MaterialPath->GetValueOnGameThread() : FString());
-	if (Path.IsEmpty())
+	static IConsoleVariable* const MaterialVar = IConsoleManager::Get().FindConsoleVariable(TEXT("voxel.Render.Nanite.Material"));
+	const FString CvarValue = MaterialVar ? MaterialVar->GetString() : FString();
+	const bool bCvarSet = MaterialVar && (MaterialVar->GetFlags() & ECVF_SetByMask) != ECVF_SetByConstructor;
+	const FSoftObjectPath Material = ResolveNaniteMaterialPath(NaniteMaterialPath, CookedNaniteMaterialPath, CvarValue, bCvarSet);
+	if (Material.IsNull())
 	{
 		return Terrain;
 	}
+	const FString Path = Material.ToString();
 	UMaterialInterface* Parent = NaniteMaterialInstance ? NaniteMaterialInstance->Parent.Get() : nullptr;
 	if (!NaniteMaterialInstance || !Parent || Parent->GetPathName() != Path)
 	{
 		UMaterialInterface* NewParent = LoadObject<UMaterialInterface>(nullptr, *Path);
+		if (!NewParent && Material == CookedNaniteMaterialPath)
+		{
+			// A cook's record that does not load: dropped, and the cvar's value by its path from now on (G349)
+			UE_LOG(LogVoxelRendering, Warning, TEXT("UVoxelRegionComponent: the cook's Nanite material %s does not load; voxel.Render.Nanite.Material's by its path is used"), *Path);
+			CookedNaniteMaterialPath.Reset();
+			return GetNaniteMaterial();
+		}
 		if (!NewParent)
 		{
 			UE_LOG(LogVoxelRendering, Warning, TEXT("voxel.Render.Nanite.Material: %s does not load; Nanite draws with the terrain material"), *Path);
@@ -2824,10 +2923,15 @@ void UVoxelRegionComponent::SubmitChunkPrimitive(const FIntVector4& Key, TArray<
 		// Not registered: nothing to draw into (the registration's ConsumeLostRenderData brings it back)
 		return;
 	}
-	const TSharedPtr<FVoxelChunkMesh, ESPMode::ThreadSafe> Mesh = MakeShared<FVoxelChunkMesh, ESPMode::ThreadSafe>(MoveTemp(Vertices), MoveTemp(Indices), LODLevel,
-		LocalBounds, Origin, ChunkMeshBytes.ToSharedRef(), ChunkPrimitiveCards, PrebuiltCards);
+	TSharedPtr<FVoxelChunkMesh, ESPMode::ThreadSafe> Mesh;
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_MeshCards);
+		Mesh = MakeShared<FVoxelChunkMesh, ESPMode::ThreadSafe>(MoveTemp(Vertices), MoveTemp(Indices), LODLevel,
+			LocalBounds, Origin, ChunkMeshBytes.ToSharedRef(), ChunkPrimitiveCards, PrebuiltCards);
+	}
 	if (IsNaniteTerrain())
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_Nanite);
 		if (!IsVoxelNaniteAsyncWanted())
 		{
 			Mesh->BuildNanite_GameThread(this, bRadialFaceUp, FaceUpCenter, NaniteMaskedMaterials);
@@ -2872,14 +2976,20 @@ void UVoxelRegionComponent::SubmitChunkPrimitiveMesh(const FIntVector4& Key, con
 		return;
 	}
 
-	RetireChunkPrimitive(Primitive);
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_Retire);
+		RetireChunkPrimitive(Primitive);
+	}
 	if (!Primitive.Interface.IsValid())
 	{
 		Primitive.Interface = MakeShared<FVoxelChunkPrimitiveInterface>(this, Key);
 	}
 	Primitive.Mesh = Mesh;
 	Primitive.Previous = Previous;
-	CreateChunkPrimitive(Primitive, Key, Mesh, Previous, bFading);
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_Proxy);
+		CreateChunkPrimitive(Primitive, Key, Mesh, Previous, bFading);
+	}
 	Primitive.bPendingAdd = true;
 	PendingPrimitiveAdds.Add(MakePendingChunkPrimitive(Key, Primitive));
 }
@@ -2976,6 +3086,7 @@ void UVoxelRegionComponent::RemoveAllChunkPrimitives(bool bSeamsOnly)
 void UVoxelRegionComponent::FlushChunkPrimitives()
 {
 	check(IsInGameThread());
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSubmit_FlushPrimitives);
 
 	if (PendingPrimitiveAdds.Num() == 0 && PendingPrimitiveRemovals.Num() == 0)
 	{

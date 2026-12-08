@@ -5,6 +5,12 @@
 #include "CoreMinimal.h"
 #include "IVoxelMesher.h"
 
+/** The cubic chunk pass's bit rows of solid and occluding voxels (G311); defined in VoxelCPUCubicMesher.cpp. */
+struct FVoxelCubicRows;
+
+/** One cubic chunk pass's stage times (G311, `voxel.Mesh.CubicStageTimes`); defined in VoxelCPUCubicMesher.cpp. */
+struct FVoxelCubicStageTimes;
+
 /**
  * CPU cubic mesher (blocky terrain), the only cubic mesher.
  *
@@ -23,6 +29,13 @@
  *
  * Vertex AO (colour channel B) samples outside the chunk as air in the Interior domain, and outside
  * the two chunks in a face seam; no voxel material reads it today.
+ *
+ * The chunk pass's face masks (G311): by default they come from two bit rows per row of the chunk along X, which voxels
+ * are solid and which are solid and occlude, built once from the voxel array in its own order; a face is a solid voxel
+ * whose neighbour across it is not also an occluding solid while the voxel occludes (ShouldRenderFace, row-wide), the
+ * neighbours' planes read once for the boundary slices, and a slice with no face skipped. `voxel.Mesh.CubicRowMasks 0`
+ * reads every voxel and its neighbour through FCubicPass for each of the 6 x ChunkSize slices instead (the path before
+ * G311). The two give the same mesh, array for array; chunks wider than 64 voxels take the voxel path.
  *
  * Thread safety: GenerateMeshCPU and the seam entry points only read the request and Config, so they
  * may run on worker threads concurrently.
@@ -89,7 +102,41 @@ public:
 	 */
 	static bool IsBoundaryFace(int32 Face, int32 X, int32 Y, int32 Z, int32 ChunkSize);
 
+	/** How a chunk pass builds its face masks (G311). */
+	enum class EMaskPath : uint8
+	{
+		/** As `voxel.Mesh.CubicRowMasks` says (1 = Rows, the default). */
+		Default,
+		/** Every voxel and its neighbour read through FCubicPass, slice by slice (the path before G311). */
+		Voxels,
+		/** From the chunk's bit rows of solid and occluding voxels (falls back to Voxels past 64 voxels a chunk). */
+		Rows
+	};
+
+	/**
+	 * GenerateMeshCPU with the face masks built one way, for the tests and the check that compares the two
+	 * (`voxel.Mesh.CubicRowMasksCheck`). Both ways give the same mesh and stats.
+	 * @param Request The chunk's voxels and, for the WholeChunk domain, its neighbours' planes
+	 * @param OutMeshData Receives the mesh
+	 * @param OutStats Receives the counts
+	 * @param Path The way to build the masks
+	 * @return false only for an invalid request or an uninitialized mesher
+	 */
+	bool GenerateMeshCPUWithPath(const FVoxelMeshingRequest& Request, FChunkMeshData& OutMeshData, FVoxelMeshingStats& OutStats,
+		EMaskPath Path);
+
+	/**
+	 * Whether two meshes are the same, array for array and bit for bit (positions, normals, UVs, UV1s, colours, material
+	 * blends, indices, the masked flag).
+	 * @param A One mesh
+	 * @param B The other
+	 * @return true when every array has the same length and bytes
+	 */
+	static bool AreMeshesIdentical(const FChunkMeshData& A, const FChunkMeshData& B);
+
 private:
+	using FCubicRows = FVoxelCubicRows;
+	using FCubicStageTimes = FVoxelCubicStageTimes;
 	/**
 	 * The voxels one meshing pass reads, in the frame of the chunk whose mesh it emits (for a face
 	 * seam, the owner's). Own is that chunk. A face seam adds the neighbour B = Own + unit(OtherAxis),
@@ -145,21 +192,52 @@ private:
 	/**
 	 * Generate mesh using greedy meshing algorithm.
 	 * Merges adjacent coplanar faces with the same material into larger quads.
+	 * @param bRows Build the chunk's bit rows and the masks from them, slices with no face skipped (false: every voxel
+	 *        read through FCubicPass)
+	 * @param Times Stage timings to add to, or null
 	 */
 	void GenerateMeshGreedy(
 		const FVoxelMeshingRequest& Request,
 		FChunkMeshData& OutMeshData,
-		FVoxelMeshingStats& OutStats);
+		FVoxelMeshingStats& OutStats,
+		bool bRows,
+		FCubicStageTimes* Times);
 
 	/**
 	 * Generate mesh using simple per-voxel meshing algorithm.
 	 * Emits one quad per visible face without merging.
 	 * Useful for debugging or when per-voxel face data is needed.
+	 * @param bRows Build the chunk's bit rows and read the faces from them (false: every voxel read through FCubicPass)
+	 * @param Times Stage timings to add to, or null
 	 */
 	void GenerateMeshSimple(
 		const FVoxelMeshingRequest& Request,
 		FChunkMeshData& OutMeshData,
-		FVoxelMeshingStats& OutStats);
+		FVoxelMeshingStats& OutStats,
+		bool bRows,
+		FCubicStageTimes* Times);
+
+	/**
+	 * The chunk's bit rows (G311): for each row along X (index Y + Z * ChunkSize) which voxels are solid and which are
+	 * solid and occluding, the neighbours' occluding voxels on the boundary planes the WholeChunk domain reads (none in
+	 * the Interior domain, none for a missing neighbour: air), and the material table's non-occluding flags.
+	 * @param Request The chunk pass's request (ChunkSize at most 64)
+	 * @param OutRows Receives the rows
+	 */
+	void BuildCubicRows(const FVoxelMeshingRequest& Request, FCubicRows& OutRows) const;
+
+	/**
+	 * One slice's face mask from the bit rows: the same mask BuildFaceMask makes for a chunk pass.
+	 * @param Face Face direction (0-5)
+	 * @param SliceIndex Position along the face's primary axis (0 to ChunkSize - 1)
+	 * @param Rows The chunk's bit rows
+	 * @param OutMask Receives the mask when the slice has a face (left as it was otherwise)
+	 * @param OutRowsWithFaces Bit V set when mask row V holds a face
+	 * @param bOutAnyNonOccluding Whether a face of the slice is of a non-occluding material
+	 * @return Whether the slice has any face
+	 */
+	bool BuildFaceMaskFromRows(int32 Face, int32 SliceIndex, const FCubicRows& Rows, TArray<uint16>& OutMask,
+		uint64& OutRowsWithFaces, bool& bOutAnyNonOccluding) const;
 
 	/**
 	 * Greedy-mesh one slice of one face direction: build its face mask, emit its non-occluding faces
@@ -180,6 +258,32 @@ private:
 		TArray<bool>& Processed,
 		FChunkMeshData& OutMeshData,
 		uint32& OutGeneratedFaces) const;
+
+	/**
+	 * The part of ProcessSliceGreedy after the mask: the non-occluding faces as 1x1 quads, then the greedy merge of the
+	 * rest, in the order ProcessSliceGreedy has always emitted them.
+	 * @param Face Face direction (0-5)
+	 * @param SliceIndex Position along the face's primary axis, in the pass's frame
+	 * @param Pass The voxels to read (the quads' AO and the non-occluding faces' voxels)
+	 * @param FaceMask The slice's mask (its non-occluding faces are cleared)
+	 * @param Processed Scratch flags (ChunkSize^2)
+	 * @param RowsWithFaces Bit V set when mask row V may hold a face (rows without one are skipped; all bits for none known)
+	 * @param bAnyNonOccluding Whether a face may be of a non-occluding material (false skips the 1x1 pre-pass)
+	 * @param OutMeshData Output mesh data
+	 * @param OutGeneratedFaces Counter for generated (merged) faces
+	 * @param Times Stage timings to add the quads' emission to, or null
+	 */
+	void MergeSliceGreedy(
+		int32 Face,
+		int32 SliceIndex,
+		const FCubicPass& Pass,
+		TArray<uint16>& FaceMask,
+		TArray<bool>& Processed,
+		uint64 RowsWithFaces,
+		bool bAnyNonOccluding,
+		FChunkMeshData& OutMeshData,
+		uint32& OutGeneratedFaces,
+		FCubicStageTimes* Times) const;
 
 	/**
 	 * Mesh one slice of one face direction without merging (one quad per visible face).

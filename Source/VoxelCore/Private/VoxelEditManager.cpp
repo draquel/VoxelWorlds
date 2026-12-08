@@ -11,6 +11,8 @@
 #include "HAL/PlatformFileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/Optional.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "Engine/World.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVoxelEdit, Log, All);
 
@@ -22,10 +24,31 @@ static TAutoConsoleVariable<float> CVarVoxelEditUndoHistoryMB(
 	TEXT("An operation records 112 bytes per voxel it changed: a player brush of radius 8 voxels about 0.25 MB."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarVoxelEditChunkSetWrite(
+	TEXT("voxel.Edit.ChunkSetWrite"),
+	2,
+	TEXT("A/B (G291, G317): 2 = a chunk's Set voxels prepared off the game thread (PrepareChunkSetVoxels: a dungeon stamp's plan ")
+	TEXT("makes each chunk's layer map on its worker) are moved into the chunk's layer when it is empty, instead of the map ")
+	TEXT("being built there (ApplyPreparedSetVoxelsInChunk); 1 = ApplySetVoxelsInChunk writes them in one pass (the layer ")
+	TEXT("looked up once and reserved, one lookup a voxel, the change record dropped where nothing reads it), and nothing is ")
+	TEXT("prepared; 0 = through ApplyEdit one voxel at a time, in the same single operation. The edit layer, the broadcasts ")
+	TEXT("and the replication are the same at every value."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarVoxelEditTrace(
+	TEXT("voxel.Edit.Trace"),
+	0,
+	TEXT("Diagnostic (G299): 1 = log every edit broadcast ([EditTrace]: the world and its net mode, the chunk, the source, ")
+	TEXT("the centre and radius, the voxel bounds, the operation's description); 2 = also the call stack that broadcast it ")
+	TEXT("(slow: a stack walk a broadcast). Compares which edits each machine of a session makes, and when."),
+	ECVF_Default);
+
 // File format version for binary serialization
 // Version 2: EditMode, DensityDelta, BrushMaterialID, NewData, then the pre-G60 OriginalData (4 bytes, skipped on read)
 // Version 3: without OriginalData (CR1, CORE-12). Version 1 (NewData/OriginalData only) is no longer read.
-static constexpr uint32 VOXEL_EDIT_FILE_VERSION = 3;
+// Version 4: each chunk's edits followed by its replicated voxels' indices (G273): what the server sends its clients, and
+// what a Local operation (a dungeon's stamp after a restart) leaves as it is. Versions 2 and 3 load with none marked.
+static constexpr uint32 VOXEL_EDIT_FILE_VERSION = 4;
 static constexpr uint32 VOXEL_EDIT_FILE_MAGIC = 0x56455449; // "VETI" - Voxel Edit
 
 UVoxelEditManager::UVoxelEditManager()
@@ -105,6 +128,7 @@ void UVoxelEditManager::BeginEditOperation(const FString& Description, bool bAdd
 
 	CurrentOperation = MakeUnique<FVoxelEditOperation>(NextOperationId++, Description);
 	CurrentOperation->bAddToUndoHistory = bAddToUndoHistory;
+	CurrentOperation->Replication = CurrentEditReplication;
 	OperationBounds.Reset();
 
 	UE_LOG(LogVoxelEdit, Verbose, TEXT("Edit operation started: '%s' (ID=%llu)"),
@@ -137,6 +161,14 @@ void UVoxelEditManager::EndEditOperation()
 	const TArray<FIntVector> AffectedChunks = CurrentOperation->AffectedChunks;
 	const bool bAddToUndoHistory = CurrentOperation->bAddToUndoHistory;
 
+	// The voxels a replicated operation changed go to the clients (G273), before the broadcasts below: a listener that edits
+	// in turn (water propagation) sends its own operation after this one.
+	TMap<FIntVector, TSet<int32>> ReplicatedVoxels;
+	if (CurrentOperation->Replication == EVoxelEditReplication::Replicated)
+	{
+		CollectOperationVoxels(*CurrentOperation, ReplicatedVoxels);
+	}
+
 	// What the broadcasts below carry, for a redo to broadcast again (G60).
 	CurrentOperation->Source = CurrentEditSource;
 	CurrentOperation->EditCenter = CurrentEditCenter;
@@ -156,6 +188,11 @@ void UVoxelEditManager::EndEditOperation()
 	// Else edits that follow from others (water propagation's flood): no undo step, and the redo stack stays. Undoing the
 	// operation that caused them restores its voxels as they were before it, these edits there included (G60).
 	CurrentOperation.Reset();
+
+	if (ReplicatedVoxels.Num() > 0)
+	{
+		PublishReplicatedChange(ReplicatedVoxels, CurrentEditSource, CurrentEditCenter, CurrentEditRadius);
+	}
 
 	// Batched edit notification: one broadcast per affected chunk (operation-level source/center/radius), with the voxels
 	// the operation changed in that chunk.
@@ -201,8 +238,12 @@ void UVoxelEditManager::CancelEditOperation()
 		BroadcastChunkEdited(Pair.Key, CurrentEditSource, CurrentEditCenter, CurrentEditRadius, Pair.Value);
 	}
 
+	// Voxels written without a record (ApplySetVoxelsInChunk for an operation nothing takes back) cannot be put back.
+	UE_CLOG(CurrentOperation->UnrecordedChanges > 0, LogVoxelEdit, Error,
+		TEXT("Edit operation '%s' cancelled with %d voxel change(s) made without a record (ApplySetVoxelsInChunk): they stay written"),
+		*CurrentOperation->Description, CurrentOperation->UnrecordedChanges);
 	UE_LOG(LogVoxelEdit, Log, TEXT("Edit operation '%s' cancelled (%d edits reverted)"),
-		*CurrentOperation->Description, CurrentOperation->GetEditCount());
+		*CurrentOperation->Description, CurrentOperation->Changes.Num());
 
 	CurrentOperation.Reset();
 	OperationBounds.Reset();
@@ -444,6 +485,264 @@ int32 UVoxelEditManager::ApplyBrushEdit(const FVector& WorldPos, const FVoxelBru
 	return ModifiedCount;
 }
 
+int32 UVoxelEditManager::ApplySetVoxelsInChunk(const FIntVector& ChunkCoord, TConstArrayView<FVoxelChunkSetVoxel> Voxels,
+	bool bKeepChangeRecord)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelEdit_ApplySetVoxelsInChunk);
+	LastRejectedEditCount = 0;
+	if (!bIsInitialized || !Configuration || Voxels.Num() == 0)
+	{
+		return 0;
+	}
+
+	const int32 ChunkSize = Configuration->ChunkSize;
+	auto InChunk = [ChunkSize](const FIntVector& P)
+	{
+		return P.X >= 0 && P.X < ChunkSize && P.Y >= 0 && P.Y < ChunkSize && P.Z >= 0 && P.Z < ChunkSize;
+	};
+
+	// One operation for the call when none is open, as a brush's.
+	const bool bAutoOperation = !CurrentOperation.IsValid();
+	if (bAutoOperation)
+	{
+		BeginEditOperation(TEXT("Chunk Set"));
+	}
+
+	int32 Taken = 0;
+	int32 Rejected = 0;
+	int32 Outside = 0;
+	if (CVarVoxelEditChunkSetWrite.GetValueOnGameThread() == 0)
+	{
+		// The A/B's per-voxel path: each voxel through ApplyEdit at its centre, in the one operation.
+		for (const FVoxelChunkSetVoxel& Voxel : Voxels)
+		{
+			if (!InChunk(Voxel.LocalPosition))
+			{
+				++Outside;
+				continue;
+			}
+			Taken += ApplyEdit(LocalToWorldPos(ChunkCoord, Voxel.LocalPosition), Voxel.Voxel, EEditMode::Set) ? 1 : 0;
+			Rejected += LastRejectedEditCount;
+		}
+	}
+	else
+	{
+		FVoxelEditOperation& Operation = *CurrentOperation;
+		const bool bLocal = Operation.Replication == EVoxelEditReplication::Local;
+		// The record is what undo, redo, a cancel and a replicated change read: dropped only where none of them will.
+		const bool bRecord = bKeepChangeRecord || Operation.bAddToUndoHistory || !bLocal;
+
+		// The layer is made at the first voxel the validator lets through, as ApplyEdit makes it: a call whose voxels are all
+		// refused leaves no empty layer (the edits file counts every layer).
+		FChunkEditLayer* Layer = nullptr;
+		bool bAnyMarked = false;
+		FVoxelEditedVoxelBounds Bounds;
+		int32 Written = 0;
+		for (const FVoxelChunkSetVoxel& Voxel : Voxels)
+		{
+			const FIntVector& Local = Voxel.LocalPosition;
+			if (!InChunk(Local))
+			{
+				++Outside;
+				continue;
+			}
+			if (EditValidator && !EditValidator->CanApplyEdit(LocalToWorldPos(ChunkCoord, Local), CurrentEditSource))
+			{
+				++Rejected;
+				continue;
+			}
+			++Taken;
+			if (!Layer)
+			{
+				Layer = GetOrCreateEditLayer(ChunkCoord);
+				Layer->Edits.Reserve(Layer->Edits.Num() + Voxels.Num());
+				if (bRecord)
+				{
+					Operation.Changes.Reserve(Operation.Changes.Num() + Voxels.Num());
+				}
+				bAnyMarked = Layer->HasReplicatedVoxels();
+			}
+
+			// The Local rule, as ApplyEditInternal's (G273, D189).
+			const int32 Index = Layer->ToIndex(Local);
+			if (bLocal)
+			{
+				if (bAnyMarked && Layer->IsReplicatedVoxel(Index))
+				{
+					continue;
+				}
+			}
+			else
+			{
+				Layer->ReplicatedVoxels.Add(Index);
+				bAnyMarked = true;
+			}
+
+			// A Set replaces whatever edit the voxel held (the composition table's last rows).
+			const FVoxelEdit Edit(Local, Voxel.Voxel, EEditMode::Set);
+			if (bRecord)
+			{
+				FVoxelEditChange& Change = Operation.Changes.AddDefaulted_GetRef();
+				Change.ChunkCoord = ChunkCoord;
+				Change.LocalPosition = Local;
+				if (const FVoxelEdit* Existing = Layer->Edits.Find(Index))
+				{
+					Change.Before = *Existing;
+					Change.bHadBefore = true;
+				}
+				Change.After = Edit;
+				Change.bHasAfter = true;
+			}
+			Layer->Edits.Add(Index, Edit);
+			Bounds.Add(Local);
+			++Written;
+		}
+
+		if (Written > 0)
+		{
+			if (!bRecord)
+			{
+				Operation.UnrecordedChanges += Written;
+			}
+			Operation.AffectedChunks.AddUnique(ChunkCoord);
+			FVoxelEditedVoxelBounds& OperationChunkBounds = OperationBounds.FindOrAdd(ChunkCoord);
+			OperationChunkBounds.Add(Bounds.Min);
+			OperationChunkBounds.Add(Bounds.Max);
+		}
+	}
+
+	if (bAutoOperation)
+	{
+		EndEditOperation();
+	}
+	LastRejectedEditCount = Rejected;
+	UE_CLOG(Outside > 0, LogVoxelEdit, Warning, TEXT("ApplySetVoxelsInChunk: %d voxel(s) outside chunk %s refused"),
+		Outside, *ChunkCoord.ToString());
+	return Taken;
+}
+
+void UVoxelEditManager::PrepareChunkSetVoxels(int32 ChunkSize, TConstArrayView<FVoxelChunkSetVoxel> Voxels,
+	FVoxelPreparedChunkSet& OutPrepared)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelEdit_PrepareChunkSetVoxels);
+	OutPrepared = FVoxelPreparedChunkSet();
+	if (ChunkSize <= 0)
+	{
+		return;
+	}
+	OutPrepared.ChunkSize = ChunkSize;
+	OutPrepared.Requested = Voxels.Num();
+	// The reserve ApplySetVoxelsInChunk makes in an empty layer (every voxel given, the outside ones too), so the moved map
+	// is the built one to its hash size; then the same inserts in the same order.
+	OutPrepared.Edits.Reserve(Voxels.Num());
+	for (const FVoxelChunkSetVoxel& Voxel : Voxels)
+	{
+		const FIntVector& Local = Voxel.LocalPosition;
+		if (Local.X < 0 || Local.X >= ChunkSize || Local.Y < 0 || Local.Y >= ChunkSize || Local.Z < 0 || Local.Z >= ChunkSize)
+		{
+			++OutPrepared.Outside;
+			continue;
+		}
+		OutPrepared.Edits.Add(Local.X + Local.Y * ChunkSize + Local.Z * ChunkSize * ChunkSize, FVoxelEdit(Local, Voxel.Voxel, EEditMode::Set));
+		OutPrepared.Bounds.Add(Local);
+	}
+}
+
+bool UVoxelEditManager::ShouldPrepareChunkSets()
+{
+	return CVarVoxelEditChunkSetWrite.GetValueOnAnyThread() >= 2;
+}
+
+bool UVoxelEditManager::WouldMovePreparedSet(const FIntVector& ChunkCoord, const FVoxelPreparedChunkSet& Prepared, bool bRecord,
+	EEditSource Source) const
+{
+	if (!bIsInitialized || !Configuration || !Prepared.IsPrepared() || Prepared.Requested == 0)
+	{
+		return false;
+	}
+	// The move leaves what the one-pass write would only where nothing could tell them apart: no edit and no marked voxel in
+	// the layer (no Before to keep, no Local rule to apply), no record to make, every voxel let through.
+	const FChunkEditLayer* Existing = EditLayers.Find(ChunkCoord);
+	if (CVarVoxelEditChunkSetWrite.GetValueOnGameThread() < 2 || bRecord || Prepared.Edits.Num() == 0
+		|| Prepared.ChunkSize != Configuration->ChunkSize || (Existing && (!Existing->IsEmpty() || Existing->HasReplicatedVoxels())))
+	{
+		return false;
+	}
+	if (EditValidator && !EditValidator->AcceptsEveryEdit(Source))
+	{
+		for (const TPair<int32, FVoxelEdit>& Pair : Prepared.Edits)
+		{
+			if (!EditValidator->CanApplyEdit(LocalToWorldPos(ChunkCoord, Pair.Value.LocalPosition), Source))
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+int32 UVoxelEditManager::ApplyPreparedSetVoxelsInChunk(const FIntVector& ChunkCoord, FVoxelPreparedChunkSet& Prepared,
+	bool bKeepChangeRecord)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelEdit_ApplyPreparedSetVoxelsInChunk);
+	LastRejectedEditCount = 0;
+	if (!bIsInitialized || !Configuration || !Prepared.IsPrepared() || Prepared.Requested == 0)
+	{
+		Prepared = FVoxelPreparedChunkSet();
+		return 0;
+	}
+
+	const bool bAutoOperation = !CurrentOperation.IsValid();
+	if (bAutoOperation)
+	{
+		BeginEditOperation(TEXT("Chunk Set"));
+	}
+	FVoxelEditOperation& Operation = *CurrentOperation;
+	const bool bLocal = Operation.Replication == EVoxelEditReplication::Local;
+	const bool bRecord = bKeepChangeRecord || Operation.bAddToUndoHistory || !bLocal;
+
+	// The one rule for the move, the one a caller asks ahead of the write (G334).
+	const bool bMove = WouldMovePreparedSet(ChunkCoord, Prepared, bRecord, CurrentEditSource);
+
+	int32 Taken = 0;
+	if (bMove)
+	{
+		FChunkEditLayer* Layer = GetOrCreateEditLayer(ChunkCoord);
+		Layer->Edits = MoveTemp(Prepared.Edits);
+		const int32 Written = Layer->Edits.Num();
+		Taken = Prepared.Requested - Prepared.Outside;
+		Operation.UnrecordedChanges += Written;
+		Operation.AffectedChunks.AddUnique(ChunkCoord);
+		FVoxelEditedVoxelBounds& OperationChunkBounds = OperationBounds.FindOrAdd(ChunkCoord);
+		OperationChunkBounds.Add(Prepared.Bounds.Min);
+		OperationChunkBounds.Add(Prepared.Bounds.Max);
+		UE_CLOG(Prepared.Outside > 0, LogVoxelEdit, Warning, TEXT("ApplySetVoxelsInChunk: %d voxel(s) outside chunk %s refused"),
+			Prepared.Outside, *ChunkCoord.ToString());
+	}
+	else
+	{
+		// The map's voxels in its order through the one-pass write (or the A/B's per-voxel path), as they were given.
+		TArray<FVoxelChunkSetVoxel> Voxels;
+		Voxels.Reserve(Prepared.Edits.Num());
+		for (const TPair<int32, FVoxelEdit>& Pair : Prepared.Edits)
+		{
+			Voxels.Add({ Pair.Value.LocalPosition, Pair.Value.NewData });
+		}
+		Taken = ApplySetVoxelsInChunk(ChunkCoord, Voxels, bKeepChangeRecord);
+		UE_CLOG(Prepared.Outside > 0, LogVoxelEdit, Warning, TEXT("ApplySetVoxelsInChunk: %d voxel(s) outside chunk %s refused"),
+			Prepared.Outside, *ChunkCoord.ToString());
+	}
+	const int32 Rejected = LastRejectedEditCount;
+	Prepared = FVoxelPreparedChunkSet();
+
+	if (bAutoOperation)
+	{
+		EndEditOperation();
+	}
+	LastRejectedEditCount = Rejected;
+	return Taken;
+}
+
 // ==================== Undo/Redo ====================
 
 bool UVoxelEditManager::Undo()
@@ -461,6 +760,15 @@ bool UVoxelEditManager::Undo()
 	// are tracked. Edits made outside the history since (water propagation's flood) at those voxels go with it (G60).
 	TMap<FIntVector, FVoxelEditedVoxelBounds> AffectedChunks;
 	RestoreOperation(Operation, /*bAsLeft=*/false, AffectedChunks);
+
+	// An undo of a replicated operation is sent as one (G273), broadcast as the undo is: System, no radius.
+	if (Operation.Replication == EVoxelEditReplication::Replicated)
+	{
+		TMap<FIntVector, TSet<int32>> ReplicatedVoxels;
+		CollectOperationVoxels(Operation, ReplicatedVoxels);
+		MarkReplicatedVoxels(ReplicatedVoxels);
+		PublishReplicatedChange(ReplicatedVoxels, EEditSource::System, FVector::ZeroVector, 0.0f);
+	}
 
 	// Add to redo stack
 	RedoStack.Add(MoveTemp(Operation));
@@ -498,6 +806,15 @@ bool UVoxelEditManager::Redo()
 	const EEditSource Source = Operation.Source;
 	const FVector EditCenter = Operation.EditCenter;
 	const float EditRadius = Operation.EditRadius;
+
+	// A redo of a replicated operation is sent with the operation's own source, centre and radius (G273).
+	if (Operation.Replication == EVoxelEditReplication::Replicated)
+	{
+		TMap<FIntVector, TSet<int32>> ReplicatedVoxels;
+		CollectOperationVoxels(Operation, ReplicatedVoxels);
+		MarkReplicatedVoxels(ReplicatedVoxels);
+		PublishReplicatedChange(ReplicatedVoxels, Source, EditCenter, EditRadius);
+	}
 
 	// Add back to undo stack
 	UndoStack.Add(MoveTemp(Operation));
@@ -601,6 +918,14 @@ bool UVoxelEditManager::ClearChunkEdits(const FIntVector& ChunkCoord)
 {
 	if (FChunkEditLayer* Layer = EditLayers.Find(ChunkCoord))
 	{
+		// A chunk whose replicated voxels are cleared goes to the clients whole (G273): they remove what they had there.
+		if (Layer->HasReplicatedVoxels())
+		{
+			Layer->ReplicatedVoxels.Empty();
+			TMap<FIntVector, TSet<int32>> Whole;
+			Whole.Add(ChunkCoord);
+			PublishReplicatedChange(Whole, EEditSource::System, FVector::ZeroVector, 0.0f);
+		}
 		if (!Layer->IsEmpty())
 		{
 			FVoxelEditedVoxelBounds Cleared;
@@ -621,8 +946,13 @@ void UVoxelEditManager::ClearAllEdits()
 {
 	// Collect affected chunks, and the voxels each loses, before clearing
 	TArray<TPair<FIntVector, FVoxelEditedVoxelBounds>> AffectedChunks;
+	TMap<FIntVector, TSet<int32>> WholeChunks;
 	for (const auto& Pair : EditLayers)
 	{
+		if (Pair.Value.HasReplicatedVoxels())
+		{
+			WholeChunks.Add(Pair.Key);
+		}
 		if (!Pair.Value.IsEmpty())
 		{
 			FVoxelEditedVoxelBounds Cleared;
@@ -635,6 +965,12 @@ void UVoxelEditManager::ClearAllEdits()
 	}
 
 	EditLayers.Empty();
+
+	// The chunks whose replicated voxels went go to the clients whole (G273): they remove what they had there.
+	if (WholeChunks.Num() > 0)
+	{
+		PublishReplicatedChange(WholeChunks, EEditSource::System, FVector::ZeroVector, 0.0f);
+	}
 
 	// Notify all affected chunks (clearing is system action - regenerate scatter)
 	for (const TPair<FIntVector, FVoxelEditedVoxelBounds>& Pair : AffectedChunks)
@@ -699,6 +1035,14 @@ bool UVoxelEditManager::SaveEditsToFile(const FString& FilePath)
 			Writer << const_cast<uint8&>(Edit.NewData.BiomeID);
 			Writer << const_cast<uint8&>(Edit.NewData.Metadata);
 		}
+
+		// The replicated voxels (version 4)
+		int32 MarkCount = Layer.ReplicatedVoxels.Num();
+		Writer << MarkCount;
+		for (int32 Index : Layer.ReplicatedVoxels)
+		{
+			Writer << Index;
+		}
 	}
 
 	// Save to file
@@ -744,9 +1088,9 @@ bool UVoxelEditManager::LoadEditsFromFile(const FString& FilePath)
 		return false;
 	}
 
-	if (Version != VOXEL_EDIT_FILE_VERSION && Version != 2)
+	if (Version < 2 || Version > VOXEL_EDIT_FILE_VERSION)
 	{
-		UE_LOG(LogVoxelEdit, Error, TEXT("LoadEditsFromFile: Unsupported version %d (expected %d or 2)"),
+		UE_LOG(LogVoxelEdit, Error, TEXT("LoadEditsFromFile: Unsupported version %d (expected 2 to %d)"),
 			Version, VOXEL_EDIT_FILE_VERSION);
 		return false;
 	}
@@ -761,6 +1105,7 @@ bool UVoxelEditManager::LoadEditsFromFile(const FString& FilePath)
 
 	// Read each chunk's edits
 	TArray<TPair<FIntVector, FVoxelEditedVoxelBounds>> LoadedChunks;
+	TMap<FIntVector, TSet<int32>> MarkedChunks;
 	int32 TotalEdits = 0;
 
 	for (int32 ChunkIndex = 0; ChunkIndex < ChunkCount; ++ChunkIndex)
@@ -806,7 +1151,39 @@ bool UVoxelEditManager::LoadEditsFromFile(const FString& FilePath)
 			++TotalEdits;
 		}
 
+		// The replicated voxels (version 4; an older file marks none, so its edits reach no client until edited again)
+		if (Version >= 4)
+		{
+			int32 MarkCount = 0;
+			Reader << MarkCount;
+			const int32 VolumeSize = Layer->ChunkSize * Layer->ChunkSize * Layer->ChunkSize;
+			if (Reader.IsError() || MarkCount < 0 || MarkCount > VolumeSize)
+			{
+				UE_LOG(LogVoxelEdit, Error, TEXT("LoadEditsFromFile: bad replicated voxel count %d in chunk %s"), MarkCount, *ChunkCoord.ToString());
+				return false;
+			}
+			for (int32 Mark = 0; Mark < MarkCount; ++Mark)
+			{
+				int32 Index = 0;
+				Reader << Index;
+				if (Index >= 0 && Index < VolumeSize)
+				{
+					Layer->ReplicatedVoxels.Add(Index);
+				}
+			}
+			if (Layer->HasReplicatedVoxels())
+			{
+				MarkedChunks.Add(ChunkCoord);
+			}
+		}
+
 		LoadedChunks.Emplace(ChunkCoord, Loaded);
+	}
+
+	// The loaded replicated voxels go to every client whole (G273), the clients connected now and those that join later.
+	if (MarkedChunks.Num() > 0)
+	{
+		PublishReplicatedChange(MarkedChunks, EEditSource::System, FVector::ZeroVector, 0.0f);
 	}
 
 	// Notify all loaded chunks (loading from file is system action - regenerate scatter)
@@ -944,6 +1321,19 @@ void UVoxelEditManager::ApplyEditInternal(
 	if (!Layer)
 	{
 		return;
+	}
+
+	// A Local operation (a stamp every machine makes) leaves a voxel a replicated one changed as it is (G273, D189): the
+	// server's voxel is the one every machine shows.
+	const int32 VoxelIndex = Layer->ToIndex(LocalPos);
+	const EVoxelEditReplication Replication = CurrentOperation.IsValid() ? CurrentOperation->Replication : CurrentEditReplication;
+	if (Replication == EVoxelEditReplication::Local && Layer->IsReplicatedVoxel(VoxelIndex))
+	{
+		return;
+	}
+	if (Replication == EVoxelEditReplication::Replicated)
+	{
+		Layer->ReplicatedVoxels.Add(VoxelIndex);
 	}
 
 	// Make a copy with correct local position
@@ -1087,6 +1477,22 @@ void UVoxelEditManager::BroadcastChunkEdited(const FIntVector& ChunkCoord, EEdit
 	float EditRadius, const FVoxelEditedVoxelBounds& Bounds)
 {
 	// Listeners may edit in turn (water propagation): keep the outer broadcast's bounds for the rest of its listeners.
+	if (const int32 Trace = CVarVoxelEditTrace.GetValueOnGameThread())
+	{
+		const UWorld* World = GetWorld();
+		const TCHAR* Net = !World ? TEXT("none") : World->GetNetMode() == NM_DedicatedServer ? TEXT("server")
+			: World->GetNetMode() == NM_ListenServer ? TEXT("listen") : World->GetNetMode() == NM_Client ? TEXT("client") : TEXT("standalone");
+		const TCHAR* SourceName = Source == EEditSource::Player ? TEXT("Player") : Source == EEditSource::System ? TEXT("System") : TEXT("Editor");
+		UE_LOG(LogVoxelEdit, Log, TEXT("[EditTrace] world=%s net=%s t=%.3f chunk=(%d,%d,%d) source=%s centre=(%.0f,%.0f,%.0f) radius=%.0f bounds=%s op='%s'"),
+			World ? *World->GetName() : TEXT("none"), Net, World ? World->GetTimeSeconds() : 0.0,
+			ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, SourceName, EditCenter.X, EditCenter.Y, EditCenter.Z, EditRadius,
+			Bounds.IsValid() ? *FString::Printf(TEXT("(%d,%d,%d)-(%d,%d,%d)"), Bounds.Min.X, Bounds.Min.Y, Bounds.Min.Z, Bounds.Max.X, Bounds.Max.Y, Bounds.Max.Z) : TEXT("none"),
+			CurrentOperation.IsValid() ? *CurrentOperation->Description : TEXT(""));
+		if (Trace >= 2)
+		{
+			FDebug::DumpStackTraceToLog(TEXT("[EditTrace] stack"), ELogVerbosity::Log);
+		}
+	}
 	const FVoxelEditedVoxelBounds* Outer = ActiveBroadcastBounds;
 	ActiveBroadcastBounds = &Bounds;
 	OnChunkEdited.Broadcast(ChunkCoord, Source, EditCenter, EditRadius);
@@ -1169,4 +1575,155 @@ void UVoxelEditManager::RestoreOperation(const FVoxelEditOperation& Operation, b
 		}
 		OutChunkBounds.FindOrAdd(Change.ChunkCoord).Add(Change.LocalPosition);
 	}
+}
+
+// ==================== Replication (G273) ====================
+
+void UVoxelEditManager::CollectOperationVoxels(const FVoxelEditOperation& Operation, TMap<FIntVector, TSet<int32>>& OutChunkVoxels) const
+{
+	const int32 ChunkSize = Configuration ? Configuration->ChunkSize : VOXEL_DEFAULT_CHUNK_SIZE;
+	for (const FVoxelEditChange& Change : Operation.Changes)
+	{
+		const FIntVector& P = Change.LocalPosition;
+		OutChunkVoxels.FindOrAdd(Change.ChunkCoord).Add(P.X + P.Y * ChunkSize + P.Z * ChunkSize * ChunkSize);
+	}
+}
+
+void UVoxelEditManager::MarkReplicatedVoxels(const TMap<FIntVector, TSet<int32>>& ChunkVoxels)
+{
+	for (const TPair<FIntVector, TSet<int32>>& Pair : ChunkVoxels)
+	{
+		GetOrCreateEditLayer(Pair.Key)->ReplicatedVoxels.Append(Pair.Value);
+	}
+}
+
+void UVoxelEditManager::PublishReplicatedChange(const TMap<FIntVector, TSet<int32>>& ChunkVoxels, EEditSource Source,
+	const FVector& EditCenter, float EditRadius)
+{
+	const bool bListened = OnReplicatedChange.IsBound();
+	FVoxelReplicatedChange Change;
+	Change.Source = Source;
+	Change.EditCenter = EditCenter;
+	Change.EditRadius = EditRadius;
+	for (const TPair<FIntVector, TSet<int32>>& Pair : ChunkVoxels)
+	{
+		uint32& Revision = ReplicatedRevisions.FindOrAdd(Pair.Key);
+		const uint32 Previous = Revision;
+		++Revision;
+		if (!bListened)
+		{
+			continue;
+		}
+		FVoxelReplicatedChunkChange& Chunk = Change.Chunks.AddDefaulted_GetRef();
+		Chunk.PreviousRevision = Previous;
+		Chunk.Revision = Revision;
+		Chunk.Wire.Coord = Pair.Key;
+		Chunk.Wire.Kind = EVoxelEditWireKind::Delta;
+		Chunk.bResendWhole = Pair.Value.Num() == 0;
+		const FChunkEditLayer* Layer = EditLayers.Find(Pair.Key);
+		for (const int32 Index : Pair.Value)
+		{
+			FVoxelEditWireVoxel& Voxel = Chunk.Wire.Voxels.AddDefaulted_GetRef();
+			Voxel.Index = Index;
+			const FVoxelEdit* Edit = Layer ? Layer->Edits.Find(Index) : nullptr;
+			Voxel.bHasEdit = Edit != nullptr;
+			if (Edit)
+			{
+				Voxel.Edit = *Edit;
+			}
+		}
+	}
+	if (bListened && Change.Chunks.Num() > 0)
+	{
+		OnReplicatedChange.Broadcast(Change);
+	}
+}
+
+void UVoxelEditManager::GatherReplicatedChunk(const FIntVector& ChunkCoord, int32 MaxVoxelsPerPart, TArray<FVoxelEditWireChunk>& OutParts) const
+{
+	OutParts.Reset();
+	MaxVoxelsPerPart = FMath::Max(MaxVoxelsPerPart, 1);
+	FVoxelEditWireChunk* Part = &OutParts.AddDefaulted_GetRef();
+	Part->Coord = ChunkCoord;
+	Part->Kind = EVoxelEditWireKind::FullFirst;
+	const FChunkEditLayer* Layer = EditLayers.Find(ChunkCoord);
+	if (!Layer)
+	{
+		return;
+	}
+	for (const int32 Index : Layer->ReplicatedVoxels)
+	{
+		if (Part->Voxels.Num() >= MaxVoxelsPerPart)
+		{
+			Part = &OutParts.AddDefaulted_GetRef();
+			Part->Coord = ChunkCoord;
+			Part->Kind = EVoxelEditWireKind::FullMore;
+		}
+		FVoxelEditWireVoxel& Voxel = Part->Voxels.AddDefaulted_GetRef();
+		Voxel.Index = Index;
+		const FVoxelEdit* Edit = Layer->Edits.Find(Index);
+		Voxel.bHasEdit = Edit != nullptr;
+		if (Edit)
+		{
+			Voxel.Edit = *Edit;
+		}
+	}
+}
+
+int32 UVoxelEditManager::ApplyReplicatedMessage(const FVoxelEditWireMessage& Message)
+{
+	if (!bIsInitialized || !Configuration)
+	{
+		return 0;
+	}
+	if (CurrentOperation.IsValid())
+	{
+		UE_LOG(LogVoxelEdit, Warning, TEXT("ApplyReplicatedMessage: an edit operation ('%s') is open; the server's voxels are written outside it"),
+			*CurrentOperation->Description);
+	}
+
+	// Every chunk written first, then each broadcast, as an operation does: a reader of one chunk sees its neighbours' voxels.
+	TArray<TPair<FIntVector, FVoxelEditedVoxelBounds>> Written;
+	int32 Count = 0;
+	for (const FVoxelEditWireChunk& Chunk : Message.Chunks)
+	{
+		FChunkEditLayer* Layer = GetOrCreateEditLayer(Chunk.Coord);
+		FVoxelEditedVoxelBounds Bounds;
+		if (Chunk.Kind == EVoxelEditWireKind::FullFirst)
+		{
+			for (const int32 Index : Layer->ReplicatedVoxels)
+			{
+				const FIntVector Local = Layer->ToLocalPosition(Index);
+				Layer->RemoveEdit(Local);
+				Bounds.Add(Local);
+			}
+			Layer->ReplicatedVoxels.Reset();
+		}
+		for (const FVoxelEditWireVoxel& Voxel : Chunk.Voxels)
+		{
+			const FIntVector Local = Layer->ToLocalPosition(Voxel.Index);
+			if (Voxel.bHasEdit)
+			{
+				FVoxelEdit Edit = Voxel.Edit;
+				Edit.LocalPosition = Local;
+				Layer->ApplyEdit(Edit);
+			}
+			else
+			{
+				Layer->RemoveEdit(Local);
+			}
+			Layer->ReplicatedVoxels.Add(Voxel.Index);
+			Bounds.Add(Local);
+			++Count;
+		}
+		if (Bounds.IsValid())
+		{
+			Written.Emplace(Chunk.Coord, Bounds);
+		}
+	}
+	for (const TPair<FIntVector, FVoxelEditedVoxelBounds>& Pair : Written)
+	{
+		BroadcastChunkEdited(Pair.Key, Message.Source, Message.EditCenter, Message.EditRadius, Pair.Value);
+	}
+	return Count;
 }

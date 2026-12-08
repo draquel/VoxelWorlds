@@ -932,6 +932,21 @@ shader: FarFieldMaterialPick picks only under `PIXELSHADER || IS_NANITE_SHADING_
 borders drew hard on Nanite), and the triplanar functions take their texture derivatives analytically there (a Custom
 node's `ddx` does not compile in it). Before D161 the opaque section was drawn with a copy of the master, M_VoxelMaster_Nanite, removed since.
 
+**In a cooked game (G349).** The cvar names the instance by a path, no reference the cooker follows, so a cooked world
+on Nanite that names no `NaniteMaterial` had no `MI_VoxelMaster_Nanite` and drew its opaque section with the terrain
+material. A cook now records it, the way G342 records the crossfade's material (`RENDERING_SYSTEM.md` "Crossfades"):
+a save of a world configuration with a target platform (`UVoxelWorldConfiguration::PreSave`) writes the cvar's material
+into `CookedNaniteMaterial`, a soft reference the cooker takes, when the configuration names no `NaniteMaterial` and its
+terrain will be on Nanite; an editor save clears it, so the asset on disk does not change. "Will be on Nanite" is the
+runtime's own rule (`ResolveVoxelNaniteSetting`, shared with the scene proxy's `ResolveVoxelNaniteTerrain`): On; Auto
+when the world draws with virtual shadow maps at the cook (`ShadowMethod` VirtualShadowMaps, or Project with
+`r.Shadow.Virtual.Enable` on); `voxel.Render.Nanite` 0 or 1 over both. A cvar that names no asset records nothing (a
+warning). The region component takes the world's own `NaniteMaterial` first, then the record while the cvar is at its
+default (a value set on the command line or in an ini still wins in a cooked game), then the cvar's path; a record that
+does not load warns and falls back to the path. The project's worlds are off Nanite (every configuration at Auto and
+Project, `r.Shadow.Virtual.Enable=0`), so no package of the project takes the instance. Tests `Streaming.CookedNaniteMaterial.Record` and `.Runtime`
+(headless too); the cooks are under G349 in `Documentation/FINDINGS.md`.
+
 **Tessellation (D163).** A world can have its terrain displaced: its `NaniteMaterial` names `MI_VoxelMaster_Tessellated`,
 the Opaque instance of `M_VoxelMaster_Tessellated`, a copy of the master with Nanite tessellation that
 `Scripts/setup_nanite_tessellation.py` (parent) makes again from the master each time it runs. A copy, not an instance:
@@ -966,8 +981,8 @@ See [MASTER_MATERIAL_SETUP.md](../Guides/MASTER_MATERIAL_SETUP.md) for detailed 
 
 **Material Assets (`/VoxelWorlds/Materials/`):**
 - `M_VoxelMaster` - Unified master material
-- `M_VoxelMaster_Fade` - The crossfade twin (Masked)
-- `MI_VoxelMaster_Nanite` - The terrain on Nanite's opaque section (D161, "The Terrain on Nanite")
+- `M_VoxelMaster_Fade` - The crossfade twin (Masked), found by name beside its master; a cook records it as the world actor's `FadeMaterial` (G342, `RENDERING_SYSTEM.md` "Crossfades"). A master of a world's own gets crossfades with a `<Name>_Fade` twin beside it, or one named in the actor's `FadeMaterial`
+- `MI_VoxelMaster_Nanite` - The terrain on Nanite's opaque section (D161, "The Terrain on Nanite"); a cook records it in a world configuration on Nanite that names none (`CookedNaniteMaterial`, G349)
 - `M_VoxelMaster_Tessellated`, `MI_VoxelMaster_Tessellated` - The tessellated variant a world can choose (D163)
 - `MI_VoxelDefault` - Default material instance
 - `MPC_VoxelMaterial` - `MacroVariation`, set by `voxel.Material.MacroVariation`

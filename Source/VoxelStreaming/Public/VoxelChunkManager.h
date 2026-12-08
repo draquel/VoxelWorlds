@@ -23,6 +23,7 @@
 #include "VoxelConditioningSources.h"
 #include "VoxelWaterBodySources.h"
 #include "VoxelWaterLevels.h"
+#include "VoxelTickBudget.h"
 #include <atomic>
 #include "VoxelChunkManager.generated.h"
 
@@ -53,6 +54,23 @@ class UProceduralMeshComponent;
 class UVoxelFarFieldPatchComponent;
 struct FIslandBowlParams;
 enum class EEditSource : uint8;
+
+/**
+ * Where a chunk manager generates its chunks, and why: the first rule that keeps it off the GPU names the CPU (G289).
+ */
+enum class EVoxelGeneratorChoice : uint8
+{
+	/** The world allows the GPU and nothing in the process forbids it */
+	GPU,
+	/** The world's configuration asks for the CPU (bUseGPUGeneration false) */
+	CPUConfigured,
+	/** -VoxelForceCPU on the command line */
+	CPUForcedBySwitch,
+	/** voxel.Stream.GPUGeneration 0 */
+	CPUForcedByCVar,
+	/** The process cannot run the GPU path (a dedicated server process, -nullrhi, a commandlet: FVoxelGPUNoiseGenerator::CanRunInThisProcess) */
+	CPUProcessCannotRunGPU,
+};
 
 /**
  * Internal chunk state tracking.
@@ -103,6 +121,12 @@ struct FVoxelChunkState
 	 */
 	bool bWaterSettled = false;
 
+	/** When the chunk's last mesh was submitted (FPlatformTime::Seconds; 0 = never): G296's measure of a mesh's age at its cook */
+	double MeshSubmitSeconds = 0.0;
+
+	/** When the chunk's last generation completed on its worker, until its first mesh submit after it (0 = none; G310) */
+	double GenerationCompleteSeconds = 0.0;
+
 	FVoxelChunkState() = default;
 
 	explicit FVoxelChunkState(const FIntVector& InChunkCoord)
@@ -127,6 +151,38 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnChunkLoaded, FIntVector, ChunkCoo
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnChunkUnloaded, FIntVector, ChunkCoord);
 
 class UVoxelChunkManager;
+
+/** What a chunk's own drawn mesh is against a collision cook's LOD when the cook launches (G296's measure). */
+enum class EVoxelCollisionOwnMesh : uint8
+{
+	/** Drawn at the cook's LOD, of the current voxels (loaded, no mesh queued or on a worker) */
+	DrawnAtLOD,
+	/** A mesh at the cook's LOD is queued, on a worker or waiting for its submit */
+	ComingAtLOD,
+	/** Drawn or to be drawn at another LOD (a coarser band) */
+	OtherLOD,
+	/** No mesh drawn or coming */
+	None,
+	Count
+};
+
+/**
+ * Where a chunk's drawn mesh and its 26 neighbours' stand when its collision cook launches (G296's measure): the share of
+ * cooks that could take a mesh job's mesh (its own at the cook's LOD, the boundary band from seam meshers over neighbours
+ * drawn at that LOD too).
+ */
+struct FVoxelCollisionMeshReach
+{
+	EVoxelCollisionOwnMesh Own = EVoxelCollisionOwnMesh::None;
+	/** Seconds since the chunk's mesh was submitted (DrawnAtLOD only) */
+	double OwnMeshAgeSeconds = 0.0;
+	/** Neighbours drawn at the cook's LOD of current voxels */
+	int32 NeighborsDrawnAtLOD = 0;
+	/** Neighbours whose target LOD is the cook's and that have voxels (drawn there now or later) */
+	int32 NeighborsTargetLOD = 0;
+	/** Neighbours with voxel data */
+	int32 NeighborsWithVoxels = 0;
+};
 
 /**
  * Fired at the end of every UVoxelChunkManager::Initialize, before the manager's first tick and so before it builds a
@@ -312,6 +368,33 @@ struct VOXELSTREAMING_API FVoxelFarFieldStats
 
 	/** Game-thread time of its last update (ms). */
 	float UpdateMs = 0.0f;
+
+	/**
+	 * Of UpdateMs (G282): the selection (FVoxelFarField::Update: builds taken, patches selected, builds launched) and the
+	 * components (the presenter: patches built made into components, shown and hidden); the edge patches whose covered
+	 * state the selection worked out again, and the chunk lookups that took.
+	 */
+	float SelectMs = 0.0f;
+	float ApplyMs = 0.0f;
+	int32 CoveredTests = 0;
+	int32 CoveredChunkLookups = 0;
+
+	/**
+	 * G293: the last update was skipped (nothing to change: voxel.World.FarFieldIncremental), the covered answers it kept
+	 * without a test (none of the patch's chunks changed state), and the updates skipped in all
+	 */
+	bool bSkipped = false;
+	int32 CoveredKept = 0;
+	int64 SkippedUpdates = 0;
+
+	/**
+	 * G293's checking mode (voxel.World.FarFieldCheck), in all: skips that would have changed the selection, kept covered
+	 * answers a test changed; and the skips and kept covers it checked
+	 */
+	int64 CheckSkipDifferences = 0;
+	int64 CheckCoveredDifferences = 0;
+	int64 CheckSkips = 0;
+	int64 CheckCovered = 0;
 
 	/** Patches in its trees, and the ones drawn (outside the voxel window's hole). */
 	int32 Patches = 0;
@@ -617,6 +700,22 @@ public:
 	int64 GetSnapshotDecodeCount() const { return SnapshotDecodeTasks; }
 
 	/**
+	 * The snapshot cache's age sweep this session (G344): the last references it dropped (arrays and shells no other
+	 * reader held, so dropping them frees them), counted where they went.
+	 *
+	 * @param OutOnWorker      Last references handed to a worker task (voxel.Snapshot.ReleaseOnWorker 1)
+	 * @param OutOnGameThread  Last references freed in the sweep itself, on the game thread (voxel.Snapshot.ReleaseOnWorker 0)
+	 */
+	void GetSnapshotSweepReleases(int64& OutOnWorker, int64& OutOnGameThread) const
+	{
+		OutOnWorker = SnapshotCounters.SweepReleasedOnWorker;
+		OutOnGameThread = SnapshotCounters.SweepFreedOnGameThread;
+	}
+
+	/** Wait until the worker tasks dropping what the age sweep evicted have run (G344; tests). Game thread. */
+	void WaitForSnapshotReleases();
+
+	/**
 	 * The seam snapshot cache's contents and session counters (world modes review G69): entries and MB by how they were
 	 * made (copied from a resident chunk, with edits, decoded from a compressed or a uniform chunk), by the reader that
 	 * made them and the last that read them, by age since their last read and by reads; how many workers still hold;
@@ -651,6 +750,17 @@ public:
 	TSharedPtr<const TArray<FVoxelData>> GetVoxelSnapshot(const FIntVector& ChunkCoord);
 
 	/**
+	 * GetVoxelSnapshot without waiting here: a far-compressed chunk's snapshot may still be decoding on a worker (G65), and
+	 * the decode to wait for comes back instead of running on the game thread (G310: the collision manager's arrival check
+	 * reads it a tick later). Game thread only.
+	 *
+	 * @param ChunkCoord Chunk coordinate
+	 * @param OutReady Receives the decode to wait for (invalid when the snapshot is filled now)
+	 * @return The snapshot (filled once OutReady completes), or null when the chunk has no voxel data
+	 */
+	TSharedPtr<const TArray<FVoxelData>> GetVoxelSnapshotNoWait(const FIntVector& ChunkCoord, UE::Tasks::FTask& OutReady);
+
+	/**
 	 * Whether a chunk has voxel data (resident or compressed), i.e. whether GetVoxelSnapshot would return one.
 	 *
 	 * @param ChunkCoord Chunk coordinate
@@ -667,6 +777,16 @@ public:
 	 * @return True if the chunk is tracked and its voxel data is in the compressed side buffer
 	 */
 	bool IsChunkFarCompressed(const FIntVector& ChunkCoord) const;
+
+	/**
+	 * A chunk held uniform (every voxel one value: EVoxelDataResidency::Uniform) with no edits (G283): what a reader of it
+	 * gets is that one voxel everywhere, known without its snapshot.
+	 *
+	 * @param ChunkCoord Chunk coordinate
+	 * @param OutValue Receives the voxel when the chunk is uniform
+	 * @return True if the chunk is tracked, held uniform and has no edits
+	 */
+	bool GetUniformVoxel(const FIntVector& ChunkCoord, FVoxelData& OutValue) const;
 
 	/**
 	 * Whether a chunk's water flags are in place: it has voxel data and has submitted a mesh since that data arrived, which
@@ -1488,6 +1608,76 @@ public:
 		return Out;
 	}
 
+	/**
+	 * What the water pull's face scans did since Initialize (G307), for tests and voxel.Water.Stats: the pulls (a mesh
+	 * submit's and the second pulls), the faces they tested by the faces' summaries (FVoxelChunkFaceSummary: two faces' bits
+	 * ANDed) or by reading the voxels, the voxels tested against the water's level and the seeds found.
+	 */
+	struct FWaterPullStats
+	{
+		/** Calls of PropagateWaterFromNeighbors, and of those the second pulls'. */
+		int64 Calls = 0;
+		int64 RepullCalls = 0;
+		/** Pulls that reached the face scan (the chunk has voxels and is not wholly above the water). */
+		int64 Scanned = 0;
+		/** Faces tested (a neighbour with voxels across them, not above the water). */
+		int64 Faces = 0;
+		/** Of those, tested by the summaries, and of those with no dry air on this side or no water on the other. */
+		int64 SummaryFaces = 0;
+		int64 SummaryFacesEmpty = 0;
+		/** Of those, tested by reading the voxels (voxel.Water.FaceSummary 0, or a size the summary does not fit). */
+		int64 VoxelFaces = 0;
+		/** Voxels tested against the water's level (dry air here, water across: the summaries' AND, or the scan's). */
+		int64 LevelTests = 0;
+		/** Faces with a seed, the seeds, and the pulls that seeded. */
+		int64 SeedFaces = 0;
+		int64 Seeds = 0;
+		int64 SeededPulls = 0;
+		/** Summaries built on the game thread (a chunk without one: generated with the summary off, or a test's chunk). */
+		int64 SummariesBuilt = 0;
+		/**
+		 * Summaries of a GPU readback's voxels built on a worker after the install (LaunchFaceSummaryBuild): launched,
+		 * installed, and discarded (the chunk's array changed or went first), and the faces scanned because one was on its way.
+		 */
+		int64 SummariesLaunched = 0;
+		int64 SummariesInstalled = 0;
+		int64 SummariesDiscarded = 0;
+		int64 SummaryPendingFaces = 0;
+		/** voxel.Water.FaceSummaryVerify: pulls whose summary seeds were compared with the scan's, and how many differed. */
+		int64 Verified = 0;
+		int64 VerifyMismatches = 0;
+		/**
+		 * voxel.Water.PullCensus: of the faces tested by the summaries, those holding dry air under the water on this side
+		 * (each dry voxel tested against the level), those holding water on the other, and those holding both.
+		 */
+		int64 CensusDryUnderFaces = 0;
+		int64 CensusWaterFaces = 0;
+		int64 CensusBothFaces = 0;
+	};
+
+	/** @return The water pull's face scans since Initialize (see FWaterPullStats) */
+	const FWaterPullStats& GetWaterPullStats() const { return WaterPullStats; }
+
+	/**
+	 * The memory the chunks' face summaries hold (G307; voxel.Water.Stats). A summary is shared with the descriptor's copies,
+	 * so each counts once per chunk state.
+	 */
+	struct FFaceSummaryMemory
+	{
+		/** Chunk states with voxel data, and of those with a summary. */
+		int32 ChunksWithData = 0;
+		int32 ChunksWithSummary = 0;
+		/** The summaries' bytes (struct and words). */
+		int64 Bytes = 0;
+		/** Masks held as None, All and bits, over every summary's twelve. */
+		int64 MasksNone = 0;
+		int64 MasksAll = 0;
+		int64 MasksBits = 0;
+	};
+
+	/** @return The face summaries' memory over the chunk states (see FFaceSummaryMemory) */
+	FFaceSummaryMemory GetFaceSummaryMemory() const;
+
 	// ==================== Terrain Conditioning (Phase 6c) ====================
 
 	/**
@@ -1688,6 +1878,17 @@ public:
 		TMap<FIntVector, TSharedPtr<const FVoxelFaceSlabs>>* OutNeighborFaceSlabs = nullptr);
 
 	/**
+	 * Where a chunk's drawn mesh and its neighbours' stand when its collision cook launches (G296's measure,
+	 * voxel.Collision.CookStats' reach line): whether a cook could take the chunk's mesh job's mesh at that LOD instead of
+	 * meshing again. Read only; game thread.
+	 *
+	 * @param ChunkCoord The chunk being cooked
+	 * @param LODLevel   The cook's LOD level
+	 * @return The chunk's and its neighbours' mesh state against that LOD
+	 */
+	FVoxelCollisionMeshReach GetCollisionMeshReach(const FIntVector& ChunkCoord, int32 LODLevel) const;
+
+	/**
 	 * Start the inputs of a queued collision cook decoding on workers (G65, G69): with shells (ShouldUseCollisionShells),
 	 * the 26 neighbours' boundary shells (the far-compressed ones without edits; the chunk's own snapshot is decoded when the
 	 * cook starts, so a long queue holds no whole snapshots); without, the 27 snapshots as PrefetchVoxelSnapshotsAround.
@@ -1722,6 +1923,28 @@ public:
 
 	/** True when terrain generation runs on the GPU (bUseGPUGeneration, and not forced to the CPU). */
 	bool IsUsingGPUGeneration() const { return GPUGeneratorPtr != nullptr; }
+
+	/** Where this chunk manager generates and why, as Initialize chose it (G289). */
+	EVoxelGeneratorChoice GetGeneratorChoice() const { return GeneratorChoice; }
+
+	/**
+	 * The generator's choice from its four inputs, in order: the world's configuration, the -VoxelForceCPU switch, the
+	 * voxel.Stream.GPUGeneration cvar, and whether the process can run the GPU path (G289: a dedicated server process
+	 * generates on the CPU by itself; PIE's dedicated server, a listen server and a client are processes that render).
+	 *
+	 * @param bConfigAllowsGPU UVoxelWorldConfiguration::ShouldUseGPUGeneration
+	 * @param bForceCPUSwitch -VoxelForceCPU is on the command line
+	 * @param bCVarAllowsGPU voxel.Stream.GPUGeneration is not 0
+	 * @param bProcessCanRunGPU FVoxelGPUNoiseGenerator::CanRunInThisProcess
+	 * @return GPU, or the first rule that keeps generation on the CPU
+	 */
+	static EVoxelGeneratorChoice ChooseGenerator(bool bConfigAllowsGPU, bool bForceCPUSwitch, bool bCVarAllowsGPU, bool bProcessCanRunGPU);
+
+	/**
+	 * @param Choice A generator choice
+	 * @return Its name for a log line or a test ("GPU", "CPU (configured)", ...)
+	 */
+	static const TCHAR* GeneratorChoiceToString(EVoxelGeneratorChoice Choice);
 
 	// ==================== Performance Stats ====================
 
@@ -1764,11 +1987,51 @@ public:
 		float ScatterDistanceMs = 0.0f; // the distance spawn: completed passes and the periodic pass
 		float ScatterFlushMs = 0.0f;    // the renderer's queued instance adds into the HISMs
 		int32 ScatterApplied = 0;       // completed extractions applied this tick
+		int32 ScatterApplyHeld = 0;     // completed extractions and distance results waiting after this tick's applies (G295)
+		int32 ScatterDistanceHeld = 0;  // the distance pass's releases, hand-offs and launches left to a later tick by the budget (G295)
+		int32 ScatterReleased = 0;      // chunks whose out-of-range types the distance pass released this tick (G295)
+		int32 ScatterOutstanding = 0;   // the scatter manager's outstanding work (GetOutstandingWorkCount, G295)
+		int32 ScatterAddsPending = 0;   // the scatter renderer's queued instance adds (G295)
+		int32 ScatterWritesPending = 0; // the scatter renderer's held HISM writes, instances (G295)
+		// The renderer's flush split (G309; UVoxelScatterRenderer::FTickStats): its instance adds, its HISM writes, its trim pass
+		float ScatterAddsMs = 0.0f;
+		float ScatterWritesMs = 0.0f;
+		float ScatterTrimMs = 0.0f;
+		int32 ScatterAdded = 0;           // instances the adds took from the queue
+		int32 ScatterHISMsMade = 0;       // HISM components the adds created
+		int32 ScatterBatches = 0;         // HISM batches written
+		int32 ScatterReleaseBatches = 0;  // of them, releases alone
+		int32 ScatterBatchesLeft = 0;     // due batches left for a later tick
+		int32 ScatterPlacesHeld = 0;      // HISMs whose held writes place or add an instance, after the tick
+		float ScatterNearestPlaced = -1.0f; // the nearest a viewer came to a HISM written with placements (uu; -1 none)
 		int32 ScatterLaunched = 0;      // extractions launched this tick
 		float LODMs = 0.0f;
 		float LODUpdateMs = 0.0f;   // LOD strategy Update (balanced-LOD cache rebuild), before the streaming section
 		float StreamingMs = 0.0f;
 		float TotalMs = 0.0f;
+		// What the sections above leave out (G275): the generated hydrology's update, the water bodies' meshes, the far field.
+		float HydrologyMs = 0.0f;
+		float WaterBodyMeshMs = 0.0f;
+		float FarFieldMs = 0.0f;
+		// The far field's update split (G282; FVoxelFarFieldStats): the selection and the components, and the covered tests.
+		float FarFieldSelectMs = 0.0f;
+		float FarFieldApplyMs = 0.0f;
+		int32 FarFieldCoveredTests = 0;
+		int32 FarFieldCoveredLookups = 0;
+		// G293: the far field's update skipped (nothing to change), the covered answers kept without a test, its patches,
+		// drawn ones and components, and the checking mode's differences in all.
+		bool bFarFieldSkipped = false;
+		int32 FarFieldCoveredKept = 0;
+		int32 FarFieldPatches = 0;
+		int32 FarFieldDrawn = 0;
+		int32 FarFieldComponents = 0;
+		int64 FarFieldCheckDifferences = 0;
+		// The tick budget (G282): its milliseconds (0: none) and what waited for the next tick: far-field build launches,
+		// lake and river reach meshes still to build, collision components of chunks that left the shell still to destroy.
+		float TickBudgetMs = 0.0f;
+		int32 FarFieldLaunchesHeld = 0;
+		int32 WaterBodiesPending = 0;
+		int32 CollisionDestroysPending = 0;
 
 		// Generation sub-phases (GenerationMs = launch + poll + apply). Added to attribute the
 		// residual game-thread generation cost after the post-passes moved to the GPU.
@@ -1778,6 +2041,21 @@ public:
 		float GenStoreMs = 0.0f;    // apply: move result into chunk state (frees any old data)
 		float GenNotifyMs = 0.0f;   // apply: OnChunkGenerationComplete (queues + neighbors + delegates)
 		int32 GenApplyCount = 0;    // completions applied this tick
+		// The apply's parts (G310): the store's uniform collapse (the array dropped), the face summaries' install
+		// (ProcessCompletedFaceSummaries), and within the notify the meshing queue's insert, the seam registry, the collision
+		// manager's arrival and the delegate.
+		float GenCollapseMs = 0.0f;
+		float GenFaceSumMs = 0.0f;
+		float GenMeshQueueMs = 0.0f;
+		float GenSeamsMs = 0.0f;
+		float GenCollArrivalMs = 0.0f;
+		float GenBroadcastMs = 0.0f;
+		int32 GenUniformCount = 0;  // applies collapsed to uniform this tick
+		int32 GenApplyLeft = 0;     // 1 when results were still queued after the drain (its cap reached)
+		float GenWaitMaxMs = 0.0f;  // the longest an applied result waited in the queue after its generation completed
+		float GenToMeshMs = 0.0f;   // summed over this tick's first submits after a generation: completion to submit
+		int32 GenToMeshCount = 0;   // those submits
+		float CollArrivalWaitMs = 0.0f; // the collision update's wait for the arrival checks' workers (G310)
 
 		// Meshing sub-phases (MeshingMs = launch + apply)
 		float MeshLaunchMs = 0.0f;  // ProcessMeshingQueue: snapshot + slices + dispatch
@@ -2614,6 +2892,14 @@ protected:
 		int64 RemovedOnWater = 0;
 		int64 RemadeAfterEviction = 0; // made again within 600 ticks of its eviction by age
 		int64 ReleasedAfterCook = 0;   // a cook's own snapshot dropped once the cook took it, no other reader having (G69)
+		/** The age sweep's last references (arrays and shells no one else held), dropped on a worker or freed in the sweep (G344). */
+		int64 SweepReleasedOnWorker = 0;
+		int64 SweepReleasedOnWorkerBytes = 0;
+		int64 SweepFreedOnGameThread = 0;
+		int64 SweepFreedOnGameThreadBytes = 0;
+		int64 Sweeps = 0;
+		int64 SweepMaxLastBytes = 0;   // the most one sweep dropped
+		double SweepMaxMs = 0.0;       // the longest sweep on the game thread
 	};
 
 	/**
@@ -2704,6 +2990,15 @@ protected:
 
 	/** Monotonic TickSeamScheduler counter (drives the snapshot age sweep). */
 	uint64 SeamTickCounter = 0;
+
+	/**
+	 * The age sweep of the snapshot and shell caches (every 64 seam ticks): evicts the entries unread for
+	 * voxel.Snapshot.MaxAgeTicks; what they held is dropped by a worker task (voxel.Snapshot.ReleaseOnWorker, G344).
+	 */
+	void SweepSnapshotCaches();
+
+	/** The last worker task dropping what a sweep evicted; each waits for the one before (G344). */
+	UE::Tasks::FTask LastSnapshotRelease;
 
 	/**
 	 * Dedicated mesher for seam jobs (created lazily when the pipeline activates), matching
@@ -2911,6 +3206,42 @@ private:
 	/** The water pull's second passes (GetWaterRepullStats). */
 	FWaterRepullStats WaterRepullStats;
 
+	/** The water pull's face scans (GetWaterPullStats). */
+	FWaterPullStats WaterPullStats;
+
+	/**
+	 * A chunk's face summary for the water pull (G307): the one its descriptor holds, else built from its voxels on the game
+	 * thread and kept (a chunk generated with voxel.Water.FaceSummary 0, or one a test made). Null for a chunk size the
+	 * summary does not fit.
+	 */
+	TSharedPtr<const FVoxelChunkFaceSummary> GetOrBuildFaceSummary(const FIntVector& ChunkCoord, FVoxelChunkState& State);
+
+	/** A face summary built on a worker for voxels that came without one (G307: a GPU readback's), and the array it read. */
+	struct FFaceSummaryBuildResult
+	{
+		FIntVector ChunkCoord;
+		TSharedPtr<const TArray<FVoxelData>> Voxels;
+		TSharedPtr<const FVoxelChunkFaceSummary> Summary;
+	};
+
+	/** Summaries built on workers, waiting for the game thread (ProcessCompletedFaceSummaries). */
+	TQueue<FFaceSummaryBuildResult, EQueueMode::Mpsc> CompletedFaceSummaries;
+
+	/** Chunks whose summary a worker is building, and how many builds (a pull scans their faces meanwhile). */
+	TMap<FIntVector, int32> FaceSummaryBuildsInFlight;
+
+	/**
+	 * Build a stored chunk's face summary on a worker (G307): a GPU readback's voxels, whose summary the game thread would
+	 * otherwise wait for in the readbacks' pass (about 0.2 ms a 64-voxel chunk). A uniform chunk's is set at once.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param State Its state, its voxels just stored
+	 */
+	void LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State);
+
+	/** Install the summaries the workers built, each only on the array it was built from (G307). */
+	void ProcessCompletedFaceSummaries();
+
 	/** Chunks a system or editor edit changed since the last ProcessEditScatterReaders (their scatter re-extracts with their re-mesh). */
 	TSet<FIntVector> EditScatterEditedChunks;
 
@@ -2925,8 +3256,11 @@ private:
 	/** Non-owning alias to NoiseGenerator when GPU generation is active (for the poll-based readback API). */
 	FVoxelGPUNoiseGenerator* GPUGeneratorPtr = nullptr;
 
-	/** True when bUseGPUGeneration resolved on (config flag && !-VoxelForceCPU && voxel.Stream.GPUGeneration). */
+	/** True when bUseGPUGeneration resolved on (config flag && !-VoxelForceCPU && voxel.Stream.GPUGeneration && a process that can run it). */
 	bool bUseGPUGenerationActive = false;
+
+	/** Where Initialize chose to generate, and why (ChooseGenerator) */
+	EVoxelGeneratorChoice GeneratorChoice = EVoxelGeneratorChoice::CPUConfigured;
 
 	/** Analytic world mode matching the config's WorldMode (FVoxelWorldModeFactory::Create) */
 	TSharedPtr<IVoxelWorldMode> WorldMode;
@@ -3180,6 +3514,10 @@ private:
 		FVoxelData UniformValue;
 		/** FAsyncJobStamp::Serial of the dispatch that produced this result. */
 		uint32 DispatchSerial = 0;
+		/** The voxels' face summary for the water pull, built with them off the game thread (G307), or null. */
+		TSharedPtr<const FVoxelChunkFaceSummary> FaceSummary;
+		/** When the result was queued (FPlatformTime::Seconds; 0 for a failure): the wait before its apply (G310). */
+		double CompletedSeconds = 0.0;
 	};
 
 	/** Thread-safe queue for completed async generation results */
@@ -3196,6 +3534,19 @@ private:
 	double SubmitScatterSecondsThisTick = 0.0;
 	double SubmitWaterSecondsThisTick = 0.0;
 	int32 SubmitsThisTick = 0;
+
+	/** The generation apply's notify parts (G310; reset each tick, filled in OnChunkGenerationComplete) */
+	double ApplyMeshQueueSecondsThisTick = 0.0;
+	double ApplySeamsSecondsThisTick = 0.0;
+	double ApplyCollArrivalSecondsThisTick = 0.0;
+	double ApplyBroadcastSecondsThisTick = 0.0;
+
+	/** From a generation's completion to its chunk's first mesh submit (G310; summed until the tick reports them) */
+	double GenerationToMeshSecondsThisTick = 0.0;
+	int32 GenerationToMeshCountThisTick = 0;
+
+	/** Count a chunk's first mesh submit since its generation completed in the G310 latency (its stamp cleared). */
+	void NoteGenerationToMesh(FVoxelChunkState& State);
 
 	/** Launch async noise generation for a chunk */
 	void LaunchAsyncGeneration(const FChunkLODRequest& Request, FVoxelNoiseGenerationRequest GenRequest);
@@ -3221,7 +3572,8 @@ private:
 	 * post-passes already ran on the GPU inside the generation graph (AddVoxelPostPassDispatches),
 	 * so this only runs cubic-mode voxel-tree injection — on a thread-pool worker, never the game
 	 * thread (per-chunk volume work there caused multi-chunk frame spikes; readbacks arrive in
-	 * batches). Without tree injection the result is enqueued directly.
+	 * batches). Without tree injection the result is enqueued directly, and its face summary is built on a worker once it is
+	 * stored (G307: LaunchFaceSummaryBuild); the injector's worker builds its own after injecting.
 	 */
 	void LaunchPostReadbackProcessing(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest GenRequest, TArray<FVoxelData> VoxelData, uint32 DispatchSerial,
 		bool bUniform = false, const FVoxelData& UniformValue = FVoxelData());
@@ -3352,6 +3704,15 @@ private:
 	FVector WaterBodyMeshGatherPosition = FVector::ZeroVector;
 
 	/**
+	 * The last gather's bodies while some are still to build (the tick budget ran out, G282): handed to the owner again
+	 * each tick until every one is drawn, unless the bodies are gathered again first
+	 */
+	TArray<FVoxelWaterBody> WaterBodiesToFinish;
+
+	/** This tick's budget (G282; voxel.Stream.TickBudgetMs): set at the tick's start, read by the sections that can wait */
+	FVoxelTickBudget TickBudget;
+
+	/**
 	 * Each tick: gather the bodies to draw again when they changed or the viewer moved far enough, hand them to the
 	 * owner, and show each underside while the camera is under its body. A world with no body pays one test.
 	 */
@@ -3406,6 +3767,37 @@ private:
 	int64 ChunkStateVersion = 0;
 
 	/**
+	 * The chunks whose drawn state for the far field may have changed since its last update (G293: SetChunkState,
+	 * RemoveChunkState, the loaded set, the renderer's chunks), handed to it with ChunkStateVersion so that only the edge
+	 * patches over them test their cover again. Unknown after a reset and past FarFieldChangedChunksMax; cleared by an
+	 * update that read it.
+	 */
+	TSet<FIntVector> FarFieldChangedChunks;
+	bool bFarFieldChangesUnknown = true;
+	static constexpr int32 FarFieldChangedChunksMax = 1 << 14;
+
+	/** Note a chunk whose drawn state for the far field may have changed (G293). */
+	void NoteFarFieldChunkChanged(const FIntVector& ChunkCoord)
+	{
+		if (FarField && !bFarFieldChangesUnknown)
+		{
+			FarFieldChangedChunks.Add(ChunkCoord);
+			if (FarFieldChangedChunks.Num() > FarFieldChangedChunksMax)
+			{
+				bFarFieldChangesUnknown = true;
+				FarFieldChangedChunks.Reset();
+			}
+		}
+	}
+
+	/** Every chunk's drawn state may have changed (a reset of the chunk states, G293). */
+	void NoteFarFieldChunksUnknown()
+	{
+		bFarFieldChangesUnknown = true;
+		FarFieldChangedChunks.Reset();
+	}
+
+	/**
 	 * Build the far field (game worlds, planets; bEnabled from voxel.World.FarField). Before RebuildPlanetOcean: it decides
 	 * the sea.
 	 */
@@ -3451,6 +3843,9 @@ private:
 
 	/** Previous-tick viewer position for the speed estimate (FLT_MAX until first tick). */
 	FVector LastViewerPosForSpeed = FVector(FLT_MAX);
+
+	/** Ticks counted while LogVoxelStreaming is at Verbose: the viewer's position is logged every 120th (G319). */
+	uint32 ViewerLogTicks = 0;
 
 	/**
 	 * Smoothed viewer speed (uu/s) that drives the speed-adaptive load budget: horizontal in heightmap worlds, 3D on a
