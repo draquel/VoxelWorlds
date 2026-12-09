@@ -17,6 +17,12 @@
 // at or over the surface threshold), then a total. A refactor of the generator that changes no voxel leaves every line
 // as it was: `Scripts/qa/mesh_digest.py <a.log> <b.log> --tag=GenDigest` compares two suite logs. Then the four chunks
 // generated three more times, "[GenTiming] <case> ms=<mean milliseconds a chunk>". Pure CPU; headless.
+//
+// The supplementary digest, VoxelWorlds.Generation.DigestExtra (the terrain variety plan, Task 4's follow-up): four more
+// worlds in the same form under the tag "[GenDigestExtra]", with no timing: the biomes' static registry fallback (alone,
+// then with the caves and the water), and an island and a plane with the valleys, a line and a zone (the plane also with
+// the caves, a sea and a lake) in the same chunks. Its base is recorded on the generator from before the per-column
+// passes (`Saved/QA/terrain_t1/qa_t1_base_extra.log`); compare with `--tag=GenDigestExtra`.
 // ---------------------------------------------------------------------------
 
 namespace VoxelGenerationDigest
@@ -51,8 +57,18 @@ namespace VoxelGenerationDigest
 		FVoxelCPUNoiseGenerator Generator;
 		uint32 Total = 0;
 		int32 NumCases = 0;
+		/** The lines' tag, without the brackets ("GenDigest", "GenDigestExtra"). */
+		const TCHAR* Tag;
+		/** Whether each case also logs its "[GenTiming]" line. */
+		bool bTiming;
 
-		explicit FDigest(FAutomationTestBase& InTest) : Test(InTest)
+		/**
+		 * @param InTest The test the assertions go to
+		 * @param InTag The lines' tag, without the brackets
+		 * @param bInTiming Whether each case also logs its timing
+		 */
+		explicit FDigest(FAutomationTestBase& InTest, const TCHAR* InTag = TEXT("GenDigest"), bool bInTiming = true)
+			: Test(InTest), Tag(InTag), bTiming(bInTiming)
 		{
 			Generator.Initialize();
 		}
@@ -62,7 +78,15 @@ namespace VoxelGenerationDigest
 		}
 
 		/**
-		 * Generates a case's four chunks, logs one line each and the case's timing, and asserts that generation succeeds
+		 * Logs the total line, "[<Tag>] total cases=<n> crc=<hex>".
+		 */
+		void LogTotal() const
+		{
+			UE_LOG(LogTemp, Display, TEXT("[%s] total cases=%d crc=%08X"), Tag, NumCases, Total);
+		}
+
+		/**
+		 * Generates a case's four chunks, logs one line each and (with bTiming) the case's timing, and asserts that generation succeeds
 		 * and that a chunk crosses the surface.
 		 * @param Case The case's name
 		 * @param Request The case's request
@@ -88,10 +112,15 @@ namespace VoxelGenerationDigest
 				bAnyMixed |= (Solid > 0 && Solid < NumVoxels);
 				Total = FCrc::MemCrc32(&Crc, sizeof(Crc), Total);
 				const FIntVector& C = ChunkRequest.ChunkCoord;
-				UE_LOG(LogTemp, Display, TEXT("[GenDigest] %s (%d,%d,%d) crc=%08X solid=%d"), *Case, C.X, C.Y, C.Z, Crc, Solid);
+				UE_LOG(LogTemp, Display, TEXT("[%s] %s (%d,%d,%d) crc=%08X solid=%d"), Tag, *Case, C.X, C.Y, C.Z, Crc, Solid);
 			}
 			Test.TestTrue(*FString::Printf(TEXT("%s: generation succeeds"), *Case), bOk);
 			Test.TestTrue(*FString::Printf(TEXT("%s: a chunk crosses the surface"), *Case), bAnyMixed); // some chunk has 0 < solid < ChunkSize^3
+
+			if (!bTiming)
+			{
+				return;
+			}
 
 			// The timing: the four chunks again, TimingRepeats times; the mean a chunk.
 			const double Start = FPlatformTime::Seconds();
@@ -161,8 +190,64 @@ bool FVoxelGenerationDigestTest::RunTest(const FString& Parameters)
 	}
 	D.Run(TEXT("steep"), Requests::MakeSteepPlane());
 
-	UE_LOG(LogTemp, Display, TEXT("[GenDigest] total cases=%d crc=%08X"), D.NumCases, D.Total);
+	D.LogTotal();
 	TestEqual(TEXT("cases"), D.NumCases, 10);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGenerationDigestExtraTest, "VoxelWorlds.Generation.DigestExtra",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FVoxelGenerationDigestExtraTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelGenerationDigest;
+	namespace Requests = VoxelGenerationTestRequests;
+	FDigest D(*this, TEXT("GenDigestExtra"), false);
+
+	// The registry fallback: the biomes on and no configuration (GenerateChunkHeightmap's else-if branch).
+	{
+		const FHeldRequest Held = Requests::MakeRegistry();
+		TestTrue(TEXT("registry: the biomes on and no configuration (the registry fallback)"),
+			Held.Request.bEnableBiomes && Held.Request.BiomeConfiguration == nullptr);
+		D.Run(TEXT("registry"), Held.Request);
+	}
+	{
+		const FHeldRequest Held = Requests::MakeRegistryCavesWater();
+		TestTrue(TEXT("registry_caves_water: the biomes on and no configuration (the registry fallback)"),
+			Held.Request.bEnableBiomes && Held.Request.BiomeConfiguration == nullptr);
+		TestTrue(TEXT("registry_caves_water: the caves and the water on"),
+			Held.Request.bEnableCaves && Held.Request.CaveConfiguration != nullptr && Held.Request.bEnableWaterLevel);
+		D.Run(TEXT("registry_caves_water"), Held.Request);
+	}
+	{
+		bool bFound = false;
+		const FHeldRequest Held = Requests::MakeIslandAll(bFound);
+		TestTrue(TEXT("island_all: the valley floor site is found"), bFound);
+		if (bFound)
+		{
+			TestTrue(TEXT("island_all: an island with a valid biome configuration, valleys, a line and a zone"),
+				Held.Request.WorldMode == EWorldMode::IslandBowl && Held.Request.bEnableBiomes && Held.Request.BiomeConfiguration
+				&& Held.Request.BiomeConfiguration->IsValid() && Held.Request.Valleys.IsValid()
+				&& Held.Request.Conditioning.Lines.Num() == 1 && Held.Request.Conditioning.Zones.Num() == 1);
+			D.Run(TEXT("island_all"), Held.Request);
+		}
+	}
+	{
+		bool bFound = false;
+		const FHeldRequest Held = Requests::MakePlaneAll(bFound);
+		TestTrue(TEXT("plane_all: the valley floor site is found"), bFound);
+		if (bFound)
+		{
+			TestTrue(TEXT("plane_all: a plane with a valid biome configuration, valleys, a line, a zone, water bodies and caves"),
+				Held.Request.WorldMode == EWorldMode::InfinitePlane && Held.Request.bEnableBiomes && Held.Request.BiomeConfiguration
+				&& Held.Request.BiomeConfiguration->IsValid() && Held.Request.Valleys.IsValid()
+				&& Held.Request.Conditioning.Lines.Num() == 1 && Held.Request.Conditioning.Zones.Num() == 1
+				&& Held.Request.WaterBodies.IsValid() && Held.Request.bEnableCaves && Held.Request.CaveConfiguration != nullptr);
+			D.Run(TEXT("plane_all"), Held.Request);
+		}
+	}
+
+	D.LogTotal();
+	TestEqual(TEXT("cases"), D.NumCases, 4);
 	return true;
 }
 

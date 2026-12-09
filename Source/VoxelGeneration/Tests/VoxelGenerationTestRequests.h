@@ -866,6 +866,135 @@ namespace VoxelGenerationTestRequests
 		Held.Request.Conditioning.Zones.Add(FVoxelConditioningZone(FVector2D(6400.0, 2400.0), 300.0f, 100.0f, 800.0f, 1.0f));
 		return Held;
 	}
+
+	// ---- The supplementary digest's cases (VoxelWorlds.Generation.DigestExtra) ----
+
+	/**
+	 * Adds to a request on LineParity's grid origin (the line plane's and the valley world's) a levelled diagonal line
+	 * across its chunk, with a band of material 30 four voxels deep and a minimum cave depth, and a flatten zone in the
+	 * chunk clear of the line, so the column pass's line and zone branches both run in the chunk.
+	 * @param Request The request; its WorldOrigin is LineParity::PlaneOrigin()
+	 * @param Target The line's middle target height and the zone's target (a world Z)
+	 * @param MinCaveDepth The line's minimum cave depth, in voxels
+	 */
+	inline void AddDigestExtraLineAndZone(FVoxelNoiseGenerationRequest& Request, float Target, float MinCaveDepth)
+	{
+		const double Size = Request.ChunkSize * Request.VoxelSize;
+		const FVector2D Corner(Request.ChunkCoord.X * Size, Request.ChunkCoord.Y * Size);
+		FVoxelConditioningLineSurface Surface;
+		Surface.BandMaterialID = 30;
+		Surface.BandDepth = 4.0f;
+		Surface.MinCaveDepth = MinCaveDepth;
+		Request.Conditioning.Lines.Add(MakeLineParityPlaneLine(Corner + FVector2D(-0.25 * Size, -0.2 * Size), Corner + FVector2D(1.25 * Size, 1.2 * Size),
+			Target - 300.0f, Target + 300.0f, EVoxelConditioningLineBlend::Level, 7, Surface));
+		const FVector PlaneOrigin = LineParity::PlaneOrigin();
+		Request.Conditioning.Zones.Add(FVoxelConditioningZone(FVector2D(PlaneOrigin.X + Corner.X + 0.75 * Size, PlaneOrigin.Y + Corner.Y + 0.25 * Size),
+			300.0f, 300.0f, Target, 1.0f));
+	}
+
+	/**
+	 * "registry": the line plane's chunk (3, 1, 0) with the biomes on and no biome configuration, so the generator takes
+	 * the static registry's fallback for the climate and the blend; a line with a band and a zone in the chunk (the
+	 * fallback writes the band).
+	 * @return The request
+	 */
+	inline FHeldRequest MakeRegistry()
+	{
+		FHeldRequest Held;
+		Held.Request = MakeLineParityPlaneRequest(FIntVector(3, 1, 0), nullptr);
+		AddDigestExtraLineAndZone(Held.Request, 1200.0f, 0.0f);
+		return Held;
+	}
+
+	/**
+	 * "registry_caves_water": "registry" with GPUvsCPUCavesParity's caves (an underwater minimum depth of 6 voxels), the
+	 * line's minimum cave depth 6 and the water at 1,000, inside the chunk, so the fallback's caves run with columns over
+	 * and under the water.
+	 * @return The request and its caves, rooted
+	 */
+	inline FHeldRequest MakeRegistryCavesWater()
+	{
+		FHeldRequest Held;
+		UVoxelCaveConfiguration* Caves = Held.Hold(MakeCavesParityCaves());
+		Caves->UnderwaterMinDepth = 6.0f;
+		Held.Request = MakeLineParityPlaneRequest(FIntVector(3, 1, 0), nullptr);
+		Held.Request.bEnableCaves = true;
+		Held.Request.CaveConfiguration = Caves;
+		Held.Request.bEnableWaterLevel = true;
+		Held.Request.WaterLevel = 1000.0f;
+		AddDigestExtraLineAndZone(Held.Request, 1200.0f, 6.0f);
+		return Held;
+	}
+
+	/**
+	 * "island_all": GPUvsCPUValleyParity's "Valley floor 1" chunk made an island (IslandBowl) whose falloff crosses the
+	 * chunk, with GPUvsCPUIslandBowlParity's biomes (continentalness on), the valley network, a line and a zone: every
+	 * branch of the island's column pass in the same chunks.
+	 * @param bOutFound Whether the valley site was found
+	 * @return The request and its biomes, rooted; the network is held by the request
+	 */
+	inline FHeldRequest MakeIslandAll(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		const FValleyParityWorld World(Held.Hold(MakeIslandBowlParityBiomes()));
+		bOutFound = MakeValleyParityFloorRequest(World, Held.Request);
+		if (!bOutFound)
+		{
+			return Held;
+		}
+		FVoxelNoiseGenerationRequest& Request = Held.Request;
+		const double Size = Request.ChunkSize * Request.VoxelSize;
+		const FVector Chunk = Request.GetChunkWorldPosition();
+		Request.WorldMode = EWorldMode::IslandBowl;
+		// A circular island centred half a chunk off the chunk's -X face: its falloff (2,000 to 4,000 from the centre)
+		// crosses the chunk, down to an edge height a quarter of the way up the chunk.
+		Request.IslandParams.Shape = EIslandShape::Circular;
+		Request.IslandParams.IslandRadius = 2000.0f;
+		Request.IslandParams.SizeY = 2000.0f;
+		Request.IslandParams.FalloffWidth = 2000.0f;
+		Request.IslandParams.FalloffType = EIslandFalloffType::Smooth;
+		Request.IslandParams.CenterX = static_cast<float>(Chunk.X - 0.5 * Size);
+		Request.IslandParams.CenterY = static_cast<float>(Chunk.Y + 0.5 * Size);
+		Request.IslandParams.EdgeHeight = static_cast<float>(Chunk.Z + 0.25 * Size);
+		AddDigestExtraLineAndZone(Request, static_cast<float>(Chunk.Z + 0.5 * Size), 4.0f);
+		return Held;
+	}
+
+	/**
+	 * "plane_all": GPUvsCPUValleyParity's "Valley floor 1" chunk with GPUvsCPUWaterBodiesParity's biomes (underwater
+	 * materials), GPUvsCPUCavesParity's caves (an underwater minimum depth of 6 voxels), the valley network, a line, a
+	 * zone, a sea a chunk under the chunk and a lake over part of it at the chunk's middle height.
+	 * @param bOutFound Whether the valley site was found
+	 * @return The request and its biomes and caves, rooted; the network and the water levels are held by the request
+	 */
+	inline FHeldRequest MakePlaneAll(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		UVoxelBiomeConfiguration* Biomes = Held.Hold(MakeWaterBodiesParityBiomes(false));
+		UVoxelCaveConfiguration* Caves = Held.Hold(MakeCavesParityCaves());
+		Caves->UnderwaterMinDepth = 6.0f;
+		const FValleyParityWorld World(Biomes);
+		bOutFound = MakeValleyParityFloorRequest(World, Held.Request);
+		if (!bOutFound)
+		{
+			return Held;
+		}
+		FVoxelNoiseGenerationRequest& Request = Held.Request;
+		const double Size = Request.ChunkSize * Request.VoxelSize;
+		const FVector Chunk = Request.GetChunkWorldPosition();
+		const double Middle = Chunk.Z + 0.5 * Size;
+		Request.bEnableCaves = true;
+		Request.CaveConfiguration = Caves;
+		AddDigestExtraLineAndZone(Request, static_cast<float>(Middle), 4.0f);
+		const float SeaLevel = static_cast<float>(Chunk.Z - Size);
+		Request.bEnableWaterLevel = true;
+		Request.WaterLevel = SeaLevel;
+		// A 1,500 uu square lake of 150 uu cells from a tenth of the chunk in X and 0.4 of it in Y.
+		const TSharedRef<const FVoxelWaterLake> Footprint = FVoxelWaterLake::Make(FVector2D(Chunk.X + 0.1 * Size, Chunk.Y + 0.4 * Size),
+			150.0, FIntPoint(10, 10), TBitArray<>(true, 100));
+		CarryWaterLevels(Request, FVoxelSeaSurface::MakePlane(SeaLevel), FVoxelWaterFrame(), { MakeWaterBodiesParityLake(Middle, Footprint, 4.0f) });
+		return Held;
+	}
 }
 
 #endif // WITH_DEV_AUTOMATION_TESTS
