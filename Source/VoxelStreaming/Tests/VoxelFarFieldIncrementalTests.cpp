@@ -31,7 +31,12 @@
 // - ChangedChunks: on a plane and a planet, a window that moves and flickers chunk by chunk: the same selection, far fewer
 //   covered tests; the checking mode finds no difference, and finds one when a changed chunk is not told.
 // - ChunkManager: on a plane, an island, a block world and a planet streamed by a chunk manager with
-//   voxel.World.FarFieldCheck 1, settling, walking, a cut far away, an edit and a conditioning zone: no difference.
+//   voxel.World.FarFieldCheck 1, settling, walking, a cut far away, an edit and a conditioning zone: no difference; at
+//   rest, with the checking mode off, ten updates in a row skipped once the due time rules have fired.
+// - SubtreeSkip (G304): the walk skips the settled subtrees whose decisions the camera and the viewer have not moved past
+//   (FVoxelFarFieldView::bSkipSettledSubtrees; on in every twin's new path above too): on a plane and a planet, a walk
+//   with the window following and a flight up and away select what the full walk does, a share of the patches skipped;
+//   the checking mode finds no skip its visit disagrees with.
 // ---------------------------------------------------------------------------
 
 namespace VoxelFarFieldIncrementalTestUtils
@@ -239,6 +244,7 @@ namespace VoxelFarFieldIncrementalTestUtils
 		TUniquePtr<VoxelFarFieldTestRig::FRig> Full;
 		bool bCheck = false;
 		bool bTellChanges = true;
+		bool bSubtrees = true;
 
 		/** The window both see, its version and the chunks changed since the last step */
 		TSet<FIntVector> Drawn;
@@ -252,6 +258,8 @@ namespace VoxelFarFieldIncrementalTestUtils
 		int64 Kept = 0;
 		int32 Steps = 0;
 		int32 Skipped = 0;
+		int64 PatchesSkipped = 0;
+		int64 PatchSteps = 0;
 
 		explicit FTwin(bool bPlanet) : New(MakeRig(bPlanet)), Full(MakeRig(bPlanet)) {}
 
@@ -302,6 +310,7 @@ namespace VoxelFarFieldIncrementalTestUtils
 			Full->FarField.Update(FullView, IsDrawn, FullChanges);
 			FVoxelFarFieldView NewView = View;
 			NewView.bSkipUnchanged = true;
+			NewView.bSkipSettledSubtrees = bSubtrees;
 			NewView.ChangedChunks = bTellChanges || bCheck ? &Changed : nullptr;
 			NewView.bCheck = bCheck;
 			New->FarField.Update(NewView, IsDrawn, NewChanges);
@@ -311,6 +320,11 @@ namespace VoxelFarFieldIncrementalTestUtils
 			NewTests += New->FarField.GetCoveredTests();
 			FullTests += Full->FarField.GetCoveredTests();
 			Kept += New->FarField.GetCoveredKept();
+			if (!New->FarField.WasLastUpdateSkipped())
+			{
+				PatchesSkipped += New->FarField.GetPatchesSkipped();
+				PatchSteps += New->FarField.GetPatchCount();
+			}
 
 			if (AsSet(NewChanges.Built).Num() != AsSet(FullChanges.Built).Num() || !AsSet(NewChanges.Built).Includes(AsSet(FullChanges.Built))
 				|| AsSet(NewChanges.Removed).Num() != AsSet(FullChanges.Removed).Num() || !AsSet(NewChanges.Removed).Includes(AsSet(FullChanges.Removed))
@@ -608,8 +622,10 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFarFieldIncrementalChangedChunksTest,
 bool FFarFieldIncrementalChangedChunksTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelFarFieldIncrementalTestUtils;
-	// The checking mode's warning for the change not told below, on the plane and the planet.
+	// The checking mode's warning for the change not told below, on the plane and the planet (and the settled subtrees' over
+	// it, G304, when one would have been skipped).
 	AddExpectedMessage(TEXT("voxel.World.FarFieldCheck: the covered answer kept"), EAutomationExpectedMessageFlags::Contains, 0);
+	AddExpectedMessage(TEXT("voxel.World.FarFieldCheck: the settled subtree"), EAutomationExpectedMessageFlags::Contains, -1);
 
 	for (const bool bPlanet : { false, true })
 	{
@@ -842,10 +858,122 @@ bool FFarFieldIncrementalChunkManagerTest::RunTest(const FString& Parameters)
 		{
 			Check->Set(TEXT("0"), ECVF_SetByCode); // the scoped cvar puts its old value back at the end of the case
 		}
-		const int64 SkippedBefore = Stats.SkippedUpdates;
-		TickFor(30);
-		TestTrue(*FString::Printf(TEXT("%s: at rest the chunk manager's far-field updates are skipped"), *World), W.Manager->GetFarFieldStats().SkippedUpdates > SkippedBefore + 10);
+		// An update is walked at rest only when a time rule is due: a patch hidden ReleaseDelay (10 s of real time) releases
+		// its component, a covered edge patch hides. On a plane the walk and the cut leave hidden parents whose 10 s fall
+		// due one after another for a while (the checking mode's subtree hashes make the case long enough for that), each
+		// a real change, so rather than a fixed count of ticks: tick until ten updates in a row are skipped (15 s at most).
+		// That a skip selects what the walk would have is the checking mode's part, above.
+		const double RestStart = FPlatformTime::Seconds();
+		int32 SkippedInRow = 0;
+		int32 Walked = 0;
+		while (SkippedInRow < 10 && FPlatformTime::Seconds() - RestStart < 15.0)
+		{
+			const int64 SkippedBeforeTick = W.Manager->GetFarFieldStats().SkippedUpdates;
+			W.Tick();
+			if (W.Manager->GetFarFieldStats().SkippedUpdates > SkippedBeforeTick)
+			{
+				++SkippedInRow;
+				continue;
+			}
+			SkippedInRow = 0;
+			++Walked;
+		}
+		TestEqual(*FString::Printf(TEXT("%s: at rest the chunk manager's far-field updates are skipped (ten in a row)"), *World), SkippedInRow, 10);
+		Note(*this, FString::Printf(TEXT("%s: at rest %d update(s) walked for a time rule before ten skipped in a row"), *World, Walked));
 		W.Stop();
+	}
+	return true;
+}
+
+/**
+ * G304: a walk with the window following and a flight up and away, on a plane and a planet: the walk that skips the settled
+ * subtrees selects what the full walk does, update for update, and skips a share of the patches; the checking mode, which
+ * visits every subtree the walk would have skipped and compares, finds no difference.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFarFieldIncrementalSubtreeSkipTest,
+	"VoxelWorlds.FarField.Incremental.SubtreeSkip",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFarFieldIncrementalSubtreeSkipTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelFarFieldIncrementalTestUtils;
+
+	for (const bool bPlanet : { false, true })
+	{
+		for (const bool bCheck : { false, true })
+		{
+			const FString World = FString::Printf(TEXT("%s%s"), bPlanet ? TEXT("Planet") : TEXT("Plane"), bCheck ? TEXT(", checking mode") : TEXT(""));
+			FTwin Twin(bPlanet);
+			Twin.bCheck = bCheck;
+			const VoxelFarFieldTestRig::FRig& Rig = *Twin.New;
+			// A site and a heading: on a planet a direction and a turn of it a step (15 uu at the surface).
+			const FVector Start = bPlanet ? FVector(1.0, 0.3, 0.6).GetSafeNormal() : FVector(4000.0, -2500.0, 0.0);
+			const FVector Heading = bPlanet ? FVector(0.0, 0.0, 1.0) : FVector(0.95, 0.31, 0.0);
+			const double Radius = bPlanet ? Rig.Settings.Radius : 1.0;
+			auto SiteAt = [&](double Distance)
+			{
+				return bPlanet ? (Start + Heading * (Distance / Radius)).GetSafeNormal() : Start + Heading * Distance;
+			};
+			auto UpAt = [&](const FVector& Viewer)
+			{
+				return bPlanet ? (Viewer - Rig.Settings.Center).GetSafeNormal() : FVector::UpVector;
+			};
+			double Time = 0.0;
+			double Distance = 0.0;
+			TArray<FString> Differences;
+			auto StepAt = [&](double Height)
+			{
+				const FVector Viewer = ViewerAt(Rig, SiteAt(Distance));
+				FVoxelFarFieldView View = Rig.MakeView(Viewer);
+				View.Camera = Viewer + UpAt(Viewer) * Height;
+				View.HideDelay = 0.2;
+				View.ReleaseDelay = 3.0;
+				View.Time = (Time += 1.0 / 60.0);
+				Twin.SetWindow(WindowChunks(Rig, View, Rig.ViewDistance));
+				Twin.Step(View, Differences);
+			};
+			// Settled at the start, then a walk (15 uu a frame, about 9 m/s), a flight up to 18 km moving 60 uu a frame, a rest.
+			for (int32 Step = 0; Step < 300; ++Step)
+			{
+				StepAt(150.0);
+				if (Twin.FullChanges.IsEmpty() && Twin.Full->FarField.GetBuildsPending() == 0 && Step > 2)
+				{
+					break;
+				}
+			}
+			const int64 SkippedBefore = Twin.PatchesSkipped;
+			const int64 StepsBefore = Twin.PatchSteps;
+			for (int32 Step = 0; Step < 240; ++Step)
+			{
+				Distance += 15.0;
+				StepAt(150.0);
+			}
+			const int64 WalkSkipped = Twin.PatchesSkipped - SkippedBefore;
+			const int64 WalkPatches = Twin.PatchSteps - StepsBefore;
+			for (int32 Step = 0; Step < 120; ++Step)
+			{
+				Distance += 60.0;
+				StepAt(150.0 + 150.0 * Step);
+			}
+			for (int32 Step = 0; Step < 30; ++Step)
+			{
+				StepAt(150.0 + 150.0 * 119);
+			}
+			Note(*this, FString::Printf(TEXT("%s: the walk skipped %lld of %lld patch visits (%.0f%%); in all %lld of %lld; %d of %d updates skipped whole"),
+				*World, WalkSkipped, WalkPatches, WalkPatches > 0 ? 100.0 * WalkSkipped / WalkPatches : 0.0, Twin.PatchesSkipped, Twin.PatchSteps,
+				Twin.Skipped, Twin.Steps));
+			if (bCheck)
+			{
+				TestEqual(*FString::Printf(TEXT("%s: no settled subtree the walk would have skipped changed"), *World), Twin.New->FarField.GetSubtreeSkipDifferences(), 0ll);
+				TestTrue(*FString::Printf(TEXT("%s: settled subtrees checked"), *World), Twin.New->FarField.GetSubtreeSkipChecks() > 100);
+				Note(*this, FString::Printf(TEXT("%s: %lld settled subtrees checked"), *World, Twin.New->FarField.GetSubtreeSkipChecks()));
+			}
+			else
+			{
+				TestTrue(*FString::Printf(TEXT("%s: the walk skips settled subtrees"), *World), WalkSkipped * 5 >= WalkPatches);
+			}
+			ReportDifferences(*this, World, Differences);
+		}
 	}
 	return true;
 }

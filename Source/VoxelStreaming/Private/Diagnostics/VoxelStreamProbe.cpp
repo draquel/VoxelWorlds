@@ -176,14 +176,14 @@ namespace
 			TEXT("ScatEditMs,ScatApplyMs,ScatLaunchMs,ScatDistMs,ScatFlushMs,ScatLaunched,ScatApplyHeld,ScatDistHeld,ScatReleased,")
 			TEXT("ScatOutstanding,ScatAddsPending,ScatWritesPending,ScatAddsMs,ScatWritesMs,ScatTrimMs,ScatAdded,ScatHISMsMade,ScatBatches,")
 			TEXT("ScatReleaseBatches,ScatBatchesLeft,ScatPlacesHeld,ScatNearestPlaced,GenStoreMs,GenNotifyMs,GenCollapseMs,GenFaceSumMs,")
-			TEXT("GenMeshQueueMs,GenSeamsMs,GenCollArrivalMs,GenBroadcastMs,GenUniformCount,GenApplyLeft,GenWaitMaxMs,GenToMeshMs,GenToMeshCount,CollArrivalWaitMs\n");
+			TEXT("GenMeshQueueMs,GenSeamsMs,GenCollArrivalMs,GenBroadcastMs,GenUniformCount,GenApplyLeft,GenWaitMaxMs,GenToMeshMs,GenToMeshCount,CollArrivalWaitMs,FarPatchesSkipped\n");
 		for (const FProbeRow& Row : GProbe.Rows)
 		{
 			const UVoxelChunkManager::FVoxelTimingStats& T = Row.Timing;
 			Csv += FString::Printf(TEXT("%.4f,%.3f,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,")
 				TEXT("%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.3f,%.3f,%d,%d,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%lld,%.3f,%.3f,%.3f,")
 				TEXT("%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%.0f,")
-				TEXT("%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%d,%.3f\n"),
+				TEXT("%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%d,%.3f,%d\n"),
 				Row.Time, Row.FrameSeconds * 1000.0, Row.FrameCycles * CyclesToMs, Row.TickSeconds * 1000.0, Row.TickCycles * CyclesToMs,
 				Row.ComputeSeconds * 1e6, Row.ComputeCycles * CyclesToMs * 1000.0, Row.MemorySeconds * 1e6, Row.MemoryCycles * CyclesToMs * 1000.0,
 				Row.AllocSeconds * 1e6, Row.ParallelSeconds * 1e6, Row.Processor, Row.ProcessorAfter, Row.JobsInFlight, Row.LoadJobs,
@@ -199,7 +199,7 @@ namespace
 				T.ScatterWritesPending, T.ScatterAddsMs, T.ScatterWritesMs, T.ScatterTrimMs, T.ScatterAdded, T.ScatterHISMsMade,
 				T.ScatterBatches, T.ScatterReleaseBatches, T.ScatterBatchesLeft, T.ScatterPlacesHeld, T.ScatterNearestPlaced,
 				T.GenStoreMs, T.GenNotifyMs, T.GenCollapseMs, T.GenFaceSumMs, T.GenMeshQueueMs, T.GenSeamsMs, T.GenCollArrivalMs,
-				T.GenBroadcastMs, T.GenUniformCount, T.GenApplyLeft, T.GenWaitMaxMs, T.GenToMeshMs, T.GenToMeshCount, T.CollArrivalWaitMs);
+				T.GenBroadcastMs, T.GenUniformCount, T.GenApplyLeft, T.GenWaitMaxMs, T.GenToMeshMs, T.GenToMeshCount, T.CollArrivalWaitMs, T.FarFieldPatchesSkipped);
 		}
 		const FString Path = FPaths::ProjectSavedDir() / TEXT("VoxelBench") / (GProbe.Tag + TEXT("_probe.csv"));
 		const bool bSaved = FFileHelper::SaveStringToFile(Csv, *Path);

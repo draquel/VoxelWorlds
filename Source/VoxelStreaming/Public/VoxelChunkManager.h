@@ -396,6 +396,15 @@ struct VOXELSTREAMING_API FVoxelFarFieldStats
 	int64 CheckSkips = 0;
 	int64 CheckCovered = 0;
 
+	/**
+	 * G304 (voxel.World.FarFieldSubtreeSkip): the last walk's settled subtrees skipped and their patches; the checking mode's
+	 * subtrees that would have been skipped, and those whose visit changed what they selected, in all
+	 */
+	int32 SubtreesSkipped = 0;
+	int32 PatchesSkipped = 0;
+	int64 CheckSubtreeSkips = 0;
+	int64 CheckSubtreeDifferences = 0;
+
 	/** Patches in its trees, and the ones drawn (outside the voxel window's hole). */
 	int32 Patches = 0;
 	int32 DrawnPatches = 0;
@@ -2026,6 +2035,8 @@ public:
 		int32 FarFieldDrawn = 0;
 		int32 FarFieldComponents = 0;
 		int64 FarFieldCheckDifferences = 0;
+		// G304: the patches in the settled subtrees the far field's last walk skipped.
+		int32 FarFieldPatchesSkipped = 0;
 		// The tick budget (G282): its milliseconds (0: none) and what waited for the next tick: far-field build launches,
 		// lake and river reach meshes still to build, collision components of chunks that left the shell still to destroy.
 		float TickBudgetMs = 0.0f;
