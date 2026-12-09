@@ -24,10 +24,39 @@ struct VOXELGENERATION_API FVoxelColumnHeights
 	TArray<float> Heights;
 	/** The continentalness the height sampled (the biome blend reuses it). */
 	TArray<float> Continentalness;
-	/** sqrt(1 + min(slope^2, 64)) a column; empty unless Request.bSlopeCorrectedDensity (Task 5). */
+	/**
+	 * The steep-face density's divisor a column (FVoxelTerrainShape::SlopeDivisor of its four neighbours' heights, the
+	 * margin's at the chunk's border; D222): the generator divides the column's signed distances by it. Empty unless
+	 * Request.bSlopeCorrectedDensity.
+	 */
 	TArray<float> SlopeDivisors;
+
+	/** The sides of MarginHeights, in its order */
+	enum class EMargin : int32
+	{
+		XMinus = 0,
+		XPlus = 1,
+		YMinus = 2,
+		YPlus = 3,
+	};
+
+	/**
+	 * The heights of the columns one voxel outside the chunk, which its border columns' divisors read; empty unless
+	 * Request.bSlopeCorrectedDensity. ChunkSize a side, the sides in EMargin's order: X = -1 and X = ChunkSize (each at Y 0
+	 * to ChunkSize - 1), then Y = -1 and Y = ChunkSize (each at X 0 to ChunkSize - 1); MarginIndex. Each is the height
+	 * the neighbouring chunk's Build stores for that column, bit for bit where no line or valley reaches it (theirs are
+	 * evaluated in each chunk's own frame).
+	 */
+	TArray<float> MarginHeights;
 	/** The lines' columns: the loop reads their Surfaces (the band, the caves' minimum depth). */
 	FVoxelChunkLineColumns LineColumns;
+
+	/**
+	 * @param Side The side of the chunk
+	 * @param Along The column's index along the side: its Y on an X side, its X on a Y side
+	 * @return The column's index in MarginHeights
+	 */
+	int32 MarginIndex(EMargin Side, int32 Along) const { return static_cast<int32>(Side) * ChunkSize + Along; }
 
 	/**
 	 * Works out a chunk's columns: per column the 2D terrain noise, the continentalness' modulation, the island's edge
@@ -36,7 +65,8 @@ struct VOXELGENERATION_API FVoxelColumnHeights
 	 * @param WorldMode The heightmap world mode generation made for the request (InfinitePlane or IslandBowl); its
 	 *        terrain parameters, and the island's, are read
 	 * @param BiomeSnapshot The continentalness snapshot of the request's biomes (FVoxelBiomeSnapshot::FromConfig)
-	 * @param Out The columns; on a planet world mode, logged as an error and left empty
+	 * @param Out The columns; on a planet world mode, logged as an error and left empty. With the request's
+	 *        bSlopeCorrectedDensity also the margin's heights and each column's slope divisor
 	 */
 	static void Build(const FVoxelNoiseGenerationRequest& Request, const IVoxelWorldMode& WorldMode,
 		const FVoxelBiomeSnapshot& BiomeSnapshot, FVoxelColumnHeights& Out);

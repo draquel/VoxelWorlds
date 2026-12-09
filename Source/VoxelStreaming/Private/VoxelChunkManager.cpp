@@ -5390,9 +5390,16 @@ void UVoxelChunkManager::GatherConditioningForChunk(const FIntVector& ChunkCoord
 		return;
 	}
 
-	const FBox2D ChunkRegion(
+	FBox2D ChunkRegion(
 		FVector2D(ChunkOrigin.X, ChunkOrigin.Y),
 		FVector2D(ChunkOrigin.X + ChunkWorldSize, ChunkOrigin.Y + ChunkWorldSize));
+	if (WorldMode.IsValid() && WorldMode->UsesSlopeCorrectedDensity())
+	{
+		// The steep-face density reads the height one voxel outside the chunk (FVoxelColumnHeights' margin columns): the
+		// zones and lines that reach only those columns are the chunk's too (the terrain variety plan, task 5). Only with
+		// the flag: a world without it gathers the set it had.
+		ChunkRegion = ChunkRegion.ExpandBy(Configuration->VoxelSize);
+	}
 
 	GatherConditioningForRegion(ChunkRegion, EVoxelConditioningGather::Complete, Out);
 }

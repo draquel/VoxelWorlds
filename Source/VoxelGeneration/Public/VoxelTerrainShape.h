@@ -28,4 +28,18 @@ struct VOXELGENERATION_API FVoxelTerrainShape
 	 * @return "TerrainShape=1:%08X" (the version and the settings' hash) when UsesSlopeCorrectedDensity, else empty
 	 */
 	static FString GetFingerprintTerm(const UVoxelWorldConfiguration& Config);
+
+	/**
+	 * The steep-face density's divisor of a column (D222): the density is made from the vertical distance to the column's
+	 * height over it, so across a steep face it ramps across the face. sqrt(1 + min(Gx^2 + Gy^2,
+	 * VOXELGEN_MAX_DENSITY_SLOPE^2)), Gx = (HeightXPlus - HeightXMinus) / (2 * VoxelSize), Gy likewise: the shader's
+	 * SlopeDensityDivisor, the same operations in the same order.
+	 * @param HeightXMinus The height of the column at -1 voxel in X
+	 * @param HeightXPlus The height of the column at +1 voxel in X
+	 * @param HeightYMinus The height of the column at -1 voxel in Y
+	 * @param HeightYPlus The height of the column at +1 voxel in Y
+	 * @param VoxelSize The voxel size (the columns' spacing)
+	 * @return The divisor, in [1, sqrt(1 + VOXELGEN_MAX_DENSITY_SLOPE^2)]
+	 */
+	static float SlopeDivisor(float HeightXMinus, float HeightXPlus, float HeightYMinus, float HeightYPlus, float VoxelSize);
 };

@@ -8,6 +8,7 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
 #include "IVoxelWorldMode.h"
+#include "InfinitePlaneWorldMode.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -18,6 +19,8 @@
 //   has the save fingerprint's term; one that names none, names one with the flag off, or is a planet or a block world
 //   has the fingerprint it had; the generation version does not move.
 // - Generation.TerrainShape.Flag: the flag reaches the generation request and the world mode, on the same worlds.
+// - Generation.TerrainShape.SlopeDivisor: the divisor of the steep-face density (task 5): 1 on flat ground,
+//   sqrt(1 + slope^2) on a slope, clamped at slope 8; and a face's density from the divided distance.
 // ---------------------------------------------------------------------------
 
 namespace VoxelTerrainShapeTest
@@ -108,6 +111,20 @@ bool FVoxelTerrainShapeFlagTest::RunTest(const FString& Parameters)
 		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(*Case.Config);
 		TestEqual(FString::Printf(TEXT("%s: the mode's flag"), Case.Name), Mode->UsesSlopeCorrectedDensity(), Case.bExpected);
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainShapeSlopeDivisorTest,
+	"VoxelWorlds.Generation.TerrainShape.SlopeDivisor",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainShapeSlopeDivisorTest::RunTest(const FString& Parameters)
+{
+	TestEqual(TEXT("flat"), FVoxelTerrainShape::SlopeDivisor(500.f, 500.f, 500.f, 500.f, 100.f), 1.0f);
+	TestEqual(TEXT("slope 3 and 4"), FVoxelTerrainShape::SlopeDivisor(0.f, 600.f, 0.f, 800.f, 100.f), 5.09902f, 1e-4f);
+	TestEqual(TEXT("clamped at slope 8"), FVoxelTerrainShape::SlopeDivisor(0.f, 4000.f, 0.f, 0.f, 100.f), 8.06226f, 1e-4f);
+	TestEqual(TEXT("a face at slope 3-4, 2.55 voxels under the height"),
+		FInfinitePlaneWorldMode::SignedDistanceToDensity(255.f / 5.09902f, 100.f), static_cast<uint8>(191));
 	return true;
 }
 
