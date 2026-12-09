@@ -225,6 +225,58 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	// (FVoxelChunkWaterColumns: the level its terrain is compared with, a lake's minimum cave depth).
 	const bool bWaterColumns = !WaterColumns.IsEmpty();
 
+	// The climate and the biome blend once per column (the terrain variety plan, task 4): temperature and moisture are
+	// sampled at the column's (X, Y) with Z = 0, and the temperature's lapse reads the column's height, so the blend and
+	// its dominant biome depend on the column alone. Each column's are worked out here, by the biome configuration when
+	// the chunk has one and by the static registry otherwise, with the same calls and arguments the voxel loop made;
+	// the loop reads them. The dither keys, the materials, the caves and the ores stay per voxel.
+	const bool bBiomeConfigPath = Request.bEnableBiomes && BiomeConfig && BiomeConfig->IsValid();
+	const bool bBiomeRegistryPath = !bBiomeConfigPath && Request.bEnableBiomes;
+	TArray<FBiomeBlend> ColumnBlends;
+	TArray<uint8> ColumnBiomeIDs;
+	if (bBiomeConfigPath || bBiomeRegistryPath)
+	{
+		ColumnBlends.SetNum(ChunkSize * ChunkSize);
+		ColumnBiomeIDs.SetNumZeroed(ChunkSize * ChunkSize);
+		for (int32 Y = 0; Y < ChunkSize; ++Y)
+		{
+			for (int32 X = 0; X < ChunkSize; ++X)
+			{
+				const int32 ColumnIndex = X + Y * ChunkSize;
+				// The column's position as the voxel loop forms it; X and Y alone are read, so Z is 0.
+				const FVector ColumnPos = ChunkWorldPos + FVector(
+					X * VoxelSize,
+					Y * VoxelSize,
+					0.0f
+				);
+				// Sample biome noise at X,Y (2D, constant for a column)
+				// Use 3D function with Z=0 for 2D sampling
+				const FVector BiomeSamplePos(ColumnPos.X, ColumnPos.Y, 0.0f);
+				if (bBiomeConfigPath)
+				{
+					// Shaped as every climate reader shapes it (equalised, the lapse over the column's height)
+					const float TerrainHeight = Columns.Heights[ColumnIndex];
+					const float Continentalness = Columns.Continentalness[ColumnIndex];
+					const float Temperature = BiomeSnapshot.ShapeTemperature(FBM3D(BiomeSamplePos, TempNoiseParams), TerrainHeight, 0.0f, false);
+					const float Moisture = BiomeSnapshot.ShapeMoisture(FBM3D(BiomeSamplePos, MoistureNoiseParams));
+
+					// Get blended biome selection for smooth transitions
+					ColumnBlends[ColumnIndex] = BiomeConfig->GetBiomeBlend(Temperature, Moisture, Continentalness);
+				}
+				else
+				{
+					// Fallback to static registry if no BiomeConfiguration provided
+					const float Temperature = FBM3D(BiomeSamplePos, TempNoiseParams);
+					const float Moisture = FBM3D(BiomeSamplePos, MoistureNoiseParams);
+
+					ColumnBlends[ColumnIndex] = FVoxelBiomeRegistry::GetBiomeBlend(Temperature, Moisture, 0.15f);
+				}
+				// The dominant biome ID
+				ColumnBiomeIDs[ColumnIndex] = ColumnBlends[ColumnIndex].GetDominantBiome();
+			}
+		}
+	}
+
 	for (int32 Z = 0; Z < ChunkSize; ++Z)
 	{
 		for (int32 Y = 0; Y < ChunkSize; ++Y)
@@ -239,9 +291,8 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 				);
 
 				// The column's generated height (the noise, continentalness, the island's falloff, the valleys, the
-				// lines and the zones: FVoxelColumnHeights) and the continentalness it sampled, reused for the biome blend.
+				// lines and the zones: FVoxelColumnHeights); its continentalness went into the column's biome blend above.
 				const float TerrainHeight = Columns.Heights[X + Y * ChunkSize];
-				const float Continentalness = Columns.Continentalness[X + Y * ChunkSize];
 				// The surface the lines leave at this column: the band's material and depth, the caves' minimum depth.
 				const FVoxelChunkLineSurface& LineSurface = bLineSurfaces ? Columns.LineColumns.Surfaces[X + Y * ChunkSize] : NoLineSurface;
 				float LineCaveDepth = LineSurface.MinCaveDepth;
@@ -276,20 +327,11 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 				uint8 MaterialID = 0;
 				uint8 BiomeID = 0;
 
-				if (Request.bEnableBiomes && BiomeConfig && BiomeConfig->IsValid())
+				if (bBiomeConfigPath)
 				{
-					// Sample biome noise at X,Y (2D, constant for a column)
-					// Use 3D function with Z=0 for 2D sampling
-					FVector BiomeSamplePos(WorldPos.X, WorldPos.Y, 0.0f);
-					// Shaped as every climate reader shapes it (equalised, the lapse over the column's height)
-					const float Temperature = BiomeSnapshot.ShapeTemperature(FBM3D(BiomeSamplePos, TempNoiseParams), TerrainHeight, 0.0f, false);
-					const float Moisture = BiomeSnapshot.ShapeMoisture(FBM3D(BiomeSamplePos, MoistureNoiseParams));
-
-					// Get blended biome selection for smooth transitions
-					FBiomeBlend Blend = BiomeConfig->GetBiomeBlend(Temperature, Moisture, Continentalness);
-
-					// Store the dominant biome ID
-					BiomeID = Blend.GetDominantBiome();
+					// The column's biome blend and its dominant biome (the pass before the loop)
+					const FBiomeBlend& Blend = ColumnBlends[X + Y * ChunkSize];
+					BiomeID = ColumnBiomeIDs[X + Y * ChunkSize];
 
 					// Cave carving: subtract density for underground cavities
 					float CaveDensity = 0.0f;
@@ -351,15 +393,11 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 						}
 					}
 				}
-				else if (Request.bEnableBiomes)
+				else if (bBiomeRegistryPath)
 				{
-					// Fallback to static registry if no BiomeConfiguration provided
-					FVector BiomeSamplePos(WorldPos.X, WorldPos.Y, 0.0f);
-					float Temperature = FBM3D(BiomeSamplePos, TempNoiseParams);
-					float Moisture = FBM3D(BiomeSamplePos, MoistureNoiseParams);
-
-					FBiomeBlend Blend = FVoxelBiomeRegistry::GetBiomeBlend(Temperature, Moisture, 0.15f);
-					BiomeID = Blend.GetDominantBiome();
+					// Fallback to static registry if no BiomeConfiguration provided: the column's blend from the pass
+					const FBiomeBlend& Blend = ColumnBlends[X + Y * ChunkSize];
+					BiomeID = ColumnBiomeIDs[X + Y * ChunkSize];
 					MaterialID = FVoxelBiomeRegistry::GetBlendedMaterial(Blend, DepthBelowSurface, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
 					if (LineSurface.HasBandAt(DepthBelowSurface))
 					{
