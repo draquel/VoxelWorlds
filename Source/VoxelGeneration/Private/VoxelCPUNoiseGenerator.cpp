@@ -6,6 +6,7 @@
 #include "VoxelTerrainConditioning.h"
 #include "VoxelChunkLineSegments.h"
 #include "VoxelChunkValleySegments.h"
+#include "VoxelColumnHeights.h"
 #include "InfinitePlaneWorldMode.h"
 #include "IslandBowlWorldMode.h"
 #include "SphericalPlanetWorldMode.h"
@@ -156,15 +157,8 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	const FVoxelChunkWaterColumns& WaterColumns,
 	TArray<FVoxelData>& OutVoxelData)
 {
-	// The one heightmap body (code review CR2, CORE-23): the plane's and the island's differ only in the height step
-	// below (the island composes its edge falloff on the base height); everything else is one text.
-	const FWorldModeTerrainParams& TerrainParams = WorldMode.GetWorldModeType() == EWorldMode::IslandBowl
-		? static_cast<const FIslandBowlWorldMode&>(WorldMode).GetTerrainParams()
-		: static_cast<const FInfinitePlaneWorldMode&>(WorldMode).GetTerrainParams();
-	const FIslandBowlParams* IslandParams = WorldMode.GetWorldModeType() == EWorldMode::IslandBowl
-		? &static_cast<const FIslandBowlWorldMode&>(WorldMode).GetIslandParams()
-		: nullptr;
-
+	// The one heightmap body (code review CR2, CORE-23): the plane's and the island's differ only in the height
+	// (FVoxelColumnHeights: the island composes its edge falloff on the base height); everything else is one text.
 	const int32 ChunkSize = Request.ChunkSize;
 	// Always generate at base VoxelSize for voxel positioning
 	// LOD stride is applied during meshing, not generation
@@ -177,8 +171,8 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	// Get biome configuration (may be null if biomes disabled)
 	const UVoxelBiomeConfiguration* BiomeConfig = Request.BiomeConfiguration;
 
-	// Hoisted continentalness snapshot for the per-voxel height modulation below (plain data; the
-	// per-voxel ComputeEffectiveTerrainParams call takes this instead of the UObject).
+	// Hoisted continentalness snapshot for the columns' height modulation (plain data; ComputeEffectiveTerrainParams
+	// takes this instead of the UObject) and the climate's shaping in the loop.
 	const FVoxelBiomeSnapshot BiomeSnapshot = FVoxelBiomeSnapshot::FromConfig(BiomeConfig);
 
 	// Set up biome noise parameters from configuration
@@ -213,30 +207,19 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 		MoistureNoiseParams.Frequency = 0.00007f;
 	}
 
-	// Terrain conditioning. The lines: the chunk's segment list (the floats the GPU uploads), evaluated once per XY
-	// column here, since a line depends on (X, Y) alone and the loop below computes the height for every voxel: each
-	// column's blends of the height and the surface the lines leave there (the band, the caves' minimum depth). A chunk
-	// no line reaches pays the count test. The zones after them, per voxel as before.
-	FVoxelChunkLineColumns LineColumns;
-	if (Request.Conditioning.Lines.Num() > 0)
+	// The height once per column (the terrain variety plan, task 3): the height depends on (X, Y) alone, so the noise,
+	// the continentalness, the island's falloff, the valleys, the conditioning lines and the zones are worked out for
+	// each column before the loop, which reads the column's height, its continentalness and the surface the lines leave
+	// there (the band, the caves' minimum depth).
+	FVoxelColumnHeights Columns;
+	FVoxelColumnHeights::Build(Request, WorldMode, BiomeSnapshot, Columns);
+	if (Columns.Heights.Num() != ChunkSize * ChunkSize)
 	{
-		FVoxelChunkLineSegments LineSegments;
-		FVoxelChunkLineSegments::Build(Request, LineSegments);
-		LineSegments.EvaluateColumns(ChunkSize, VoxelSize, LineColumns);
+		UE_LOG(LogVoxelGeneration, Error, TEXT("GenerateChunkHeightmap: no column heights for chunk %s; the chunk is left empty"),
+			*Request.ChunkCoord.ToString());
+		return;
 	}
-	const bool bLines = !LineColumns.IsEmpty();
-	// The valleys (the valleys plan, section 6.2): each column's (weight, floor) entries, worked out once, applied to
-	// the column's natural height after the island's falloff and before the lines, as the shader does (Valleys.ush)
-	FVoxelChunkValleyColumns ValleyColumns;
-	if (Request.Valleys.IsValid())
-	{
-		FVoxelChunkValleySegments ValleySegments;
-		FVoxelChunkValleySegments::Build(Request, ValleySegments);
-		ValleySegments.EvaluateColumns(ChunkSize, VoxelSize, ValleyColumns);
-	}
-	const bool bValleys = !ValleyColumns.IsEmpty();
-	const bool bLineSurfaces = LineColumns.HasSurfaces();
-	const bool bZones = Request.Conditioning.Zones.Num() > 0;
+	const bool bLineSurfaces = Columns.LineColumns.HasSurfaces();
 	const FVoxelChunkLineSurface NoLineSurface;
 	// The water over each column: the request's one level, or with a lake or a river reach near the column's own row
 	// (FVoxelChunkWaterColumns: the level its terrain is compared with, a lake's minimum cave depth).
@@ -255,46 +238,12 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					Z * VoxelSize
 				);
 
-				// Sample 2D noise at X,Y (Z=0 for heightmap)
-				float NoiseValue = FInfinitePlaneWorldMode::SampleTerrainNoise2D(
-					WorldPos.X, WorldPos.Y, Request.NoiseParams);
-
-				// Continentalness height modulation — shared with the analytic surface query (the modes' own height)
-				// so spawn / nav / POI placement matches this generated surface. The sampled
-				// continentalness is reused for the biome blend below.
-				float Continentalness = 0.0f;
-				const FWorldModeTerrainParams EffectiveParams =
-					FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(
-						WorldPos.X, WorldPos.Y, TerrainParams,
-						Request.NoiseParams, &BiomeSnapshot, Continentalness);
-
-				// Get terrain height from noise (using potentially modulated params); the island's edge falloff composes
-				// on it (FIslandBowlWorldMode::ComposeTerrainHeight), as its analytic height does.
-				float TerrainHeight = FInfinitePlaneWorldMode::NoiseToTerrainHeight(
-					NoiseValue, EffectiveParams);
-				if (IslandParams)
-				{
-					TerrainHeight = FIslandBowlWorldMode::ComposeTerrainHeight(
-						WorldPos.X, WorldPos.Y, TerrainHeight, *IslandParams);
-				}
-				if (bValleys)
-				{
-					TerrainHeight = ValleyColumns.Apply(X + Y * ChunkSize, TerrainHeight);
-				}
-
-				// Phase 6c: blend the natural height toward the chunk's terrain conditioning (level along lines, flatten
-				// under POIs / claims): the lines' blends at this column, then the zones. Deterministic — the base
-				// terrain IS flat here.
-				if (bLines)
-				{
-					TerrainHeight = LineColumns.Apply(X + Y * ChunkSize, TerrainHeight);
-				}
-				if (bZones)
-				{
-					TerrainHeight = Request.Conditioning.ApplyZonesToHeight(WorldPos.X, WorldPos.Y, TerrainHeight);
-				}
+				// The column's generated height (the noise, continentalness, the island's falloff, the valleys, the
+				// lines and the zones: FVoxelColumnHeights) and the continentalness it sampled, reused for the biome blend.
+				const float TerrainHeight = Columns.Heights[X + Y * ChunkSize];
+				const float Continentalness = Columns.Continentalness[X + Y * ChunkSize];
 				// The surface the lines leave at this column: the band's material and depth, the caves' minimum depth.
-				const FVoxelChunkLineSurface& LineSurface = bLineSurfaces ? LineColumns.Surfaces[X + Y * ChunkSize] : NoLineSurface;
+				const FVoxelChunkLineSurface& LineSurface = bLineSurfaces ? Columns.LineColumns.Surfaces[X + Y * ChunkSize] : NoLineSurface;
 				float LineCaveDepth = LineSurface.MinCaveDepth;
 
 				// The water over this column: whether a body covers it, its level, and over a lake's footprint the
