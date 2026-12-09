@@ -249,14 +249,16 @@ namespace VoxelParityHarness
 
 	// Runs GPU-vs-CPU parity for a configured request across the given LODs. Emits per-LOD stats via AddInfo
 	// and per-channel failures via AddError. Returns true iff every channel passed at every LOD.
-	// Request is taken by value: the helper owns LODLevel across the sweep.
+	// Request is taken by value: the helper owns LODLevel across the sweep. OutMatWhenDensEqPct, when given, receives
+	// each LOD's material(density==) percentage in LODs' order.
 	static bool RunGpuCpuParity(
 		FAutomationTestBase& Test,
 		FVoxelGPUNoiseGenerator& Generator,
 		FVoxelNoiseGenerationRequest Request,
 		const TCHAR* Label,
 		const FParityThresholds& Thr = FParityThresholds(),
-		const TArray<int32>& LODs = { 0, 1, 2 })
+		const TArray<int32>& LODs = { 0, 1, 2 },
+		TArray<float>* OutMatWhenDensEqPct = nullptr)
 	{
 		bool bAllPass = true;
 		for (int32 LOD : LODs)
@@ -325,6 +327,10 @@ namespace VoxelParityHarness
 			const float BiomePct = 100.0f * BiomeMatch / Total;
 			const float MetaPct = 100.0f * MetaMatch / Total;
 			const float MatWhenDensEqPct = DensityEqualCount > 0 ? 100.0f * MatMatchWhenDensEqual / DensityEqualCount : 100.0f;
+			if (OutMatWhenDensEqPct)
+			{
+				OutMatWhenDensEqPct->Add(MatWhenDensEqPct);
+			}
 
 			// A CRC of the GPU output, so a change to the shader that must not move a heightmap's voxels can be checked
 			// bit for bit against the previous build's log (spherical Phase 2 refactored the heightmap branch's helpers).
@@ -2899,10 +2905,37 @@ bool FVoxelGPUvsCPUSlopeDensityParityTest::RunTest(const FString& Parameters)
 
 	FVoxelGPUNoiseGenerator GPUGenerator;
 	GPUGenerator.Initialize();
+	// steep's material threshold: with biomes off the two generators' material bands under the surface differ at a voxel
+	// size other than 100 (the CPU's FInfinitePlaneWorldMode::GetMaterialAtDepth at fixed depths of 100 and 400 uu, the
+	// shader's GetMaterialForInfinitePlane at 1 and 4 voxel sizes; G363), so at 75 a few percent of the near-surface
+	// voxels differ with the flag off as with it on. Its material(density==) threshold is one point under the flag-off
+	// value (97.57 %), rounded down; steep100 checks the materials of the same terrain at the default threshold, and the
+	// flag-off run below checks that the flag makes the agreement no worse.
+	VoxelParityHarness::FParityThresholds SteepThresholds;
+	SteepThresholds.MatWhenDensEq = 96.0f;
 	bool bAllPass = true;
+	TArray<float> SteepOn, SteepOff;
 	for (const FCase& Case : Cases)
 	{
-		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Case.Request, *FString::Printf(TEXT("Slope density %s"), Case.Label));
+		const bool bSteep = FCString::Strcmp(Case.Label, TEXT("steep")) == 0;
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Case.Request, *FString::Printf(TEXT("Slope density %s"), Case.Label),
+			bSteep ? SteepThresholds : VoxelParityHarness::FParityThresholds(), { 0, 1, 2 }, bSteep ? &SteepOn : nullptr);
+		if (bSteep)
+		{
+			// The same request with the flag off: the generators' existing material agreement at voxel size 75
+			FVoxelNoiseGenerationRequest Off = Case.Request;
+			Off.bSlopeCorrectedDensity = false;
+			bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Off, TEXT("Slope density steep, flag off"),
+				SteepThresholds, { 0, 1, 2 }, &SteepOff);
+		}
+	}
+	// The flag does not make steep's material agreement worse: flag on within 0.25 points of flag off at each LOD
+	TestEqual(TEXT("steep: material(density==) measured at 3 LODs with the flag on and off"), SteepOn.Num() * 10 + SteepOff.Num(), 33);
+	for (int32 LOD = 0; LOD < SteepOn.Num() && LOD < SteepOff.Num(); ++LOD)
+	{
+		AddInfo(FString::Printf(TEXT("steep LOD%d: material(density==) %.2f %% with the flag, %.2f %% without"), LOD, SteepOn[LOD], SteepOff[LOD]));
+		TestTrue(*FString::Printf(TEXT("steep LOD%d: the flag does not lower the material agreement by more than 0.25 points"), LOD),
+			SteepOn[LOD] >= SteepOff[LOD] - 0.25f);
 	}
 	GPUGenerator.Shutdown();
 	IslandBiomes->RemoveFromRoot();
