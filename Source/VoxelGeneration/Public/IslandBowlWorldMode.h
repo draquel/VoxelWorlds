@@ -218,6 +218,10 @@ public:
 	virtual void SetValleyNetwork(TSharedPtr<const FVoxelValleyNetwork> InValleys) override { Valleys = MoveTemp(InValleys); }
 	virtual TSharedPtr<const FVoxelValleyNetwork> GetValleyNetwork() const override { return Valleys; }
 
+	/** Whether the density ramps across a steep face (the terrain variety plan, D222) */
+	virtual void SetSlopeCorrectedDensity(bool bInSlopeCorrected) override { bSlopeCorrectedDensity = bInSlopeCorrected; }
+	virtual bool UsesSlopeCorrectedDensity() const override { return bSlopeCorrectedDensity; }
+
 	/**
 	 * This mode's vertical-cull bounds (GetWorldBounds' MinZ / MaxZ): the base continentalness extent, with the minimum
 	 * lowered to the seabed's floor beyond the edge (EdgeHeight - SeabedDepth) when that is deeper.
@@ -389,6 +393,9 @@ private:
 
 	/** The world's valleys (null: none), applied after the island's falloff, before the conditioning (SetValleyNetwork) */
 	TSharedPtr<const FVoxelValleyNetwork> Valleys;
+
+	/** Whether the density ramps across a steep face (SetSlopeCorrectedDensity; D222) */
+	bool bSlopeCorrectedDensity = false;
 
 	/** Practical vertical limits for chunk generation */
 	static constexpr int32 MIN_Z_CHUNKS = -4;

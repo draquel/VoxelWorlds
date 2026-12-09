@@ -3,6 +3,7 @@
 #include "VoxelWorldModeFactory.h"
 #include "VoxelHydrology.h"
 #include "VoxelValleyNetwork.h"
+#include "VoxelTerrainShape.h"
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelNoiseTypes.h"
 #include "VoxelWorldConfiguration.h"
@@ -70,6 +71,9 @@ TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConf
 	// The world's valleys (the valleys plan, D176): a network of its own per mode, a pure function of the
 	// configuration, so every mode made from one configuration carves the same valleys
 	Mode->SetValleyNetwork(FVoxelValleyNetwork::Create(Config));
+	// The terrain shape (the terrain variety plan, D220): the steep-face density, on the plane and the island with
+	// smooth meshing only
+	Mode->SetSlopeCorrectedDensity(FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config));
 	return Mode.ToSharedRef();
 }
 
@@ -155,6 +159,12 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 	{
 		Params.Add(Valleys);
 	}
+	// Terrain shape (the terrain variety plan's D220): a world whose density ramps across a steep face has other
+	// voxels, so a save made without it, or with other settings, is refused. A world that has none has no term.
+	if (const FString TerrainShape = FVoxelTerrainShape::GetFingerprintTerm(Config); !TerrainShape.IsEmpty())
+	{
+		Params.Add(TerrainShape);
+	}
 
 	FVoxelWorldFingerprint Fingerprint;
 	Fingerprint.WorldMode = Config.WorldMode;
@@ -173,6 +183,7 @@ void FVoxelWorldModeFactory::FillGenerationRequest(const UVoxelWorldConfiguratio
 	Request.SeaLevel = TerrainParams.SeaLevel;
 	Request.HeightScale = TerrainParams.HeightScale;
 	Request.BaseHeight = TerrainParams.BaseHeight;
+	Request.bSlopeCorrectedDensity = FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config);
 
 	if (Config.WorldMode == EWorldMode::IslandBowl)
 	{

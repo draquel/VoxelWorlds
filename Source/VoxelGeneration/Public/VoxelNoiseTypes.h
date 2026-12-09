@@ -142,6 +142,12 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	 */
 	TSharedPtr<const FVoxelValleyNetwork> Valleys;
 
+	/**
+	 * The density ramps across a steep face, not straight up (the terrain variety plan, D222): the world mode's flag,
+	 * set by FVoxelWorldModeFactory::FillGenerationRequest. Not a UPROPERTY, like Valleys. Nothing reads it yet.
+	 */
+	bool bSlopeCorrectedDensity = false;
+
 	// ==================== Terrain Conditioning (Phase 6c) ====================
 
 	/**

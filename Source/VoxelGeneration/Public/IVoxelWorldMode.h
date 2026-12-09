@@ -187,6 +187,15 @@ public:
 	virtual TSharedPtr<const FVoxelValleyNetwork> GetValleyNetwork() const { return nullptr; }
 
 	/**
+	 * Whether the density ramps across a steep face (the terrain variety plan, D220, D222). The plane and the island
+	 * keep it; other modes ignore it. Set once, by FVoxelWorldModeFactory::Create, before the mode is shared.
+	 */
+	virtual void SetSlopeCorrectedDensity(bool /*bInSlopeCorrected*/) {}
+
+	/** @return True when the mode's density is slope corrected */
+	virtual bool UsesSlopeCorrectedDensity() const { return false; }
+
+	/**
 	 * Worst-case terrain bounds as altitudes above the datum (GetAltitude), over the whole world (spherical SP-A4; code
 	 * review CR2, CORE-26: the interface's one bounds method). Heightmap modes: their world-Z height bounds
 	 * (GetWorldBounds().MinZ / MaxZ, the authority for vertical chunk-culling) through GetAltitude (Z - SeaLevel); a
