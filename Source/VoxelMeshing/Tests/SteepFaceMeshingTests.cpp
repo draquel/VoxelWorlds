@@ -93,8 +93,11 @@ namespace SteepFaceMeshingTestHelpers
 		OutRms = OutCount > 0 ? static_cast<float>(FMath::Sqrt(SumSq / OutCount)) : 0.0f;
 	}
 
-	/** Meshes the steep plane at LOD 0, 1 and 2 with both ramps through Mesher and checks the vertices' distance from it. */
-	bool RunSteepFaceTest(FAutomationTestBase& Test, IVoxelMesher& Mesher, EVoxelMeshCellDomain Domain)
+	/**
+	 * Meshes the steep plane at LOD 0, 1 and 2 with both ramps through Mesher and checks the vertices' distance from it.
+	 * MinCountLOD2 is the fewest vertices measured at LOD 2 that still counts as a sample (LOD 0 and 1 need more than 50).
+	 */
+	void RunSteepFaceTest(FAutomationTestBase& Test, IVoxelMesher& Mesher, EVoxelMeshCellDomain Domain, int32 MinCountLOD2)
 	{
 		float MaxUp[SteepFaceLODCount] = {};
 		float RmsUp[SteepFaceLODCount] = {};
@@ -104,17 +107,18 @@ namespace SteepFaceMeshingTestHelpers
 		{
 			// Away from the chunk's faces, where the taps clamp (no neighbour data here).
 			const float Margin = 1.5f * (1 << LOD) + 1.0f;
-			// A stride-4 mesh has a vertex per four voxels: the plane's measured patch holds about 30 of them.
-			const int32 MinCount = LOD < 2 ? 50 : 20;
+			const int32 MinCount = LOD < 2 ? 50 : MinCountLOD2;
 			for (int32 Ramp = 0; Ramp < 2; ++Ramp)
 			{
 				const bool bAcross = Ramp == 1;
+				const TCHAR* RampLabel = bAcross ? TEXT("across") : TEXT("up");
 				const FVoxelMeshingRequest Request = CreateSteepFaceRequest(LOD, bAcross, Domain);
 				FChunkMeshData Mesh;
-				Test.TestTrue(*FString::Printf(TEXT("LOD %d, %s: meshing succeeds"), LOD, bAcross ? TEXT("across") : TEXT("up")), Mesher.GenerateMeshCPU(Request, Mesh));
+				Test.TestTrue(*FString::Printf(TEXT("LOD %d, %s: meshing succeeds"), LOD, RampLabel), Mesher.GenerateMeshCPU(Request, Mesh));
 				int32 Count = 0;
 				MeasureSteepFace(Mesh, Request.VoxelSize, Margin, bAcross ? MaxAcross[LOD] : MaxUp[LOD], bAcross ? RmsAcross[LOD] : RmsUp[LOD], Count);
-				Test.TestTrue(*FString::Printf(TEXT("LOD %d, %s: vertices measured (%d)"), LOD, bAcross ? TEXT("across") : TEXT("up"), Count), Count > MinCount);
+				Test.AddInfo(FString::Printf(TEXT("LOD %d, %s: %d vertices measured"), LOD, RampLabel, Count));
+				Test.TestTrue(*FString::Printf(TEXT("LOD %d, %s: vertices measured (%d)"), LOD, RampLabel, Count), Count > MinCount);
 			}
 		}
 		Test.TestTrue(TEXT("control, LOD 0: a ramp straight up puts vertices off a steep face"), RmsUp[0] >= 0.1f);
@@ -124,7 +128,6 @@ namespace SteepFaceMeshingTestHelpers
 		Test.AddInfo(FString::Printf(TEXT("Vertex distance from the plane in voxels, LOD 0/1/2. RMS up: %.4f / %.4f / %.4f; RMS across: %.4f / %.4f / %.4f; max up: %.4f / %.4f / %.4f; max across: %.4f / %.4f / %.4f"),
 			RmsUp[0], RmsUp[1], RmsUp[2], RmsAcross[0], RmsAcross[1], RmsAcross[2],
 			MaxUp[0], MaxUp[1], MaxUp[2], MaxAcross[0], MaxAcross[1], MaxAcross[2]));
-		return true;
 	}
 } // namespace SteepFaceMeshingTestHelpers
 
@@ -142,7 +145,7 @@ bool FSteepFaceMarchingCubesTest::RunTest(const FString& Parameters)
 	Config.bGenerateUVs = true;
 	Config.bCalculateAO = false;
 	Mesher.SetConfig(Config);
-	RunSteepFaceTest(*this, Mesher, EVoxelMeshCellDomain::WholeChunk);
+	RunSteepFaceTest(*this, Mesher, EVoxelMeshCellDomain::WholeChunk, 50);
 	Mesher.Shutdown();
 	return true;
 }
@@ -157,8 +160,9 @@ bool FSteepFaceDualContouringTest::RunTest(const FString& Parameters)
 	FVoxelCPUDualContourMesher Mesher;
 	Mesher.Initialize();
 	Mesher.SetConfig(VoxelMeshingTestFixtures::MakeDCConfig());
-	// The interior pass needs no neighbour data.
-	RunSteepFaceTest(*this, Mesher, EVoxelMeshCellDomain::Interior);
+	// The interior pass needs no neighbour data. At LOD 2 (stride 4) this mesher makes one vertex per cell, so the measured
+	// patch holds about 30 of them where Marching Cubes' several triangles per cell give more than 50: the lower floor.
+	RunSteepFaceTest(*this, Mesher, EVoxelMeshCellDomain::Interior, 20);
 	Mesher.Shutdown();
 	return true;
 }
