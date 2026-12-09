@@ -2801,4 +2801,114 @@ bool FVoxelGPUvsCPUValleyPlanetParityTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// The steep-face density on the GPU (Request.bSlopeCorrectedDensity): within the reach of the surface the density
+// shader divides the signed distance by the slope divisor of the column's four neighbours' heights
+// (GpuHeightmapHeightAt, SlopeDensityDivisor) as the CPU generator does (FVoxelColumnHeights, FVoxelTerrainShape::
+// SlopeDivisor), at LOD 0/1/2 with the harness's default thresholds. The cases: the steep plane 1,000 km from the
+// world's origin at a voxel size of 75 and of 100 (a neighbour's position formed from its column index, a float
+// world position 0.06 uu coarse there), the island's falloff edge with continentalness, a valley floor, and a levelled
+// line on a grade (the segment lists gathered one voxel wider). A CPU run without the flag shows the flag changes the
+// density of at least 1 % of each case's voxels (non-vacuous).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUSlopeDensityParityTest, "VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelGPUvsCPUSlopeDensityParityTest::RunTest(const FString& Parameters)
+{
+	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
+
+	UVoxelBiomeConfiguration* IslandBiomes = VoxelGenerationTestRequests::MakeIslandBowlParityBiomes();
+	UVoxelBiomeConfiguration* DefaultBiomes = VoxelGenerationTestRequests::MakeDefaultParityBiomes();
+
+	struct FCase
+	{
+		const TCHAR* Label;
+		FVoxelNoiseGenerationRequest Request;
+	};
+	TArray<FCase> Cases;
+
+	// The steep plane with its grid origin 1,000 km from the world's, at a voxel size that is not a power of two
+	FVoxelNoiseGenerationRequest Steep = VoxelGenerationTestRequests::MakeSteepPlane();
+	Steep.WorldOrigin = FVector(1000037.5, -1999887.5, 0.0);
+	Cases.Add({ TEXT("steep"), Steep });
+	// The same at a voxel size of 100 and a chunk of 16
+	FVoxelNoiseGenerationRequest Steep100 = Steep;
+	Steep100.VoxelSize = 100.0f;
+	Steep100.ChunkSize = 16;
+	Cases.Add({ TEXT("steep100"), Steep100 });
+	// The island's smooth falloff edge, continentalness on (GPUvsCPUIslandBowlParity's first request)
+	Cases.Add({ TEXT("island"), VoxelGenerationTestRequests::MakeIslandBowlParityRequest(IslandBiomes) });
+	// A valley's side (GPUvsCPUValleyParity's world and request): the first full-taper segment of the plane origin's tiles
+	// cut 6 m or more under the natural height (MakeValleyParityFloorRequest's), the chunk at the carved height halfway
+	// between the floor's edge and the valley's, across the segment's middle. The floor itself is flat: the flag changes
+	// none of its chunk's voxels.
+	const VoxelGenerationTestRequests::FValleyParityWorld ValleyWorld(DefaultBiomes);
+	bool bValleyFound = false;
+	{
+		const FIntPoint OriginTile = ValleyWorld.Network->TileOf(ValleyWorld.Network->CellOf(FVector2D(ValleyWorld.PlaneOrigin)));
+		for (int32 Tile = 0; Tile < 4 && !bValleyFound; ++Tile)
+		{
+			for (const FVoxelValleySegment& Segment : ValleyWorld.Network->GetTile(OriginTile + FIntPoint(Tile % 2, Tile / 2))->Segments)
+			{
+				const FVector2D Middle = FVector2D(0.5 * (Segment.A + Segment.B));
+				const double Floor = 0.5 * (Segment.FloorA + Segment.FloorB);
+				if (ValleyWorld.Ground.Height(Middle.X, Middle.Y) - Floor < 600.0 || Segment.TaperA < 1.0f)
+				{
+					continue;
+				}
+				const FVector2D Across = FVector2D(Segment.B - Segment.A).GetSafeNormal().GetRotated(90.0);
+				const FVector2D P = Middle + Across * (0.5 * (Segment.FloorHalfWidth + Segment.ValleyHalfWidth));
+				const double Carved = ValleyWorld.Network->ApplyToHeight(P.X, P.Y, ValleyWorld.Ground.Height(P.X, P.Y));
+				Cases.Add({ TEXT("valleys"), ValleyWorld.MakeRequest(FVector(P, Carved)) });
+				bValleyFound = true;
+				break;
+			}
+		}
+	}
+	TestTrue(TEXT("valleys: a valley's side was found"), bValleyFound);
+	// A diagonal levelled line on a grade (GPUvsCPULineParity's first site)
+	Cases.Add({ TEXT("lines"), VoxelGenerationTestRequests::MakeLineParityDiagonalRequest(DefaultBiomes) });
+
+	for (FCase& Case : Cases)
+	{
+		Case.Request.bSlopeCorrectedDensity = true;
+	}
+
+	// CPU with the flag against CPU without: each case exercises the divisor
+	FVoxelCPUNoiseGenerator CPUGenerator;
+	CPUGenerator.Initialize();
+	for (const FCase& Case : Cases)
+	{
+		FVoxelNoiseGenerationRequest Without = Case.Request;
+		Without.bSlopeCorrectedDensity = false;
+		TArray<FVoxelData> With, Plain;
+		CPUGenerator.GenerateChunkCPU(Case.Request, With);
+		CPUGenerator.GenerateChunkCPU(Without, Plain);
+		const int32 Total = With.Num();
+		int32 Changed = 0;
+		for (int32 Index = 0; Index < With.Num() && Index < Plain.Num(); ++Index)
+		{
+			Changed += With[Index].Density != Plain[Index].Density ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("%s: chunk (%d, %d, %d), the flag changes the density of %d of %d voxels (%.2f %%)"), Case.Label,
+			Case.Request.ChunkCoord.X, Case.Request.ChunkCoord.Y, Case.Request.ChunkCoord.Z, Changed, Total,
+			Total > 0 ? 100.0 * Changed / Total : 0.0));
+		TestTrue(FString::Printf(TEXT("%s: the CPU gives a chunk with and without the flag"), Case.Label), Total > 0 && Plain.Num() == Total);
+		TestTrue(*FString::Printf(TEXT("%s: the flag changes the density of at least 1 %% of the voxels"), Case.Label), Changed * 100 >= Total);
+	}
+	CPUGenerator.Shutdown();
+
+	FVoxelGPUNoiseGenerator GPUGenerator;
+	GPUGenerator.Initialize();
+	bool bAllPass = true;
+	for (const FCase& Case : Cases)
+	{
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Case.Request, *FString::Printf(TEXT("Slope density %s"), Case.Label));
+	}
+	GPUGenerator.Shutdown();
+	IslandBiomes->RemoveFromRoot();
+	DefaultBiomes->RemoveFromRoot();
+	TestTrue(TEXT("GPU==CPU parity with the steep-face density, across LOD 0/1/2"), bAllPass);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

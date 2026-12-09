@@ -123,6 +123,10 @@ StructuredBuffer<float4> ConditioningLineData;
 int ValleySegmentCount;
 float ValleySeaLevel;
 StructuredBuffer<float4> ValleyData;
+// The steep-face density (FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity), 1 or 0: on a heightmap world, within
+// VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's four
+// neighbours' heights (SlopeDensityDivisor). With it the line and valley segment lists reach one voxel past the chunk.
+uint SlopeCorrectedDensity;
 
 // IslandBowl world-mode params (Phase C) — see IslandFalloff.ush.
 int IslandShape;
@@ -435,6 +439,71 @@ uint ApplyCaveCarve(uint Density, float CaveCarve)
 // SphericalPlanet surface function and per-voxel pipeline (references the planet globals and the helpers above).
 #include "/Plugin/VoxelWorlds/Private/SphericalPlanet.ush"
 
+// ==================== The heightmap column ====================
+
+/** A column's four neighbours, in SlopeDensityDivisor's order: X - 1, X + 1, Y - 1, Y + 1. */
+static const int2 SlopeNeighbourOffsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+
+/**
+ * The generated height of the chunk's column Column on a heightmap world (InfinitePlane, IslandBowl), in the CPU's order
+ * (FVoxelColumnHeights): the continentalness on the terrain params, the terrain noise, NoiseToTerrainHeight, the island's
+ * edge falloff, the valleys, the conditioning lines, the zones. The column may lie one voxel outside the chunk (-1 or
+ * ChunkSize): its position is formed as a voxel's, the chunk's origin plus its index times the voxel size, and its offset
+ * from the origin is what the noise fields and the segment lists (in the chunk's frame) read.
+ *
+ * @param Column The column's index in the chunk, X and Y (-1 to ChunkSize)
+ * @param OutContinentalness The continentalness the height sampled, 0 with it off (the biome blend reads it)
+ * @param OutLineSurface The surface the conditioning lines leave at the column: the band's material and depth, the caves'
+ *        minimum depth
+ * @return The column's generated height (world Z)
+ */
+float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out ConditioningLineSurface OutLineSurface)
+{
+    // The column's world position (X and Y) and its offset from the chunk's origin corner, as MainCS forms a voxel's
+    const float2 ColumnPos = ChunkWorldPosition.xy + float2(Column) * VoxelSize;
+    const float2 ColumnOffset = float2(Column) * VoxelSize;
+    // The 2D fields (terrain, continentalness) sample (X, Y, 0): their origins are the corner's (X, Y, 0).
+    const float3 Offset2D = float3(ColumnOffset.x, ColumnOffset.y, 0.0f);
+
+    // Continentalness height modulation
+    float EffectiveBaseHeight = BaseHeight;
+    float EffectiveHeightScale = HeightScale;
+    OutContinentalness = 0.0;
+    if (ContinentalnessEnabled != 0)
+    {
+        OutContinentalness = GpuApplyContinentalness(Offset2D, EffectiveBaseHeight, EffectiveHeightScale);
+    }
+
+    // The terrain noise at the chunk's terrain origin + the column's offset in the plane, then the height from it.
+    const float TerrainNoise = NoiseFBM3DRidged(TerrainNoiseOrigin, Offset2D,
+        NoiseType, NoiseSeed, NoiseOctaves, NoiseFrequency, NoiseLacunarity, NoisePersistence, NoiseRidged);
+    float TerrainHeight = NoiseToTerrainHeight(TerrainNoise, SeaLevel, EffectiveHeightScale, EffectiveBaseHeight);
+    // IslandBowl: fade the (continentalness-modulated) height toward EdgeHeight at the world edge.
+    if (WorldMode == VOXELGEN_WORLD_MODE_ISLAND_BOWL)
+    {
+        TerrainHeight = ApplyIslandFalloffToHeight(ColumnPos.x, ColumnPos.y, TerrainHeight);
+    }
+    // The valleys (the chunk's valley segments), carved into the natural height before the conditioning.
+    if (ValleySegmentCount > 0)
+    {
+        TerrainHeight = GpuApplyValleys(Offset2D, TerrainHeight);
+    }
+    // Terrain conditioning: the lines (the chunk's segment list, in the chunk's frame), then the zones. The lines also
+    // leave a surface at the column.
+    OutLineSurface.BandMaterial = -1;
+    OutLineSurface.BandDepth = 0.0f;
+    OutLineSurface.MinCaveDepth = 0.0f;
+    if (ConditioningLineSegmentCount > 0)
+    {
+        TerrainHeight = GpuApplyConditioningLines(Offset2D, TerrainHeight, 0.0f, OutLineSurface);
+    }
+    if (ConditioningZoneCount > 0)
+    {
+        TerrainHeight = GpuApplyConditioning(ColumnPos.x, ColumnPos.y, TerrainHeight);
+    }
+    return TerrainHeight;
+}
+
 // ==================== Main Compute Shader ====================
 
 [numthreads(4, 4, 4)]
@@ -482,49 +551,38 @@ void MainCS(
         // The 2D fields (terrain, continentalness, climate) sample (X, Y, 0): their origins are the corner's (X, Y, 0).
         const float3 Offset2D = float3(VoxelOffset.x, VoxelOffset.y, 0.0f);
 
-        // Apply continentalness height modulation
-        float EffectiveBaseHeight = BaseHeight;
-        float EffectiveHeightScale = HeightScale;
-        float ContinentalnessValue = 0.0; // reused for the biome blend below (CPU: shared with height path)
-
-        if (ContinentalnessEnabled != 0)
-        {
-            ContinentalnessValue = GpuApplyContinentalness(Offset2D, EffectiveBaseHeight, EffectiveHeightScale);
-        }
-
-        // Infinite Plane: 2D heightmap-based terrain. Decomposed (vs the monolithic ApplyInfinitePlaneSDF)
-        // so terrain conditioning can flatten the height BEFORE the density is derived — matches the CPU
-        // order: SampleTerrainNoise2D -> NoiseToTerrainHeight -> ApplyToHeight -> CalculateSignedDistance -> density.
-        // The terrain noise at the chunk's terrain origin + the voxel's offset in the plane (MP4: FVoxelNoise's
-        // hashed lattice, split origin and continuous Simplex kernel, as FVoxelCPUNoiseGenerator::FBM3D).
-        float TerrainNoise = NoiseFBM3DRidged(TerrainNoiseOrigin, Offset2D,
-            NoiseType, NoiseSeed, NoiseOctaves, NoiseFrequency, NoiseLacunarity, NoisePersistence, NoiseRidged);
-        float TerrainHeight = NoiseToTerrainHeight(TerrainNoise, SeaLevel, EffectiveHeightScale, EffectiveBaseHeight);
-        // IslandBowl: fade the (continentalness-modulated) height toward EdgeHeight at the world edge.
-        if (WorldMode == VOXELGEN_WORLD_MODE_ISLAND_BOWL)
-        {
-            TerrainHeight = ApplyIslandFalloffToHeight(WorldPos.x, WorldPos.y, TerrainHeight);
-        }
-        // The valleys (the chunk's valley segments), carved into the natural height before the conditioning, as on the CPU.
-        if (ValleySegmentCount > 0)
-        {
-            TerrainHeight = GpuApplyValleys(Offset2D, TerrainHeight);
-        }
-        // Terrain conditioning: the lines (the chunk's segment list, in the chunk's frame), then the zones, as on the CPU.
-        // The lines also leave a surface at this column: the band's material and depth, the caves' minimum depth.
+        // The column's generated height, in the CPU's order (SampleTerrainNoise2D -> NoiseToTerrainHeight -> the island ->
+        // the valleys -> the lines -> the zones -> CalculateSignedDistance -> density), with the continentalness the biome
+        // blend reuses below and the surface the lines leave at this column (the band's material and depth, the caves'
+        // minimum depth).
+        const int2 Column = int2(VoxelCoord.xy);
+        float ContinentalnessValue;
         ConditioningLineSurface LineSurface;
-        LineSurface.BandMaterial = -1;
-        LineSurface.BandDepth = 0.0f;
-        LineSurface.MinCaveDepth = 0.0f;
-        if (ConditioningLineSegmentCount > 0)
+        const float TerrainHeight = GpuHeightmapHeightAt(Column, ContinentalnessValue, LineSurface);
+
+        // The density from the signed distance. With the steep-face density, near the surface, the distance over the
+        // slope divisor of the column's four neighbours' heights (FVoxelColumnHeights' divisors), so across a steep face
+        // the density ramps across the face; the surface does not move. VOXELGEN_DENSITY_REACH_VOXELS or more from the
+        // height the density is saturated whatever the divisor, so the neighbours are sampled only nearer than that, in
+        // one loop (one inlined copy of the height for the four: FXC inlines every call).
+        const float SignedDistance = CalculateSignedDistance(WorldPos.z, TerrainHeight);
+        float DensityDistance = SignedDistance;
+        [branch]
+        if (SlopeCorrectedDensity != 0u && abs(SignedDistance) < VOXELGEN_DENSITY_REACH_VOXELS * EffectiveVoxelSize)
         {
-            TerrainHeight = GpuApplyConditioningLines(Offset2D, TerrainHeight, 0.0f, LineSurface);
+            float NeighbourHeights[4];
+            [loop]
+            for (int Neighbour = 0; Neighbour < 4; ++Neighbour)
+            {
+                float NeighbourContinentalness;
+                ConditioningLineSurface NeighbourLineSurface;
+                NeighbourHeights[Neighbour] = GpuHeightmapHeightAt(Column + SlopeNeighbourOffsets[Neighbour], NeighbourContinentalness,
+                    NeighbourLineSurface);
+            }
+            DensityDistance = SignedDistance / SlopeDensityDivisor(NeighbourHeights[0], NeighbourHeights[1], NeighbourHeights[2],
+                NeighbourHeights[3], EffectiveVoxelSize);
         }
-        if (ConditioningZoneCount > 0)
-        {
-            TerrainHeight = GpuApplyConditioning(WorldPos.x, WorldPos.y, TerrainHeight);
-        }
-        Density = SignedDistanceToDensity(CalculateSignedDistance(WorldPos.z, TerrainHeight), EffectiveVoxelSize);
+        Density = SignedDistanceToDensity(DensityDistance, EffectiveVoxelSize);
 
         // Depth below the terrain surface, in voxels (matches CPU: (TerrainHeight - WorldPos.Z) / VoxelSize).
         float DepthBelowSurface = (TerrainHeight - WorldPos.z) / EffectiveVoxelSize;

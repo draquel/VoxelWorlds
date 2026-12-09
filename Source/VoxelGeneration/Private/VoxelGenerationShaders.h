@@ -129,6 +129,10 @@ public:
 		SHADER_PARAMETER(int32, ValleySegmentCount)
 		SHADER_PARAMETER(float, ValleySeaLevel)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, ValleyData)
+		// The steep-face density (FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity), 1 or 0: on a heightmap world,
+		// within VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's
+		// four neighbours' heights (SlopeDensityDivisor); 0 leaves the density the vertical distance
+		SHADER_PARAMETER(uint32, SlopeCorrectedDensity)
 		// IslandBowl world-mode params (Phase C) — applied when WorldMode == ISLAND_BOWL (2): edge falloff
 		// on the continentalness-modulated height. IslandShape 0=circular/1=rectangle;
 		// IslandFalloffType 0=Linear/1=Smooth/2=Squared/3=Exponential.
