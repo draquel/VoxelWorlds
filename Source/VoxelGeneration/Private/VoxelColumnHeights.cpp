@@ -11,6 +11,68 @@
 #include "InfinitePlaneWorldMode.h"
 #include "IslandBowlWorldMode.h"
 
+namespace VoxelColumnHeightsPrivate
+{
+	/**
+	 * The height of one column, every step but the valleys and the lines, in one place for the chunk's columns and the
+	 * margin's: the 2D terrain noise, the continentalness' modulation, the height from the noise, the island's edge
+	 * falloff, then the caller's valleys and lines (the chunk's columns read their per-column tables, the margin the
+	 * segment lists' point forms), then the zones. A step added to a column's height goes here, so the margin's heights
+	 * stay the neighbouring chunks' own.
+	 */
+	struct FColumnPipeline
+	{
+		const FVoxelNoiseGenerationRequest& Request;
+		const FWorldModeTerrainParams& TerrainParams;
+		const FIslandBowlParams* IslandParams;
+		const FVoxelBiomeSnapshot& BiomeSnapshot;
+		bool bZones;
+
+		/**
+		 * @param WorldPos The column's world position (its Z is not read)
+		 * @param OutContinentalness The continentalness the height sampled
+		 * @param ValleysAndLines float(float Height): the valleys and the lines applied to the height after the island's falloff
+		 * @return The column's generated height
+		 */
+		template <typename FuncType>
+		FORCEINLINE float Height(const FVector& WorldPos, float& OutContinentalness, FuncType&& ValleysAndLines) const
+		{
+			// Sample 2D noise at X,Y (Z=0 for heightmap)
+			const float NoiseValue = FInfinitePlaneWorldMode::SampleTerrainNoise2D(
+				WorldPos.X, WorldPos.Y, Request.NoiseParams);
+
+			// Continentalness height modulation, shared with the analytic surface query (the modes' own height) so spawn,
+			// nav and POI placement match this generated surface. The sampled continentalness is kept for the biome blend.
+			float Continentalness = 0.0f;
+			const FWorldModeTerrainParams EffectiveParams =
+				FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(
+					WorldPos.X, WorldPos.Y, TerrainParams,
+					Request.NoiseParams, &BiomeSnapshot, Continentalness);
+
+			// The terrain height from the noise (with the modulated params); the island's edge falloff composes on it
+			// (FIslandBowlWorldMode::ComposeTerrainHeight), as its analytic height does.
+			float TerrainHeight = FInfinitePlaneWorldMode::NoiseToTerrainHeight(
+				NoiseValue, EffectiveParams);
+			if (IslandParams)
+			{
+				TerrainHeight = FIslandBowlWorldMode::ComposeTerrainHeight(
+					WorldPos.X, WorldPos.Y, TerrainHeight, *IslandParams);
+			}
+
+			// The valleys, then the conditioning lines' blends (level along lines)
+			TerrainHeight = ValleysAndLines(TerrainHeight);
+
+			// Then the zones (flatten under POIs / claims)
+			if (bZones)
+			{
+				TerrainHeight = Request.Conditioning.ApplyZonesToHeight(WorldPos.X, WorldPos.Y, TerrainHeight);
+			}
+			OutContinentalness = Continentalness;
+			return TerrainHeight;
+		}
+	};
+}
+
 void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, const IVoxelWorldMode& WorldMode,
 	const FVoxelBiomeSnapshot& BiomeSnapshot, FVoxelColumnHeights& Out)
 {
@@ -18,8 +80,7 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 	Out.ChunkSize = ChunkSize;
 	Out.Heights.Reset();
 	Out.Continentalness.Reset();
-	// Filled at the end with the steep-face density's flag (the terrain variety plan, task 5); empty without it, and on
-	// every early return.
+	// Filled at the end with the steep-face density's flag; empty without it, and on every early return.
 	Out.SlopeDivisors.Reset();
 	Out.MarginHeights.Reset();
 	Out.LineColumns = FVoxelChunkLineColumns();
@@ -65,7 +126,8 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 		ValleySegments.EvaluateColumns(ChunkSize, VoxelSize, ValleyColumns);
 	}
 	const bool bValleys = !ValleyColumns.IsEmpty();
-	const bool bZones = Request.Conditioning.Zones.Num() > 0;
+	const VoxelColumnHeightsPrivate::FColumnPipeline Pipeline{ Request, TerrainParams, IslandParams, BiomeSnapshot,
+		Request.Conditioning.Zones.Num() > 0 };
 
 	const int32 NumColumns = ChunkSize * ChunkSize;
 	Out.Heights.SetNumUninitialized(NumColumns);
@@ -81,46 +143,22 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 				Y * VoxelSize,
 				0.0f
 			);
-
-			// Sample 2D noise at X,Y (Z=0 for heightmap)
-			const float NoiseValue = FInfinitePlaneWorldMode::SampleTerrainNoise2D(
-				WorldPos.X, WorldPos.Y, Request.NoiseParams);
-
-			// Continentalness height modulation, shared with the analytic surface query (the modes' own height) so spawn,
-			// nav and POI placement match this generated surface. The sampled continentalness is kept for the biome blend.
+			const int32 Column = X + Y * ChunkSize;
 			float Continentalness = 0.0f;
-			const FWorldModeTerrainParams EffectiveParams =
-				FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(
-					WorldPos.X, WorldPos.Y, TerrainParams,
-					Request.NoiseParams, &BiomeSnapshot, Continentalness);
-
-			// The terrain height from the noise (with the modulated params); the island's edge falloff composes on it
-			// (FIslandBowlWorldMode::ComposeTerrainHeight), as its analytic height does.
-			float TerrainHeight = FInfinitePlaneWorldMode::NoiseToTerrainHeight(
-				NoiseValue, EffectiveParams);
-			if (IslandParams)
+			// The valleys' and the lines' per-column tables
+			Out.Heights[Column] = Pipeline.Height(WorldPos, Continentalness, [&](float TerrainHeight)
 			{
-				TerrainHeight = FIslandBowlWorldMode::ComposeTerrainHeight(
-					WorldPos.X, WorldPos.Y, TerrainHeight, *IslandParams);
-			}
-			if (bValleys)
-			{
-				TerrainHeight = ValleyColumns.Apply(X + Y * ChunkSize, TerrainHeight);
-			}
-
-			// Phase 6c: blend the natural height toward the chunk's terrain conditioning (level along lines, flatten under
-			// POIs / claims): the lines' blends at this column, then the zones.
-			if (bLines)
-			{
-				TerrainHeight = Out.LineColumns.Apply(X + Y * ChunkSize, TerrainHeight);
-			}
-			if (bZones)
-			{
-				TerrainHeight = Request.Conditioning.ApplyZonesToHeight(WorldPos.X, WorldPos.Y, TerrainHeight);
-			}
-
-			Out.Heights[X + Y * ChunkSize] = TerrainHeight;
-			Out.Continentalness[X + Y * ChunkSize] = Continentalness;
+				if (bValleys)
+				{
+					TerrainHeight = ValleyColumns.Apply(Column, TerrainHeight);
+				}
+				if (bLines)
+				{
+					TerrainHeight = Out.LineColumns.Apply(Column, TerrainHeight);
+				}
+				return TerrainHeight;
+			});
+			Out.Continentalness[Column] = Continentalness;
 		}
 	}
 
@@ -129,11 +167,9 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 		return;
 	}
 
-	// The steep-face density (the terrain variety plan, task 5; D222): each column's slope divisor from its four
-	// neighbours' heights. A chunk's border columns read the columns one voxel outside it (the margin), worked out here by
-	// the same sequence as the loop above: the noise, the continentalness, the island's falloff, then the valleys' and the
-	// lines' point forms at the column's offset from this chunk's origin (their lists were gathered one voxel wider with
-	// the flag), then the zones.
+	// The steep-face density: each column's slope divisor from its four neighbours' heights. A chunk's border columns read
+	// the columns one voxel outside it (the margin), worked out by the same pipeline, with the valleys' and the lines'
+	// point forms at the column's offset from this chunk's origin (their lists were gathered one voxel wider with the flag).
 	const float ChunkWorldSize = ChunkSize * VoxelSize;
 	auto MarginHeight = [&](const FIntVector& NeighbourOffset, int32 NeighbourX, int32 NeighbourY, int32 X, int32 Y) -> float
 	{
@@ -147,35 +183,21 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 			NeighbourY * VoxelSize,
 			0.0f
 		);
-		const float NoiseValue = FInfinitePlaneWorldMode::SampleTerrainNoise2D(
-			WorldPos.X, WorldPos.Y, Request.NoiseParams);
-		float Continentalness = 0.0f;
-		const FWorldModeTerrainParams EffectiveParams =
-			FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(
-				WorldPos.X, WorldPos.Y, TerrainParams,
-				Request.NoiseParams, &BiomeSnapshot, Continentalness);
-		float TerrainHeight = FInfinitePlaneWorldMode::NoiseToTerrainHeight(
-			NoiseValue, EffectiveParams);
-		if (IslandParams)
-		{
-			TerrainHeight = FIslandBowlWorldMode::ComposeTerrainHeight(
-				WorldPos.X, WorldPos.Y, TerrainHeight, *IslandParams);
-		}
 		// The segment lists are in this chunk's frame: the column's offset from its origin, as EvaluateColumns forms it.
 		const FVector3f Point(static_cast<float>(X) * VoxelSize, static_cast<float>(Y) * VoxelSize, 0.0f);
-		if (ValleySegments.Num() > 0)
+		float Continentalness = 0.0f;
+		return Pipeline.Height(WorldPos, Continentalness, [&](float TerrainHeight)
 		{
-			TerrainHeight = ValleySegments.Apply(Point, TerrainHeight);
-		}
-		if (LineSegments.Num() > 0 && LineSegments.MayReach(Point))
-		{
-			TerrainHeight = LineSegments.Apply(Point, TerrainHeight);
-		}
-		if (bZones)
-		{
-			TerrainHeight = Request.Conditioning.ApplyZonesToHeight(WorldPos.X, WorldPos.Y, TerrainHeight);
-		}
-		return TerrainHeight;
+			if (ValleySegments.Num() > 0)
+			{
+				TerrainHeight = ValleySegments.Apply(Point, TerrainHeight);
+			}
+			if (LineSegments.Num() > 0 && LineSegments.MayReach(Point))
+			{
+				TerrainHeight = LineSegments.Apply(Point, TerrainHeight);
+			}
+			return TerrainHeight;
+		});
 	};
 
 	Out.MarginHeights.SetNumUninitialized(4 * ChunkSize);

@@ -17,17 +17,19 @@
 // ---------------------------------------------------------------------------
 // A chunk's heights worked out once per column (FVoxelColumnHeights; the terrain variety plan, task 3).
 //
-// - Generation.ColumnHeights.Layout: one height and one continentalness a column, no slope divisor (task 5 fills them).
+// - Generation.ColumnHeights.Layout: one height and one continentalness a column, no slope divisor and no margin without the steep-face density's flag.
 // - Generation.ColumnHeights.MatchesGeneratedSurface: every column's height is the generated surface the analytic query
 //   gives at the column (FVoxelSurfaceQuery::GetGeneratedSurface), within 1 uu, on the steep plane, the island, the
 //   valleys, the lines and the zones.
-// - Generation.ColumnHeights.Divisors: with the steep-face density's flag (task 5), a slope divisor a column, each in
-//   [1, sqrt(65)], an interior column's the divisor of its four neighbours' heights; on the steep plane and the island.
+// - Generation.ColumnHeights.Divisors: with the steep-face density's flag, a slope divisor a column, each in [1, sqrt(65)],
+//   every column's the divisor of its four neighbours' heights (Heights inside the chunk, MarginHeights at its border); on
+//   the steep plane and the island.
 // - Generation.ColumnHeights.MarginMatchesNeighbour: with the flag, the height a chunk works out for each column one
 //   voxel outside it (the margin its border columns' divisors read) is, bit for bit, the height the neighbouring chunk's
 //   Build stores for that column: on the steep plane at the origin, far from it (chunks in the hundreds), at a voxel size
-//   whose multiples round in float, and with a zone that reaches only the margin; with a line or the valleys (whose
-//   segment lists are in each chunk's own frame) within 0.1 uu.
+//   whose multiples round in float, with a zone that reaches only the margin, and with the valleys; with a line (whose
+//   segment list is in each chunk's own frame) within 0.001 uu. The zone, the line and the valleys each move some
+//   margin column, so each case compares columns they reach.
 // ---------------------------------------------------------------------------
 
 namespace VoxelColumnHeightsTest
@@ -178,10 +180,15 @@ bool FVoxelColumnHeightsDivisorsTest::RunTest(const FString& Parameters)
 		{
 			return;
 		}
+		if (!TestEqual(FString::Printf(TEXT("%s: four sides of margin columns"), Case), Columns.MarginHeights.Num(), 4 * ChunkSize))
+		{
+			return;
+		}
+		using EMargin = FVoxelColumnHeights::EMargin;
 		float Least = MAX_flt;
 		float Most = -MAX_flt;
 		int32 OutOfRange = 0;
-		int32 Interior = 0;
+		int32 Border = 0;
 		int32 Mismatched = 0;
 		for (int32 Y = 0; Y < ChunkSize; ++Y)
 		{
@@ -195,22 +202,22 @@ bool FVoxelColumnHeightsDivisorsTest::RunTest(const FString& Parameters)
 				{
 					++OutOfRange;
 				}
-				if (X > 0 && X < ChunkSize - 1 && Y > 0 && Y < ChunkSize - 1)
+				// Each neighbour from Heights inside the chunk, from MarginHeights outside it
+				const float XMinus = X > 0 ? Columns.Heights[Column - 1] : Columns.MarginHeights[Columns.MarginIndex(EMargin::XMinus, Y)];
+				const float XPlus = X < ChunkSize - 1 ? Columns.Heights[Column + 1] : Columns.MarginHeights[Columns.MarginIndex(EMargin::XPlus, Y)];
+				const float YMinus = Y > 0 ? Columns.Heights[Column - ChunkSize] : Columns.MarginHeights[Columns.MarginIndex(EMargin::YMinus, X)];
+				const float YPlus = Y < ChunkSize - 1 ? Columns.Heights[Column + ChunkSize] : Columns.MarginHeights[Columns.MarginIndex(EMargin::YPlus, X)];
+				Border += (X == 0 || Y == 0 || X == ChunkSize - 1 || Y == ChunkSize - 1) ? 1 : 0;
+				if (Divisor != FVoxelTerrainShape::SlopeDivisor(XMinus, XPlus, YMinus, YPlus, Request.VoxelSize))
 				{
-					++Interior;
-					const float Expected = FVoxelTerrainShape::SlopeDivisor(Columns.Heights[Column - 1], Columns.Heights[Column + 1],
-						Columns.Heights[Column - ChunkSize], Columns.Heights[Column + ChunkSize], Request.VoxelSize);
-					if (Divisor != Expected)
-					{
-						++Mismatched;
-					}
+					++Mismatched;
 				}
 			}
 		}
 		AddInfo(FString::Printf(TEXT("%s: divisors %.5f to %.5f"), Case, Least, Most));
 		TestEqual(FString::Printf(TEXT("%s: every divisor in [1, 8.0624]"), Case), OutOfRange, 0);
-		TestTrue(FString::Printf(TEXT("%s: interior columns checked"), Case), Interior > 0);
-		TestEqual(FString::Printf(TEXT("%s: an interior column's divisor is its neighbours' heights'"), Case), Mismatched, 0);
+		TestEqual(FString::Printf(TEXT("%s: the border columns checked"), Case), Border, 4 * ChunkSize - 4);
+		TestEqual(FString::Printf(TEXT("%s: every column's divisor is its neighbours' heights' (the margin's at the border)"), Case), Mismatched, 0);
 	};
 
 	Check(TEXT("steep"), Requests::MakeSteepPlane());
@@ -288,6 +295,23 @@ bool FVoxelColumnHeightsMarginTest::RunTest(const FString& Parameters)
 		}
 	};
 
+	// How many margin columns a feature moves: the request's margin against the same request without the feature
+	auto CountReached = [](FVoxelNoiseGenerationRequest With, FVoxelNoiseGenerationRequest Without) -> int32
+	{
+		With.bSlopeCorrectedDensity = true;
+		Without.bSlopeCorrectedDensity = true;
+		FVoxelColumnHeights A;
+		FVoxelColumnHeights B;
+		BuildFor(With, A);
+		BuildFor(Without, B);
+		int32 Reached = 0;
+		for (int32 Index = 0; Index < A.MarginHeights.Num() && Index < B.MarginHeights.Num(); ++Index)
+		{
+			Reached += A.MarginHeights[Index] != B.MarginHeights[Index] ? 1 : 0;
+		}
+		return Reached;
+	};
+
 	Compare(TEXT("steep"), Requests::MakeSteepPlane(), 0.0);
 	{
 		// Far from the origin: the parity cases' grid origin and chunks in the hundreds
@@ -330,7 +354,12 @@ bool FVoxelColumnHeightsMarginTest::RunTest(const FString& Parameters)
 	}
 	{
 		const FHeldRequest Held = Requests::MakeLines();
-		Compare(TEXT("lines"), Held.Request, 0.1);
+		FVoxelNoiseGenerationRequest NoLines = Held.Request;
+		NoLines.Conditioning.Lines.Reset();
+		const int32 Reached = CountReached(Held.Request, NoLines);
+		AddInfo(FString::Printf(TEXT("lines: the line moves %d of %d margin columns"), Reached, 4 * Held.Request.ChunkSize));
+		TestTrue(TEXT("lines: the line reaches some margin column"), Reached > 0);
+		Compare(TEXT("lines"), Held.Request, 0.001);
 	}
 	{
 		bool bFound = false;
@@ -338,7 +367,12 @@ bool FVoxelColumnHeightsMarginTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("valleys: the parity test's first valley floor site is found"), bFound);
 		if (bFound)
 		{
-			Compare(TEXT("valleys"), Held.Request, 0.1);
+			FVoxelNoiseGenerationRequest NoValleys = Held.Request;
+			NoValleys.Valleys.Reset();
+			const int32 Reached = CountReached(Held.Request, NoValleys);
+			AddInfo(FString::Printf(TEXT("valleys: the valleys move %d of %d margin columns"), Reached, 4 * Held.Request.ChunkSize));
+			TestTrue(TEXT("valleys: a valley reaches some margin column"), Reached > 0);
+			Compare(TEXT("valleys"), Held.Request, 0.0);
 		}
 	}
 	return true;

@@ -26,7 +26,7 @@ struct VOXELGENERATION_API FVoxelColumnHeights
 	TArray<float> Continentalness;
 	/**
 	 * The steep-face density's divisor a column (FVoxelTerrainShape::SlopeDivisor of its four neighbours' heights, the
-	 * margin's at the chunk's border; D222): the generator divides the column's signed distances by it. Empty unless
+	 * margin's at the chunk's border): the generator divides the column's signed distances by it. Empty unless
 	 * Request.bSlopeCorrectedDensity.
 	 */
 	TArray<float> SlopeDivisors;

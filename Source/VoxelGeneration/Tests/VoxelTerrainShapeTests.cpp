@@ -19,7 +19,7 @@
 //   has the save fingerprint's term; one that names none, names one with the flag off, or is a planet or a block world
 //   has the fingerprint it had; the generation version does not move.
 // - Generation.TerrainShape.Flag: the flag reaches the generation request and the world mode, on the same worlds.
-// - Generation.TerrainShape.SlopeDivisor: the divisor of the steep-face density (task 5): 1 on flat ground,
+// - Generation.TerrainShape.SlopeDivisor: the divisor of the steep-face density: 1 on flat ground,
 //   sqrt(1 + slope^2) on a slope, clamped at slope 8; and a face's density from the divided distance.
 // ---------------------------------------------------------------------------
 

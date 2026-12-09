@@ -42,8 +42,8 @@ void FVoxelChunkLineSegments::Build(const FVoxelNoiseGenerationRequest& Request,
 	if (Request.bSlopeCorrectedDensity)
 	{
 		// The steep-face density reads the height one voxel outside the chunk (FVoxelColumnHeights' margin columns), so
-		// the list takes the segments that reach those columns too (the terrain variety plan, task 5). Only with the flag:
-		// a world without it keeps the list it had.
+		// the list takes the segments that reach those columns too. Only with the flag: a world without it keeps the list
+		// it had.
 		ChunkBox = ChunkBox.ExpandBy(Request.VoxelSize);
 	}
 	for (int32 Index = 0; Index < Lines.Num(); ++Index)

@@ -221,8 +221,14 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	}
 	const bool bLineSurfaces = Columns.LineColumns.HasSurfaces();
 	const FVoxelChunkLineSurface NoLineSurface;
-	// The steep-face density (the request's flag; D222): a slope divisor a column, empty without the flag.
-	const bool bSlopeDivisors = Columns.SlopeDivisors.Num() > 0;
+	// The steep-face density (the request's flag): a slope divisor a column, empty without the flag. An array of another
+	// size is not read: the chunk takes the vertical distance, with a warning.
+	const bool bSlopeDivisors = Columns.SlopeDivisors.Num() == ChunkSize * ChunkSize;
+	if (!bSlopeDivisors && Columns.SlopeDivisors.Num() > 0)
+	{
+		UE_LOG(LogVoxelGeneration, Warning, TEXT("GenerateChunkHeightmap: %d slope divisors for chunk %s, not %d; the chunk's density takes the vertical distance"),
+			Columns.SlopeDivisors.Num(), *Request.ChunkCoord.ToString(), ChunkSize * ChunkSize);
+	}
 	// The water over each column: the request's one level, or with a lake or a river reach near the column's own row
 	// (FVoxelChunkWaterColumns: the level its terrain is compared with, a lake's minimum cave depth).
 	const bool bWaterColumns = !WaterColumns.IsEmpty();
@@ -317,7 +323,7 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 
 				// Convert to density. With the steep-face density the distance over the column's slope divisor, so across
 				// a steep face the density ramps across the face rather than straight up; its zero, the surface, does not
-				// move, and the depth below the surface and everything after it keep the vertical distance (D222).
+				// move, and the depth below the surface and everything after it keep the vertical distance.
 				uint8 Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(
 					bSlopeDivisors ? SignedDistance / Columns.SlopeDivisors[X + Y * ChunkSize] : SignedDistance, VoxelSize);
 

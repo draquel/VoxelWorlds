@@ -25,7 +25,7 @@ FString FVoxelTerrainShape::GetFingerprintTerm(const UVoxelWorldConfiguration& C
 float FVoxelTerrainShape::SlopeDivisor(float HeightXMinus, float HeightXPlus, float HeightYMinus, float HeightYPlus, float VoxelSize)
 {
 	// The column's gradient by central differences over its four neighbours, its square clamped at the steepest slope
-	// the divisor follows (VoxelGenerationShared.ush); the shader's SlopeDensityDivisor in the same order.
+	// the divisor follows (VoxelGenerationShared.ush). The density shader must use the same formula, constants and order.
 	const float Gx = (HeightXPlus - HeightXMinus) / (2.0f * VoxelSize);
 	const float Gy = (HeightYPlus - HeightYMinus) / (2.0f * VoxelSize);
 	const float SlopeSquared = FMath::Min(Gx * Gx + Gy * Gy, VOXELGEN_MAX_DENSITY_SLOPE * VOXELGEN_MAX_DENSITY_SLOPE);

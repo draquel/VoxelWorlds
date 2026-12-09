@@ -14,7 +14,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 // ---------------------------------------------------------------------------
-// The steep-face density on the CPU (the terrain variety plan, task 5; D222): with the request's flag, a voxel's density
+// The steep-face density on the CPU: with the request's flag, a voxel's density
 // is made from its vertical distance to the column's height over the column's slope divisor, so across a steep face the
 // horizontal edges of the grid cross the surface on the density's ramp, not between two saturated voxels.
 //
