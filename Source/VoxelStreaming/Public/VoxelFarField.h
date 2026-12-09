@@ -464,6 +464,47 @@ struct VOXELSTREAMING_API FVoxelFarFieldFrame
 	 */
 	bool IsCulled(const FVector& Camera, const FVoxelFarFieldFootprint& Footprint, float MaxAltitude) const;
 
+	// ---- The settled subtrees' margins (G304) ----
+
+	/**
+	 * How far IsCulled's answer for a footprint lies from changing: on a plane the distance (uu) the camera's distance to it
+	 * along the plane lies from the far distance (any camera that moved less gives the same answer); on a planet the angle
+	 * (radians) its horizon test lies from its threshold, which a camera move changes by at most HorizonDrift. Zero when no
+	 * margin can be kept (a camera under the occluding sphere).
+	 *
+	 * @param Camera The camera
+	 * @param Footprint The patch's footprint
+	 * @param MaxAltitude The highest the patch draws, as IsCulled is given it
+	 * @param bOutAngle Set: the margin is an angle (a planet's horizon), not a distance
+	 * @return The margin (a huge value when no move can change the answer)
+	 */
+	double CullMargin(const FVector& Camera, const FVoxelFarFieldFootprint& Footprint, float MaxAltitude, bool& bOutAngle) const;
+
+	/**
+	 * The most a camera move can change a planet's horizon test (the angle between the camera's direction and a footprint's,
+	 * less the angle the camera sees the occluder out to), for any footprint: the direction's largest turn and the largest
+	 * change of the horizon's angle over the move.
+	 *
+	 * @param From The camera the margins were kept for
+	 * @param Move How far the camera moved since (uu)
+	 * @return The change's bound (radians); 0 on a plane, a huge value when the move may reach under the occluder
+	 */
+	double HorizonDrift(const FVector& From, double Move) const;
+
+	/**
+	 * How far a ground distance lies from a threshold, in the measure GroundMove moves: along a plane the difference (uu); on
+	 * a planet the difference over the ground radius (radians: the distances are the ground radius times an angle, and the
+	 * ground radius changes as the viewer walks).
+	 */
+	double GroundMargin(const FGround& Ground, double Distance, double Threshold) const;
+
+	/**
+	 * The most a comparison of GroundDistanceMin or GroundDistanceMax with a threshold up to ThresholdMax can move between two
+	 * grounds, in GroundMargin's measure: along a plane the ground point's move; on a planet the angle between the directions
+	 * and the threshold's change as an angle with the ground radius's.
+	 */
+	double GroundMove(const FGround& From, const FGround& To, double ThresholdMax) const;
+
 	// ---- Keys ----
 
 	/**
@@ -765,9 +806,19 @@ struct VOXELSTREAMING_API FVoxelFarFieldView
 	bool bSkipUnchanged = false;
 
 	/**
+	 * Skip a settled subtree in a walk (G304; with bSkipUnchanged and ChangedChunks): a patch whose last visit changed
+	 * nothing in its subtree, and whose every decision there (a cull, a split, an edge or prebuild radius, a stand-in without
+	 * a mesh) lay further from changing than the camera and the viewer have moved since, with no time rule due, no chunk
+	 * under it told changed and nothing built, released or invalidated in it, is not visited again: it selects what it did.
+	 * While the camera moves, only the patches near a threshold are visited. False: every walk visits every patch.
+	 */
+	bool bSkipSettledSubtrees = false;
+
+	/**
 	 * The checking mode (G293; tests and gates): every update walks the trees and works out every covered test in full, and
 	 * counts the updates the skip would have got wrong and the covered answers kept that the test changed
-	 * (FVoxelFarField::GetSkipDifferences, GetCoveredDifferences).
+	 * (FVoxelFarField::GetSkipDifferences, GetCoveredDifferences), and the settled subtrees whose visit changed what they
+	 * selected (G304, FVoxelFarField::GetSubtreeSkipDifferences).
 	 */
 	bool bCheck = false;
 };
@@ -894,6 +945,36 @@ public:
 
 		/** Rebuild requested (its zones changed) */
 		bool bDirty = false;
+
+		// ---- G304: its subtree as its last visit left it (FVoxelFarFieldView::bSkipSettledSubtrees) ----
+
+		/** The last visit changed nothing in the subtree and nothing in it changed since (valid at SettleEpoch) */
+		bool bSubtreeSettled = false;
+		uint32 SettleEpoch = 0;
+
+		/** Whether it was a stand-in without a mesh then (its parent's choice: a change ends the settle) */
+		bool bSettledLazy = false;
+
+		/** What the visit returned, and its counts (the covered edge visits and stand-ins under it), its patches */
+		bool bSettledReturn = false;
+		int32 SettledCoveredEdgeVisits = 0;
+		int32 SettledStandIns = 0;
+		int32 SettledStandInMinLevel = -1;
+		int32 SettledPatches = 0;
+
+		/** The camera and the ground point it was visited for, and how far each may move before a decision under it changes */
+		FVector SettledCamera = FVector::ZeroVector;
+		FVoxelFarFieldFrame::FGround SettledGround;
+		double CameraMargin = 0.0;
+		double HorizonMargin = 0.0;
+		double GroundMargin = 0.0;
+
+		/** The earliest time a hide rule under it waits for (CoveredSince of a covered edge patch not yet hidden; +inf: none) */
+		double SettledHideFrom = 0.0;
+
+		/** It read what only the chunk-state version tracks (a water tile, a cover not tracked by changed chunks): settled at that version only */
+		bool bSettledAtVersion = false;
+		int64 SettledVersion = -1;
 	};
 
 	FVoxelFarField();
@@ -1094,6 +1175,15 @@ public:
 	int64 GetSkipDifferences() const { return SkipDifferences; }
 	int64 GetCoveredDifferences() const { return CoveredDifferences; }
 
+	/**
+	 * G304: the last walk's settled subtrees skipped and the patches in them (FVoxelFarFieldView::bSkipSettledSubtrees); and
+	 * in all, the checking mode's subtrees that would have been skipped, and those whose visit changed what they selected.
+	 */
+	int32 GetSubtreesSkipped() const { return SubtreesSkipped; }
+	int32 GetPatchesSkipped() const { return PatchesSkipped; }
+	int64 GetSubtreeSkipChecks() const { return SubtreeSkipChecks; }
+	int64 GetSubtreeSkipDifferences() const { return SubtreeSkipDifferences; }
+
 	/** The checking mode's checks in all: updates the skip would have skipped, and covered answers that would have been kept. */
 	int64 GetSkipChecks() const { return SkipChecks; }
 	int64 GetCoveredChecks() const { return CoveredChecks; }
@@ -1237,6 +1327,33 @@ private:
 	/** Remove a patch from the trees (its chunk index entries with it). */
 	void RemovePatch(uint64 PackedKey);
 
+	// ---- G304: the settled subtrees ----
+
+	/** A visit's selection of a patch and its subtree (Visit's body; Visit adds the settled subtrees around it). */
+	bool VisitPatch(FPatchState& Patch, FVoxelFarFieldChanges& OutChanges);
+
+	/** Whether a patch's subtree is settled and nothing its decisions read moved past their margins since. */
+	bool CanSkipSubtree(const FPatchState& Patch) const;
+
+	/** A settled subtree's visit without the walk: its counts and margins as it left them. @return What its visit returned */
+	bool SkipSubtree(const FPatchState& Patch);
+
+	/** A change to a patch outside its visit (a build, a release, a stale cover): it and its ancestors are not settled. */
+	void Unsettle(FVoxelFarFieldPatchKey Key);
+
+	/** The scan's margins for a patch's decisions this visit: its cull, its split, an edge patch's radii. */
+	void NoteCameraMargin(double Margin);
+	void NoteGroundMargin(double Distance, double Threshold);
+
+	/** How far the ground point moved since a settled visit's, in GroundMargin's measure (the view's radii the thresholds). */
+	double GroundMoveSince(const FVoxelFarFieldFrame::FGround& From) const;
+	void ScanCull(const FPatchState& Patch);
+	void ScanSplit(const FPatchState& Patch);
+	void ScanEdgeRadii(const FPatchState& Patch);
+
+	/** The checking mode: a hash of a subtree's selection (its patches and their flags). */
+	uint32 HashSubtree(const FPatchState& Patch) const;
+
 	/** Count a patch that is not ready to draw, if it is an edge patch (the stand-in figures, VP4). */
 	void NoteUnready(FPatchState& Patch);
 
@@ -1333,6 +1450,33 @@ private:
 
 	/** Flags, patches and covered answers this update changed (beyond what the changes report) */
 	int32 SelectionChanges = 0;
+
+	/**
+	 * G304: the current visit's scan of its subtree: the margins of its decisions (the least), whether it holds something
+	 * pending (an unready patch, a build, a stale cover read at an unchanged version...), what it read at this version only,
+	 * and its patches
+	 */
+	struct FSubtreeScan
+	{
+		double CameraMargin = UE_DOUBLE_BIG_NUMBER;
+		double HorizonMargin = UE_DOUBLE_BIG_NUMBER;
+		double GroundMargin = UE_DOUBLE_BIG_NUMBER;
+		int32 Pending = 0;
+		bool bAtVersion = false;
+		int32 Patches = 0;
+	};
+	FSubtreeScan Scan;
+
+	/** This walk records settled subtrees, and skips them (not in the checking mode, which visits and compares) */
+	bool bSubtreeRecord = false;
+
+	/** Records from an older epoch are void (a walk that recorded none, a reset, the view's parameters changed, an invalidation) */
+	uint32 SettleEpoch = 1;
+
+	int32 SubtreesSkipped = 0;
+	int32 PatchesSkipped = 0;
+	int64 SubtreeSkipChecks = 0;
+	int64 SubtreeSkipDifferences = 0;
 
 	/** The patches drawn after the last update (stable addresses; rebuilt by every update that walks) */
 	TArray<FPatchState*> DrawnPatches;

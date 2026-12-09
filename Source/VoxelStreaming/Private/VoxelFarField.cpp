@@ -685,6 +685,82 @@ bool FVoxelFarFieldFrame::IsCulled(const FVector& Camera, const FVoxelFarFieldFo
 		Footprint.CapDirection, Footprint.CapAngle, Top);
 }
 
+double FVoxelFarFieldFrame::CullMargin(const FVector& Camera, const FVoxelFarFieldFootprint& Footprint, float MaxAltitude, bool& bOutAngle) const
+{
+	if (Settings.bHeightmap)
+	{
+		// IsCulled's far distance against the camera's distance along the plane, which a camera move changes by at most the
+		// move; the world's box is fixed.
+		bOutAngle = false;
+		return Settings.FarDistance > 0.0 ? FMath::Abs(CameraDistanceMin(Camera, Footprint) - Settings.FarDistance) : UE_DOUBLE_BIG_NUMBER;
+	}
+	// IsBelowHorizon's test, its two sides apart: the angle from the camera's direction to the cap's edge, against the angle
+	// the camera sees the occluder out to and the cap's top past it.
+	bOutAngle = true;
+	const double Occluder = Settings.Radius + Settings.MinAltitude - Settings.Sink;
+	if (Occluder <= 0.0)
+	{
+		return UE_DOUBLE_BIG_NUMBER;
+	}
+	const FVector ToCamera = Camera - Settings.Center;
+	const double CameraDistance = ToCamera.Size();
+	if (CameraDistance <= Occluder)
+	{
+		return 0.0;
+	}
+	double Top = Settings.Radius + MaxAltitude;
+	if (Settings.bSea)
+	{
+		Top = FMath::Max(Top, Settings.SeaRadius);
+	}
+	const double CameraAngle = FMath::Acos(FMath::Clamp(Occluder / CameraDistance, -1.0, 1.0));
+	const double TopAngle = Top > Occluder ? FMath::Acos(FMath::Clamp(Occluder / Top, -1.0, 1.0)) : 0.0;
+	const double Angle = VoxelFarFieldPrivate::AngleBetween(ToCamera / CameraDistance, Footprint.CapDirection);
+	return FMath::Abs(Angle - Footprint.CapAngle - (CameraAngle + TopAngle));
+}
+
+double FVoxelFarFieldFrame::HorizonDrift(const FVector& From, double Move) const
+{
+	if (Settings.bHeightmap || Move <= 0.0)
+	{
+		return 0.0;
+	}
+	const double Occluder = Settings.Radius + Settings.MinAltitude - Settings.Sink;
+	if (Occluder <= 0.0)
+	{
+		return 0.0;
+	}
+	const double Distance = (From - Settings.Center).Size();
+	if (Distance - Move <= Occluder)
+	{
+		return UE_DOUBLE_BIG_NUMBER;
+	}
+	// The camera's direction turns by at most asin(Move / Distance); the horizon's angle acos(Occluder / distance) rises with
+	// the distance, which lies within Move of Distance.
+	const double Turn = FMath::Asin(FMath::Min(Move / Distance, 1.0));
+	const double Here = FMath::Acos(FMath::Clamp(Occluder / Distance, -1.0, 1.0));
+	const double Rise = FMath::Acos(FMath::Clamp(Occluder / (Distance + Move), -1.0, 1.0)) - Here;
+	const double Fall = Here - FMath::Acos(FMath::Clamp(Occluder / (Distance - Move), -1.0, 1.0));
+	return Turn + FMath::Max(Rise, Fall);
+}
+
+double FVoxelFarFieldFrame::GroundMargin(const FGround& Ground, double Distance, double Threshold) const
+{
+	const double Margin = FMath::Abs(Distance - Threshold);
+	return Settings.bHeightmap ? Margin : Margin / FMath::Max(Ground.Radius, 1.0);
+}
+
+double FVoxelFarFieldFrame::GroundMove(const FGround& From, const FGround& To, double ThresholdMax) const
+{
+	if (Settings.bHeightmap)
+	{
+		return FVector2D::Distance(From.XY, To.XY);
+	}
+	// A distance over the ground radius is an angle the directions' angle moves; a threshold over it moves with the radius.
+	return VoxelFarFieldPrivate::AngleBetween(From.Direction, To.Direction)
+		+ ThresholdMax * FMath::Abs(1.0 / FMath::Max(To.Radius, 1.0) - 1.0 / FMath::Max(From.Radius, 1.0));
+}
+
 bool FVoxelFarFieldFrame::GetRootKeys(const FVector& Camera, TArray<FVoxelFarFieldPatchKey>& OutKeys) const
 {
 	if (!Settings.bHeightmap)
@@ -1359,6 +1435,9 @@ void FVoxelFarField::Reset()
 	bSettled = false;
 	bInvalidated = true;
 	bLastUpdateSkipped = false;
+	++SettleEpoch;
+	SubtreesSkipped = 0;
+	PatchesSkipped = 0;
 }
 
 FVoxelFarField::FPatchState* FVoxelFarField::FindPatchMutable(uint64 PackedKey)
@@ -1490,6 +1569,12 @@ FIntVector FVoxelFarField::GetChunkOf(const FVector& WorldPoint) const
 bool FVoxelFarField::UpdateCovered(FPatchState& Patch)
 {
 	const bool bCovered = TestCovered(Patch);
+	// G304: an answer the next version change tests again (a stale one, kept at this version, or one older than the changed
+	// chunks' record) settles its subtree at this version only.
+	if (Patch.bCoveredStale || Patch.CoveredVersion < CoveredTrackedSince)
+	{
+		Scan.bAtVersion = true;
+	}
 	// A covered edge patch hides (SetDrawn), and past the prebuild radius stands in without a mesh (IsLazy), once its chunks
 	// have been drawn HideDelay: until then the rule is due at a later update, which a skip must not pass over (G293).
 	if (bCovered && !(View.Time - Patch.CoveredSince >= View.HideDelay))
@@ -1557,6 +1642,8 @@ void FVoxelFarField::MarkChangedChunks()
 				if (FPatchState* Patch = FindPatchMutable(Key))
 				{
 					Patch->bCoveredStale = true;
+					// Its cover is asked again at the next version change: the subtrees over it are walked (G304).
+					Unsettle(Patch->Key);
 				}
 			}
 		}
@@ -1696,6 +1783,8 @@ bool FVoxelFarField::IsLazy(FPatchState& Patch, const FPatchState& Parent)
 		// so it can be lazy (otherwise, released once hidden, it was built again a few seconds later and its parent stood
 		// in over the window for the frames the build took, over and over while the viewer stood still).
 		bMayHaveSea = !WaterTileQuery(Column);
+		// A tile comes and goes with a chunk-state version change, not a changed chunk (G304).
+		Scan.bAtVersion = true;
 	}
 	if (bMayHaveSea)
 	{
@@ -1704,8 +1793,12 @@ bool FVoxelFarField::IsLazy(FPatchState& Patch, const FPatchState& Parent)
 	// Covered is enough wherever the patch lies (VP4); near the window's edge its build is requested meanwhile (Visit),
 	// and nothing stands in for it in the meantime. Past the prebuild radius only once its chunks have been drawn
 	// HideDelay: a chunk that has just appeared fades in over where the patch's mesh would be.
-	return UpdateCovered(Patch)
-		&& (GetGroundDistanceMax(Patch) < View.PrebuildRadius || View.Time - Patch.CoveredSince >= View.HideDelay);
+	const bool bCovered = UpdateCovered(Patch);
+	if (bSubtreeRecord)
+	{
+		NoteGroundMargin(GetGroundDistanceMax(Patch), View.PrebuildRadius);
+	}
+	return bCovered && (GetGroundDistanceMax(Patch) < View.PrebuildRadius || View.Time - Patch.CoveredSince >= View.HideDelay);
 }
 
 bool FVoxelFarField::IsKeptBuilt(const FPatchState& Patch) const
@@ -1733,6 +1826,10 @@ void FVoxelFarField::SetDrawn(FPatchState& Patch)
 	if (bSea && Patch.Key.Level >= Settings.EdgeLevel && Frame.GetColumn(Patch, Column))
 	{
 		bSea = WaterTileQuery ? !WaterTileQuery(Column) : bTerrain;
+		if (WaterTileQuery)
+		{
+			Scan.bAtVersion = true; // a tile comes and goes with a chunk-state version change, not a changed chunk (G304)
+		}
 	}
 	Patch.bDrawSea = bSea;
 	if (Patch.bDrawTerrain || Patch.bDrawSea)
@@ -1751,8 +1848,14 @@ void FVoxelFarField::ClearDrawnSubtree(const FPatchState& Patch)
 	{
 		if (FPatchState* Child = FindPatchMutable(Patch.Key.GetChild(Index).Pack()))
 		{
+			// Drawn until now in this update (its visit drew it at this time; a settled subtree skipped kept its flags, G304).
+			if (Child->bDrawTerrain || Child->bDrawSea)
+			{
+				Child->LastDrawnTime = View.Time;
+			}
 			Child->bDrawTerrain = false;
 			Child->bDrawSea = false;
+			Child->bSubtreeSettled = false;
 			ClearDrawnSubtree(*Child);
 		}
 	}
@@ -1786,6 +1889,7 @@ void FVoxelFarField::ReleasePatch(FPatchState& Patch, FVoxelFarFieldChanges& Out
 	Patch.bAppliedSea = false;
 	++TotalReleased;
 	++SelectionChanges;
+	Unsettle(Patch.Key);
 }
 
 void FVoxelFarField::PruneChildren(FPatchState& Patch, FVoxelFarFieldChanges& OutChanges)
@@ -1810,18 +1914,21 @@ void FVoxelFarField::PruneChildren(FPatchState& Patch, FVoxelFarFieldChanges& Ou
 	Patch.bHasChildren = false;
 }
 
-bool FVoxelFarField::Visit(uint64 PackedKey, FVoxelFarFieldChanges& OutChanges)
+bool FVoxelFarField::VisitPatch(FPatchState& VisitedPatch, FVoxelFarFieldChanges& OutChanges)
 {
-	FPatchState* Patch = FindPatchMutable(PackedKey);
-	if (!Patch)
-	{
-		return false;
-	}
+	FPatchState* Patch = &VisitedPatch;
+	++Scan.Patches;
+	// A rebuild wanted or in flight: its subtree is not settled (G304).
+	Scan.Pending += Patch->bDirty || Patch->bBuilding ? 1 : 0;
 	Patch->bDrawTerrain = false;
 	Patch->bDrawSea = false;
 	const bool bCulledBefore = Patch->bCulled;
 	Patch->bCulled = IsCulled(*Patch);
 	SelectionChanges += Patch->bCulled != bCulledBefore ? 1 : 0;
+	if (bSubtreeRecord)
+	{
+		ScanCull(*Patch);
+	}
 	if (Patch->bCulled)
 	{
 		PruneChildren(*Patch, OutChanges);
@@ -1841,6 +1948,10 @@ bool FVoxelFarField::Visit(uint64 PackedKey, FVoxelFarFieldChanges& OutChanges)
 	if (Patch->bLazy)
 	{
 		++CoveredEdgeVisits;
+		if (bSubtreeRecord)
+		{
+			ScanEdgeRadii(*Patch);
+		}
 		// Near the window's edge it is wanted built for when its chunks unload (VP4): built meanwhile, still drawing nothing.
 		if (IsKeptBuilt(*Patch))
 		{
@@ -1860,6 +1971,10 @@ bool FVoxelFarField::Visit(uint64 PackedKey, FVoxelFarFieldChanges& OutChanges)
 	}
 
 	bool bSplit = WantsSplit(*Patch);
+	if (bSubtreeRecord)
+	{
+		ScanSplit(*Patch);
+	}
 	bool bStandInOverWindow = false;
 	if (!bSplit && Patch->bHasChildren && !Patch->bResident)
 	{
@@ -1885,6 +2000,7 @@ bool FVoxelFarField::Visit(uint64 PackedKey, FVoxelFarFieldChanges& OutChanges)
 			if (!Child)
 			{
 				bCovered = false;
+				++Scan.Pending;
 				continue;
 			}
 			const bool bLazy = IsLazy(*Child, *Patch);
@@ -1925,6 +2041,260 @@ bool FVoxelFarField::Visit(uint64 PackedKey, FVoxelFarFieldChanges& OutChanges)
 	return bWaitsUndrawn;
 }
 
+bool FVoxelFarField::Visit(uint64 PackedKey, FVoxelFarFieldChanges& OutChanges)
+{
+	FPatchState* Patch = FindPatchMutable(PackedKey);
+	if (!Patch)
+	{
+		++Scan.Pending;
+		return false;
+	}
+	if (!bSubtreeRecord)
+	{
+		return VisitPatch(*Patch, OutChanges);
+	}
+	// G304: a settled subtree whose decisions the camera and the viewer have not moved past selects what it did.
+	const bool bMaySkip = CanSkipSubtree(*Patch);
+	if (bMaySkip && !View.bCheck)
+	{
+		return SkipSubtree(*Patch);
+	}
+	// The checking mode visits it and compares with what the skip would have kept.
+	const uint32 HashBefore = bMaySkip ? HashSubtree(*Patch) : 0;
+	const bool bReturnKept = Patch->bSettledReturn;
+	const int32 CoveredEdgeVisitsKept = Patch->SettledCoveredEdgeVisits;
+	const int32 StandInsKept = Patch->SettledStandIns;
+
+	// The subtree's own scan and counts, folded into the enclosing visit's after.
+	const FSubtreeScan Outer = Scan;
+	Scan = FSubtreeScan();
+	const int32 SelectionBefore = SelectionChanges;
+	const int32 RequestsBefore = Requests.Num();
+	const int32 ChangesBefore = OutChanges.Built.Num() + OutChanges.Removed.Num();
+	const int64 CoveredEdgeVisitsBefore = CoveredEdgeVisits;
+	const int32 StandInsBefore = StandInCount;
+	const int32 StandInMinOuter = StandInMinLevel;
+	StandInMinLevel = -1;
+	const double HideFromOuter = PendingHideFrom;
+	PendingHideFrom = TNumericLimits<double>::Max();
+
+	const bool bResult = VisitPatch(*Patch, OutChanges);
+
+	const bool bChanged = SelectionChanges != SelectionBefore || Requests.Num() != RequestsBefore
+		|| OutChanges.Built.Num() + OutChanges.Removed.Num() != ChangesBefore;
+	const int32 SubtreeCoveredEdgeVisits = static_cast<int32>(CoveredEdgeVisits - CoveredEdgeVisitsBefore);
+	const int32 SubtreeStandIns = StandInCount - StandInsBefore;
+	if (bMaySkip)
+	{
+		++SubtreeSkipChecks;
+		const uint32 HashAfter = HashSubtree(*Patch);
+		if (bChanged || Scan.Pending > 0 || HashAfter != HashBefore || bResult != bReturnKept
+			|| SubtreeCoveredEdgeVisits != CoveredEdgeVisitsKept || SubtreeStandIns != StandInsKept)
+		{
+			++SubtreeSkipDifferences;
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.FarFieldCheck: the settled subtree of %s the walk would have skipped changed: %d selection changes, %d requests, %d pending, selection %s, returned %d (kept %d), covered edge visits %d (kept %d), stand-ins %d (kept %d); the camera moved %.1f uu (margin %.1f), the ground %.1f (margin %.1f)"),
+				*Patch->Key.ToString(), SelectionChanges - SelectionBefore, Requests.Num() - RequestsBefore, Scan.Pending,
+				HashAfter != HashBefore ? TEXT("changed") : TEXT("the same"), bResult ? 1 : 0, bReturnKept ? 1 : 0,
+				SubtreeCoveredEdgeVisits, CoveredEdgeVisitsKept, SubtreeStandIns, StandInsKept,
+				FVector::Dist(View.Camera, Patch->SettledCamera), Patch->CameraMargin, GroundMoveSince(Patch->SettledGround), Patch->GroundMargin);
+		}
+	}
+
+	// Its record: settled when its visit changed nothing and nothing in it waits.
+	Patch->bSubtreeSettled = !bChanged && Scan.Pending == 0;
+	Patch->SettleEpoch = SettleEpoch;
+	Patch->bSettledLazy = Patch->bLazy;
+	Patch->bSettledReturn = bResult;
+	Patch->SettledCoveredEdgeVisits = SubtreeCoveredEdgeVisits;
+	Patch->SettledStandIns = SubtreeStandIns;
+	Patch->SettledStandInMinLevel = StandInMinLevel;
+	Patch->SettledPatches = Scan.Patches;
+	Patch->SettledCamera = View.Camera;
+	Patch->SettledGround = Ground;
+	Patch->CameraMargin = Scan.CameraMargin;
+	Patch->HorizonMargin = Scan.HorizonMargin;
+	Patch->GroundMargin = Scan.GroundMargin;
+	Patch->SettledHideFrom = PendingHideFrom;
+	Patch->bSettledAtVersion = Scan.bAtVersion;
+	Patch->SettledVersion = View.ChunkStateVersion;
+
+	StandInMinLevel = StandInMinOuter < 0 ? StandInMinLevel
+		: (StandInMinLevel < 0 ? StandInMinOuter : FMath::Min(StandInMinOuter, StandInMinLevel));
+	PendingHideFrom = FMath::Min(HideFromOuter, PendingHideFrom);
+	const FSubtreeScan Inner = Scan;
+	Scan = Outer;
+	Scan.CameraMargin = FMath::Min(Scan.CameraMargin, Inner.CameraMargin);
+	Scan.HorizonMargin = FMath::Min(Scan.HorizonMargin, Inner.HorizonMargin);
+	Scan.GroundMargin = FMath::Min(Scan.GroundMargin, Inner.GroundMargin);
+	Scan.Pending += Inner.Pending + (bChanged ? 1 : 0);
+	Scan.bAtVersion |= Inner.bAtVersion;
+	Scan.Patches += Inner.Patches;
+	return bResult;
+}
+
+bool FVoxelFarField::CanSkipSubtree(const FPatchState& Patch) const
+{
+	// Margins kept with a little room for rounding: the decisions compare the same quantities another way round.
+	constexpr double DistanceRoom = 0.01;
+	constexpr double AngleRoom = 1.0e-9;
+	if (!Patch.bSubtreeSettled || Patch.SettleEpoch != SettleEpoch || Patch.bLazy != Patch.bSettledLazy)
+	{
+		return false;
+	}
+	if (Patch.bSettledAtVersion && Patch.SettledVersion != View.ChunkStateVersion)
+	{
+		return false;
+	}
+	// A hide rule due under it: the walk hides the patch (or lets it stand in without a mesh) in this update.
+	if (View.Time - Patch.SettledHideFrom >= View.HideDelay)
+	{
+		return false;
+	}
+	const double Move = FVector::Dist(View.Camera, Patch.SettledCamera);
+	if (Move + DistanceRoom >= Patch.CameraMargin)
+	{
+		return false;
+	}
+	if (Patch.HorizonMargin < UE_DOUBLE_BIG_NUMBER && Frame.HorizonDrift(Patch.SettledCamera, Move) + AngleRoom >= Patch.HorizonMargin)
+	{
+		return false;
+	}
+	if (Patch.GroundMargin < UE_DOUBLE_BIG_NUMBER && GroundMoveSince(Patch.SettledGround) + (Settings.bHeightmap ? DistanceRoom : AngleRoom) >= Patch.GroundMargin)
+	{
+		return false;
+	}
+	return true;
+}
+
+bool FVoxelFarField::SkipSubtree(const FPatchState& Patch)
+{
+	// What its visit would add, as it left it; its margins, less what the camera and the ground moved since, bound the
+	// enclosing visit's (its decisions lie at least that far from changing at this update's camera and ground).
+	const double Move = FVector::Dist(View.Camera, Patch.SettledCamera);
+	CoveredEdgeVisits += Patch.SettledCoveredEdgeVisits;
+	StandInCount += Patch.SettledStandIns;
+	if (Patch.SettledStandInMinLevel >= 0)
+	{
+		StandInMinLevel = StandInMinLevel < 0 ? Patch.SettledStandInMinLevel : FMath::Min(StandInMinLevel, Patch.SettledStandInMinLevel);
+	}
+	PendingHideFrom = FMath::Min(PendingHideFrom, Patch.SettledHideFrom);
+	Scan.CameraMargin = FMath::Min(Scan.CameraMargin, Patch.CameraMargin - Move);
+	if (Patch.HorizonMargin < UE_DOUBLE_BIG_NUMBER)
+	{
+		Scan.HorizonMargin = FMath::Min(Scan.HorizonMargin, Patch.HorizonMargin - Frame.HorizonDrift(Patch.SettledCamera, Move));
+	}
+	if (Patch.GroundMargin < UE_DOUBLE_BIG_NUMBER)
+	{
+		Scan.GroundMargin = FMath::Min(Scan.GroundMargin, Patch.GroundMargin - GroundMoveSince(Patch.SettledGround));
+	}
+	Scan.bAtVersion |= Patch.bSettledAtVersion;
+	Scan.Patches += Patch.SettledPatches;
+	++SubtreesSkipped;
+	PatchesSkipped += Patch.SettledPatches;
+	return Patch.bSettledReturn;
+}
+
+void FVoxelFarField::Unsettle(FVoxelFarFieldPatchKey Key)
+{
+	// A settled patch's ancestors are settled (each records after its children, settled only when they are), so the climb
+	// stops at the first one that is not.
+	for (;;)
+	{
+		FPatchState* Patch = FindPatchMutable(Key.Pack());
+		if (!Patch || !Patch->bSubtreeSettled || Patch->SettleEpoch != SettleEpoch)
+		{
+			return;
+		}
+		Patch->bSubtreeSettled = false;
+		if (Key.Level == 0)
+		{
+			return;
+		}
+		Key = Key.GetParent();
+	}
+}
+
+void FVoxelFarField::NoteCameraMargin(double Margin)
+{
+	Scan.CameraMargin = FMath::Min(Scan.CameraMargin, Margin);
+}
+
+void FVoxelFarField::NoteGroundMargin(double Distance, double Threshold)
+{
+	Scan.GroundMargin = FMath::Min(Scan.GroundMargin, Frame.GroundMargin(Ground, Distance, Threshold));
+}
+
+double FVoxelFarField::GroundMoveSince(const FVoxelFarFieldFrame::FGround& From) const
+{
+	return Frame.GroundMove(From, Ground, FMath::Max(1.1 * View.EdgeRadius, View.PrebuildRadius));
+}
+
+void FVoxelFarField::ScanCull(const FPatchState& Patch)
+{
+	bool bAngle = false;
+	const double Margin = Frame.CullMargin(View.Camera, Patch, Patch.bBuilt ? Patch.MaxAltitude : Settings.MaxAltitude, bAngle);
+	if (bAngle)
+	{
+		Scan.HorizonMargin = FMath::Min(Scan.HorizonMargin, Margin);
+	}
+	else
+	{
+		NoteCameraMargin(Margin);
+	}
+}
+
+void FVoxelFarField::ScanSplit(const FPatchState& Patch)
+{
+	// WantsSplit's two tests: the edge radius along the ground, and the error's reach from the camera (it splits nearer).
+	if (Patch.Key.Level >= Settings.EdgeLevel)
+	{
+		return;
+	}
+	if (View.EdgeRadius > 0.0)
+	{
+		NoteGroundMargin(GetGroundDistanceMin(Patch), View.EdgeRadius * (Patch.bHasChildren ? 1.1 : 1.0));
+	}
+	double Error = Patch.Error;
+	if (Settings.bSea && Patch.bHasSea)
+	{
+		Error = FMath::Max(Error, Patch.SeaSag);
+	}
+	const double Threshold = View.MaxScreenError * (Patch.bHasChildren ? 0.7 : 1.0);
+	if (Error > 0.0 && Threshold > 0.0)
+	{
+		const double Reach = Error * View.PixelsPerRadian / Threshold;
+		const double Distance = FMath::Max(FVector::Dist(View.Camera, Patch.BoundsCenter) - Patch.BoundsRadius, 1.0);
+		NoteCameraMargin(FMath::Abs(Distance - Reach));
+	}
+}
+
+void FVoxelFarField::ScanEdgeRadii(const FPatchState& Patch)
+{
+	// IsKeptBuilt's radii for an edge patch (a root is always kept).
+	if (Patch.Key.Level == 0 || Patch.Key.Level < Settings.EdgeLevel)
+	{
+		return;
+	}
+	NoteGroundMargin(GetGroundDistanceMin(Patch), View.EdgeRadius);
+	NoteGroundMargin(GetGroundDistanceMax(Patch), View.PrebuildRadius);
+}
+
+uint32 FVoxelFarField::HashSubtree(const FPatchState& Patch) const
+{
+	const uint32 Flags = (Patch.bDrawTerrain ? 1u : 0u) | (Patch.bDrawSea ? 2u : 0u) | (Patch.bLazy ? 4u : 0u) | (Patch.bCulled ? 8u : 0u)
+		| (Patch.bHasChildren ? 16u : 0u) | (Patch.bResident ? 32u : 0u) | (Patch.bCovered ? 64u : 0u);
+	uint32 Hash = HashCombineFast(GetTypeHash(Patch.Key.Pack()), HashCombineFast(Flags, GetTypeHash(Patch.CoveredSince)));
+	if (Patch.bHasChildren)
+	{
+		for (int32 Index = 0; Index < 4; ++Index)
+		{
+			const FPatchState* Child = FindPatch(Patch.Key.GetChild(Index).Pack());
+			Hash = HashCombineFast(Hash, Child ? HashSubtree(*Child) : 0x9e3779b9u);
+		}
+	}
+	return Hash;
+}
+
 void FVoxelFarField::UpdateRoots(FVoxelFarFieldChanges& OutChanges)
 {
 	TArray<FVoxelFarFieldPatchKey> Keys;
@@ -1960,6 +2330,8 @@ void FVoxelFarField::UpdateRoots(FVoxelFarFieldChanges& OutChanges)
 
 void FVoxelFarField::NoteUnready(FPatchState& Patch)
 {
+	// Waiting for a build: its subtree is not settled (G304).
+	++Scan.Pending;
 	if (Patch.Key.Level < Settings.EdgeLevel)
 	{
 		return;
@@ -2015,6 +2387,7 @@ void FVoxelFarField::ApplyBuild(FPatchState& Patch, const TSharedPtr<FVoxelFarFi
 	Patch.bAppliedSea = false;
 	OutChanges.Built.AddUnique(Patch.Key.Pack());
 	BuiltThisUpdate.Add(Patch.Key.Pack());
+	Unsettle(Patch.Key);
 	++BuiltSinceRead;
 	++TotalBuilt;
 	TotalBuildMs += Mesh->BuildMs;
@@ -2169,6 +2542,8 @@ void FVoxelFarField::SkipUpdate(const FVoxelFarFieldView& InView)
 	StandInUpdates += StandInCount > 0 ? 1 : 0;
 	++SkippedUpdates;
 	bLastUpdateSkipped = true;
+	SubtreesSkipped = 0;
+	PatchesSkipped = 0;
 }
 
 void FVoxelFarField::Update(const FVoxelFarFieldView& InView, TFunctionRef<bool(const FIntVector&)> IsChunkDrawn, FVoxelFarFieldChanges& OutChanges)
@@ -2199,6 +2574,23 @@ void FVoxelFarField::Update(const FVoxelFarFieldView& InView, TFunctionRef<bool(
 	bCameraCut = !bHasLastCamera || FVector::DistSquared(View.Camera, LastCamera) > FMath::Square(Settings.ChunkWorldSize);
 	LastCamera = View.Camera;
 	bHasLastCamera = true;
+	// G304: this walk keeps settled subtrees and skips them while the camera moves, the chunks that changed known. Their
+	// records are void after a walk that keeps none (a cut, the changes not known, the switch off), a change of the view's
+	// parameters (their margins were worked out for the last ones) or an invalidation.
+	bSubtreeRecord = InView.bSkipUnchanged && InView.bSkipSettledSubtrees && InView.ChangedChunks != nullptr
+		&& InView.ChunkStateVersion >= 0 && !bCameraCut;
+	// (The ground radius, which moves as the viewer walks on a planet, is in the ground margins: GroundMove.)
+	const bool bParametersKept = InView.PixelsPerRadian == SettledView.PixelsPerRadian
+		&& InView.MaxScreenError == SettledView.MaxScreenError && InView.EdgeRadius == SettledView.EdgeRadius
+		&& InView.PrebuildRadius == SettledView.PrebuildRadius && InView.HideDelay == SettledView.HideDelay
+		&& InView.ReleaseDelay == SettledView.ReleaseDelay;
+	if (!bSubtreeRecord || !bParametersKept || bInvalidated)
+	{
+		++SettleEpoch;
+	}
+	Scan = FSubtreeScan();
+	SubtreesSkipped = 0;
+	PatchesSkipped = 0;
 	StandInCount = 0;
 	StandInMinLevel = -1;
 	UnreadyCoveredEdge = 0;
@@ -2263,6 +2655,8 @@ void FVoxelFarField::Update(const FVoxelFarFieldView& InView, TFunctionRef<bool(
 		{
 			++DrawnPatchCount;
 			DrawnPatches.Add(&Patch);
+			// Drawn at this time, also in a settled subtree the walk skipped (G304; SetDrawn's, for the patches it visited).
+			Patch.LastDrawnTime = View.Time;
 		}
 		DrawnTerrainCount += Patch.bDrawTerrain ? 1 : 0;
 		DrawnSeaCount += Patch.bDrawSea ? 1 : 0;

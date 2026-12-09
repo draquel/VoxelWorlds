@@ -232,6 +232,19 @@ static TAutoConsoleVariable<int32> CVarFarFieldIncremental(
 	TEXT("  0 = every update walks the trees and every edge patch tests its cover again at each change (as before G293; A/B)"),
 	ECVF_Default);
 
+// G304: a walk while the camera moves skips the subtrees whose decisions it has not moved past (A/B against the walk of every
+// patch; with voxel.World.FarFieldIncremental).
+static TAutoConsoleVariable<int32> CVarFarFieldSubtreeSkip(
+	TEXT("voxel.World.FarFieldSubtreeSkip"),
+	1,
+	TEXT("G304: the far field's walk skips a settled subtree: one whose last visit changed nothing, whose every cull, split,\n")
+	TEXT("edge radius and stand-in lay further from changing than the camera and the viewer have moved since, with no time\n")
+	TEXT("rule due and no chunk under it changed. While the camera moves only the patches near a threshold are visited. The\n")
+	TEXT("selection is the same either way (voxel.World.FarFieldCheck compares). Needs voxel.World.FarFieldIncremental 1.\n")
+	TEXT("  1 = on (default)\n")
+	TEXT("  0 = every walk visits every patch (as before G304; A/B)"),
+	ECVF_Default);
+
 static TAutoConsoleVariable<int32> CVarFarFieldCheck(
 	TEXT("voxel.World.FarFieldCheck"),
 	0,
@@ -1081,7 +1094,8 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 		Timing.FarFieldPatches = FarFieldStats.Patches;
 		Timing.FarFieldDrawn = FarFieldStats.DrawnPatches;
 		Timing.FarFieldComponents = FarFieldStats.Components;
-		Timing.FarFieldCheckDifferences = FarFieldStats.CheckSkipDifferences + FarFieldStats.CheckCoveredDifferences;
+		Timing.FarFieldPatchesSkipped = FarFieldStats.PatchesSkipped;
+		Timing.FarFieldCheckDifferences = FarFieldStats.CheckSkipDifferences + FarFieldStats.CheckCoveredDifferences + FarFieldStats.CheckSubtreeDifferences;
 	}
 
 	// === Water propagation (bounded BFS per frame) ===
@@ -5015,6 +5029,7 @@ void UVoxelChunkManager::UpdateFarField(const FVector& CameraPosition, const FVe
 	// G293: an update that would change nothing is skipped, and the covered tests run over the chunks that changed.
 	const bool bIncremental = CVarFarFieldIncremental.GetValueOnGameThread() != 0;
 	View.bSkipUnchanged = bIncremental;
+	View.bSkipSettledSubtrees = bIncremental && CVarFarFieldSubtreeSkip.GetValueOnGameThread() != 0;
 	View.ChangedChunks = bIncremental && !bFarFieldChangesUnknown ? &FarFieldChangedChunks : nullptr;
 	View.bCheck = CVarFarFieldCheck.GetValueOnGameThread() != 0;
 
@@ -5053,6 +5068,10 @@ void UVoxelChunkManager::UpdateFarField(const FVector& CameraPosition, const FVe
 	Stats.CheckCoveredDifferences = FarField->GetCoveredDifferences();
 	Stats.CheckSkips = FarField->GetSkipChecks();
 	Stats.CheckCovered = FarField->GetCoveredChecks();
+	Stats.SubtreesSkipped = FarField->GetSubtreesSkipped();
+	Stats.PatchesSkipped = FarField->GetPatchesSkipped();
+	Stats.CheckSubtreeSkips = FarField->GetSubtreeSkipChecks();
+	Stats.CheckSubtreeDifferences = FarField->GetSubtreeSkipDifferences();
 	Stats.bActive = true;
 	Stats.bDrawsSea = Settings.bSea;
 	Stats.Patches = FarField->GetPatchCount();
@@ -5123,13 +5142,14 @@ FString UVoxelChunkManager::GetFarFieldDebugString() const
 		const FVoxelFarField::FPatchState* Root = FarField->FindPatch(Key);
 		RootsBuilt += Root && Root->bResident ? 1 : 0;
 	}
-	return FString::Printf(TEXT("%spatches=%d drawn=%d (terrain %d, sea %d) hidden by the voxel window=%d components=%d builds pending=%d built=%lld (%.2f ms each) update %.2f ms, %.1f MB; band level %d (%.0f uu), sink %.0f, sea %s; stand-ins over the window %lld in %lld updates; roots built %d of %d; updates for the frame's camera after a cut %lld; skipped %lld (G293); checked skips %lld and kept covers %lld, differences: skip %lld, covered %lld"),
+	return FString::Printf(TEXT("%spatches=%d drawn=%d (terrain %d, sea %d) hidden by the voxel window=%d components=%d builds pending=%d built=%lld (%.2f ms each) update %.2f ms, %.1f MB; band level %d (%.0f uu), sink %.0f, sea %s; stand-ins over the window %lld in %lld updates; roots built %d of %d; updates for the frame's camera after a cut %lld; skipped %lld (G293); checked skips %lld and kept covers %lld, differences: skip %lld, covered %lld; the last walk skipped %d settled subtree(s) of %d patch(es) (G304), checked %lld, differences %lld"),
 		Settings.bHeightmap ? *FString::Printf(TEXT("heightmap (root tiles of %d chunks, out to %.0f uu) "), Settings.RootChunks, Settings.FarDistance) : TEXT(""),
 		Stats.Patches, Stats.DrawnPatches, Stats.DrawnTerrain, Stats.DrawnSea, Stats.HiddenEdge, Stats.Components, Stats.BuildsPending,
 		Stats.TotalBuilt, Stats.BuildMsMean, Stats.UpdateMs, Stats.MemoryMB, Settings.EdgeLevel, Settings.GetPatchArc(Settings.EdgeLevel),
 		Settings.Sink, Settings.bSea ? TEXT("far field") : (Settings.bHeightmap ? TEXT("tiles / far ocean / none") : TEXT("ocean shell / none")),
 		Stats.TotalStandIns, Stats.StandInUpdates, RootsBuilt, Roots, FarFieldCameraUpdates, Stats.SkippedUpdates,
-		Stats.CheckSkips, Stats.CheckCovered, Stats.CheckSkipDifferences, Stats.CheckCoveredDifferences);
+		Stats.CheckSkips, Stats.CheckCovered, Stats.CheckSkipDifferences, Stats.CheckCoveredDifferences,
+		Stats.SubtreesSkipped, Stats.PatchesSkipped, Stats.CheckSubtreeSkips, Stats.CheckSubtreeDifferences);
 }
 
 FString UVoxelChunkManager::GetFarOceanDebugString() const

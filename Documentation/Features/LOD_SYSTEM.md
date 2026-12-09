@@ -388,6 +388,29 @@ below): before, nothing was drawn past the voxel window but an island's far ocea
   frame) to 0.59 to 0.87 ms (17 to 41), over the twelve seconds after one from 0.54 to 0.59 ms to 0.37 to 0.40. Turning
   the camera costs nothing (the far field reads where the camera is, not where it looks); walking and flying the walk
   still runs every frame (0.26 to 0.31 ms walking), since the camera moves and each update may change the selection.
+- **The walk while the camera moves** (G304, 2026-12-09). A walk skips a settled subtree
+  (`FVoxelFarFieldView::bSkipSettledSubtrees`, `voxel.World.FarFieldSubtreeSkip`, on by default with
+  `voxel.World.FarFieldIncremental`): each visit records with its patch how far each decision under it lies from changing
+  (a cull: the far distance on a plane, the horizon test's angle on a planet; a split: the camera's distance against the
+  error's reach, the edge radius along the ground; an edge patch's edge and prebuild radii), the camera and ground point it
+  was made for, the earliest hide rule waiting under it, whether it read what only the chunk-state version tracks (a water
+  tile, a cover the changed chunks do not track) and what the visit added to the update's counts. A subtree whose visit
+  changed nothing and left nothing waiting (no unready patch, build, request or rebuild) is not visited again while the
+  camera and the ground point have moved less than its margins (on a planet the ground margins are angles, the ground
+  radius's change included; the horizon's drift for a camera move is bounded by `FVoxelFarFieldFrame::HorizonDrift`), no
+  hide rule under it is due, and nothing in it changed: a build applied, a release, a chunk under it told changed, a
+  drawn flag cleared by a parent standing in (`FVoxelFarField::Unsettle` climbs to the first ancestor already unsettled).
+  A walk that keeps no records (a cut, the changed chunks not known) and a change of the view's parameters or an
+  invalidation void them all. A skipped subtree adds what its visit added and bounds its parent's margins by its own less
+  the move, so a parent settles over skipped children. The checking mode visits every subtree the walk would have skipped
+  and counts one whose visit changed what it selected (`FVoxelFarField::GetSubtreeSkipDifferences`; tests
+  `VoxelWorlds.FarField.Incremental.SubtreeSkip`, a walk and a flight on a plane and a planet beside a full-walk twin, and
+  every other twin there with the skip on). Measured with the switch at 0 and 1 by turns in one editor
+  (`Scripts/qa/stream_probe.py`, the probe's `FarPatchesSkipped`): walking on `VoxelDemo` the selection 0.39 to 0.50 ms
+  a frame against 0.19 to 0.23 (835 to 866 of 884 to 930 patches skipped a frame), flying at 30 m/s 0.48 to 0.49 against
+  0.44 (600 of 928 skipped); on `Review_Planet` walking 0.30 to 0.32 against 0.12 to 0.15 (702 to 760 of 714 to 772).
+  What is left is the release and visibility passes over every patch. The checking mode through a walk, a flight, a
+  teleport and a walk found no difference: 5,437,814 skips checked on `VoxelDemo`, 3,310,307 on `Review_Planet`.
 - **Residency.** One patch component (`UVoxelFarFieldPatchComponent`: sections drawn like a procedural mesh's, through
   `FLocalVertexFactory`) per resident patch at the patch's origin (its centre's point on the
   datum, double), vertices as float offsets of the patch's size; a patch hidden for 10 s releases its component and
