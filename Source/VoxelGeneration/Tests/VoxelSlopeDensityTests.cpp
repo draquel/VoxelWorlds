@@ -8,6 +8,13 @@
 #include "VoxelData.h"
 #include "VoxelBiomeSnapshot.h"
 #include "InfinitePlaneWorldMode.h"
+#include "VoxelSurfaceQuery.h"
+#include "VoxelWaterLevels.h"
+#include "VoxelTerrainConditioning.h"
+#include "VoxelTerrainShapeConfiguration.h"
+#include "VoxelWorldConfiguration.h"
+#include "VoxelWorldModeFactory.h"
+#include "IVoxelWorldMode.h"
 #include "VoxelGenerationShared.ush"
 #include "VoxelGenerationTestRequests.h"
 
@@ -29,6 +36,9 @@
 // - Generation.SlopeDensity.Timing: "[GenTiming] steep_slopedensity ms=<mean ms a chunk>", the steep plane with the flag,
 //   measured as the digest measures "steep" (VoxelGenerationDigestTests.cpp): its four chunks generated once, then three
 //   more times timed.
+// - Generation.SlopeDensity.VoxelAtMatchesChunk: on a flagged plane with a flatten zone across the border of two chunks,
+//   the single-voxel reader (FVoxelSurfaceQuery::GenerateVoxelAt) gives the density of the flagged chunk's voxels within
+//   10 voxels of their column's height (within 2 steps, 99 %); a reader of the same world without the flag does not.
 // ---------------------------------------------------------------------------
 
 namespace VoxelSlopeDensityTest
@@ -350,6 +360,110 @@ bool FVoxelSlopeDensityDeepVoxelsTest::RunTest(const FString& Parameters)
 		Check(TEXT("plane_biomes"), Held.Request);
 	}
 	Generator.Shutdown();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelSlopeDensityVoxelAtTest, "VoxelWorlds.Generation.SlopeDensity.VoxelAtMatchesChunk",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FVoxelSlopeDensityVoxelAtTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelSlopeDensityTest;
+	const FVoxelNoiseGenerationRequest Steep = VoxelGenerationTestRequests::MakeSteepPlane();
+
+	// Two worlds of the steep plane's terrain, smooth meshing, naming a terrain shape asset: the flag on and off
+	auto MakeConfig = [&Steep](bool bSlope)
+	{
+		UVoxelTerrainShapeConfiguration* Asset = NewObject<UVoxelTerrainShapeConfiguration>();
+		Asset->Settings.bSlopeCorrectedDensity = bSlope;
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->WorldMode = EWorldMode::InfinitePlane;
+		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->TerrainShapeConfiguration = Asset;
+		Config->NoiseParams = Steep.NoiseParams;
+		Config->SeaLevel = Steep.SeaLevel;
+		Config->HeightScale = Steep.HeightScale;
+		Config->BaseHeight = Steep.BaseHeight;
+		Config->ChunkSize = Steep.ChunkSize;
+		Config->VoxelSize = Steep.VoxelSize;
+		return Config;
+	};
+	const UVoxelWorldConfiguration* OnConfig = MakeConfig(true);
+	const UVoxelWorldConfiguration* OffConfig = MakeConfig(false);
+	const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(*OnConfig);
+	const TSharedRef<IVoxelWorldMode> ControlMode = FVoxelWorldModeFactory::Create(*OffConfig);
+	if (!TestTrue(TEXT("the flagged mode has the flag"), Mode->UsesSlopeCorrectedDensity())
+		|| !TestFalse(TEXT("the control mode has not"), ControlMode->UsesSlopeCorrectedDensity()))
+	{
+		return false;
+	}
+
+	const int32 ChunkSize = Steep.ChunkSize;
+	const float VoxelSize = Steep.VoxelSize;
+	const double BorderX = static_cast<double>(ChunkSize) * VoxelSize;
+	// A flatten zone 600 uu across on the border between chunks (0, 0, Zc) and (1, 0, Zc), Zc the layer the surface crosses there
+	const double NaturalHeight = Mode->GetSurfaceOnUpLine(FVector(BorderX, 0.0, 0.0), Steep.NoiseParams).Position.Z;
+	const int32 LayerZ = FMath::FloorToInt(NaturalHeight / (static_cast<double>(ChunkSize) * VoxelSize));
+	FVoxelNoiseGenerationRequest Base = Steep;
+	FVoxelWorldModeFactory::FillGenerationRequest(*OnConfig, Base);
+	Base.Conditioning = FVoxelConditioning::OfZones({ FVoxelConditioningZone(FVector2D(BorderX, 0.0), 300.0f, 200.0f, static_cast<float>(NaturalHeight) + 400.0f) });
+	if (!TestTrue(TEXT("the request has the flag"), Base.bSlopeCorrectedDensity))
+	{
+		return false;
+	}
+
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	int64 Compared = 0;
+	int64 Close = 0;
+	int64 ControlClose = 0;
+	bool bGenerated = true;
+	for (int32 CX = 0; CX <= 1; ++CX)
+	{
+		FVoxelNoiseGenerationRequest Request = Base;
+		Request.ChunkCoord = FIntVector(CX, 0, LayerZ);
+		FVoxelColumnHeights Columns;
+		FVoxelColumnHeights::Build(Request, *Mode, FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration), Columns);
+		TArray<FVoxelData> Voxels;
+		bGenerated &= Generator.GenerateChunkCPU(Request, Voxels);
+		if (Voxels.Num() != ChunkSize * ChunkSize * ChunkSize || Columns.Heights.Num() != ChunkSize * ChunkSize)
+		{
+			bGenerated = false;
+			continue;
+		}
+		const FVector ChunkWorldPos = Request.GetChunkWorldPosition();
+		for (int32 Z = 0; Z < ChunkSize; ++Z)
+		{
+			for (int32 Y = 0; Y < ChunkSize; ++Y)
+			{
+				for (int32 X = 0; X < ChunkSize; ++X)
+				{
+					const int32 Column = X + Y * ChunkSize;
+					const FVector WorldPos = ChunkWorldPos + FVector(X * VoxelSize, Y * VoxelSize, Z * VoxelSize);
+					if (FMath::Abs(WorldPos.Z - static_cast<double>(Columns.Heights[Column])) > 10.0 * VoxelSize)
+					{
+						continue;
+					}
+					const int32 ChunkDensity = Voxels[Column + Z * ChunkSize * ChunkSize].Density;
+					const FVoxelData Read = FVoxelSurfaceQuery::GenerateVoxelAt(*Mode, WorldPos, VoxelSize, Request.NoiseParams, &Request.Conditioning,
+						nullptr, FVoxelWaterLevels(), false, 0);
+					const FVoxelData ControlRead = FVoxelSurfaceQuery::GenerateVoxelAt(*ControlMode, WorldPos, VoxelSize, Request.NoiseParams, &Request.Conditioning,
+						nullptr, FVoxelWaterLevels(), false, 0);
+					++Compared;
+					Close += FMath::Abs(static_cast<int32>(Read.Density) - ChunkDensity) <= 2 ? 1 : 0;
+					ControlClose += FMath::Abs(static_cast<int32>(ControlRead.Density) - ChunkDensity) <= 2 ? 1 : 0;
+				}
+			}
+		}
+	}
+	Generator.Shutdown();
+
+	AddInfo(FString::Printf(TEXT("layer %d; voxels compared %lld; the reader within 2 steps of the chunk on %lld; a reader without the flag on %lld"),
+		LayerZ, Compared, Close, ControlClose));
+	TestTrue(TEXT("generation succeeds"), bGenerated);
+	TestTrue(TEXT("voxels compared"), Compared > 5000);
+	TestTrue(TEXT("the reader's density is the chunk's (within 2 steps, 99 %)"), Close * 100 >= Compared * 99);
+	// Control: a mode made from the same configuration with the asset's flag off, against the same flagged chunk
+	TestTrue(TEXT("control: without the flag the reader disagrees"), ControlClose * 100 < Compared * 90);
 	return true;
 }
 

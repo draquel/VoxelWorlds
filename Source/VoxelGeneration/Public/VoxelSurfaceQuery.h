@@ -299,7 +299,11 @@ public:
 	 * generated surface on the position's up-line (GetGeneratedSurface: a heightmap's height, a planet's shell), less the
 	 * cave carve where it is solid under the ground (FVoxelCPUNoiseGenerator::CalculateCaveDensity at its depth, for the
 	 * biome generation gives it, under the sea or not). The one single-voxel entry for a reader that needs a voxel its own
-	 * chunk data cannot show (scatter's voxels past a chunk's faces; code review CR2, SCAT-16).
+	 * chunk data cannot show (scatter's voxels past a chunk's faces; code review CR2, SCAT-16). On a heightmap world with
+	 * the steep-face density (IVoxelWorldMode::UsesSlopeCorrectedDensity), a voxel within VOXELGEN_DENSITY_REACH_VOXELS of
+	 * the generated height has its distance divided by the slope divisor of the generated heights one voxel away in X and
+	 * Y (four more GetGeneratedSurface samples with Conditioning), as the chunk makes it; the depth below the surface and
+	 * the cave carve keep the vertical distance. Without the flag, or past the reach, no extra sample is taken.
 	 *
 	 * @param WorldMode World mode
 	 * @param WorldPos The voxel's sample position, as generation samples it

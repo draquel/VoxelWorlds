@@ -13,6 +13,8 @@
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelBiomeRegistry.h"
 #include "VoxelBiomeBlendDither.h"
+#include "VoxelTerrainShape.h"
+#include "VoxelGenerationShared.ush"
 
 namespace
 {
@@ -351,8 +353,22 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 	if (!bPlanet)
 	{
 		const float GeneratedHeight = static_cast<float>(Surface->Position.Z);
-		Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(
-			FInfinitePlaneWorldMode::CalculateSignedDistance(static_cast<float>(WorldPos.Z), GeneratedHeight), VoxelSize);
+		const float SignedDistance = FInfinitePlaneWorldMode::CalculateSignedDistance(static_cast<float>(WorldPos.Z), GeneratedHeight);
+		float DensityDistance = SignedDistance;
+		// The steep-face density: within the reach of the surface the distance goes over the column's slope divisor, from the
+		// generated heights one voxel away in X and Y (the columns a chunk reads, with the same conditioning), as the chunk
+		// does. Past the reach the density is saturated whatever the divisor, so those voxels take no extra sample.
+		if (WorldMode.UsesSlopeCorrectedDensity() && FMath::Abs(SignedDistance) < VOXELGEN_DENSITY_REACH_VOXELS * VoxelSize)
+		{
+			auto NeighbourHeight = [&](double OffsetX, double OffsetY)
+			{
+				return static_cast<float>(GetGeneratedSurface(WorldMode, WorldPos + FVector(OffsetX, OffsetY, 0.0), NoiseParams, Conditioning).Position.Z);
+			};
+			const float SlopeDivisor = FVoxelTerrainShape::SlopeDivisor(NeighbourHeight(-VoxelSize, 0.0), NeighbourHeight(VoxelSize, 0.0),
+				NeighbourHeight(0.0, -VoxelSize), NeighbourHeight(0.0, VoxelSize), VoxelSize);
+			DensityDistance = SignedDistance / SlopeDivisor;
+		}
+		Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(DensityDistance, VoxelSize);
 		DepthBelowSurface = (GeneratedHeight - static_cast<float>(WorldPos.Z)) / VoxelSize;
 		bUnderwater = Over.bWater && GeneratedHeight < Over.Level;
 	}
