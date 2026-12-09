@@ -158,7 +158,8 @@ namespace
 	FAutoConsoleCommandWithWorldAndArgs GVoxelMapCaptureCmd(
 		TEXT("voxel.Map.Capture"),
 		TEXT("Write the explored map tiles around the player to Saved/Screenshots/VoxelMap/<name>.png (north up, centre ")
-		TEXT("marked). Args: [radiusTiles=6] [name=timestamp] [highlightOverlays=0] [centreX centreY] (default: the pawn)."),
+		TEXT("marked). Args: [radiusTiles=6] [name=timestamp] [highlightOverlays=0] [centreX centreY [centreZ=0]] (default: the ")
+		TEXT("pawn; on a planet a fixed centre gives a fixed north, which the pawn's position does not at a pole, G360)."),
 		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 		{
 			UWorld* Target = FindPlayWorld(World);
@@ -173,8 +174,11 @@ namespace
 			const int32 Radius = Args.Num() > 0 ? FCString::Atoi(*Args[0]) : 6;
 			const FString Name = Args.Num() > 1 ? Args[1] : FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
 			const bool bHighlight = Args.Num() > 2 && FCString::Atoi(*Args[2]) != 0;
+			// A planet's capture is north up on the tangent plane at the centre, and north is undefined at a pole: a pawn
+			// settled a few centimetres either side of the axis turns the image 180 degrees (G360). A gate that compares
+			// captures of a planet passes a centre, the Z included.
 			const FVector Centre = Args.Num() > 4
-				? FVector(FCString::Atod(*Args[3]), FCString::Atod(*Args[4]), 0.0)
+				? FVector(FCString::Atod(*Args[3]), FCString::Atod(*Args[4]), Args.Num() > 5 ? FCString::Atod(*Args[5]) : 0.0)
 				: Pawn->GetActorLocation();
 			const FString Path = FPaths::ConvertRelativePathToFull(
 				FPaths::ProjectSavedDir() / TEXT("Screenshots/VoxelMap") / (Name + TEXT(".png")));

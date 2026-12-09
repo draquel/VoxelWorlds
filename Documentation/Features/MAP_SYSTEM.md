@@ -152,8 +152,8 @@ loaded are rebuilt from them, a tile with no edits left is cleared. Only the ser
 server sends them, G273: `EDIT_LAYER.md`, "Edits on network clients") and rebuilds the overlays of its loaded chunks;
 for the rest the server sends its overlays when they change and the client's edits are in step (VoxelCharacterPlugin's
 `UVCMapExplorationComponent`, `vc.Map.OverlayPushSeconds`, D193), which its `ImportEditOverlays` reconciles the same way. `voxel.Map.Redraw [1]` redraws every explored tile (1 rebuilds the overlays too),
-`voxel.Map.Capture [radius] [name] [highlight]` writes the cached tiles around the pawn to a PNG (overlay columns tinted
-with highlight 1). Tests: `VoxelWorlds.Map.EditOverlay.*`, `VoxelWorlds.Map.Tiles.*`.
+`voxel.Map.Capture [radius] [name] [highlight] [centreX centreY [centreZ]]` writes the cached tiles around the pawn, or
+around a centre, to a PNG (overlay columns tinted with highlight 1). Tests: `VoxelWorlds.Map.EditOverlay.*`, `VoxelWorlds.Map.Tiles.*`.
 
 ### The Tile Pyramid (MAP_PYRAMID_PLAN.md P1)
 
@@ -381,7 +381,11 @@ the tile store and its budgets, the queue and the save blobs therefore work unch
   the edited chunks (a ray-box test, a coarse nearest-voxel walk, a trilinear refine), storing altitudes
   (`PlanetFormatVersion` 2; plane overlays stay version 1, byte for byte). Overlays of the other world kind are dropped
   on import.
-- **`voxel.Map.Capture`** on a planet writes a north-up image of the tangent plane around the pawn.
+- **`voxel.Map.Capture`** on a planet writes a north-up image of the tangent plane around the pawn. North is toward the
+  +Z pole (`FVoxelCubeSphere::GetTangentFrame`), so within a few metres of a pole it turns with the bearing from the
+  axis, and two pawns settled either side of it give the same ground turned 180 degrees (G360). A gate that compares a
+  planet's captures passes a centre with its Z (`map_gate.py --centre`); at the pole itself the frame is the fixed
+  fallback, east +Y and north -X.
 - **The widgets** (VoxelCharacterPlugin): the minimap draws the tangent plane under the player (`FVCPlanetMapFrame`, north
   toward the +Z pole, heading-up, latitude and longitude shown) and the world map is a **globe** (decision D11,
   `FVCGlobeProjection`): an orthographic view around a direction, north up, opening on the player, dragged to turn it and
