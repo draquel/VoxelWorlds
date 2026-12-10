@@ -2977,6 +2977,36 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 				Point.FaceType = FaceType;
 				Point.AmbientOcclusion = Voxel.GetAO() & 0x03;
 				Point.ComputeSlopeAngle();
+
+				// The column's topmost crossing in this chunk, with air from it to the top face: on a world with the 3D relief
+				// an overhang the relief made can roof it from the chunk above, which this chunk's data cannot show. Look up past
+				// the top face, a voxel at a time to the column's height plus its reach above (a voxel more), with the
+				// single-voxel reader (generation's voxel there). Solid ground there is a roof over the point, read as a roof
+				// inside the chunk is: the column's top is above it (bFoundColumnTop). No relief, no reach in the column, a top
+				// face over the band, or a point underground already (its flag, or a buried chunk): no scan, as a roof would
+				// change nothing there.
+				if (!bFoundColumnTop && ReliefReachBelow > 0.0f && bKnowVoxelAbove && !bAirAboveIsUnderground && !Voxel.HasUndergroundFlag()
+					&& !(ChunkTopWorldZ < ColumnTerrainHeight - ReliefReachBelow - CoverThreshold))
+				{
+					const double ScanTopZ = ColumnTerrainHeight + ReliefReachAbove + VoxelSize;
+					if (ChunkTopWorldZ <= ScanTopZ)
+					{
+						++OutSurfaceData.ReliefRoofScanColumns;
+						// A crossing in the top layer has already read the voxel on the top face
+						for (int32 ScanZ = Z + 1 < ChunkSize ? ChunkSize : ChunkSize + 1; ChunkWorldOrigin.Z + ScanZ * VoxelSize <= ScanTopZ; ++ScanZ)
+						{
+							++OutSurfaceData.ReliefRoofScanReads;
+							const FVoxelData Above = Context.GetVoxelOutsideChunk(FIntVector(X, Y, ScanZ),
+								ChunkWorldOrigin + FVector(X * VoxelSize, Y * VoxelSize, ScanZ * VoxelSize), VoxelSize, Voxel.BiomeID, &ColumnTerrainHeight);
+							if (Above.IsSolid())
+							{
+								bFoundColumnTop = true;
+								break;
+							}
+						}
+					}
+				}
+
 				if (bDrawnMaterial)
 				{
 					// The material the shader draws here: a material's slope rock on steep ground (G106)

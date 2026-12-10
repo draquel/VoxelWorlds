@@ -28,7 +28,10 @@
 //   column's relief reach of the height; every one is flagged under the relief and refused by a definition whose mask is
 //   Underground (which takes the same point without the flag) and by one whose mask is Surface. On plane_caves with the
 //   relief and every cave layer from 40 voxels, over the chunk columns X, Y 0..1 down to six layers under the band, the cave
-//   floors under the reach are not flagged.
+//   floors under the reach are not flagged. By brute force over the generated voxels (and those of the layer over the
+//   band): every point within the reach with solid ground over it up to the column's height plus its reach above is
+//   flagged, its roof in its own chunk or past its top face (at least 10 of these); no point under open sky is. An info
+//   line "[ReliefScatterTiming]" gives the extraction's median time a chunk and a surface chunk and the roof scan's counts.
 // Pure: the extractor on chunks generated on the CPU.
 // ---------------------------------------------------------------------------
 
@@ -86,6 +89,20 @@ namespace VoxelScatterReliefTestUtils
 		float Height = 0.0f;
 		/** Its column's reach under the height */
 		float Reach = 0.0f;
+		/** Its chunk's layer */
+		int32 ChunkZ = 0;
+	};
+
+	/** What ExtractChunks keeps besides the points */
+	struct FExtraction
+	{
+		/** Every chunk's voxels, and those of the layer over the highest, by chunk coordinate */
+		TMap<FIntVector, TArray<FVoxelData>> Voxels;
+		/** The chunks extracted, in order */
+		TArray<FIntVector> Extracted;
+		/** The roof scan's columns and voxel reads, summed (FChunkSurfaceData) */
+		int64 ScanColumns = 0;
+		int64 ScanReads = 0;
 	};
 
 	/**
@@ -95,9 +112,10 @@ namespace VoxelScatterReliefTestUtils
 	 * @param Columns The chunk columns along X and along Y
 	 * @param ExtraLayersBelow Chunk layers added under the lowest
 	 * @param Out The points
+	 * @param OutExtraction Optional: the voxels (the layer over the highest generated too, not extracted), the chunks and the scan's counts
 	 * @return Whether every chunk generated
 	 */
-	bool ExtractChunks(const FReliefWorld& World, int32 Columns, int32 ExtraLayersBelow, TArray<FExtracted>& Out)
+	bool ExtractChunks(const FReliefWorld& World, int32 Columns, int32 ExtraLayersBelow, TArray<FExtracted>& Out, FExtraction* OutExtraction = nullptr)
 	{
 		const int32 N = World.Request.ChunkSize;
 		const float VoxelSize = World.Request.VoxelSize;
@@ -125,7 +143,7 @@ namespace VoxelScatterReliefTestUtils
 				}
 				const int32 MinZ = FMath::FloorToInt32((Low - World.Request.Relief3D.ReachBelow() - ColumnOrigin.Z) / ChunkWorldSize) - ExtraLayersBelow;
 				const int32 MaxZ = FMath::FloorToInt32((High + World.Request.Relief3D.ReachAbove() - ColumnOrigin.Z) / ChunkWorldSize);
-				for (int32 CZ = MinZ; CZ <= MaxZ; ++CZ)
+				for (int32 CZ = MinZ; CZ <= MaxZ + (OutExtraction ? 1 : 0); ++CZ)
 				{
 					Request.ChunkCoord.Z = CZ;
 					TArray<FVoxelData> Voxels;
@@ -135,10 +153,24 @@ namespace VoxelScatterReliefTestUtils
 						bGenerated = false;
 						continue;
 					}
+					if (OutExtraction)
+					{
+						OutExtraction->Voxels.Add(Request.ChunkCoord, Voxels);
+						if (CZ > MaxZ)
+						{
+							continue; // the brute force's layer over the band
+						}
+						OutExtraction->Extracted.Add(Request.ChunkCoord);
+					}
 					const FVector Origin = Request.GetChunkWorldPosition();
 					FChunkSurfaceData Surface;
 					UVoxelScatterManager::ExtractChunkSurfacePoints(false, Voxels, Request.ChunkCoord, Origin, N, VoxelSize, VoxelSize, {},
 						World.Context, Surface);
+					if (OutExtraction)
+					{
+						OutExtraction->ScanColumns += Surface.ReliefRoofScanColumns;
+						OutExtraction->ScanReads += Surface.ReliefRoofScanReads;
+					}
 					for (const FVoxelSurfacePoint& Point : Surface.SurfacePoints)
 					{
 						FExtracted& E = Out.AddDefaulted_GetRef();
@@ -146,6 +178,7 @@ namespace VoxelScatterReliefTestUtils
 						E.ChunkTop = static_cast<float>(Origin.Z + N * VoxelSize);
 						E.Height = World.Context.GetGeneratedTerrainHeight(Point.Position.X, Point.Position.Y);
 						E.Reach = World.ReachBelow(Point.Position.X, Point.Position.Y);
+						E.ChunkZ = CZ;
 					}
 				}
 			}
@@ -180,6 +213,57 @@ namespace VoxelScatterReliefTestUtils
 	{
 		const double Z = E.Point.Position.Z;
 		return E.Reach > 0.0f && Z >= E.Height - E.Reach - VoxelSize && Z <= E.Height + E.Reach / Relief.AboveHeightPull + VoxelSize;
+	}
+
+	/** Where FindRoof found solid ground over a point */
+	enum class ERoof : uint8
+	{
+		/** None up to the column's height plus its reach above, a voxel more: open sky */
+		None,
+		/** In the point's own chunk */
+		OwnChunk,
+		/** In a chunk above it, past its top face */
+		PastFace,
+		/** A voxel needed was not generated */
+		Unknown
+	};
+
+	/** @return A floor division */
+	int32 FloorDiv(int32 A, int32 B)
+	{
+		return FMath::FloorToInt32(static_cast<float>(A) / static_cast<float>(B));
+	}
+
+	/**
+	 * By brute force over the generated chunks' voxels: solid ground over a point in its column, from the voxel over its
+	 * crossing up to the column's height plus its reach above (the reach under it over AboveHeightPull), a voxel more.
+	 * @param E The point
+	 * @param Extraction The generated voxels
+	 * @param Relief The relief (AboveHeightPull)
+	 * @param N The chunk size
+	 * @param VoxelSize The voxel size
+	 * @return Where the first solid voxel lies
+	 */
+	ERoof FindRoof(const FExtracted& E, const FExtraction& Extraction, const FVoxelRelief3DParams& Relief, int32 N, float VoxelSize)
+	{
+		const double ScanTop = E.Height + E.Reach / Relief.AboveHeightPull + VoxelSize;
+		const int32 GX = FMath::RoundToInt32(E.Point.Position.X / VoxelSize);
+		const int32 GY = FMath::RoundToInt32(E.Point.Position.Y / VoxelSize);
+		for (int32 GZ = FMath::FloorToInt32(E.Point.Position.Z / VoxelSize) + 1; static_cast<double>(GZ) * VoxelSize <= ScanTop; ++GZ)
+		{
+			const FIntVector Chunk(FloorDiv(GX, N), FloorDiv(GY, N), FloorDiv(GZ, N));
+			const TArray<FVoxelData>* Voxels = Extraction.Voxels.Find(Chunk);
+			if (!Voxels)
+			{
+				return ERoof::Unknown;
+			}
+			const int32 Index = (GX - Chunk.X * N) + (GY - Chunk.Y * N) * N + (GZ - Chunk.Z * N) * N * N;
+			if ((*Voxels)[Index].IsSolid())
+			{
+				return Chunk.Z == E.ChunkZ ? ERoof::OwnChunk : ERoof::PastFace;
+			}
+		}
+		return ERoof::None;
 	}
 
 	/** A definition that takes any point of the given locations: every face, every slope, any material and biome */
@@ -254,7 +338,8 @@ bool FVoxelScatterReliefNothingUnderARoofTest::RunTest(const FString& Parameters
 		const FReliefWorld World(Held.Request, 0.0f);
 		const float VoxelSize = World.Request.VoxelSize;
 		TArray<FExtracted> Points;
-		const bool bGenerated = ExtractChunks(World, RoofChunkColumns, 0, Points);
+		FExtraction Extraction;
+		const bool bGenerated = ExtractChunks(World, RoofChunkColumns, 0, Points, &Extraction);
 		TestTrue(TEXT("generation succeeds"), bGenerated);
 
 		int32 UndergroundInReach = 0, Flagged = 0, FlaggedElsewhere = 0, Unflagged = 0, UndergroundTakes = 0, SurfaceTakes = 0;
@@ -297,6 +382,83 @@ bool FVoxelScatterReliefNothingUnderARoofTest::RunTest(const FString& Parameters
 		TestEqual(TEXT("a definition whose mask is Surface refuses every one"), SurfaceTakes, 0);
 		TestEqual(TEXT("without the flag the Underground definition takes every one"), TakenWithoutFlag, UndergroundInReach);
 		TestEqual(TEXT("the context's reach is the relief's AmplitudeBoundAt * (1 + |Bias|)"), ReachDiffers, 0);
+
+		// By brute force over the generated voxels: a point within the reach with ground over it within the reach above
+		// is under a roof the relief made, whether the roof is in its own chunk or past its top face; a point with none
+		// is under open sky
+		const int32 N = World.Request.ChunkSize;
+		int32 Roofed = 0, RoofedUnflagged = 0, PastFace = 0, PastFaceFlagged = 0, OpenSky = 0, OpenSkyFlagged = 0, OpenSkyTops = 0, Unknown = 0;
+		for (int32 Index = 0; Index < Points.Num(); ++Index)
+		{
+			const FExtracted& E = Points[Index];
+			const ERoof Roof = FindRoof(E, Extraction, World.Request.Relief3D, N, VoxelSize);
+			Unknown += Roof == ERoof::Unknown ? 1 : 0;
+			if (Roof == ERoof::None)
+			{
+				++OpenSky;
+				OpenSkyFlagged += E.Point.bIsUnderRelief ? 1 : 0;
+				const int32* Top = Tops.Find(ColumnOf(E.Point, VoxelSize));
+				OpenSkyTops += (Top && *Top == Index) ? 1 : 0;
+				continue;
+			}
+			if ((Roof != ERoof::OwnChunk && Roof != ERoof::PastFace) || !InReach(E, World.Request.Relief3D, VoxelSize))
+			{
+				continue;
+			}
+			++Roofed;
+			RoofedUnflagged += E.Point.bIsUnderRelief ? 0 : 1;
+			if (Roof == ERoof::PastFace)
+			{
+				++PastFace;
+				PastFaceFlagged += E.Point.bIsUnderRelief ? 1 : 0;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("bias 0, brute force: %d points in the reach under a roof (%d unflagged), %d of them with the roof past their chunk's top face (%d flagged); %d under open sky (%d of them their column's topmost point), %d flagged; %d not decided (a voxel not generated)"),
+			Roofed, RoofedUnflagged, PastFace, PastFaceFlagged, OpenSky, OpenSkyTops, OpenSkyFlagged, Unknown));
+		TestEqual(TEXT("every point in the reach under a roof the relief made is flagged, its roof in its chunk or past its top face"), RoofedUnflagged, 0);
+		TestTrue(FString::Printf(TEXT("at least 10 of them have their roof past their chunk's top face (%d)"), PastFace), PastFace >= 10);
+		TestEqual(TEXT("no point under open sky is flagged"), OpenSkyFlagged, 0);
+		TestEqual(TEXT("every point's column is decided"), Unknown, 0);
+
+		// The extraction's cost: each chunk extracted five times, its median; the chunks the roof scan runs in (it scans a
+		// column, or the chunk has a point not underground: the surface chunks) apart
+		constexpr int32 Repetitions = 5;
+		TArray<TArray<double>> Times;
+		Times.SetNum(Extraction.Extracted.Num());
+		TArray<bool> Affected;
+		Affected.Init(false, Extraction.Extracted.Num());
+		for (int32 Repetition = 0; Repetition < Repetitions; ++Repetition)
+		{
+			for (int32 Chunk = 0; Chunk < Extraction.Extracted.Num(); ++Chunk)
+			{
+				const FIntVector Coord = Extraction.Extracted[Chunk];
+				FVoxelNoiseGenerationRequest Request = World.Request;
+				Request.ChunkCoord = Coord;
+				FChunkSurfaceData Timed;
+				const double Start = FPlatformTime::Seconds();
+				UVoxelScatterManager::ExtractChunkSurfacePoints(false, Extraction.Voxels.FindChecked(Coord), Coord, Request.GetChunkWorldPosition(), N,
+					VoxelSize, VoxelSize, {}, World.Context, Timed);
+				Times[Chunk].Add((FPlatformTime::Seconds() - Start) * 1000.0);
+				if (Repetition == 0)
+				{
+					Affected[Chunk] = Timed.ReliefRoofScanColumns > 0
+						|| Timed.SurfacePoints.ContainsByPredicate([](const FVoxelSurfacePoint& P) { return !P.bIsUnderground; });
+				}
+			}
+		}
+		double AllMs = 0.0, AffectedMs = 0.0;
+		int32 AffectedChunks = 0;
+		for (int32 Chunk = 0; Chunk < Times.Num(); ++Chunk)
+		{
+			Times[Chunk].Sort();
+			const double Median = Times[Chunk][Repetitions / 2];
+			AllMs += Median;
+			AffectedMs += Affected[Chunk] ? Median : 0.0;
+			AffectedChunks += Affected[Chunk] ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("[ReliefScatterTiming] chunks=%d ms_per_chunk=%.4f surface_chunks=%d ms_per_surface_chunk=%.4f scan_columns=%lld scan_reads=%lld"),
+			Times.Num(), Times.Num() > 0 ? AllMs / Times.Num() : 0.0, AffectedChunks, AffectedChunks > 0 ? AffectedMs / AffectedChunks : 0.0,
+			Extraction.ScanColumns, Extraction.ScanReads));
 	}
 
 	// Cave floors under the reach: plane_caves with the relief at bias 0 and every layer from 40 voxels, so a cave lies at
