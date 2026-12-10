@@ -13,6 +13,7 @@
 #include "VoxelColumnHeights.h"
 #include "VoxelBiomeSnapshot.h"
 #include "InfinitePlaneWorldMode.h"
+#include "IslandBowlWorldMode.h"
 #include "VoxelChunkReliefColumns.h"
 #include "VoxelChunkWaterColumns.h"
 #include "VoxelWaterLevels.h"
@@ -1357,6 +1358,114 @@ bool FVoxelRelief3DNearLakeWaterTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+namespace VoxelRelief3DTest
+{
+	/** What the relief does over a set of chunks: its columns, its voxels in the band and the noise positions it samples */
+	struct FReliefChunkStats
+	{
+		int32 Chunks = 0;
+		int64 Columns = 0;
+		/** Columns with an amplitude over 0 */
+		int64 LiveColumns = 0;
+		int64 Voxels = 0;
+		int64 InBand = 0;
+		/** The distinct positions the generator samples the noise at (a voxel in the band, and its six neighbours within the density's reach) */
+		int64 Samples = 0;
+		/** Columns whose keep weight is 0 (FVoxelChunkReliefColumns) */
+		int64 KeepZero = 0;
+		/** Columns whose keep weight is 0 with the valleys alone (the request's conditioning and water bodies taken out) */
+		int64 KeepZeroValleys = 0;
+	};
+
+	/**
+	 * A heightmap request's columns as the generator builds them, on the plane or the island.
+	 * @param Request The request
+	 * @param Out The columns
+	 */
+	void BuildHeightmapColumns(const FVoxelNoiseGenerationRequest& Request, FVoxelColumnHeights& Out)
+	{
+		if (Request.WorldMode == EWorldMode::IslandBowl)
+		{
+			const FIslandBowlWorldMode Mode(FWorldModeTerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight), Request.IslandParams);
+			FVoxelColumnHeights::Build(Request, Mode, FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration), Out);
+			return;
+		}
+		BuildPlaneColumns(Request, Out);
+	}
+
+	/**
+	 * Adds one chunk's figures to the stats: the generator's band test and the positions its noise reads, worked out
+	 * again here (the noise sampled at each voxel in the band, untimed).
+	 * @param Request The chunk's request (its relief on)
+	 * @param Stats The stats
+	 */
+	void AddReliefStats(const FVoxelNoiseGenerationRequest& Request, FReliefChunkStats& Stats)
+	{
+		const int32 N = Request.ChunkSize;
+		const float VoxelSize = Request.VoxelSize;
+		FVoxelColumnHeights Columns;
+		BuildHeightmapColumns(Request, Columns);
+		if (Columns.ReliefAmplitudes.Num() != N * N)
+		{
+			return;
+		}
+		++Stats.Chunks;
+		Stats.Columns += N * N;
+		Stats.Voxels += N * N * N;
+		for (const float Amplitude : Columns.ReliefAmplitudes)
+		{
+			Stats.LiveColumns += Amplitude > 0.0f ? 1 : 0;
+		}
+		// What keeps the relief off: the keep table, and the same with the valleys alone
+		FVoxelChunkReliefColumns Keep;
+		FVoxelChunkReliefColumns::Build(Request, Keep);
+		FVoxelNoiseGenerationRequest ValleysOnly = Request;
+		ValleysOnly.Conditioning = FVoxelConditioning();
+		ValleysOnly.WaterBodies.Reset();
+		FVoxelChunkReliefColumns KeepValleys;
+		FVoxelChunkReliefColumns::Build(ValleysOnly, KeepValleys);
+		for (int32 Column = 0; Column < N * N; ++Column)
+		{
+			Stats.KeepZero += Keep.Get(Column) == 0.0f ? 1 : 0;
+			Stats.KeepZeroValleys += KeepValleys.Get(Column) == 0.0f ? 1 : 0;
+		}
+		const int32 Span = N + 2;
+		TBitArray<> Sampled(false, Span * Span * Span);
+		auto Mark = [&Sampled, Span](int32 X, int32 Y, int32 Z) { Sampled[(X + 1) + (Y + 1) * Span + (Z + 1) * Span * Span] = true; };
+		const FVector Origin = Request.GetChunkWorldPosition();
+		for (int32 Z = 0; Z < N; ++Z)
+		{
+			const float WorldZ = VoxelZ(Request, Z);
+			for (int32 Y = 0; Y < N; ++Y)
+			{
+				for (int32 X = 0; X < N; ++X)
+				{
+					const int32 Column = X + Y * N;
+					const float Amplitude = Columns.ReliefAmplitudes[Column];
+					if (!FVoxelRelief3D::InBand(Request.Relief3D, Columns.Heights[Column], WorldZ, Amplitude))
+					{
+						continue;
+					}
+					++Stats.InBand;
+					Mark(X, Y, Z);
+					const float Noise = FVoxelRelief3D::Noise(Request.Relief3D, Origin, FVector3f(X * VoxelSize, Y * VoxelSize, Z * VoxelSize));
+					const float Field = FVoxelRelief3D::Field(Request.Relief3D, Columns.Heights[Column], WorldZ, Amplitude, Noise);
+					if (FMath::Abs(Field) < VOXELGEN_DENSITY_REACH_VOXELS * VoxelSize)
+					{
+						Mark(X - 1, Y, Z);
+						Mark(X + 1, Y, Z);
+						Mark(X, Y - 1, Z);
+						Mark(X, Y + 1, Z);
+						Mark(X, Y, Z - 1);
+						Mark(X, Y, Z + 1);
+					}
+				}
+			}
+		}
+		Stats.Samples += Sampled.CountSetBits();
+	}
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DTimingTest,
 	"VoxelWorlds.Generation.Relief3D.Timing",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -1366,58 +1475,134 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 	using namespace VoxelRelief3DTest;
 	namespace Requests = VoxelGenerationTestRequests;
 	// The digest's chunks and repeats, as Generation.SlopeDensity.Timing takes them, so the lines compare with its
-	constexpr int32 NumOffsets = 4;
-	const FIntVector Offsets[NumOffsets] = { FIntVector(0, 0, 0), FIntVector(1, 0, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
+	const FIntVector Offsets[] = { FIntVector(0, 0, 0), FIntVector(1, 0, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
 	constexpr int32 Repeats = 3;
 	FVoxelCPUNoiseGenerator Generator;
 	Generator.Initialize();
 	bool bGenerated = true;
 
-	// One case: its four chunks generated once, then Repeats more times timed; the mean a chunk logged as
-	// "[GenTiming] <Line> ms=<ms>"
-	auto TimeCase = [&](const TCHAR* Line, const FVoxelNoiseGenerationRequest& Base)
+	/** A request at each of a list of chunks */
+	auto At = [](const FVoxelNoiseGenerationRequest& Base, const FIntVector& Coord)
 	{
-		auto At = [&Base](const FIntVector& Offset)
-		{
-			FVoxelNoiseGenerationRequest Request = Base;
-			Request.ChunkCoord = Base.ChunkCoord + Offset;
-			Request.LODLevel = 0;
-			return Request;
-		};
+		FVoxelNoiseGenerationRequest Request = Base;
+		Request.ChunkCoord = Coord;
+		Request.LODLevel = 0;
+		return Request;
+	};
+	/** The digest's four chunks from a request's own */
+	auto DigestChunks = [&Offsets](const FVoxelNoiseGenerationRequest& Base)
+	{
+		TArray<FIntVector> Chunks;
 		for (const FIntVector& Offset : Offsets)
 		{
+			Chunks.Add(Base.ChunkCoord + Offset);
+		}
+		return Chunks;
+	};
+
+	// One case: its chunks generated once, then Repeats more times timed; the mean a chunk logged as
+	// "[GenTiming] <Line> ms=<ms>"
+	auto TimeCase = [&](const TCHAR* Line, const FVoxelNoiseGenerationRequest& Base, const TArray<FIntVector>& Chunks)
+	{
+		for (const FIntVector& Coord : Chunks)
+		{
 			TArray<FVoxelData> Voxels;
-			bGenerated &= Generator.GenerateChunkCPU(At(Offset), Voxels);
+			bGenerated &= Generator.GenerateChunkCPU(At(Base, Coord), Voxels);
 		}
 		const double Start = FPlatformTime::Seconds();
 		for (int32 Repeat = 0; Repeat < Repeats; ++Repeat)
 		{
-			for (const FIntVector& Offset : Offsets)
+			for (const FIntVector& Coord : Chunks)
 			{
 				TArray<FVoxelData> Voxels;
-				bGenerated &= Generator.GenerateChunkCPU(At(Offset), Voxels);
+				bGenerated &= Generator.GenerateChunkCPU(At(Base, Coord), Voxels);
 			}
 		}
-		const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0 / (Repeats * NumOffsets);
+		const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0 / (Repeats * FMath::Max(Chunks.Num(), 1));
 		UE_LOG(LogTemp, Display, TEXT("[GenTiming] %s ms=%.2f"), Line, Ms);
 	};
 
-	// The relief with the mask off (every column takes it: the worst case), on the full worlds and on the relief plane
+	// What the relief does in a case's chunks: "[ReliefStats] <Line> chunks=<n> live_columns=<%> keep0=<%>
+	// keep0_valleys_alone=<%> band_voxels=<%> samples_per_chunk=<mean>"
+	auto LogReliefStats = [&](const TCHAR* Line, const FVoxelNoiseGenerationRequest& Base, const TArray<FIntVector>& Chunks)
+	{
+		FReliefChunkStats Stats;
+		for (const FIntVector& Coord : Chunks)
+		{
+			AddReliefStats(At(Base, Coord), Stats);
+		}
+		TestEqual(FString::Printf(TEXT("%s: every chunk's columns built"), Line), Stats.Chunks, Chunks.Num());
+		UE_LOG(LogTemp, Display, TEXT("[ReliefStats] %s chunks=%d live_columns=%.1f%% keep0=%.1f%% keep0_valleys_alone=%.1f%% band_voxels=%.1f%% samples_per_chunk=%.0f"), Line, Stats.Chunks,
+			Stats.Columns > 0 ? 100.0 * Stats.LiveColumns / Stats.Columns : 0.0,
+			Stats.Columns > 0 ? 100.0 * Stats.KeepZero / Stats.Columns : 0.0,
+			Stats.Columns > 0 ? 100.0 * Stats.KeepZeroValleys / Stats.Columns : 0.0,
+			Stats.Voxels > 0 ? 100.0 * Stats.InBand / Stats.Voxels : 0.0,
+			Stats.Chunks > 0 ? static_cast<double>(Stats.Samples) / Stats.Chunks : 0.0);
+	};
+
+	// The relief with the mask off (every column takes it: the worst case)
 	const FVoxelNoiseGenerationRequest ReliefPlane = Requests::MakeReliefPlane();
-	auto WithRelief = [&ReliefPlane](FVoxelNoiseGenerationRequest Request)
+	auto WithRelief = [&ReliefPlane](FVoxelNoiseGenerationRequest Request, bool bRelief)
 	{
 		Request.Relief3D = ReliefPlane.Relief3D;
+		Request.Relief3D.bEnabled = bRelief;
 		Request.bSlopeCorrectedDensity = true;
 		return Request;
 	};
-	TimeCase(TEXT("steep_relief"), ReliefPlane);
+
+	// The relief plane, and the same chunks with the flag alone
+	{
+		const TArray<FIntVector> Chunks = DigestChunks(ReliefPlane);
+		TimeCase(TEXT("steep_relief"), ReliefPlane, Chunks);
+		TimeCase(TEXT("steep_relief_base"), WithRelief(ReliefPlane, false), Chunks);
+		LogReliefStats(TEXT("steep_relief"), ReliefPlane, Chunks);
+	}
+
+	// The full worlds (the DigestExtra cases' chunks: a valley floor, a line, a zone, on the plane a lake)
 	{
 		bool bFound = false;
 		const Requests::FHeldRequest Held = Requests::MakePlaneAll(bFound);
 		TestTrue(TEXT("plane_all: the valley floor site is found"), bFound);
 		if (bFound)
 		{
-			TimeCase(TEXT("plane_all_relief"), WithRelief(Held.Request));
+			const TArray<FIntVector> Chunks = DigestChunks(Held.Request);
+			TimeCase(TEXT("plane_all_relief"), WithRelief(Held.Request, true), Chunks);
+			LogReliefStats(TEXT("plane_all_relief"), WithRelief(Held.Request, true), Chunks);
+
+			// plane_live: the plane_all world (its biomes, caves and sea) with the valleys, the line, the zone and the lake
+			// taken out, so nothing keeps the relief off; the chunks X, Y 0..1 from the site's and every layer from the
+			// lowest height less the reach under it to the highest plus the reach over it, as a streamed window holds
+			// chunks wholly in the band, partly and not at all. Timed with the relief and with the flag alone.
+			FVoxelNoiseGenerationRequest Live = Held.Request;
+			Live.Valleys.Reset();
+			Live.Conditioning = FVoxelConditioning();
+			Live.WaterBodies.Reset();
+			const FVoxelNoiseGenerationRequest LiveRelief = WithRelief(Live, true);
+			TArray<FIntVector> LiveChunks;
+			for (int32 DY = 0; DY < FieldChunks; ++DY)
+			{
+				for (int32 DX = 0; DX < FieldChunks; ++DX)
+				{
+					const FIntVector Column0(Live.ChunkCoord.X + DX, Live.ChunkCoord.Y + DY, 0);
+					FVoxelColumnHeights Columns;
+					BuildPlaneColumns(At(LiveRelief, Column0), Columns);
+					if (Columns.Heights.Num() != Live.ChunkSize * Live.ChunkSize)
+					{
+						bGenerated = false;
+						continue;
+					}
+					int32 MinZ = 0;
+					int32 MaxZ = 0;
+					FieldLayers(At(LiveRelief, Column0), Columns, LiveRelief.Relief3D, MinZ, MaxZ);
+					for (int32 CZ = MinZ; CZ <= MaxZ; ++CZ)
+					{
+						LiveChunks.Add(FIntVector(Column0.X, Column0.Y, CZ));
+					}
+				}
+			}
+			TimeCase(TEXT("plane_live_relief"), LiveRelief, LiveChunks);
+			TimeCase(TEXT("plane_live_slopedensity"), WithRelief(Live, false), LiveChunks);
+			LogReliefStats(TEXT("plane_live_relief"), LiveRelief, LiveChunks);
 		}
 	}
 	{
@@ -1426,7 +1611,9 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("island_all: the valley floor site is found"), bFound);
 		if (bFound)
 		{
-			TimeCase(TEXT("island_all_relief"), WithRelief(Held.Request));
+			const TArray<FIntVector> Chunks = DigestChunks(Held.Request);
+			TimeCase(TEXT("island_all_relief"), WithRelief(Held.Request, true), Chunks);
+			LogReliefStats(TEXT("island_all_relief"), WithRelief(Held.Request, true), Chunks);
 		}
 	}
 
