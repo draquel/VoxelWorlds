@@ -154,7 +154,8 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @param X World X of the column
 	 * @param Y World Y of the column
 	 * @param Conditioning The conditioning there (null: none)
-	 * @param Water The water levels there (the sea alone: no body)
+	 * @param Water The water levels there (the sea alone: no body); only its bodies are read here (the keep weight's
+	 *        distance to them), not its sea: the sea term is the caller's (SeaKeep)
 	 * @return The bound, in uu; 0 on a world with no relief
 	 */
 	static float AmplitudeBoundAt(const IVoxelWorldMode& WorldMode, double X, double Y,

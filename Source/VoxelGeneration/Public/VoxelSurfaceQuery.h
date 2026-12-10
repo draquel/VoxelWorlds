@@ -306,12 +306,15 @@ public:
 	 * the cave carve keep the vertical distance. Without the flag, or past the reach, no extra sample is taken.
 	 *
 	 * On a world with the 3D relief (IVoxelWorldMode::GetRelief3D) the column's amplitude is FVoxelRelief3D::AmplitudeBoundAt
-	 * times the sea term (Water's sea) and the slope weight (from the same four neighbour heights, taken only when the
-	 * weight is on and the voxel is within the bound's band). A voxel in its column's band (FVoxelRelief3D::InBand) takes
-	 * the relief's field, over its gradient's length within the density's reach (the relief's noise at the voxel and at its
-	 * six neighbours a voxel away, the height's gradient from the neighbour heights): 7 noise samples, 1 beyond the reach,
-	 * none outside the band. In a column whose amplitude is over 0 the cave carve reads FVoxelRelief3D::CaveDepthVoxels,
-	 * in the band and under it, with no noise. A world without the relief takes none of this.
+	 * times the sea term (Water's sea) and the slope weight. The bound (a region mask sample and FVoxelRelief3D::KeepAt) is
+	 * worked out for a voxel within the band of the setting's own amplitude, and with caves on for any voxel under the
+	 * height. The slope weight, with the weight on and a bound over 0, takes the same four neighbour heights; it is asked
+	 * for by the band's test of a voxel within the bound's band, and by the cave depth of a solid voxel under the height
+	 * with caves on. A voxel in its column's band (FVoxelRelief3D::InBand) takes the relief's field, over its gradient's
+	 * length within the density's reach (the relief's noise at the voxel and at its six neighbours a voxel away, the
+	 * height's gradient from the neighbour heights): 7 noise samples, 1 beyond the reach, none outside the band. In a
+	 * column whose amplitude is over 0 the cave carve reads FVoxelRelief3D::CaveDepthVoxels, in the band and under it,
+	 * with no noise. A world without the relief takes none of this.
 	 *
 	 * @param WorldMode World mode
 	 * @param WorldPos The voxel's sample position, as generation samples it
@@ -321,7 +324,9 @@ public:
 	 *        cave depth under its lines (FVoxelConditioning::GetMinCaveDepthAt) in either case
 	 * @param Caves The world's cave configuration when its caves are on, else null
 	 * @param Water The world's water levels (UVoxelChunkManager::GetWaterLevels), sampled at the position; with the
-	 *        relief its sea and its bodies also weigh the column's amplitude
+	 *        relief its sea and its bodies also weigh the column's amplitude. The relief's sea term reads this object's
+	 *        sea, so it must be built from the same configuration as the chunks (FVoxelWaterLevels::FromConfig or the
+	 *        chunk manager's)
 	 * @param bEnableBiomes Whether the world's biomes are on (the planet's biome for the cave overrides)
 	 * @param BiomeHint The biome generation gives the position (a heightmap column's, which its chunk's voxels carry), or
 	 *        -1: on a planet derived from its climate when a cave override needs it, behind

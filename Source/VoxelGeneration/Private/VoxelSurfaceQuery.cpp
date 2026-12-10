@@ -467,7 +467,9 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 		}
 
 		// A cave in a column with the relief reads the depth under the lowest ground the relief can make there, in the band
-		// and under it (no noise); worked out only where a cave can carve (caves on, the voxel solid)
+		// and under it (no noise). The cave depth, and the slope weight it asks for, are worked out only where a cave can
+		// carve (caves on, the voxel solid); the bound above (the mask sample and KeepAt) already ran for any voxel under
+		// the height with caves on.
 		if (Caves && Density >= VOXEL_SURFACE_THRESHOLD && AmplitudeBound > 0.0f)
 		{
 			const float Amplitude = GetColumnAmplitude();
