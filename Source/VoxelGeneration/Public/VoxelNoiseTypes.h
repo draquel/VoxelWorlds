@@ -155,7 +155,7 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	bool bSlopeCorrectedDensity = false;
 
 	/**
-	 * The 3D relief the world mode resolved (the terrain variety plan, T2): set by FVoxelWorldModeFactory::FillGenerationRequest,
+	 * The 3D relief the world mode resolved (the terrain variety plan): set by FVoxelWorldModeFactory::FillGenerationRequest,
 	 * not a UPROPERTY. bEnabled false is no relief; nothing reads it yet.
 	 */
 	FVoxelRelief3DParams Relief3D;

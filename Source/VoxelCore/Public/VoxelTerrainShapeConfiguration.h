@@ -7,7 +7,7 @@
 #include "VoxelTerrainShapeConfiguration.generated.h"
 
 /**
- * The 3D relief (the terrain variety plan, T2): a 3D noise displaces the ground's surface off the height, so rock stands
+ * The 3D relief (the terrain variety plan): a 3D noise displaces the ground's surface off the height, so rock stands
  * over the height (outcrops, overhangs) and is cut under it. Plain values, read on any thread. The relief is on when
  * bEnabled and Amplitude > 0; every member is part of the fingerprint's term (DescribeGeneration).
  */
@@ -115,7 +115,7 @@ struct VOXELCORE_API FVoxelTerrainShapeSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Steep faces")
 	bool bSlopeCorrectedDensity = false;
 
-	/** The 3D relief: rock stands over the height and is cut under it (T2). Brings the steep-face density with it */
+	/** The 3D relief: rock stands over the height and is cut under it. Brings the steep-face density with it */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief")
 	FVoxelRelief3DSettings Relief3D;
 

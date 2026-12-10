@@ -18,7 +18,7 @@ FString FVoxelRelief3DSettings::DescribeGeneration() const
 
 bool FVoxelTerrainShapeSettings::ChangesGeneration() const
 {
-	return bSlopeCorrectedDensity || !Relief3D.DescribeGeneration().IsEmpty();
+	return bSlopeCorrectedDensity || Relief3D.IsActive();
 }
 
 FString FVoxelTerrainShapeSettings::DescribeGeneration() const

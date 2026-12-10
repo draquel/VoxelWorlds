@@ -197,7 +197,7 @@ public:
 	virtual bool UsesSlopeCorrectedDensity() const { return false; }
 
 	/**
-	 * The 3D relief the world generates with (the terrain variety plan, T2). The plane and the island keep it; other modes
+	 * The 3D relief the world generates with (the terrain variety plan). The plane and the island keep it; other modes
 	 * ignore it. Set once, by FVoxelWorldModeFactory::Create, before the mode is shared.
 	 */
 	virtual void SetRelief3D(const FVoxelRelief3DParams& /*InRelief*/) {}

@@ -8,7 +8,7 @@ class UVoxelWorldConfiguration;
 
 /**
  * The 3D relief as generation reads it: the settings of the terrain shape asset resolved for one world (the terrain
- * variety plan, T2). Plain values, read on any thread. bEnabled false is no relief.
+ * variety plan). Plain values, read on any thread. bEnabled false is no relief.
  */
 struct VOXELGENERATION_API FVoxelRelief3DParams
 {
@@ -60,7 +60,7 @@ struct VOXELGENERATION_API FVoxelRelief3DParams
 	float ReachAbove() const;
 };
 
-/** Where the 3D relief applies and how its settings resolve into parameters (the terrain variety plan, T2). */
+/** Where the 3D relief applies and how its settings resolve into parameters (the terrain variety plan). */
 struct VOXELGENERATION_API FVoxelRelief3D
 {
 	/**
@@ -73,9 +73,11 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	/**
 	 * Resolves the asset's relief settings for one world. Frequency = 1 / Wavelength; Seed = the world's noise seed plus
 	 * SeedOffset; MaskSeed = Seed + 1. The amplitude is clamped so ReachBelow() is at most VOXELGEN_RELIEF_MAX_REACH_VOXELS
-	 * voxels, with a Warning in LogVoxelGeneration.
+	 * voxels, and SlopeWeightFull is kept over SlopeWeightStart.
 	 * @param Config The world's configuration
+	 * @param bOutAmplitudeClamped Optional: set true when the amplitude was clamped to the reach limit, false otherwise.
+	 *        MakeParams itself logs nothing (the request is filled for every chunk); the caller that makes the world mode warns.
 	 * @return The parameters; bEnabled false unless UsesRelief3D
 	 */
-	static FVoxelRelief3DParams MakeParams(const UVoxelWorldConfiguration& Config);
+	static FVoxelRelief3DParams MakeParams(const UVoxelWorldConfiguration& Config, bool* bOutAmplitudeClamped = nullptr);
 };

@@ -222,7 +222,7 @@ public:
 	virtual void SetSlopeCorrectedDensity(bool bInSlopeCorrected) override { bSlopeCorrectedDensity = bInSlopeCorrected; }
 	virtual bool UsesSlopeCorrectedDensity() const override { return bSlopeCorrectedDensity; }
 
-	/** The 3D relief (the terrain variety plan, T2); a params with bEnabled false is stored as none */
+	/** The 3D relief (the terrain variety plan); a params with bEnabled false is stored as none */
 	virtual void SetRelief3D(const FVoxelRelief3DParams& InRelief) override { Relief3D = InRelief; }
 	virtual const FVoxelRelief3DParams* GetRelief3D() const override { return Relief3D.bEnabled ? &Relief3D : nullptr; }
 

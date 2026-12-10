@@ -1,7 +1,6 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelRelief3D.h"
-#include "VoxelGeneration.h"
 #include "VoxelTerrainShape.h"
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWorldConfiguration.h"
@@ -24,8 +23,12 @@ bool FVoxelRelief3D::UsesRelief3D(const UVoxelWorldConfiguration& Config)
 		&& FVoxelTerrainShape::AppliesToWorld(Config);
 }
 
-FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& Config)
+FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& Config, bool* bOutAmplitudeClamped)
 {
+	if (bOutAmplitudeClamped)
+	{
+		*bOutAmplitudeClamped = false;
+	}
 	FVoxelRelief3DParams Params;
 	if (!UsesRelief3D(Config))
 	{
@@ -48,8 +51,10 @@ FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& 
 	if (Params.ReachBelow() > MaxReach)
 	{
 		Params.Amplitude = MaxReach / (1.0f + FMath::Abs(Params.Bias));
-		UE_LOG(LogVoxelGeneration, Warning, TEXT("The 3D relief's reach (amplitude %.0f, bias %.2f) is over %.0f voxels: the amplitude is clamped to %.0f uu"),
-			S.Amplitude, Params.Bias, VOXELGEN_RELIEF_MAX_REACH_VOXELS, Params.Amplitude);
+		if (bOutAmplitudeClamped)
+		{
+			*bOutAmplitudeClamped = true;
+		}
 	}
 
 	Params.bRegionMask = S.bRegionMask;
@@ -58,7 +63,8 @@ FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& 
 	Params.MaskFade = FMath::Clamp(S.MaskFade, 0.01f, 0.5f);
 	Params.bSlopeWeight = S.bSlopeWeight;
 	Params.SlopeWeightStart = S.SlopeWeightStart;
-	Params.SlopeWeightFull = S.SlopeWeightFull;
+	// Over the start, so the weight's smoothstep never divides by zero
+	Params.SlopeWeightFull = FMath::Max(S.SlopeWeightFull, S.SlopeWeightStart + 0.01f);
 	Params.MinSlopeWeight = FMath::Clamp(S.MinSlopeWeight, 0.0f, 1.0f);
 	Params.WaterMargin = FMath::Max(S.WaterMargin, 0.0f);
 	Params.bSuppressUnderSea = S.bSuppressUnderSea;

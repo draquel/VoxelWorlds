@@ -14,7 +14,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 // ---------------------------------------------------------------------------
-// The 3D relief's settings, parameters and fingerprint (the terrain variety plan's T2).
+// The 3D relief's settings, parameters and fingerprint (the terrain variety plan).
 //
 // - Generation.Relief3D.Fingerprint: a world with the relief on, on a smooth plane or island, has a term of its own,
 //   different from the steep-face flag's; the relief off, or with no amplitude, is the plain world; a planet and a block
@@ -130,9 +130,29 @@ bool FVoxelRelief3DParamsTest::RunTest(const FString& Parameters)
 
 	const UVoxelWorldConfiguration* Large = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
 		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.Amplitude = 9000.0f; S.Relief3D.Bias = -0.5f; });
-	AddExpectedError(TEXT("3D relief"), EAutomationExpectedErrorFlags::Contains, 1);
-	const FVoxelRelief3DParams Clamped = FVoxelRelief3D::MakeParams(*Large);
+	bool bClamped = false;
+	const FVoxelRelief3DParams Clamped = FVoxelRelief3D::MakeParams(*Large, &bClamped);
 	TestEqual(TEXT("an amplitude past 64 voxels of reach is clamped"), Clamped.ReachBelow(), 4800.0f);
+	TestTrue(TEXT("the clamp is reported"), bClamped);
+	bool bPlainClamped = true;
+	FVoxelRelief3D::MakeParams(*Relief, &bPlainClamped);
+	TestFalse(TEXT("no clamp is reported for a small amplitude"), bPlainClamped);
+
+	// The one warning comes from making the world mode; the request, filled for every chunk, logs nothing
+	AddExpectedError(TEXT("3D relief"), EAutomationExpectedErrorFlags::Contains, 1);
+	const TSharedRef<IVoxelWorldMode> LargeMode = FVoxelWorldModeFactory::Create(*Large);
+	TestEqual(TEXT("the mode carries the clamped reach"), LargeMode->GetRelief3D()->ReachBelow(), 4800.0f);
+	for (int32 Call = 0; Call < 3; ++Call)
+	{
+		FVoxelNoiseGenerationRequest Request;
+		FVoxelWorldModeFactory::FillGenerationRequest(*Large, Request);
+		TestEqual(TEXT("the request carries the clamped reach"), Request.Relief3D.ReachBelow(), 4800.0f);
+	}
+
+	const UVoxelWorldConfiguration* Inverted = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
+		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.SlopeWeightStart = 1.0f; S.Relief3D.SlopeWeightFull = 0.5f; });
+	const FVoxelRelief3DParams InvertedParams = FVoxelRelief3D::MakeParams(*Inverted);
+	TestTrue(TEXT("the slope weight's full is over its start"), InvertedParams.SlopeWeightFull > InvertedParams.SlopeWeightStart);
 	return true;
 }
 
