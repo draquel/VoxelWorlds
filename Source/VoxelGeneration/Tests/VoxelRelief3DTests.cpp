@@ -32,6 +32,21 @@
 // - Generation.Relief3D.Keep.*: the keep weight (what stands on the height takes the relief's amplitude to 0): its four
 //   terms, and per kind (a zone, a line, a valley, a water body) the chunk's table against the point form.
 // - Generation.Relief3D.ColumnAmplitudes.Product: a column's amplitude is the product of every weight and the keep.
+//
+// The field and the density on the CPU, on the relief plane (MakeReliefPlane: chunks X, Y 0..1, every layer the band
+// reaches):
+// - Generation.Relief3D.Field: the band, the field and the gradient's divisor on given values; the band's edges keep
+//   their solidity at the noise's extremes with a bias of 1 and of -1.
+// - Generation.Relief3D.OutsideBandIdentical: every voxel outside its column's band is the steep-face density's alone;
+//   at least 5 % of those in it differ; with a zone, every voxel of a column of amplitude 0 is the steep-face density's.
+// - Generation.Relief3D.SurfaceInsideBand: farther than the reach over the height is air, under it solid (bias 0, 1, -1).
+// - Generation.Relief3D.Overhangs: columns crossing the surface three times or more exist with the relief, not without.
+// - Generation.Relief3D.NoBadDensities: with the region mask's fades, at most 5 % of the edges crossing the surface have
+//   both ends saturated.
+// - Generation.Relief3D.NearLakeWaterIdentical: a chunk beside a lake whose water columns are the sea's alone gives the
+//   voxels the request without the bodies gives.
+// - Generation.Relief3D.Timing: "[GenTiming] <case>_relief ms=<mean ms a chunk>" for plane_all, island_all and the relief
+//   plane (steep), measured as Generation.SlopeDensity.Timing measures; nothing is asserted about the times.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRelief3DTest
@@ -136,6 +151,109 @@ namespace VoxelRelief3DTest
 		Mode.SetBiomeContext(Request.BiomeConfiguration);
 		const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration);
 		FVoxelColumnHeights::Build(Request, Mode, Snapshot, Out);
+	}
+
+	/**
+	 * A voxel's Z as the generator forms it: the chunk's origin plus its index times the voxel size, read as a float.
+	 * @param Request The chunk's request
+	 * @param Z The voxel's index along Z
+	 * @return The Z
+	 */
+	float VoxelZ(const FVoxelNoiseGenerationRequest& Request, int32 Z)
+	{
+		return static_cast<float>((Request.GetChunkWorldPosition() + FVector(0.0f, 0.0f, Z * Request.VoxelSize)).Z);
+	}
+
+	/**
+	 * The chunk layers of a column of chunks from its lowest height less the relief's reach under it to its highest plus
+	 * the reach over it.
+	 * @param Request A request at the column of chunks
+	 * @param Columns Its columns
+	 * @param Reach The relief whose reach is taken
+	 * @param OutMinZ The lowest layer
+	 * @param OutMaxZ The highest layer
+	 */
+	void FieldLayers(const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, const FVoxelRelief3DParams& Reach,
+		int32& OutMinZ, int32& OutMaxZ)
+	{
+		float Low = TNumericLimits<float>::Max();
+		float High = TNumericLimits<float>::Lowest();
+		for (const float Height : Columns.Heights)
+		{
+			Low = FMath::Min(Low, Height);
+			High = FMath::Max(High, Height);
+		}
+		const double Size = Request.ChunkSize * Request.VoxelSize;
+		OutMinZ = FMath::FloorToInt32((Low - Reach.ReachBelow() - Request.WorldOrigin.Z) / Size);
+		OutMaxZ = FMath::FloorToInt32((High + Reach.ReachAbove() - Request.WorldOrigin.Z) / Size);
+	}
+
+	/** The field tests' chunks: X and Y from 0 to FieldChunks - 1 */
+	constexpr int32 FieldChunks = 2;
+
+	/**
+	 * Generates a request's field chunks (X, Y 0..1; every layer FieldLayers gives for the request's own relief) and
+	 * visits each.
+	 * @param Generator An initialised CPU generator
+	 * @param Base The request (its relief on)
+	 * @param Visit Called per chunk with its request, its columns (built from the request) and its voxels
+	 * @return Whether every chunk generated
+	 */
+	bool ForEachFieldChunk(FVoxelCPUNoiseGenerator& Generator, const FVoxelNoiseGenerationRequest& Base,
+		TFunctionRef<void(const FVoxelNoiseGenerationRequest&, const FVoxelColumnHeights&, const TArray<FVoxelData>&)> Visit)
+	{
+		const int32 N = Base.ChunkSize;
+		bool bGenerated = true;
+		for (int32 CY = 0; CY < FieldChunks; ++CY)
+		{
+			for (int32 CX = 0; CX < FieldChunks; ++CX)
+			{
+				FVoxelNoiseGenerationRequest Request = Base;
+				Request.ChunkCoord = FIntVector(CX, CY, 0);
+				FVoxelColumnHeights Columns;
+				BuildPlaneColumns(Request, Columns);
+				if (Columns.Heights.Num() != N * N || Columns.ReliefAmplitudes.Num() != N * N)
+				{
+					bGenerated = false;
+					continue;
+				}
+				int32 MinZ = 0;
+				int32 MaxZ = 0;
+				FieldLayers(Request, Columns, Base.Relief3D, MinZ, MaxZ);
+				for (int32 CZ = MinZ; CZ <= MaxZ; ++CZ)
+				{
+					Request.ChunkCoord.Z = CZ;
+					TArray<FVoxelData> Voxels;
+					bGenerated &= Generator.GenerateChunkCPU(Request, Voxels);
+					if (Voxels.Num() != N * N * N)
+					{
+						bGenerated = false;
+						continue;
+					}
+					Visit(Request, Columns, Voxels);
+				}
+			}
+		}
+		return bGenerated;
+	}
+
+	/**
+	 * Whether a voxel of a chunk is in its column's band.
+	 * @param Request The chunk's request (its relief)
+	 * @param Columns The chunk's columns
+	 * @param Column The column's index
+	 * @param Z The voxel's index along Z
+	 * @return FVoxelRelief3D::InBand at the voxel
+	 */
+	bool VoxelInBand(const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, int32 Column, int32 Z)
+	{
+		return FVoxelRelief3D::InBand(Request.Relief3D, Columns.Heights[Column], VoxelZ(Request, Z), Columns.ReliefAmplitudes[Column]);
+	}
+
+	/** @return Whether two voxels are equal in all of FVoxelData */
+	bool SameVoxel(const FVoxelData& A, const FVoxelData& B)
+	{
+		return FMemory::Memcmp(&A, &B, sizeof(FVoxelData)) == 0;
 	}
 }
 
@@ -723,6 +841,597 @@ bool FVoxelRelief3DKeepEmptyTest::RunTest(const FString& Parameters)
 	FVoxelChunkReliefColumns::Build(Request, Table);
 	TestEqual(TEXT("nothing stands: an empty table"), Table.Keep.Num(), 0);
 	TestEqual(TEXT("an empty table reads 1"), Table.Get(0), 1.0f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DFieldTest,
+	"VoxelWorlds.Generation.Relief3D.Field",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DFieldTest::RunTest(const FString& Parameters)
+{
+	FVoxelRelief3DParams R;
+	R.bEnabled = true;
+	R.Amplitude = 1000.0f;
+	R.Bias = 0.0f;
+	R.AboveHeightPull = 2.0f;
+	TestTrue(TEXT("in the band under the height"), FVoxelRelief3D::InBand(R, 500.f, -500.f, 1000.f));
+	TestFalse(TEXT("out of it under"), FVoxelRelief3D::InBand(R, 500.f, -501.f, 1000.f));
+	TestTrue(TEXT("in the band over the height"), FVoxelRelief3D::InBand(R, 500.f, 1000.f, 1000.f));
+	TestFalse(TEXT("out of it over (the pull halves the reach)"), FVoxelRelief3D::InBand(R, 500.f, 1001.f, 1000.f));
+	TestFalse(TEXT("no amplitude, no band"), FVoxelRelief3D::InBand(R, 500.f, 500.f, 0.f));
+	TestEqual(TEXT("under the height"), FVoxelRelief3D::Field(R, 500.f, 300.f, 1000.f, -0.5f), -300.f);
+	TestEqual(TEXT("over the height, pulled"), FVoxelRelief3D::Field(R, 500.f, 600.f, 1000.f, 0.5f), 300.f);
+	TestEqual(TEXT("flat ground, no noise slope"), FVoxelRelief3D::GradientDivisor(FVector3f(0.f, 0.f, -1.f)), 1.0f);
+	TestEqual(TEXT("a zero gradient is clamped"), FVoxelRelief3D::GradientDivisor(FVector3f::ZeroVector), 0.25f);
+	TestEqual(TEXT("a steep one is clamped"), FVoxelRelief3D::GradientDivisor(FVector3f(20.f, 0.f, -1.f)), 8.06226f, 1e-4f);
+
+	// The band's edges with a bias of 1 and of -1, at both of the noise's extremes: the lower edge is never air, the
+	// upper never rock
+	for (const float Bias : { 1.0f, -1.0f })
+	{
+		FVoxelRelief3DParams B = R;
+		B.Bias = Bias;
+		const float Height = 500.0f;
+		const float Amplitude = 1000.0f;
+		const float Reach = Amplitude * (1.0f + FMath::Abs(Bias));
+		const float Lower = Height - Reach;
+		const float Upper = Height + Reach / B.AboveHeightPull;
+		TestTrue(FString::Printf(TEXT("bias %g: the lower edge is in the band"), Bias), FVoxelRelief3D::InBand(B, Height, Lower, Amplitude));
+		TestTrue(FString::Printf(TEXT("bias %g: the upper edge is in the band"), Bias), FVoxelRelief3D::InBand(B, Height, Upper, Amplitude));
+		for (const float Noise : { -1.0f, 1.0f })
+		{
+			const float AtLower = FVoxelRelief3D::Field(B, Height, Lower, Amplitude, Noise);
+			const float AtUpper = FVoxelRelief3D::Field(B, Height, Upper, Amplitude, Noise);
+			TestTrue(FString::Printf(TEXT("bias %g, noise %g: the field at the lower edge is at least 0 (%g)"), Bias, Noise, AtLower), AtLower >= 0.0f);
+			TestTrue(FString::Printf(TEXT("bias %g, noise %g: the field at the upper edge is at most 0 (%g)"), Bias, Noise, AtUpper), AtUpper <= 0.0f);
+		}
+	}
+
+	// The gradient: the height's, the noise's times the amplitude, and the vertical term's pull over the height
+	const FVector3f Under = FVoxelRelief3D::FieldGradient(R, 500.f, 400.f, 1000.f, FVector2f(0.5f, -0.25f), FVector3f(0.001f, 0.002f, 0.003f));
+	const FVector3f Over = FVoxelRelief3D::FieldGradient(R, 500.f, 600.f, 1000.f, FVector2f(0.5f, -0.25f), FVector3f(0.001f, 0.002f, 0.003f));
+	TestTrue(TEXT("the gradient under the height"), Under.Equals(FVector3f(1.5f, 1.75f, 2.0f), 1e-5f));
+	TestTrue(TEXT("the gradient over the height, pulled"), Over.Equals(FVector3f(1.5f, 1.75f, 1.0f), 1e-5f));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DOutsideBandTest,
+	"VoxelWorlds.Generation.Relief3D.OutsideBandIdentical",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DOutsideBandTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	const FVoxelNoiseGenerationRequest Relief = VoxelGenerationTestRequests::MakeReliefPlane();
+	const int32 N = Relief.ChunkSize;
+
+	// The relief against the steep-face density alone (T1's flag, the relief off)
+	{
+		int64 Outside = 0, OutsideDiffer = 0, Inside = 0, InsideDiffer = 0;
+		bool bOffGenerated = true;
+		const bool bGenerated = ForEachFieldChunk(Generator, Relief,
+			[&](const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, const TArray<FVoxelData>& On)
+			{
+				FVoxelNoiseGenerationRequest OffRequest = Request;
+				OffRequest.Relief3D.bEnabled = false;
+				TArray<FVoxelData> Off;
+				bOffGenerated &= Generator.GenerateChunkCPU(OffRequest, Off);
+				if (Off.Num() != On.Num())
+				{
+					bOffGenerated = false;
+					return;
+				}
+				for (int32 Z = 0; Z < N; ++Z)
+				{
+					for (int32 Column = 0; Column < N * N; ++Column)
+					{
+						const int32 Index = Column + Z * N * N;
+						const bool bSame = SameVoxel(On[Index], Off[Index]);
+						if (VoxelInBand(Request, Columns, Column, Z))
+						{
+							++Inside;
+							InsideDiffer += bSame ? 0 : 1;
+						}
+						else
+						{
+							++Outside;
+							OutsideDiffer += bSame ? 0 : 1;
+						}
+					}
+				}
+			});
+		AddInfo(FString::Printf(TEXT("outside the band %lld voxels, %lld differ; in it %lld, %lld differ (%.1f %%)"),
+			Outside, OutsideDiffer, Inside, InsideDiffer, Inside > 0 ? 100.0 * InsideDiffer / Inside : 0.0));
+		TestTrue(TEXT("generation succeeds"), bGenerated && bOffGenerated);
+		TestTrue(TEXT("voxels outside the band compared"), Outside > 0);
+		TestEqual(TEXT("every voxel outside the band is the steep-face density's"), OutsideDiffer, static_cast<int64>(0));
+		TestTrue(TEXT("voxels in the band compared"), Inside > 0);
+		TestTrue(TEXT("at least 5 % of the voxels in the band differ"), InsideDiffer * 100 >= Inside * 5);
+	}
+
+	// A zone on chunk (0, 0)'s centre takes its columns' amplitude to 0: their voxels are the steep-face density's
+	{
+		FVoxelNoiseGenerationRequest Zoned = Relief;
+		FVoxelConditioningZone Zone = VoxelGenerationTestRequests::MakeMaterialParityRequest(nullptr).Conditioning.Zones[0];
+		const double Half = 0.5 * N * Relief.VoxelSize;
+		Zone.Center = FVector2D(Relief.WorldOrigin.X + Half, Relief.WorldOrigin.Y + Half);
+		Zoned.Conditioning.Zones.Add(Zone);
+
+		int32 ZeroColumns = 0;
+		int64 Compared = 0, Differ = 0;
+		bool bOffGenerated = true;
+		const bool bGenerated = ForEachFieldChunk(Generator, Zoned,
+			[&](const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, const TArray<FVoxelData>& On)
+			{
+				FVoxelNoiseGenerationRequest OffRequest = Request;
+				OffRequest.Relief3D.bEnabled = false;
+				TArray<FVoxelData> Off;
+				bOffGenerated &= Generator.GenerateChunkCPU(OffRequest, Off);
+				if (Off.Num() != On.Num())
+				{
+					bOffGenerated = false;
+					return;
+				}
+				for (int32 Column = 0; Column < N * N; ++Column)
+				{
+					if (Columns.ReliefAmplitudes[Column] != 0.0f)
+					{
+						continue;
+					}
+					for (int32 Z = 0; Z < N; ++Z)
+					{
+						const int32 Index = Column + Z * N * N;
+						++Compared;
+						Differ += SameVoxel(On[Index], Off[Index]) ? 0 : 1;
+					}
+				}
+			});
+		for (int32 CY = 0; CY < FieldChunks; ++CY)
+		{
+			for (int32 CX = 0; CX < FieldChunks; ++CX)
+			{
+				FVoxelNoiseGenerationRequest Request = Zoned;
+				Request.ChunkCoord = FIntVector(CX, CY, 0);
+				FVoxelColumnHeights Columns;
+				BuildPlaneColumns(Request, Columns);
+				for (const float Amplitude : Columns.ReliefAmplitudes)
+				{
+					ZeroColumns += Amplitude == 0.0f ? 1 : 0;
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("the zone: %d columns of amplitude 0; %lld of their voxels compared, %lld differ"), ZeroColumns, Compared, Differ));
+		TestTrue(TEXT("the zone: generation succeeds"), bGenerated && bOffGenerated);
+		TestTrue(TEXT("the zone: at least 16 columns of amplitude 0"), ZeroColumns >= 16);
+		TestEqual(TEXT("the zone: every voxel of a column of amplitude 0 is the steep-face density's"), Differ, static_cast<int64>(0));
+	}
+	Generator.Shutdown();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DSurfaceInsideBandTest,
+	"VoxelWorlds.Generation.Relief3D.SurfaceInsideBand",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DSurfaceInsideBandTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	for (const float Bias : { 0.0f, 1.0f, -1.0f })
+	{
+		FVoxelNoiseGenerationRequest Relief = VoxelGenerationTestRequests::MakeReliefPlane();
+		Relief.bEnableCaves = false;
+		Relief.Relief3D.Bias = Bias;
+		const int32 N = Relief.ChunkSize;
+		const float ReachAbove = Relief.Relief3D.ReachAbove();
+		const float ReachBelow = Relief.Relief3D.ReachBelow();
+		int64 Over = 0, OverSolid = 0, Under = 0, UnderAir = 0;
+		const bool bGenerated = ForEachFieldChunk(Generator, Relief,
+			[&](const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, const TArray<FVoxelData>& Voxels)
+			{
+				for (int32 Z = 0; Z < N; ++Z)
+				{
+					const float WorldZ = VoxelZ(Request, Z);
+					for (int32 Column = 0; Column < N * N; ++Column)
+					{
+						const bool bSolid = Voxels[Column + Z * N * N].Density >= VOXEL_SURFACE_THRESHOLD;
+						if (WorldZ - Columns.Heights[Column] > ReachAbove)
+						{
+							++Over;
+							OverSolid += bSolid ? 1 : 0;
+						}
+						else if (Columns.Heights[Column] - WorldZ > ReachBelow)
+						{
+							++Under;
+							UnderAir += bSolid ? 0 : 1;
+						}
+					}
+				}
+			});
+		AddInfo(FString::Printf(TEXT("bias %g: %lld voxels over the reach, %lld solid; %lld under it, %lld air"), Bias, Over, OverSolid, Under, UnderAir));
+		TestTrue(FString::Printf(TEXT("bias %g: generation succeeds"), Bias), bGenerated);
+		TestTrue(FString::Printf(TEXT("bias %g: voxels over and under the reach"), Bias), Over > 0 && Under > 0);
+		TestEqual(FString::Printf(TEXT("bias %g: every voxel over the reach is air"), Bias), OverSolid, static_cast<int64>(0));
+		TestEqual(FString::Printf(TEXT("bias %g: every voxel under the reach is solid"), Bias), UnderAir, static_cast<int64>(0));
+	}
+	Generator.Shutdown();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DOverhangsTest,
+	"VoxelWorlds.Generation.Relief3D.Overhangs",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DOverhangsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	const FVoxelNoiseGenerationRequest Relief = VoxelGenerationTestRequests::MakeReliefPlane();
+	const int32 N = Relief.ChunkSize;
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	int32 OverhangsOn = 0;
+	int32 OverhangsOff = 0;
+	int32 ColumnsSeen = 0;
+	bool bGenerated = true;
+	for (int32 CY = 0; CY < FieldChunks; ++CY)
+	{
+		for (int32 CX = 0; CX < FieldChunks; ++CX)
+		{
+			FVoxelNoiseGenerationRequest Request = Relief;
+			Request.ChunkCoord = FIntVector(CX, CY, 0);
+			FVoxelColumnHeights Columns;
+			BuildPlaneColumns(Request, Columns);
+			if (Columns.Heights.Num() != N * N)
+			{
+				bGenerated = false;
+				continue;
+			}
+			int32 MinZ = 0;
+			int32 MaxZ = 0;
+			FieldLayers(Request, Columns, Relief.Relief3D, MinZ, MaxZ);
+			const int32 StackHeight = (MaxZ - MinZ + 1) * N;
+			// Each column's solidity along the stack of chunks, bottom to top, with the relief and without it
+			TArray<bool> On;
+			TArray<bool> Off;
+			On.Init(false, N * N * StackHeight);
+			Off.Init(false, N * N * StackHeight);
+			for (int32 CZ = MinZ; CZ <= MaxZ; ++CZ)
+			{
+				Request.ChunkCoord.Z = CZ;
+				FVoxelNoiseGenerationRequest OffRequest = Request;
+				OffRequest.Relief3D.bEnabled = false;
+				TArray<FVoxelData> VoxelsOn;
+				TArray<FVoxelData> VoxelsOff;
+				bGenerated &= Generator.GenerateChunkCPU(Request, VoxelsOn);
+				bGenerated &= Generator.GenerateChunkCPU(OffRequest, VoxelsOff);
+				if (VoxelsOn.Num() != N * N * N || VoxelsOff.Num() != VoxelsOn.Num())
+				{
+					bGenerated = false;
+					continue;
+				}
+				for (int32 Z = 0; Z < N; ++Z)
+				{
+					for (int32 Column = 0; Column < N * N; ++Column)
+					{
+						const int32 StackZ = (CZ - MinZ) * N + Z;
+						On[Column * StackHeight + StackZ] = VoxelsOn[Column + Z * N * N].Density >= VOXEL_SURFACE_THRESHOLD;
+						Off[Column * StackHeight + StackZ] = VoxelsOff[Column + Z * N * N].Density >= VOXEL_SURFACE_THRESHOLD;
+					}
+				}
+			}
+			auto Crossings = [StackHeight](const TArray<bool>& Solid, int32 Column)
+			{
+				int32 Count = 0;
+				for (int32 Z = 0; Z + 1 < StackHeight; ++Z)
+				{
+					Count += Solid[Column * StackHeight + Z] != Solid[Column * StackHeight + Z + 1] ? 1 : 0;
+				}
+				return Count;
+			};
+			for (int32 Column = 0; Column < N * N; ++Column)
+			{
+				++ColumnsSeen;
+				OverhangsOn += Crossings(On, Column) >= 3 ? 1 : 0;
+				OverhangsOff += Crossings(Off, Column) >= 3 ? 1 : 0;
+			}
+		}
+	}
+	Generator.Shutdown();
+	AddInfo(FString::Printf(TEXT("%d columns; crossing the surface three times or more: %d with the relief, %d without"), ColumnsSeen, OverhangsOn, OverhangsOff));
+	TestTrue(TEXT("generation succeeds"), bGenerated);
+	TestTrue(TEXT("at least 50 columns with an overhang with the relief"), OverhangsOn >= 50);
+	TestEqual(TEXT("none without it"), OverhangsOff, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DNoBadDensitiesTest,
+	"VoxelWorlds.Generation.Relief3D.NoBadDensities",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DNoBadDensitiesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	// The region mask at a short wavelength, so a chunk holds a fade
+	FVoxelNoiseGenerationRequest Relief = VoxelGenerationTestRequests::MakeReliefPlane();
+	Relief.Relief3D.bRegionMask = true;
+	Relief.Relief3D.MaskFrequency = 1.0f / 6000.0f;
+	const int32 N = Relief.ChunkSize;
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	int64 Crossings = 0;
+	int64 Saturated = 0;
+	int32 FadeColumns = 0;
+	const bool bGenerated = ForEachFieldChunk(Generator, Relief,
+		[&](const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, const TArray<FVoxelData>& Voxels)
+		{
+			auto Edge = [&](int32 A, int32 B)
+			{
+				const uint8 DA = Voxels[A].Density;
+				const uint8 DB = Voxels[B].Density;
+				if ((DA >= VOXEL_SURFACE_THRESHOLD) == (DB >= VOXEL_SURFACE_THRESHOLD))
+				{
+					return;
+				}
+				++Crossings;
+				Saturated += (DA == 0 || DA == 255) && (DB == 0 || DB == 255) ? 1 : 0;
+			};
+			for (int32 Z = 0; Z < N; ++Z)
+			{
+				for (int32 Y = 0; Y < N; ++Y)
+				{
+					for (int32 X = 0; X < N; ++X)
+					{
+						const int32 Index = X + Y * N + Z * N * N;
+						if (X + 1 < N)
+						{
+							Edge(Index, Index + 1);
+						}
+						if (Y + 1 < N)
+						{
+							Edge(Index, Index + N);
+						}
+						if (Z + 1 < N)
+						{
+							Edge(Index, Index + N * N);
+						}
+					}
+				}
+			}
+			if (Request.ChunkCoord.Z == 0)
+			{
+				for (const float Amplitude : Columns.ReliefAmplitudes)
+				{
+					FadeColumns += Amplitude > 0.0f && Amplitude < Request.Relief3D.Amplitude ? 1 : 0;
+				}
+			}
+		});
+	Generator.Shutdown();
+	const double Share = Crossings > 0 ? 100.0 * Saturated / Crossings : 0.0;
+	AddInfo(FString::Printf(TEXT("%lld edges cross the surface, %lld with both ends saturated (%.2f %%); %d columns in a fade"),
+		Crossings, Saturated, Share, FadeColumns));
+	TestTrue(TEXT("generation succeeds"), bGenerated);
+	TestTrue(TEXT("columns in the mask's fade"), FadeColumns > 0);
+	TestTrue(TEXT("over 5,000 crossings"), Crossings > 5000);
+	TestTrue(FString::Printf(TEXT("at most 5 %% saturated (%.2f %%)"), Share), Saturated * 100 <= Crossings * 5);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DNearLakeWaterTest,
+	"VoxelWorlds.Generation.Relief3D.NearLakeWaterIdentical",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DNearLakeWaterTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	using namespace VoxelGenerationTestRequests;
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	// The lake's request (the sea at 300 and the lake, as the fixture carries them); the chunks either side of the lake's
+	// chunk lie 450 uu from its footprint, inside the relief's water margin, and hold none of it
+	FHeldRequest Held = MakeWaterBodies(Generator);
+	if (!Held.Request.WaterBodies.IsValid() || Held.Request.WaterBodies->IsSeaAlone())
+	{
+		AddError(TEXT("the lake's request carries no water bodies"));
+		Generator.Shutdown();
+		return false;
+	}
+	const int32 N = Held.Request.ChunkSize;
+	const FIntVector Beside[] = { FIntVector(-1, 0, 0), FIntVector(1, 0, 0), FIntVector(0, -1, 0), FIntVector(0, 1, 0) };
+
+	// One margin: generates each chunk beside the lake with the bodies and without them and compares the voxels of the
+	// columns whose keep weight is the same in both: in all of FVoxelData (OutDiffer), and in the density, the material
+	// and the biome alone (OutDensityDiffer)
+	auto Compare = [&](float WaterMargin, int32& OutColumns, int64& OutVoxels, int64& OutInBand, int64& OutDiffer, int64& OutDensityDiffer,
+		int32& OutBodyRows, bool& bOutTablesEmpty)
+	{
+		bool bGenerated = true;
+		OutColumns = 0;
+		OutVoxels = 0;
+		OutInBand = 0;
+		OutDiffer = 0;
+		OutDensityDiffer = 0;
+		OutBodyRows = 0;
+		bOutTablesEmpty = true;
+		for (const FIntVector& Step : Beside)
+		{
+			for (int32 CZ = -1; CZ <= 1; ++CZ)
+			{
+				FVoxelNoiseGenerationRequest WithBodies = Held.Request;
+				WithBodies.ChunkCoord = WaterBodiesParity::LakeChunk() + Step + FIntVector(0, 0, CZ);
+				WithBodies.bSlopeCorrectedDensity = true;
+				WithBodies.Relief3D = MakeParamsWith(false, false);
+				WithBodies.Relief3D.WaterMargin = WaterMargin;
+				FVoxelNoiseGenerationRequest Scalar = WithBodies;
+				Scalar.WaterBodies.Reset();
+
+				// The chunk's water columns are the sea's alone: no row from a body
+				FVoxelChunkWaterColumns WaterColumns;
+				FVoxelChunkWaterColumns::Build(WithBodies, WaterColumns);
+				if (WaterColumns.NumColumns() != N * N)
+				{
+					AddError(FString::Printf(TEXT("chunk %s: %d water columns"), *WithBodies.ChunkCoord.ToString(), WaterColumns.NumColumns()));
+					bGenerated = false;
+					continue;
+				}
+				for (int32 Column = 0; Column < N * N; ++Column)
+				{
+					const FVector4f& Row = WaterColumns.GetRow(Column);
+					const bool bSea = Row.X == WaterBodiesParity::PlaneSeaLevel && Row.Y == WaterBodiesParity::PlaneSeaLevel && Row.Z == 0.0f;
+					OutBodyRows += bSea || Row.X == FVoxelChunkWaterColumns::NoWater ? 0 : 1;
+				}
+
+				FVoxelChunkReliefColumns KeepWith;
+				FVoxelChunkReliefColumns KeepScalar;
+				FVoxelChunkReliefColumns::Build(WithBodies, KeepWith);
+				FVoxelChunkReliefColumns::Build(Scalar, KeepScalar);
+				bOutTablesEmpty &= KeepWith.Keep.Num() == 0 && KeepScalar.Keep.Num() == 0;
+				FVoxelColumnHeights Columns;
+				BuildPlaneColumns(WithBodies, Columns);
+
+				TArray<FVoxelData> VoxelsWith;
+				TArray<FVoxelData> VoxelsScalar;
+				bGenerated &= Generator.GenerateChunkCPU(WithBodies, VoxelsWith);
+				bGenerated &= Generator.GenerateChunkCPU(Scalar, VoxelsScalar);
+				if (VoxelsWith.Num() != N * N * N || VoxelsScalar.Num() != VoxelsWith.Num() || Columns.ReliefAmplitudes.Num() != N * N)
+				{
+					bGenerated = false;
+					continue;
+				}
+				for (int32 Column = 0; Column < N * N; ++Column)
+				{
+					if (KeepWith.Get(Column) != KeepScalar.Get(Column))
+					{
+						continue;
+					}
+					++OutColumns;
+					for (int32 Z = 0; Z < N; ++Z)
+					{
+						const int32 Index = Column + Z * N * N;
+						++OutVoxels;
+						OutInBand += VoxelInBand(WithBodies, Columns, Column, Z) ? 1 : 0;
+						const FVoxelData& A = VoxelsWith[Index];
+						const FVoxelData& B = VoxelsScalar[Index];
+						OutDiffer += SameVoxel(A, B) ? 0 : 1;
+						OutDensityDiffer += A.Density == B.Density && A.MaterialID == B.MaterialID && A.BiomeID == B.BiomeID ? 0 : 1;
+					}
+				}
+			}
+		}
+		return bGenerated;
+	};
+
+	// The default margin: the bodies take the keep of the columns near the lake under 1, so those columns' voxels differ,
+	// and the underground classification's scan lines (VoxelGenerationPostPasses.cpp) carry that into a neighbouring
+	// column's flags. The columns whose keep is the same in both runs are compared in the density, the material and the
+	// biome; all of FVoxelData is only reported.
+	// The smallest margin (0): the keep tables are empty in both runs, so every column's amplitude is the same; every
+	// voxel of every column is compared in all of FVoxelData.
+	for (const float WaterMargin : { MakeParamsWith(false, false).WaterMargin, 0.0f })
+	{
+		int32 Columns = 0, BodyRows = 0;
+		int64 Voxels = 0, InBand = 0, Differ = 0, DensityDiffer = 0;
+		bool bTablesEmpty = false;
+		const bool bGenerated = Compare(WaterMargin, Columns, Voxels, InBand, Differ, DensityDiffer, BodyRows, bTablesEmpty);
+		AddInfo(FString::Printf(TEXT("margin %g: %d columns with the same keep weight (tables empty: %d), %lld voxels, %lld in the band; %lld differ in FVoxelData, %lld in the density, material or biome; %d rows from a body"),
+			WaterMargin, Columns, bTablesEmpty ? 1 : 0, Voxels, InBand, Differ, DensityDiffer, BodyRows));
+		TestTrue(FString::Printf(TEXT("margin %g: generation succeeds"), WaterMargin), bGenerated);
+		TestEqual(FString::Printf(TEXT("margin %g: no water row from a body beside the lake"), WaterMargin), BodyRows, 0);
+		TestTrue(FString::Printf(TEXT("margin %g: voxels in the band compared"), WaterMargin), InBand > 0);
+		TestEqual(FString::Printf(TEXT("margin %g: the sea's rows give the scalar path's density, material and biome"), WaterMargin), DensityDiffer, static_cast<int64>(0));
+		if (WaterMargin == 0.0f)
+		{
+			TestTrue(TEXT("margin 0: both keep tables are empty"), bTablesEmpty);
+			TestEqual(TEXT("margin 0: every column compared"), Columns, 4 * 3 * N * N);
+			TestEqual(TEXT("margin 0: the sea's rows give the scalar path's voxels, in all of FVoxelData"), Differ, static_cast<int64>(0));
+		}
+		else
+		{
+			TestFalse(TEXT("the margin reaches the chunks beside the lake (the bodies change the keep there)"), bTablesEmpty);
+		}
+	}
+	Generator.Shutdown();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DTimingTest,
+	"VoxelWorlds.Generation.Relief3D.Timing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	namespace Requests = VoxelGenerationTestRequests;
+	// The digest's chunks and repeats, as Generation.SlopeDensity.Timing takes them, so the lines compare with its
+	constexpr int32 NumOffsets = 4;
+	const FIntVector Offsets[NumOffsets] = { FIntVector(0, 0, 0), FIntVector(1, 0, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
+	constexpr int32 Repeats = 3;
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	bool bGenerated = true;
+
+	// One case: its four chunks generated once, then Repeats more times timed; the mean a chunk logged as
+	// "[GenTiming] <Line> ms=<ms>"
+	auto TimeCase = [&](const TCHAR* Line, const FVoxelNoiseGenerationRequest& Base)
+	{
+		auto At = [&Base](const FIntVector& Offset)
+		{
+			FVoxelNoiseGenerationRequest Request = Base;
+			Request.ChunkCoord = Base.ChunkCoord + Offset;
+			Request.LODLevel = 0;
+			return Request;
+		};
+		for (const FIntVector& Offset : Offsets)
+		{
+			TArray<FVoxelData> Voxels;
+			bGenerated &= Generator.GenerateChunkCPU(At(Offset), Voxels);
+		}
+		const double Start = FPlatformTime::Seconds();
+		for (int32 Repeat = 0; Repeat < Repeats; ++Repeat)
+		{
+			for (const FIntVector& Offset : Offsets)
+			{
+				TArray<FVoxelData> Voxels;
+				bGenerated &= Generator.GenerateChunkCPU(At(Offset), Voxels);
+			}
+		}
+		const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0 / (Repeats * NumOffsets);
+		UE_LOG(LogTemp, Display, TEXT("[GenTiming] %s ms=%.2f"), Line, Ms);
+	};
+
+	// The relief with the mask off (every column takes it: the worst case), on the full worlds and on the relief plane
+	const FVoxelNoiseGenerationRequest ReliefPlane = Requests::MakeReliefPlane();
+	auto WithRelief = [&ReliefPlane](FVoxelNoiseGenerationRequest Request)
+	{
+		Request.Relief3D = ReliefPlane.Relief3D;
+		Request.bSlopeCorrectedDensity = true;
+		return Request;
+	};
+	TimeCase(TEXT("steep_relief"), ReliefPlane);
+	{
+		bool bFound = false;
+		const Requests::FHeldRequest Held = Requests::MakePlaneAll(bFound);
+		TestTrue(TEXT("plane_all: the valley floor site is found"), bFound);
+		if (bFound)
+		{
+			TimeCase(TEXT("plane_all_relief"), WithRelief(Held.Request));
+		}
+	}
+	{
+		bool bFound = false;
+		const Requests::FHeldRequest Held = Requests::MakeIslandAll(bFound);
+		TestTrue(TEXT("island_all: the valley floor site is found"), bFound);
+		if (bFound)
+		{
+			TimeCase(TEXT("island_all_relief"), WithRelief(Held.Request));
+		}
+	}
+
+	Generator.Shutdown();
+	TestTrue(TEXT("generation succeeds"), bGenerated);
 	return true;
 }
 

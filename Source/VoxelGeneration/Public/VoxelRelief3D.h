@@ -153,4 +153,49 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @return The distance to pass to FVoxelWaterLevels::GetDistanceToBodies
 	 */
 	static float WaterMaxDistance(const FVoxelRelief3DParams& Relief) { return FMath::Max(Relief.WaterMargin, 1.0f); }
+
+	/**
+	 * Whether a voxel takes the relief: its column's amplitude is over 0 and the voxel lies within the column's reach,
+	 * Reach = Amplitude * (1 + |Bias|), under the height and within Reach over it once the distance over the height is
+	 * multiplied by AboveHeightPull.
+	 * @param Relief The parameters (Bias, AboveHeightPull)
+	 * @param Height The column's height
+	 * @param Z The voxel's Z
+	 * @param Amplitude The column's amplitude (FVoxelColumnHeights::ReliefAmplitudes)
+	 * @return Amplitude > 0, Height - Z <= Reach and (Z - Height) * AboveHeightPull <= Reach
+	 */
+	static bool InBand(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude);
+
+	/**
+	 * The field whose zero is the relief's surface, positive inside the ground: Vertical = Height - Z, multiplied by
+	 * AboveHeightPull where it is under 0; Field = Vertical + Amplitude * (NoiseValue + Bias).
+	 * @param Relief The parameters (Bias, AboveHeightPull)
+	 * @param Height The column's height
+	 * @param Z The voxel's Z
+	 * @param Amplitude The column's amplitude
+	 * @param NoiseValue The relief's noise at the voxel (Noise), in [-1, 1]
+	 * @return The field, in uu
+	 */
+	static float Field(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude, float NoiseValue);
+
+	/**
+	 * The field's gradient: (HeightGradient.X + Amplitude * NoiseGradient.X, HeightGradient.Y + Amplitude * NoiseGradient.Y,
+	 * -(Z > Height ? AboveHeightPull : 1) + Amplitude * NoiseGradient.Z). The amplitude's own gradient is left out.
+	 * @param Relief The parameters (AboveHeightPull)
+	 * @param Height The column's height
+	 * @param Z The voxel's Z
+	 * @param Amplitude The column's amplitude
+	 * @param HeightGradient The height's gradient at the column (FVoxelColumnHeights::HeightGradients)
+	 * @param NoiseGradient The noise's gradient at the voxel, per uu
+	 * @return The gradient
+	 */
+	static FVector3f FieldGradient(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude,
+		const FVector2f& HeightGradient, const FVector3f& NoiseGradient);
+
+	/**
+	 * What the density divides the field by, so it ramps across the surface whatever its slope.
+	 * @param Gradient The field's gradient (FieldGradient)
+	 * @return clamp(|Gradient|, VOXELGEN_RELIEF_MIN_GRADIENT, sqrt(1 + VOXELGEN_MAX_DENSITY_SLOPE^2))
+	 */
+	static float GradientDivisor(const FVector3f& Gradient);
 };

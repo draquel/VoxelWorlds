@@ -182,3 +182,38 @@ float FVoxelRelief3D::KeepAt(const IVoxelWorldMode& WorldMode, double X, double 
 	const float WaterDistance = Water.GetDistanceToBodies(FVector(X, Y, 0.0), WaterMaxDistance(*Relief));
 	return KeepFromTerms(*Relief, ZoneKeep, LineProfile, ValleyWeight, WaterDistance);
 }
+
+bool FVoxelRelief3D::InBand(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude)
+{
+	if (Amplitude <= 0.0f)
+	{
+		return false;
+	}
+	const float Reach = Amplitude * (1.0f + FMath::Abs(Relief.Bias));
+	return Height - Z <= Reach && (Z - Height) * Relief.AboveHeightPull <= Reach;
+}
+
+float FVoxelRelief3D::Field(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude, float NoiseValue)
+{
+	float Vertical = Height - Z;
+	if (Vertical < 0.0f)
+	{
+		Vertical *= Relief.AboveHeightPull;
+	}
+	return Vertical + Amplitude * (NoiseValue + Relief.Bias);
+}
+
+FVector3f FVoxelRelief3D::FieldGradient(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude,
+	const FVector2f& HeightGradient, const FVector3f& NoiseGradient)
+{
+	return FVector3f(
+		HeightGradient.X + Amplitude * NoiseGradient.X,
+		HeightGradient.Y + Amplitude * NoiseGradient.Y,
+		-(Z > Height ? Relief.AboveHeightPull : 1.0f) + Amplitude * NoiseGradient.Z);
+}
+
+float FVoxelRelief3D::GradientDivisor(const FVector3f& Gradient)
+{
+	return FMath::Clamp(Gradient.Size(), VOXELGEN_RELIEF_MIN_GRADIENT,
+		FMath::Sqrt(1.0f + VOXELGEN_MAX_DENSITY_SLOPE * VOXELGEN_MAX_DENSITY_SLOPE));
+}

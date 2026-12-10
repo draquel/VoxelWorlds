@@ -21,6 +21,9 @@
 #include "VoxelValleyNetwork.h"
 #include "InfinitePlaneWorldMode.h"
 #include "IVoxelWorldMode.h"
+#include "VoxelRelief3D.h"
+#include "VoxelTerrainShapeConfiguration.h"
+#include "VoxelWorldConfiguration.h"
 
 /**
  * The generation requests that the GPU-vs-CPU parity tests (VoxelNoiseGeneratorTests.cpp) and the generation digest
@@ -787,6 +790,37 @@ namespace VoxelGenerationTestRequests
 		Request.BaseHeight = 0.0f;
 		Request.bEnableBiomes = false;
 		Request.bEnableCaves = false;
+		return Request;
+	}
+
+	/**
+	 * The relief plane: MakeSteepPlane() at height scale 600 with the 3D relief on (amplitude 1800, wavelength 3300, 3
+	 * octaves, the region mask off, the other settings' defaults), resolved as a world resolves them
+	 * (FVoxelRelief3D::MakeParams), and the steep-face density's flag set, as the world factory sets it with the relief.
+	 * @return The request
+	 */
+	inline FVoxelNoiseGenerationRequest MakeReliefPlane()
+	{
+		FVoxelNoiseGenerationRequest Request = MakeSteepPlane();
+		Request.HeightScale = 600.0f;
+		UVoxelTerrainShapeConfiguration* Asset = NewObject<UVoxelTerrainShapeConfiguration>();
+		Asset->Settings.Relief3D.bEnabled = true;
+		Asset->Settings.Relief3D.Amplitude = 1800.0f;
+		Asset->Settings.Relief3D.Wavelength = 3300.0f;
+		Asset->Settings.Relief3D.Octaves = 3;
+		Asset->Settings.Relief3D.bRegionMask = false;
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->WorldMode = EWorldMode::InfinitePlane;
+		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->TerrainShapeConfiguration = Asset;
+		Config->NoiseParams = Request.NoiseParams;
+		Config->SeaLevel = Request.SeaLevel;
+		Config->HeightScale = Request.HeightScale;
+		Config->BaseHeight = Request.BaseHeight;
+		Config->ChunkSize = Request.ChunkSize;
+		Config->VoxelSize = Request.VoxelSize;
+		Request.Relief3D = FVoxelRelief3D::MakeParams(*Config);
+		Request.bSlopeCorrectedDensity = true;
 		return Request;
 	}
 
