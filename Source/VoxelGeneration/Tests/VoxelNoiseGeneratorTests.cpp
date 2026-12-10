@@ -22,6 +22,10 @@
 #include "VoxelChunkWaterColumns.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelWaterLevels.h"
+#include "VoxelChunkReliefColumns.h"
+#include "VoxelColumnHeights.h"
+#include "VoxelBiomeSnapshot.h"
+#include "VoxelRelief3D.h"
 #include "VoxelGenerationTestRequests.h"
 #include "RenderingThread.h"
 #include "RHI.h"             // GUsingNullRHI: GPU tests skip under -nullrhi
@@ -2950,6 +2954,319 @@ bool FVoxelGPUvsCPUSlopeDensityParityTest::RunTest(const FString& Parameters)
 	WaterBiomes->RemoveFromRoot();
 	Caves->RemoveFromRoot();
 	TestTrue(TEXT("GPU==CPU parity with the steep-face density, across LOD 0/1/2"), bAllPass);
+	return true;
+}
+
+namespace VoxelRelief3DParity
+{
+	/**
+	 * A plane chunk's columns as the CPU generator builds them (FVoxelColumnHeights: the heights, the amplitudes).
+	 * @param Request A plane request
+	 * @param Out The columns
+	 */
+	static void BuildPlaneColumns(const FVoxelNoiseGenerationRequest& Request, FVoxelColumnHeights& Out)
+	{
+		const FInfinitePlaneWorldMode Mode(FWorldModeTerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight));
+		FVoxelColumnHeights::Build(Request, Mode, FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration), Out);
+	}
+
+	/**
+	 * The masked case's chunk: the first chunk, X and Y -6 to 6, whose columns' relief amplitudes hold a 0 and the full
+	 * amplitude (the region mask's 0 and 1), at the Z of the chunk that holds the median height of its columns with the
+	 * relief.
+	 * @param Base The plane request with the mask on
+	 * @param OutRequest The request found
+	 * @return Whether a chunk was found
+	 */
+	static bool FindMaskedChunk(const FVoxelNoiseGenerationRequest& Base, FVoxelNoiseGenerationRequest& OutRequest)
+	{
+		const double ChunkWorldSize = Base.ChunkSize * Base.VoxelSize;
+		for (int32 Y = -6; Y <= 6; ++Y)
+		{
+			for (int32 X = -6; X <= 6; ++X)
+			{
+				FVoxelNoiseGenerationRequest Request = Base;
+				Request.ChunkCoord = FIntVector(X, Y, 0);
+				FVoxelColumnHeights Columns;
+				BuildPlaneColumns(Request, Columns);
+				bool bZero = false;
+				bool bFull = false;
+				TArray<float> Heights;
+				for (int32 Column = 0; Column < Columns.ReliefAmplitudes.Num(); ++Column)
+				{
+					const float Amplitude = Columns.ReliefAmplitudes[Column];
+					bZero |= Amplitude == 0.0f;
+					bFull |= Amplitude == Request.Relief3D.Amplitude;
+					if (Amplitude > 0.0f)
+					{
+						Heights.Add(Columns.Heights[Column]);
+					}
+				}
+				if (!bZero || !bFull || Heights.Num() == 0)
+				{
+					continue;
+				}
+				Heights.Sort();
+				const double Median = Heights[Heights.Num() / 2];
+				Request.ChunkCoord.Z = FMath::FloorToInt32((Median - Request.WorldOrigin.Z) / ChunkWorldSize);
+				OutRequest = Request;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * The nearest chunk to a request's, X and Y within 3 chunks of it, whose keep table holds a column at 0 and one over
+	 * 0.5, at the Z of the chunk that holds the median height of its columns with the relief (the valley's floor chunk keeps
+	 * nothing: the floor's keep is 0 on every column).
+	 * @param Base A plane request with the relief
+	 * @param OutRequest The request found
+	 * @return Whether a chunk was found
+	 */
+	static bool FindKeepChunk(const FVoxelNoiseGenerationRequest& Base, FVoxelNoiseGenerationRequest& OutRequest)
+	{
+		const double ChunkWorldSize = Base.ChunkSize * Base.VoxelSize;
+		for (int32 Ring = 0; Ring <= 3; ++Ring)
+		{
+			for (int32 DY = -Ring; DY <= Ring; ++DY)
+			{
+				for (int32 DX = -Ring; DX <= Ring; ++DX)
+				{
+					if (FMath::Max(FMath::Abs(DX), FMath::Abs(DY)) != Ring)
+					{
+						continue;
+					}
+					FVoxelNoiseGenerationRequest Request = Base;
+					Request.ChunkCoord += FIntVector(DX, DY, 0);
+					FVoxelChunkReliefColumns Keep;
+					FVoxelChunkReliefColumns::Build(Request, Keep);
+					bool bZero = false;
+					bool bHigh = false;
+					for (const float Weight : Keep.Keep)
+					{
+						bZero |= Weight == 0.0f;
+						bHigh |= Weight > 0.5f;
+					}
+					if (!bZero || !bHigh)
+					{
+						continue;
+					}
+					FVoxelColumnHeights Columns;
+					BuildPlaneColumns(Request, Columns);
+					TArray<float> Heights;
+					for (int32 Column = 0; Column < Columns.ReliefAmplitudes.Num(); ++Column)
+					{
+						if (Columns.ReliefAmplitudes[Column] > 0.0f)
+						{
+							Heights.Add(Columns.Heights[Column]);
+						}
+					}
+					if (Heights.Num() == 0)
+					{
+						continue;
+					}
+					Heights.Sort();
+					const double Median = Heights[Heights.Num() / 2];
+					Request.ChunkCoord.Z = FMath::FloorToInt32((Median - Request.WorldOrigin.Z) / ChunkWorldSize);
+					OutRequest = Request;
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+}
+
+// The 3D relief on the GPU (Request.Relief3D, the terrain variety plan): in a column's band the density shader takes the
+// relief's field over its gradient's length, the materials the depth under the relief's surface and the caves the depth
+// under the lowest ground the relief can make (Relief3D.ush), as the CPU generator does (FVoxelRelief3D), at LOD 0/1/2
+// with the harness's default thresholds. The cases: the material request's plane 1,000 km out at a voxel size of 75, the
+// region mask's edge, a zone and a line, a valley's floor, a lake, the steep plane with caves and water, the island's
+// edge, and the plane with a negative bias, a pull, a vertical scale and the slope weight at a voxel size of 100. A CPU
+// run without the relief shows each case's relief changes at least 2 % of its voxels (non-vacuous); the zone and line,
+// the valley and the lake cases' keep tables hold a column at 0 and one over 0.5.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPURelief3DParityTest, "VoxelWorlds.Generation.GPUvsCPURelief3DParity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
+{
+	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
+
+	namespace Requests = VoxelGenerationTestRequests;
+	const FVoxelRelief3DParams Relief = Requests::MakeReliefPlane().Relief3D;
+
+	struct FCase
+	{
+		const TCHAR* Label;
+		FVoxelNoiseGenerationRequest Request;
+		/** The case's keep table must hold a column at 0 and one over 0.5 */
+		bool bCheckKeep = false;
+	};
+	TArray<FCase> Cases;
+
+	// plain: the material parity request (biomes, a height rule, an ore vein) 1,000 km out at a voxel size of 75
+	Requests::FHeldRequest PlaneBiomes = Requests::MakePlaneBiomes();
+	FVoxelNoiseGenerationRequest Plain = PlaneBiomes.Request;
+	Plain.WorldOrigin = FVector(1000037.5, -1999887.5, 0.0);
+	Plain.VoxelSize = 75.0f;
+	Plain.Relief3D = Relief;
+	Plain.Relief3D.bRegionMask = false;
+	Plain.bSlopeCorrectedDensity = true;
+	Cases.Add({ TEXT("plain"), Plain });
+
+	// masked: the same with the region mask at a 6 km wavelength, on a chunk across the mask's edge
+	{
+		FVoxelNoiseGenerationRequest MaskBase = Plain;
+		MaskBase.Relief3D.bRegionMask = true;
+		MaskBase.Relief3D.MaskFrequency = 1.0f / 6000.0f;
+		FVoxelNoiseGenerationRequest Masked;
+		const bool bMaskedFound = VoxelRelief3DParity::FindMaskedChunk(MaskBase, Masked);
+		TestTrue(TEXT("masked: a chunk's amplitudes hold a 0 and the full amplitude"), bMaskedFound);
+		if (bMaskedFound)
+		{
+			AddInfo(FString::Printf(TEXT("masked: chunk (%d, %d, %d)"), Masked.ChunkCoord.X, Masked.ChunkCoord.Y, Masked.ChunkCoord.Z));
+			Cases.Add({ TEXT("masked"), Masked });
+		}
+	}
+
+	// zone_line: GPUvsCPULineParity's diagonal line on a grade, with the material request's zone at the same place on its
+	// chunk (the chunk's origin corner)
+	UVoxelBiomeConfiguration* DefaultBiomes = Requests::MakeDefaultParityBiomes();
+	{
+		FVoxelNoiseGenerationRequest ZoneLine = Requests::MakeLineParityDiagonalRequest(PlaneBiomes.Request.BiomeConfiguration);
+		const FVector Corner = ZoneLine.GetChunkWorldPosition();
+		ZoneLine.Conditioning.Zones.Add(FVoxelConditioningZone(FVector2D(Corner.X, Corner.Y), 800.0f, 1200.0f, 500.0f, 1.0f));
+		Cases.Add({ TEXT("zone_line"), ZoneLine, true });
+	}
+
+	// valley: GPUvsCPUValleyParity's "Valley floor 1" segment; its chunk keeps nothing (the floor's keep is 0 on every
+	// column), so the nearest chunk with a column on the floor and one off it, at the height of its relief
+	{
+		const Requests::FValleyParityWorld ValleyWorld(DefaultBiomes);
+		FVoxelNoiseGenerationRequest Floor;
+		bool bValleyFound = Requests::MakeValleyParityFloorRequest(ValleyWorld, Floor);
+		TestTrue(TEXT("valley: a valley's floor was found"), bValleyFound);
+		FVoxelNoiseGenerationRequest Valley;
+		if (bValleyFound)
+		{
+			Floor.Relief3D = Relief;
+			Floor.bSlopeCorrectedDensity = true;
+			bValleyFound = VoxelRelief3DParity::FindKeepChunk(Floor, Valley);
+			TestTrue(TEXT("valley: a chunk beside the floor keeps the relief on part of its columns"), bValleyFound);
+		}
+		if (bValleyFound)
+		{
+			AddInfo(FString::Printf(TEXT("valley: the floor's chunk (%d, %d, %d), the case's (%d, %d, %d)"), Floor.ChunkCoord.X, Floor.ChunkCoord.Y,
+				Floor.ChunkCoord.Z, Valley.ChunkCoord.X, Valley.ChunkCoord.Y, Valley.ChunkCoord.Z));
+			Cases.Add({ TEXT("valley"), Valley, true });
+		}
+	}
+
+	// lake: GPUvsCPUWaterBodiesParity's plane lake with the sea on
+	UVoxelBiomeConfiguration* WaterBodiesBiomes = Requests::MakeWaterBodiesParityBiomes(false);
+	FVoxelCPUNoiseGenerator CPUGenerator;
+	CPUGenerator.Initialize();
+	{
+		TArray<int32> Tops;
+		const double LakeLevel = Requests::MakeWaterBodiesParityLakeLevel(CPUGenerator, WaterBodiesBiomes, Tops);
+		Cases.Add({ TEXT("lake"), Requests::MakeWaterBodiesParityLakeRequest(WaterBodiesBiomes, LakeLevel, Requests::MakeWaterBodiesParityFootprint()), true });
+	}
+
+	// caves_water: the steep plane at 100 with the caves and a water level through the chunk
+	UVoxelBiomeConfiguration* WaterBiomes = Requests::MakeWaterParityBiomes();
+	UVoxelCaveConfiguration* Caves = Requests::MakeCavesParityCaves();
+	{
+		FVoxelNoiseGenerationRequest CavesWater;
+		Requests::FSlopeCavesWaterCounts Counts;
+		const bool bCavesWaterFound = Requests::MakeSlopeCavesWaterRequest(WaterBiomes, Caves, CPUGenerator, CavesWater, Counts);
+		TestTrue(TEXT("caves_water: a chunk with caves and water was found"), bCavesWaterFound);
+		if (bCavesWaterFound)
+		{
+			Cases.Add({ TEXT("caves_water"), CavesWater });
+		}
+	}
+
+	// island: GPUvsCPUIslandBowlParity's first request, the falloff edge with continentalness
+	UVoxelBiomeConfiguration* IslandBiomes = Requests::MakeIslandBowlParityBiomes();
+	Cases.Add({ TEXT("island"), Requests::MakeIslandBowlParityRequest(IslandBiomes) });
+
+	// shaped: plain with a negative bias, a pull, a vertical scale and the slope weight, at a voxel size of 100 and a
+	// chunk of 16
+	{
+		FVoxelNoiseGenerationRequest Shaped = Plain;
+		Shaped.VoxelSize = 100.0f;
+		Shaped.ChunkSize = 16;
+		Shaped.Relief3D.Bias = -0.5f;
+		Shaped.Relief3D.AboveHeightPull = 2.0f;
+		Shaped.Relief3D.VerticalScale = 2.0f;
+		Shaped.Relief3D.bSlopeWeight = true;
+		Cases.Add({ TEXT("shaped"), Shaped });
+	}
+
+	// Every case but plain's and shaped's takes the relief plane's relief (the mask off: the plane's own setting)
+	for (FCase& Case : Cases)
+	{
+		if (FCString::Strcmp(Case.Label, TEXT("plain")) != 0 && FCString::Strcmp(Case.Label, TEXT("masked")) != 0
+			&& FCString::Strcmp(Case.Label, TEXT("shaped")) != 0)
+		{
+			Case.Request.Relief3D = Relief;
+		}
+		Case.Request.bSlopeCorrectedDensity = true;
+	}
+
+	// CPU with the relief against CPU with T1's flag alone: the case exercises the term; the keep tables
+	for (const FCase& Case : Cases)
+	{
+		const TCHAR* Label = Case.Label;
+		FVoxelNoiseGenerationRequest Without = Case.Request;
+		Without.Relief3D = FVoxelRelief3DParams();
+		TArray<FVoxelData> With, FlagAlone;
+		CPUGenerator.GenerateChunkCPU(Case.Request, With);
+		CPUGenerator.GenerateChunkCPU(Without, FlagAlone);
+		const int32 Total = With.Num();
+		int32 Changed = 0;
+		for (int32 Index = 0; Index < With.Num() && Index < FlagAlone.Num(); ++Index)
+		{
+			Changed += With[Index].Density != FlagAlone[Index].Density ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("%s: chunk (%d, %d, %d), the relief changes the density of %d of %d voxels (%.2f %%)"), Label,
+			Case.Request.ChunkCoord.X, Case.Request.ChunkCoord.Y, Case.Request.ChunkCoord.Z, Changed, Total,
+			Total > 0 ? 100.0 * Changed / Total : 0.0));
+		TestTrue(FString::Printf(TEXT("%s: the CPU gives a chunk with and without the relief"), Label), Total > 0 && FlagAlone.Num() == Total);
+		TestTrue(*FString::Printf(TEXT("%s: the relief changes the density of at least 2 %% of the voxels"), Label), Changed * 50 >= Total);
+		if (Case.bCheckKeep)
+		{
+			FVoxelChunkReliefColumns Keep;
+			FVoxelChunkReliefColumns::Build(Case.Request, Keep);
+			bool bZero = false;
+			bool bHigh = false;
+			for (const float Weight : Keep.Keep)
+			{
+				bZero |= Weight == 0.0f;
+				bHigh |= Weight > 0.5f;
+			}
+			AddInfo(FString::Printf(TEXT("%s: %d keep weights, a column at 0: %d, a column over 0.5: %d"), Label, Keep.Keep.Num(), bZero ? 1 : 0, bHigh ? 1 : 0));
+			TestTrue(*FString::Printf(TEXT("%s: the chunk's keep table has a column at 0 and a column over 0.5"), Label), bZero && bHigh);
+		}
+	}
+	CPUGenerator.Shutdown();
+
+	FVoxelGPUNoiseGenerator GPUGenerator;
+	GPUGenerator.Initialize();
+	bool bAllPass = true;
+	for (const FCase& Case : Cases)
+	{
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Case.Request, *FString::Printf(TEXT("Relief3D %s"), Case.Label),
+			VoxelParityHarness::FParityThresholds(), { 0, 1, 2 });
+	}
+	GPUGenerator.Shutdown();
+	DefaultBiomes->RemoveFromRoot();
+	WaterBodiesBiomes->RemoveFromRoot();
+	WaterBiomes->RemoveFromRoot();
+	Caves->RemoveFromRoot();
+	IslandBiomes->RemoveFromRoot();
+	TestTrue(TEXT("GPU==CPU parity with the 3D relief, across LOD 0/1/2"), bAllPass);
 	return true;
 }
 

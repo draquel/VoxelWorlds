@@ -80,6 +80,7 @@ without running them:
 | `VoxelWorlds.Generation.GPUvsCPUOreVariantParity` | GPU generation | yes |
 | `VoxelWorlds.Generation.GPUvsCPUSphericalParity` | GPU generation | yes |
 | `VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity` | GPU generation (the steep-face density: the density shader's neighbour heights and slope divisor against the CPU's) | yes |
+| `VoxelWorlds.Generation.GPUvsCPURelief3DParity` | GPU generation (the 3D relief: the density shader's relief field, its gradient, the keep table and the two depths against the CPU's, on eight cases: the plain relief, the region mask, a zone and a line, a valley, a lake, caves under water, the island, the shaped field) | yes |
 | `VoxelWorlds.Rendering.Crossfade.SwapReachesProxy` | a scene proxy | yes |
 | `VoxelWorlds.Rendering.RayTracing.ChunkGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not allowed) | yes |
 | `VoxelWorlds.Rendering.RayTracing.FarFieldGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not enabled) | yes |
