@@ -209,4 +209,27 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @return clamp(|Gradient|, VOXELGEN_RELIEF_MIN_GRADIENT, sqrt(1 + VOXELGEN_MAX_DENSITY_SLOPE^2))
 	 */
 	static float GradientDivisor(const FVector3f& Gradient);
+
+	/**
+	 * The depth a material reads in the band, in voxels: the depth under the relief's surface rather than under the
+	 * height, so ground the relief raised takes the surface materials and ground it carved does not expose deep ones.
+	 * Within the density's reach of the surface: Field / (GradientDivisor * VoxelSize) where the surface faces up
+	 * (Gradient.Z < 0), and the greater of that and VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS where it faces down, so an
+	 * overhang's underside takes the deep material. Beyond the reach (no gradient is taken): Field / VoxelSize.
+	 * @param Field The relief's field at the voxel (Field), in uu
+	 * @param Gradient The field's gradient at the voxel (FieldGradient); null beyond the density's reach
+	 * @param VoxelSize The voxel size, in uu
+	 * @return The depth, in voxels
+	 */
+	static float MaterialDepthVoxels(float Field, const FVector3f* Gradient, float VoxelSize);
+
+	/**
+	 * The depth a cave reads in the band, in voxels: the lesser of the depth under the height and the field in voxels,
+	 * so a cave opens no nearer the relief's surface than the layer's minimum depth, nor nearer the height than today.
+	 * @param DepthUnderHeightVoxels The voxel's vertical depth under its column's height, in voxels
+	 * @param Field The relief's field at the voxel (Field), in uu
+	 * @param VoxelSize The voxel size, in uu
+	 * @return min(DepthUnderHeightVoxels, Field / VoxelSize)
+	 */
+	static float CaveDepthVoxels(float DepthUnderHeightVoxels, float Field, float VoxelSize);
 };

@@ -219,3 +219,19 @@ float FVoxelRelief3D::GradientDivisor(const FVector3f& Gradient)
 	return FMath::Clamp(Gradient.Size(), VOXELGEN_RELIEF_MIN_GRADIENT,
 		FMath::Sqrt(1.0f + VOXELGEN_MAX_DENSITY_SLOPE * VOXELGEN_MAX_DENSITY_SLOPE));
 }
+
+float FVoxelRelief3D::MaterialDepthVoxels(float Field, const FVector3f* Gradient, float VoxelSize)
+{
+	if (!Gradient)
+	{
+		return Field / VoxelSize;
+	}
+	const float Depth = Field / (GradientDivisor(*Gradient) * VoxelSize);
+	// The field rises downward, so a surface facing up has a gradient pointing down; one facing down is an underside
+	return Gradient->Z < 0.0f ? Depth : FMath::Max(Depth, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS);
+}
+
+float FVoxelRelief3D::CaveDepthVoxels(float DepthUnderHeightVoxels, float Field, float VoxelSize)
+{
+	return FMath::Min(DepthUnderHeightVoxels, Field / VoxelSize);
+}
