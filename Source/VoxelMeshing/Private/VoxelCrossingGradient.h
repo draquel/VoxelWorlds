@@ -8,7 +8,8 @@
  * The density gradient at a point of the surface, fitted to the voxels around it (G62, WORLD_MODES_REVIEW_PLAN.md §14.1).
  *
  * Generated density is a one-voxel ramp of the signed distance that saturates beyond it (SignedDistanceToDensity: 0 and 255
- * a voxel either side of the surface along local up). The central difference both smooth meshers took at voxel resolution
+ * a voxel either side of the surface along local up; across the face instead, on a heightmap world whose terrain shape
+ * has the steep-face density on, FVoxelTerrainShapeSettings::bSlopeCorrectedDensity). The central difference both smooth meshers took at voxel resolution
  * floored the point to a voxel and read the voxels one either side of that voxel, and the one below a surface a fraction f
  * above it lies in the saturated rock: the difference along up was 1 - f/2 of the ramp's, so a slope's normal tilted by
  * 1.0-1.8 times the slope depending on where the surface crossed the voxel layer. That drew bands a voxel layer apart (LOD

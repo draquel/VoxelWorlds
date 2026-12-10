@@ -146,9 +146,10 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	 * The density ramps across a steep face, not straight up (the terrain variety plan, D222): the world mode's flag,
 	 * set by FVoxelWorldModeFactory::FillGenerationRequest. Not a UPROPERTY, like Valleys. With it the CPU heightmap
 	 * generator divides each voxel's signed distance by its column's slope divisor (FVoxelColumnHeights::SlopeDivisors,
-	 * which reads the heights one voxel outside the chunk), and the segment lists of the valleys and the lines are
+	 * which reads the heights one voxel outside the chunk), the density shader does the same from the four neighbours'
+	 * heights (GpuHeightmapHeightAt, SlopeDensityDivisor), and the segment lists of the valleys and the lines are
 	 * gathered one voxel wider (FVoxelChunkValleySegments::Build, FVoxelChunkLineSegments::Build, which the GPU
-	 * generator's lists come from too); the density shader does not divide yet.
+	 * generator's lists come from too).
 	 */
 	bool bSlopeCorrectedDensity = false;
 
