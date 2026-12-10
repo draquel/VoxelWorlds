@@ -30,6 +30,7 @@
 #include "VoxelSurfaceQuery.h"
 #include "VoxelBlockSurface.h"
 #include "VoxelNoiseTypes.h"
+#include "VoxelRelief3D.h"
 #include "VoxelCPUCubicMesher.h"
 #include "VoxelCPUMarchingCubesMesher.h"
 #include "VoxelCPUDualContourMesher.h"
@@ -1561,11 +1562,11 @@ void UVoxelChunkManager::Initialize(
 					EVoxelConditioningGather::Complete, Out);
 			}
 		});
-		// The water levels over a chunk (the sea, and the lakes and river reaches there): complete, as its conditioning.
-		// The box is grown by two voxels: an extraction tests points on the chunk's faces.
+		// The water levels over a chunk (the sea, and the lakes and river reaches there): complete, as its conditioning,
+		// over the box a reader of the chunk's voxels needs (GatherWaterLevelsForChunkReader).
 		ScatterManager->SetWaterGatherer([this](const FBox& ChunkBox)
 		{
-			return GatherWaterLevels(ChunkBox.ExpandBy(2.0 * (Configuration ? Configuration->VoxelSize : 100.0f)), EVoxelConditioningGather::Complete);
+			return GatherWaterLevelsForChunkReader(ChunkBox);
 		});
 		// The edit layers, so a heightmap chunk's extraction knows the voxel over its top layer, the chunk above's bottom
 		// voxel with that chunk's edits applied (world modes review G26).
@@ -2440,7 +2441,12 @@ bool UVoxelChunkManager::QueryEditMergedSurfacePoint(const FVector& WorldPos, FV
 			// from an off-grid Z or (X, Y) placed the surface up to a voxel above the mesh, more on a slope (G165). The
 			// height at (X, Y) is the bilinear blend of the four grid columns around it, as the mesh between them is, and
 			// the normal that blend's slope.
-			const int32 Window = ChunkSize;
+			// The relief's ground can lie that far under or over the height: the window grows by the reach, either way (the
+			// larger of the two, which is the one under unless the world pulls the ground over the height steeper than 1)
+			float ReliefBelow = 0.0f;
+			float ReliefAbove = 0.0f;
+			WM->GetReliefReach(ReliefBelow, ReliefAbove);
+			const int32 Window = ChunkSize + FMath::CeilToInt(FMath::Max(ReliefBelow, ReliefAbove) / VoxelSize);
 			const int32 Count = 2 * Window + 1;
 			const FVector& Origin = Configuration->WorldOrigin;
 			const double GridX = (WorldPos.X - Origin.X) / VoxelSize;
@@ -3515,11 +3521,15 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	// levels gathered over the chunk (complete, as its conditioning) and the generators build its water columns from
 	// them, a level per column or per down-line (the hydrology plan's section 5.4). Every other chunk, and every chunk of
 	// a world with no body, keeps the one level above and builds nothing.
+	// On a world with the 3D relief the box grows by the relief's water margin in X and Y: the relief returns over that
+	// distance from a body (FVoxelChunkReliefColumns), so a chunk near a body carries it though its own water is uniform.
 	OutRequest.WaterBodies.Reset();
 	if (!WaterBodySources.IsEmpty())
 	{
-		FVoxelWaterLevels Gathered = GatherWaterLevelsForChunk(ChunkCoord);
-		if (!Gathered.GetRange(ChunkBox).bUniform)
+		const FVoxelRelief3DParams* Relief = WorldMode.IsValid() ? WorldMode->GetRelief3D() : nullptr;
+		const FBox BodiesBox = FVoxelRelief3D::GrowWaterGatherBox(ChunkBox, Relief);
+		FVoxelWaterLevels Gathered = Relief ? GatherWaterLevels(BodiesBox, EVoxelConditioningGather::Complete) : GatherWaterLevelsForChunk(ChunkCoord);
+		if (!Gathered.GetRange(BodiesBox).bUniform)
 		{
 			OutRequest.WaterBodies = MakeShared<const FVoxelWaterLevels>(MoveTemp(Gathered));
 			++WaterColumnRequests;
@@ -4059,6 +4069,16 @@ FVoxelWaterLevels UVoxelChunkManager::GatherWaterLevelsForChunk(const FIntVector
 	return GatherWaterLevels(GetChunkWorldBox(ChunkCoord), EVoxelConditioningGather::Complete);
 }
 
+FVoxelWaterLevels UVoxelChunkManager::GatherWaterLevelsForChunkReader(const FBox& ChunkBox) const
+{
+	// Two voxels: an extraction tests points on the chunk's faces and reads the voxels past them
+	const FBox PointsBox = ChunkBox.ExpandBy(2.0 * (Configuration ? Configuration->VoxelSize : 100.0f));
+	// On a relief world, and by the relief's water margin: the keep weight at each of those points reads the bodies within
+	// the margin of it, as the generation requests of the chunk and its neighbours gathered them; no relief, no growth
+	const FVoxelRelief3DParams* Relief = WorldMode.IsValid() ? WorldMode->GetRelief3D() : nullptr;
+	return GatherWaterLevels(FVoxelRelief3D::GrowWaterGatherBox(PointsBox, Relief), EVoxelConditioningGather::Complete);
+}
+
 FVoxelWaterLevelRange UVoxelChunkManager::GetWaterRange(const FBox& Box, EVoxelConditioningGather Need) const
 {
 	if (WaterBodySources.IsEmpty())
@@ -4213,8 +4233,11 @@ FVoxelChunkWaterReader* UVoxelChunkManager::FindChunkWaterReader(const FIntVecto
 		}
 	}
 
-	// The chunk's request's own gather and test (BuildChunkGenerationRequest): a reader where the request carried the
-	// bodies, none where it kept the one level.
+	// The water over the chunk's own box: a reader where one level does not hold over it, none where it does. This is
+	// the request's gather and test on a world without the 3D relief (BuildChunkGenerationRequest). On a relief world the
+	// request gathers over the box grown by the relief's water margin, so it can carry the bodies for a chunk whose own
+	// water is uniform; that chunk gets no reader here, and the one level answers for each of its own columns as the
+	// request's rows do.
 	TSharedPtr<FVoxelChunkWaterReader> Reader;
 	FVoxelWaterLevels Gathered = GatherWaterLevelsForChunk(ChunkCoord);
 	if (!Gathered.GetRange(GetChunkWorldBox(ChunkCoord)).bUniform)

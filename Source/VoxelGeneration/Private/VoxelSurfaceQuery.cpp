@@ -14,6 +14,7 @@
 #include "VoxelBiomeRegistry.h"
 #include "VoxelBiomeBlendDither.h"
 #include "VoxelTerrainShape.h"
+#include "VoxelRelief3D.h"
 #include "VoxelGenerationShared.ush"
 
 namespace
@@ -344,6 +345,9 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 	// IslandBowl alike), a planet's shell distance to the generated altitude along the voxel's direction.
 	uint8 Density = 0;
 	float DepthBelowSurface = 0.0f;
+	// The depth the cave carve reads: the vertical depth, and in a heightmap column with the 3D relief the depth under the
+	// lowest ground the relief can make there (FVoxelRelief3D::CaveDepthVoxels), as the chunk takes it
+	float CaveDepth = 0.0f;
 	bool bUnderwater = false;
 	const FSphericalPlanetParams* PlanetParams = nullptr;
 	FVector Direction = FVector::UpVector;
@@ -353,24 +357,127 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 	if (!bPlanet)
 	{
 		const float GeneratedHeight = static_cast<float>(Surface->Position.Z);
-		const float SignedDistance = FInfinitePlaneWorldMode::CalculateSignedDistance(static_cast<float>(WorldPos.Z), GeneratedHeight);
-		float DensityDistance = SignedDistance;
-		// The steep-face density: within the reach of the surface the distance goes over the column's slope divisor, from the
-		// generated heights one voxel away in X and Y (the columns a chunk reads, with the same conditioning), as the chunk
-		// does. Past the reach the density is saturated whatever the divisor, so those voxels take no extra sample.
-		if (WorldMode.UsesSlopeCorrectedDensity() && FMath::Abs(SignedDistance) < VOXELGEN_DENSITY_REACH_VOXELS * VoxelSize)
-		{
-			auto NeighbourHeight = [&](double OffsetX, double OffsetY)
-			{
-				return static_cast<float>(GetGeneratedSurface(WorldMode, WorldPos + FVector(OffsetX, OffsetY, 0.0), NoiseParams, Conditioning).Position.Z);
-			};
-			const float SlopeDivisor = FVoxelTerrainShape::SlopeDivisor(NeighbourHeight(-VoxelSize, 0.0), NeighbourHeight(VoxelSize, 0.0),
-				NeighbourHeight(0.0, -VoxelSize), NeighbourHeight(0.0, VoxelSize), VoxelSize);
-			DensityDistance = SignedDistance / SlopeDivisor;
-		}
-		Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(DensityDistance, VoxelSize);
-		DepthBelowSurface = (GeneratedHeight - static_cast<float>(WorldPos.Z)) / VoxelSize;
+		const float VoxelZ = static_cast<float>(WorldPos.Z);
+		const float SignedDistance = FInfinitePlaneWorldMode::CalculateSignedDistance(VoxelZ, GeneratedHeight);
+		const float DensityReach = VOXELGEN_DENSITY_REACH_VOXELS * VoxelSize;
+		DepthBelowSurface = (GeneratedHeight - VoxelZ) / VoxelSize;
+		CaveDepth = DepthBelowSurface;
 		bUnderwater = Over.bWater && GeneratedHeight < Over.Level;
+
+		// The generated heights one voxel away in X and Y (-X, +X, -Y, +Y; the columns a chunk reads, with the same
+		// conditioning), sampled once, on the first read: the steep-face density's slope divisor and the relief's height
+		// gradient and slope weight read them.
+		float NeighbourHeights[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		bool bNeighbourHeights = false;
+		auto GetNeighbourHeights = [&]() -> const float*
+		{
+			if (!bNeighbourHeights)
+			{
+				auto NeighbourHeight = [&](double OffsetX, double OffsetY)
+				{
+					return static_cast<float>(GetGeneratedSurface(WorldMode, WorldPos + FVector(OffsetX, OffsetY, 0.0), NoiseParams, Conditioning).Position.Z);
+				};
+				NeighbourHeights[0] = NeighbourHeight(-VoxelSize, 0.0);
+				NeighbourHeights[1] = NeighbourHeight(VoxelSize, 0.0);
+				NeighbourHeights[2] = NeighbourHeight(0.0, -VoxelSize);
+				NeighbourHeights[3] = NeighbourHeight(0.0, VoxelSize);
+				bNeighbourHeights = true;
+			}
+			return NeighbourHeights;
+		};
+		// The height's gradient, the chunk's unclamped central difference
+		auto HeightGradient = [&]()
+		{
+			const float* H = GetNeighbourHeights();
+			return FVector2f((H[1] - H[0]) / (2.0f * VoxelSize), (H[3] - H[2]) / (2.0f * VoxelSize));
+		};
+
+		// The 3D relief: the column's amplitude is the bound (the setting's amplitude, the region mask, the keep weight)
+		// times the sea term and the slope weight, as FVoxelColumnHeights makes it. A world without the relief, or a column
+		// whose bound is 0, takes none of what follows. Nor does a voxel outside the band of the setting's own amplitude (the
+		// most any column has) that no cave can carve (over the height, or with caves off): nothing reads the amplitude there.
+		const FVoxelRelief3DParams* Relief = WorldMode.GetRelief3D();
+		float AmplitudeBound = 0.0f;
+		if (Relief && (FVoxelRelief3D::InBand(*Relief, GeneratedHeight, VoxelZ, Relief->Amplitude) || (Caves && DepthBelowSurface > 0.0f)))
+		{
+			AmplitudeBound = FVoxelRelief3D::AmplitudeBoundAt(WorldMode, WorldPos.X, WorldPos.Y, Conditioning, Water);
+			if (AmplitudeBound > 0.0f)
+			{
+				// The sea term reads the world's sea, as the chunk reads the request's water level
+				const FVoxelSeaSurface& Sea = Water.GetSea();
+				AmplitudeBound *= FVoxelRelief3D::SeaKeep(*Relief, GeneratedHeight, Sea.bEnabled && !Sea.bRadial, static_cast<float>(Sea.PlaneZ));
+			}
+		}
+		// The slope weight is taken once, when first read: it needs the four neighbour heights
+		float ColumnAmplitude = -1.0f;
+		auto GetColumnAmplitude = [&]()
+		{
+			if (ColumnAmplitude < 0.0f)
+			{
+				ColumnAmplitude = AmplitudeBound > 0.0f && Relief->bSlopeWeight
+					? AmplitudeBound * FVoxelRelief3D::SlopeWeight(*Relief, HeightGradient().Size())
+					: AmplitudeBound;
+			}
+			return ColumnAmplitude;
+		};
+
+		// The band's test with the bound first: the band only narrows as the amplitude falls, so a voxel outside the bound's
+		// band takes no neighbour height for the slope weight
+		const bool bInBand = AmplitudeBound > 0.0f
+			&& FVoxelRelief3D::InBand(*Relief, GeneratedHeight, VoxelZ, AmplitudeBound)
+			&& FVoxelRelief3D::InBand(*Relief, GeneratedHeight, VoxelZ, GetColumnAmplitude());
+		if (bInBand)
+		{
+			// The relief's field at the voxel, as the chunk takes it. Within the density's reach, over its gradient's length:
+			// the noise's gradient by central differences of the six neighbours one voxel away, the height's from the four
+			// neighbour heights. Beyond it the density is saturated either way, so no neighbour is sampled.
+			const float Amplitude = GetColumnAmplitude();
+			auto NoiseAt = [&](float OffsetX, float OffsetY, float OffsetZ)
+			{
+				return FVoxelRelief3D::Noise(*Relief, WorldPos, FVector3f(OffsetX, OffsetY, OffsetZ));
+			};
+			const float Field = FVoxelRelief3D::Field(*Relief, GeneratedHeight, VoxelZ, Amplitude, NoiseAt(0.0f, 0.0f, 0.0f));
+			if (FMath::Abs(Field) < DensityReach)
+			{
+				const float Step = 2.0f * VoxelSize;
+				const FVector3f NoiseGradient(
+					(NoiseAt(VoxelSize, 0.0f, 0.0f) - NoiseAt(-VoxelSize, 0.0f, 0.0f)) / Step,
+					(NoiseAt(0.0f, VoxelSize, 0.0f) - NoiseAt(0.0f, -VoxelSize, 0.0f)) / Step,
+					(NoiseAt(0.0f, 0.0f, VoxelSize) - NoiseAt(0.0f, 0.0f, -VoxelSize)) / Step);
+				const FVector3f Gradient = FVoxelRelief3D::FieldGradient(*Relief, GeneratedHeight, VoxelZ, Amplitude, HeightGradient(), NoiseGradient);
+				Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(Field / FVoxelRelief3D::GradientDivisor(Gradient), VoxelSize);
+			}
+			else
+			{
+				Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(Field, VoxelSize);
+			}
+		}
+		else
+		{
+			float DensityDistance = SignedDistance;
+			// The steep-face density: within the reach of the surface the distance goes over the column's slope divisor, from
+			// the generated heights one voxel away in X and Y, as the chunk does. Past the reach the density is saturated
+			// whatever the divisor, so those voxels take no extra sample.
+			if (WorldMode.UsesSlopeCorrectedDensity() && FMath::Abs(SignedDistance) < DensityReach)
+			{
+				const float* H = GetNeighbourHeights();
+				DensityDistance = SignedDistance / FVoxelTerrainShape::SlopeDivisor(H[0], H[1], H[2], H[3], VoxelSize);
+			}
+			Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(DensityDistance, VoxelSize);
+		}
+
+		// A cave in a column with the relief reads the depth under the lowest ground the relief can make there, in the band
+		// and under it (no noise). The cave depth, and the slope weight it asks for, are worked out only where a cave can
+		// carve (caves on, the voxel solid); the bound above (the mask sample and KeepAt) already ran for any voxel under
+		// the height with caves on.
+		if (Caves && Density >= VOXEL_SURFACE_THRESHOLD && AmplitudeBound > 0.0f)
+		{
+			const float Amplitude = GetColumnAmplitude();
+			if (Amplitude > 0.0f)
+			{
+				CaveDepth = FVoxelRelief3D::CaveDepthVoxels(*Relief, DepthBelowSurface, Amplitude, VoxelSize);
+			}
+		}
 	}
 	else
 	{
@@ -382,14 +489,15 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 		const float SignedDistance = FSphericalPlanetWorldMode::ShellSignedDistance(Distance, Params.PlanetRadius + Altitude, Params);
 		Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(SignedDistance, VoxelSize);
 		DepthBelowSurface = static_cast<float>((static_cast<double>(Altitude) - (Distance - Params.PlanetRadius)) / VoxelSize);
+		CaveDepth = DepthBelowSurface;
 		bUnderwater = Over.bWater && static_cast<double>(Altitude) < Over.Level - Params.PlanetRadius;
 		PlanetParams = &Params;
 	}
 
-	// The cave carve where the voxel is solid and under the ground, as generation applies it. Without a biome hint the
-	// biome costs two climate fields on a planet, so the depth is checked against the layers' windows first (G72).
-	if (Caves && Density >= VOXEL_SURFACE_THRESHOLD && DepthBelowSurface > 0.0f
-		&& (BiomeHint >= 0 || Caves->AnyLayerReachesDepth(DepthBelowSurface)))
+	// The cave carve where the voxel is solid and its cave depth is under the ground, as generation applies it. Without a
+	// biome hint the biome costs two climate fields on a planet, so the depth is checked against the layers' windows first (G72).
+	if (Caves && Density >= VOXEL_SURFACE_THRESHOLD && CaveDepth > 0.0f
+		&& (BiomeHint >= 0 || Caves->AnyLayerReachesDepth(CaveDepth)))
 	{
 		uint8 BiomeID = BiomeHint >= 0 ? static_cast<uint8>(BiomeHint) : 0;
 		if (BiomeHint < 0 && bPlanet && Caves->BiomeOverrides.Num() > 0 && bEnableBiomes)
@@ -421,7 +529,7 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 				? Conditioning->GetMinCaveDepthOnSphere(Direction, PlanetParams->PlanetRadius)
 				: Conditioning->GetMinCaveDepthAt(WorldPos.X, WorldPos.Y));
 		}
-		const float Carve = FVoxelCPUNoiseGenerator::CalculateCaveDensity(WorldPos, DepthBelowSurface, BiomeID, Caves, NoiseParams.Seed,
+		const float Carve = FVoxelCPUNoiseGenerator::CalculateCaveDensity(WorldPos, CaveDepth, BiomeID, Caves, NoiseParams.Seed,
 			bUnderwater, PlanetParams, MinDepthUnderLines);
 		if (Carve > 0.0f)
 		{

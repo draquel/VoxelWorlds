@@ -4,6 +4,10 @@
 #include "VoxelHydrology.h"
 #include "VoxelValleyNetwork.h"
 #include "VoxelTerrainShape.h"
+#include "VoxelTerrainShapeConfiguration.h"
+#include "VoxelRelief3D.h"
+#include "VoxelGeneration.h"
+#include "VoxelGenerationShared.ush"
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelNoiseTypes.h"
 #include "VoxelWorldConfiguration.h"
@@ -74,6 +78,16 @@ TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConf
 	// The terrain shape (the terrain variety plan, D220): the steep-face density, on the plane and the island with
 	// smooth meshing only
 	Mode->SetSlopeCorrectedDensity(FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config));
+	// The 3D relief, on the same worlds; not on when the asset has none. The one place that warns of a clamped amplitude:
+	// FillGenerationRequest resolves the same parameters for every chunk and stays silent.
+	bool bAmplitudeClamped = false;
+	Mode->SetRelief3D(FVoxelRelief3D::MakeParams(Config, &bAmplitudeClamped));
+	if (bAmplitudeClamped)
+	{
+		UE_LOG(LogVoxelGeneration, Warning, TEXT("The 3D relief's reach (amplitude %.0f, bias %.2f) is over %.0f voxels: the amplitude is clamped to %.0f uu"),
+			Config.TerrainShapeConfiguration->Settings.Relief3D.Amplitude, Config.TerrainShapeConfiguration->Settings.Relief3D.Bias,
+			VOXELGEN_RELIEF_MAX_REACH_VOXELS, FVoxelRelief3D::MakeParams(Config).Amplitude);
+	}
 	return Mode.ToSharedRef();
 }
 
@@ -184,6 +198,7 @@ void FVoxelWorldModeFactory::FillGenerationRequest(const UVoxelWorldConfiguratio
 	Request.HeightScale = TerrainParams.HeightScale;
 	Request.BaseHeight = TerrainParams.BaseHeight;
 	Request.bSlopeCorrectedDensity = FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config);
+	Request.Relief3D = FVoxelRelief3D::MakeParams(Config);
 
 	if (Config.WorldMode == EWorldMode::IslandBowl)
 	{

@@ -80,6 +80,7 @@ without running them:
 | `VoxelWorlds.Generation.GPUvsCPUOreVariantParity` | GPU generation | yes |
 | `VoxelWorlds.Generation.GPUvsCPUSphericalParity` | GPU generation | yes |
 | `VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity` | GPU generation (the steep-face density: the density shader's neighbour heights and slope divisor against the CPU's) | yes |
+| `VoxelWorlds.Generation.GPUvsCPURelief3DParity` | GPU generation (the 3D relief: the density shader's relief field, its gradient, the keep table and the two depths against the CPU's, on nine cases: the plain relief, the region mask, a zone and a line, a valley, a lake, caves under water, the same with the slope weight, the island, the shaped field) | yes |
 | `VoxelWorlds.Rendering.Crossfade.SwapReachesProxy` | a scene proxy | yes |
 | `VoxelWorlds.Rendering.RayTracing.ChunkGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not allowed) | yes |
 | `VoxelWorlds.Rendering.RayTracing.FarFieldGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not enabled) | yes |
@@ -179,6 +180,13 @@ four lanes at once, and logs a `[DCBench]` line per domain: the mesh's CRC and t
 its passes, and the mean and the meshes a second with four at once. It fails only on a mesh that differs between
 runs. The four-at-once figure is the one to read after a change to a mesher's working memory: a job bound by memory
 slows beside its own kind (G275).
+
+`VoxelWorlds.Generation.SlopeDensity.Timing` (`Source/VoxelGeneration/Tests/VoxelSlopeDensityTests.cpp`) and
+`VoxelWorlds.Generation.Relief3D.Timing` (`Source/VoxelGeneration/Tests/VoxelRelief3DTests.cpp`) run headless and log a
+`[GenTiming] <case> ms=<mean ms a chunk>` line per case; they assert nothing about the times. The relief's cases come in
+pairs over the same chunks, the 3D relief and the steep-face density alone, the relief side first; with the
+environment variable `VOXEL_RELIEF_TIMING_FLAG_FIRST=1` the other side of each pair runs first, to see whether the
+order moves a ratio. The header of each test file lists its cases.
 
 ## Test worlds and the garbage collector
 

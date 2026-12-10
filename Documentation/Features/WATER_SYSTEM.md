@@ -398,6 +398,18 @@ lies under the level; the footprint does not draw the shore, it keeps the body's
   (a lake by its cells, a river reach by the blocks of its segments), and is uniform only when no such body does.
 - **The cheap forms** are the sea's own arithmetic while the snapshot holds the sea alone (`IsSeaAlone`), and with a
   body the sample's depth and its sign (`IsAbove` and `Crosses` conservatively, by the bodies' levels over the box).
+- **The distance to a body's footprint** (`GetDistanceToBodies(Position, MaxDistance)`), on a heightmap world: the
+  horizontal distance from a point to the nearest lake, pond or river reach (not the sea), 0 inside one and
+  `MaxDistance` where none is nearer; a lake's footprint is its cells, a river reach's its polyline with its half width
+  at the nearest place, and only the bodies whose bounds grown by `MaxDistance` hold the point are measured. The 3D
+  relief reads it for its keep weight: the relief returns from 0 at a body's edge over the relief's `WaterMargin`
+  (`WORLD_MODES.md`, "The 3D relief"), so a lake's or a river's bed is left as the height makes it. On a world with the relief a
+  chunk's generation request gathers the bodies over its box grown by that margin, so a chunk near a body carries the
+  body though its own water is one level, and a reader of the chunk's voxels gathers as wide
+  (`FVoxelRelief3D::GrowWaterGatherBox`; scatter's `UVoxelChunkManager::GatherWaterLevelsForChunkReader`, the chunk's box
+  grown by two voxels and the margin); `UVoxelChunkManager::FindChunkWaterReader` still makes a reader only where one
+  level does not hold over the chunk's own box, which gives each of its own columns the same level as the request's
+  rows.
 
 **Gathering by bounds.** The chunk manager holds the bodies added to it (`AddWaterBody`: a hand-placed river or
 lake) and a list of sources (`AddWaterBodySource`, `IVoxelWaterBodySource`: `GatherWaterBodies(Bounds, Need,

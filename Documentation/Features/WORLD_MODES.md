@@ -750,7 +750,7 @@ also generates hydrology has a river on every valley's floor (`WATER_SYSTEM.md`,
 A world configuration that names a `UVoxelTerrainShapeConfiguration` (`UVoxelWorldConfiguration::TerrainShapeConfiguration`;
 `Documentation/TERRAIN_VARIETY_PLAN.md` at the project root, D220-D222) opts in to its settings
 (`FVoxelTerrainShapeSettings`); a world that names none, or names one with every setting off, generates what it did.
-Since the plan's T1 it holds one setting, the steep face's density.
+It holds two settings: the steep face's density (the plan's T1) and the 3D relief (T2a, below).
 
 - **The setting.** `bSlopeCorrectedDensity`. It is read on the plane and the island when the meshing is not cubic
   (`FVoxelTerrainShape::UsesSlopeCorrectedDensity`, D220): `FVoxelWorldModeFactory::Create` sets it on the mode
@@ -788,6 +788,121 @@ Since the plan's T1 it holds one setting, the steep face's density.
 - **The meshers** are unchanged: across the face a horizontal edge now crosses the surface on the ramp, so its vertex
   lands on the surface (`Meshing.SteepFace.MarchingCubes`, `.DualContouring`; `MARCHING_CUBES_MESHING.md`,
   `DUAL_CONTOURING.md`).
+
+### The 3D relief
+
+`FVoxelTerrainShapeSettings::Relief3D` (`FVoxelRelief3DSettings`; the plan's T2a, section 6.2, D230-D232) adds a bounded
+3D noise term to the terrain's signed distance in a band around the height, so the ground overhangs, bulges and
+hollows. It is on when `bEnabled` and `Amplitude` is over 0, on the plane and the island when the meshing is not cubic
+(`FVoxelRelief3D::UsesRelief3D`, D220); a planet or a block world that names it generates as before. A world with the
+relief has the steep face's density too (`FVoxelTerrainShape::UsesSlopeCorrectedDensity` is true for it), and every
+voxel outside the relief's band, and every voxel of a column whose amplitude is 0, is what that density alone gives
+(the one exception is the caves, below). `FVoxelRelief3D::MakeParams` resolves the settings for one world
+(`FVoxelRelief3DParams`); `FVoxelWorldModeFactory::Create` sets them on the mode (`IVoxelWorldMode::GetRelief3D`) and
+`FillGenerationRequest` on each request (`FVoxelNoiseGenerationRequest::Relief3D`). `Scripts/setup_demo_world.py`
+writes them from a control file's `terrain_shape.relief3d`.
+
+- **The settings**, with their defaults. `Amplitude` 1800 uu, the most the relief moves the ground; `Wavelength` 3300
+  uu, the noise's first octave, with `Octaves` 3 (a lacunarity of 2 and a persistence of 0.5); `VerticalScale` 1, the
+  factor on Z before the noise reads it; `Bias` 0 (over 0 adds rock above the height, under 0 carves; clamped to -1..1);
+  `AboveHeightPull` 1.5 (clamped to 1..4); `SeedOffset` 7919, added to the world's noise seed (the mask's seed is one
+  more). The region mask, on: `bRegionMask`, `MaskWavelength` 60000 uu, `MaskThreshold` 0.55, `MaskFade` 0.1. The slope
+  weight, off: `bSlopeWeight`, `SlopeWeightStart` 0.5, `SlopeWeightFull` 1.5, `MinSlopeWeight` 0.25. `WaterMargin` 800
+  uu. `bSuppressUnderSea`, off. The reach, Amplitude x (1 + |Bias|), is at most 64 voxels
+  (`VOXELGEN_RELIEF_MAX_REACH_VOXELS`): a larger amplitude is cut to it, and `FVoxelWorldModeFactory::Create` logs a
+  warning once. Which default a world should keep, the region mask alone or with the slope weight, is open (D231).
+- **The field.** With H the column's height and Z the voxel's: Vertical = H - Z, multiplied by `AboveHeightPull` where
+  it is under 0 (over the height); Field = Vertical + Amplitude x (Noise + Bias) (`FVoxelRelief3D::Field`). The noise
+  (`FVoxelRelief3D::Noise`) is a simplex fBm on (x, y, z x `VerticalScale`), clamped to [-1, 1]. The field is
+  positive inside the ground, and its zero is the relief's surface. The pull makes a voxel over the height need
+  stronger noise to be solid than a voxel under it needs to be air, which holds floating rock down (with a pull of 1
+  the survey counted 2.7 to 6.3 times the floating pieces). A voxel takes the field only in its column's band
+  (`FVoxelRelief3D::InBand`): the amplitude over 0, H - Z at most the reach and (Z - H) x `AboveHeightPull` at most the
+  reach, the reach being Amplitude x (1 + |Bias|) of that column (`FVoxelRelief3D::Reach`). A chunk whose Z range no
+  column's band reaches samples no noise.
+- **The amplitude per column** (`FVoxelColumnHeights::ReliefAmplitudes`) is the product of the setting's amplitude, the
+  region mask, the slope weight, the sea term and the keep weight:
+  - the region mask (`FVoxelRelief3D::RegionMask`): M = 0.5 + 0.5 x a two-octave 2D fBm at the column, through
+    smoothstep(threshold - fade, threshold + fade, M), so a world has outcrop regions and plain ground; 1 with the mask
+    off. At the defaults the relief dies away over a few hundred metres at a region's edge; at the one edge looked at in
+    a world (`T2_Relief18Masked`) it showed no line or step;
+  - the slope weight (`FVoxelRelief3D::SlopeWeight`): from `MinSlopeWeight` on gentle ground to 1, a smoothstep of the
+    height's slope (its gradient's length) from `SlopeWeightStart` to `SlopeWeightFull`: crags on cliffs, little on
+    meadows; 1 with it off;
+  - the sea term (`FVoxelRelief3D::SeaKeep`): with `bSuppressUnderSea` and a water level, (H - the level) over
+    `WaterMargin`, clamped to 0..1; else 1;
+  - the keep weight: what stands on the height keeps the relief away from it, so a road, a pad, a river or a lake is
+    not buried, blocked or left hanging. It is the product of 1 - the profile of each conditioning zone (a POI's pad),
+    1 - the conditioning lines' largest profile (a road, a trail, a hand-placed line), 1 - smoothstep(0.5, 1, the
+    valleys' largest carve weight) (a valley's floor and its river), and smoothstep(0, `WaterMargin`, the distance to
+    the nearest water body's footprint) (a lake, a pond, a river reach; `FVoxelWaterLevels::GetDistanceToBodies`,
+    `WATER_SYSTEM.md`) (`FVoxelRelief3D::KeepFromTerms`). Each kind fades over what it already has: a zone and a line
+    over their own falloff, a valley over its carve weight, water over `WaterMargin`. A chunk's table is built once
+    (`FVoxelChunkReliefColumns`, from the request's zones, the chunk's line segments and valley columns and the
+    request's water bodies); `FVoxelRelief3D::KeepAt` gives the same weight at a point. On a relief world a chunk's
+    request gathers the water bodies over its box grown by `WaterMargin`, so a chunk near a body carries it though its
+    own water is one level. A reader of the chunk's voxels must weigh a column with the same bodies: the water it hands
+    `KeepAt`, `AmplitudeBoundAt` and `FVoxelSurfaceQuery::GenerateVoxelAt` is gathered over its points' box grown by
+    `WaterMargin` (`FVoxelRelief3D::GrowWaterGatherBox`, which the request's gather uses too). Scatter's is
+    `UVoxelChunkManager::GatherWaterLevelsForChunkReader`: the chunk's box grown by two voxels (the points on and past
+    its faces) and, on a relief world, by the margin (`Streaming.Relief3D.ReaderWaterNearLake`: a lake 300 uu past a
+    chunk's face, the reader's amplitude bound and voxels the chunk's and its neighbour's).
+
+  `FVoxelRelief3D::AmplitudeBoundAt` is the product without the slope weight and the sea term, the most a column's
+  amplitude can be, for the readers that need a column's reach at a point (scatter).
+- **The density.** In the band, within the density's reach of the relief's surface (|Field| under
+  `VOXELGEN_DENSITY_REACH_VOXELS`, 8.07 voxels), the density is the field over the length of its gradient
+  (`FVoxelRelief3D::GradientDivisor`, clamped to 0.25 .. sqrt(65)), so it ramps across the relief's surface whatever its
+  slope, as the steep face's density does across a steep face. The gradient (`FVoxelRelief3D::FieldGradient`), with P
+  the pull over the height and 1 under it, is (P x Hx + A x Nx, P x Hy + A x Ny, -P + A x Nz): the height's gradient from
+  the column (`FVoxelColumnHeights::HeightGradients`), the noise's by central differences of the voxel's six
+  neighbours, the amplitude's own gradient left out; over the height the pull scales the height's horizontal terms as
+  it scales the vertical one. Beyond the density's reach the density is the field alone, saturated either way. The CPU
+  generator samples each noise position of a chunk once (the chunk and a voxel beyond each face); the shader samples a
+  voxel's noise once, and its six neighbours' only within the reach.
+- **Materials.** In the band the depth a material reads is the depth under the relief's surface, not under the height
+  (`FVoxelRelief3D::MaterialDepthVoxels`): within the density's reach, the field over its gradient's length and the
+  voxel size where the surface faces up, and at least 64 voxels (`VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS`) where it faces
+  down; beyond the reach, the field over the voxel size. So a knoll's top takes the surface material, ground the relief
+  carved exposes no deep one, and an overhang's underside takes the deep material. The biomes' materials, the height
+  rules, the legacy path and the ores read it: ore can show on an overhang's underside, as on a cave wall. The
+  underwater material test and the caves' seal under a sea keep the height's test against the level.
+- **Caves.** In a column whose amplitude is over 0, every voxel's cave depth, in the band and under it, is the depth
+  under the height less Amplitude x (1 - Bias), in voxels (`FVoxelRelief3D::CaveDepthVoxels`): the depth under the
+  lowest ground the relief can make there. Under the height the field is never less than the vertical distance less
+  Amplitude x (1 - Bias), so a cave stays its layer's minimum depth under the relief's surface and none opens into the
+  relief's hollows; it takes no noise sample and is continuous across columns as the amplitude fades. Where the
+  amplitude is 0 nothing changes. This departs from the design's wording, the lesser of the depth under the height and
+  the field, which let a cave lie one or two voxels under a hollow at the band's edge (579 carved voxels in the test
+  that found it); it is open for the user's word as D232. Its size: a cave starts Amplitude x (1 - Bias) deeper under a
+  relief column, one amplitude at a bias of 0 (18 m at the defaults) and up to two at a bias of -1; a layer with a
+  `MaxDepth` keeps its thickness, its whole range moved down by the same distance. In the timing
+  test's near-surface chunks with the region mask off the caves' work fell from about 6.1 ms a chunk to 0.7 ms, so
+  relief ground has far fewer caves near the surface.
+- **The single-voxel reader and the window.** `FVoxelSurfaceQuery::GenerateVoxelAt` gives a chunk's voxel on a relief
+  world (the field, its gradient and the two depths; `Generation.Relief3D.VoxelAtMatchesChunk`), and scatter reads it
+  past a chunk's faces. `IVoxelWorldMode::GetReliefReach` gives the reach under the height and over it (the reach over
+  `AboveHeightPull`); `GetSurfaceRange` and the plane's and the island's `GetWorldBounds` widen by it, and so does the
+  edit-merged rung's window about the height, so the LOD slab and the map's and the far field's altitude ranges hold
+  the relief's ground.
+- **The CPU and the GPU** run the same arithmetic in the same order (`Relief3D.ush`, `GPU_PIPELINE.md`;
+  `Generation.GPUvsCPURelief3DParity`).
+- **Saves.** Every member of the settings is part of the terrain shape's line (`FVoxelRelief3DSettings::DescribeGeneration`),
+  so the fingerprint's `TerrainShape` term changes with any of them and a save made with other settings is refused; an
+  asset with the relief ticked and an amplitude of 0 is the plain world. `GenerationVersion` does not move.
+- **Scatter** reads the voxels; nothing grows under a roof the relief made (`SCATTER_SYSTEM.md`, "The 3D relief").
+- **What still reads the height.** The relief changes the voxels and none of the readers of the height: the far field
+  (drawn from the height and smooth where the near field has relief; D224 is open), the map's tiles, POI siting, roads
+  and their conditioning, the spawn searches, the tree injector, the navigation grid and the PCG sampler beyond the
+  loaded chunks, the dungeon entrance's shaft, and the editor's cave view (`FVoxelCaveQuery::SampleCaveDensityAt`, which
+  has no world mode and shows caves the generator no longer carves on relief columns, G368). Every call site of the
+  surface ladder and what each should get is listed in `Documentation/TerrainVariety/T2_LADDER_READERS.md` at the
+  project root: the list the readers' phase (T2b) is written from.
+- **The survey.** `voxel.World.Relief.Survey` counts the rock that floats: on a lattice of sites over a window it
+  generates each site's chunks on the CPU with the world's own requests and counts the solid pieces joined to nothing,
+  in the open by size and in caves (`Documentation/EDITOR_CONSOLE_GUIDE.md`). On the candidate worlds of the plan's T2a,
+  per square kilometre in the open (under 8 voxels, 8 to 64, over 64): the relief everywhere at 18 m 42.6, 37.7, 8.1;
+  with the region mask 13.0, 11.4, 1.1; with the mask and the slope weight 0, 0.3, 0; the plain world 0, 0, 0.
 
 ---
 

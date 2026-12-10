@@ -13,6 +13,9 @@
 #include "VoxelNoise.h"
 #include "VoxelChunkLineSegments.h"
 #include "VoxelChunkValleySegments.h"
+#include "VoxelChunkReliefColumns.h"
+#include "VoxelRelief3D.h"
+#include "VoxelGenerationShared.ush"
 #include "SphericalPlanetWorldMode.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphResources.h"
@@ -354,6 +357,18 @@ static void AddVoxelPostPassDispatches(
 	}
 }
 
+/**
+ * Whether the density shader reads a request's 3D relief, as the CPU generator does: the relief on, the steep-face density
+ * on (the CPU builds the columns' amplitudes only with it, FVoxelColumnHeights::Build) and a heightmap world.
+ * @param Request The chunk's generation request
+ * @return Whether the relief applies to the chunk
+ */
+static bool UsesGpuRelief3D(const FVoxelNoiseGenerationRequest& Request)
+{
+	return Request.Relief3D.bEnabled && Request.bSlopeCorrectedDensity
+		&& (Request.WorldMode == EWorldMode::InfinitePlane || Request.WorldMode == EWorldMode::IslandBowl);
+}
+
 // ==================== Shared Shader Parameter Setup ====================
 
 /**
@@ -383,6 +398,9 @@ struct FNoiseOrigins
 	int32 Moisture = 0;
 	FIntVector4 Cave = FIntVector4(0, 0, 0, 0);
 	int32 Ore = 0;
+	/** The 3D relief's noise and its region mask's (UsesGpuRelief3D only) */
+	int32 Relief = 0;
+	int32 ReliefMask = 0;
 	FVector AnchorRelative = FVector::ZeroVector;
 	FVector3f AnchorLocal = FVector3f::ZeroVector;
 
@@ -495,7 +513,43 @@ static FNoiseOrigins BuildNoiseOrigins(const FVoxelNoiseGenerationRequest& Reque
 				FVoxelNoise::MakeFieldParams(Seed + Ore.SeedOffset, Ore.Frequency));
 		}
 	}
+
+	// The 3D relief (FVoxelRelief3D::Noise, RegionMask): the relief's noise at the corner with its Z scaled by the
+	// vertical scale, as a cave layer's; the region mask's at (X, Y, 0). Added last, so the other fields' slots are as
+	// they are without the relief.
+	if (UsesGpuRelief3D(Request))
+	{
+		const FVoxelRelief3DParams& Relief = Request.Relief3D;
+		FVoxelNoiseParams Field;
+		Field.NoiseType = EVoxelNoiseType::Simplex;
+		Field.Seed = Relief.Seed;
+		Field.Frequency = Relief.Frequency;
+		Field.Octaves = Relief.Octaves;
+		Field.Lacunarity = VOXELGEN_RELIEF_LACUNARITY;
+		Field.Persistence = VOXELGEN_RELIEF_PERSISTENCE;
+		Out.Relief = Out.Add(FVector(Out.AnchorRelative.X, Out.AnchorRelative.Y, Out.AnchorRelative.Z * Relief.VerticalScale), Field);
+		if (Relief.bRegionMask)
+		{
+			FVoxelNoiseParams Mask = Field;
+			Mask.Seed = Relief.MaskSeed;
+			Mask.Frequency = Relief.MaskFrequency;
+			Mask.Octaves = VOXELGEN_RELIEF_MASK_OCTAVES;
+			Out.ReliefMask = Out.Add(FVector(Out.AnchorRelative.X, Out.AnchorRelative.Y, 0.0), Mask);
+		}
+	}
 	return Out;
+}
+
+/**
+ * A StructuredBuffer<float> SRV from a float array; an empty array gives a 1-element stand-in (the shader gates on its flag).
+ */
+static FRDGBufferSRVRef CreateFloatStructuredSRV(FRDGBuilder& GraphBuilder, const TArray<float>& Data, const TCHAR* Name)
+{
+	static const float Dummy = 0.0f;
+	const int32 Num = FMath::Max(Data.Num(), 1);
+	const void* Src = Data.Num() > 0 ? static_cast<const void*>(Data.GetData()) : static_cast<const void*>(&Dummy);
+	FRDGBufferRef Buffer = CreateStructuredBuffer(GraphBuilder, Name, sizeof(float), Num, Src, static_cast<uint64>(Num) * sizeof(float));
+	return GraphBuilder.CreateSRV(Buffer);
 }
 
 static FRDGBufferSRVRef CreateFloat4StructuredSRV(FRDGBuilder& GraphBuilder, const TArray<FVector4f>& Data, const TCHAR* Name)
@@ -512,7 +566,8 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	const FVoxelNoiseGenerationRequest& Request,
 	FRDGBufferRef VoxelBuffer,
 	const FVoxelChunkWaterColumns& WaterColumns,
-	FRDGBufferSRVRef WaterColumnSRV)
+	FRDGBufferSRVRef WaterColumnSRV,
+	const FVoxelChunkReliefColumns& ReliefKeep)
 {
 	FGenerateVoxelDensityCS::FParameters* Parameters = GraphBuilder.AllocParameters<FGenerateVoxelDensityCS::FParameters>();
 	Parameters->ChunkWorldPosition = FVector3f(Request.GetChunkWorldPosition());
@@ -738,6 +793,37 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	// segment lists above were gathered one voxel wider, so a column one voxel outside the chunk sees what reaches it.
 	Parameters->SlopeCorrectedDensity = Request.bSlopeCorrectedDensity ? 1u : 0u;
 
+	// The 3D relief (Relief3D.ush), read as the CPU generator reads it (UsesGpuRelief3D): its settings, and the chunk's keep
+	// weights (FVoxelChunkReliefColumns, built by the caller beside the water columns) uploaded when the table is not empty.
+	const FVoxelRelief3DParams& Relief = Request.Relief3D;
+	Parameters->Relief3DEnabled = UsesGpuRelief3D(Request) ? 1u : 0u;
+	Parameters->ReliefAmplitude = Relief.Amplitude;
+	Parameters->ReliefFrequency = Relief.Frequency;
+	Parameters->ReliefVerticalScale = Relief.VerticalScale;
+	Parameters->ReliefBias = Relief.Bias;
+	Parameters->ReliefAboveHeightPull = Relief.AboveHeightPull;
+	Parameters->ReliefOctaves = Relief.Octaves;
+	Parameters->ReliefSeed = Relief.Seed;
+	Parameters->ReliefMaskSeed = Relief.MaskSeed;
+	Parameters->ReliefRegionMaskEnabled = Relief.bRegionMask ? 1u : 0u;
+	Parameters->ReliefMaskFrequency = Relief.MaskFrequency;
+	Parameters->ReliefMaskThreshold = Relief.MaskThreshold;
+	Parameters->ReliefMaskFade = Relief.MaskFade;
+	Parameters->ReliefSlopeWeightEnabled = Relief.bSlopeWeight ? 1u : 0u;
+	Parameters->ReliefSlopeWeightStart = Relief.SlopeWeightStart;
+	Parameters->ReliefSlopeWeightFull = Relief.SlopeWeightFull;
+	Parameters->ReliefMinSlopeWeight = Relief.MinSlopeWeight;
+	Parameters->ReliefWaterMargin = Relief.WaterMargin;
+	Parameters->ReliefSuppressUnderSea = Relief.bSuppressUnderSea ? 1u : 0u;
+	const bool bReliefKeep = Parameters->Relief3DEnabled != 0u && ReliefKeep.Keep.Num() == Request.ChunkSize * Request.ChunkSize;
+	if (Parameters->Relief3DEnabled != 0u && !bReliefKeep && ReliefKeep.Keep.Num() > 0)
+	{
+		UE_LOG(LogVoxelGeneration, Warning, TEXT("BuildDensityShaderParameters: %d relief keep weights for chunk %s, not %d; every column keeps 1"),
+			ReliefKeep.Keep.Num(), *Request.ChunkCoord.ToString(), Request.ChunkSize * Request.ChunkSize);
+	}
+	Parameters->ReliefKeepEnabled = bReliefKeep ? 1 : 0;
+	Parameters->ReliefKeepData = CreateFloatStructuredSRV(GraphBuilder, bReliefKeep ? ReliefKeep.Keep : TArray<float>(), TEXT("VoxelReliefKeep"));
+
 	// The chunk's water columns where a lake or a river reach may reach it: the same float4s the CPU generator reads
 	// (FVoxelChunkWaterColumns), a level per column or, on a planet, per down-line (the shift rows first, with the
 	// lines' axis and direction, so the density pass finds a voxel's line). A chunk with one level uploads nothing: the
@@ -782,6 +868,8 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	Parameters->MoistureNoiseOrigin = Origins.Moisture;
 	Parameters->CaveNoiseOrigin = Origins.Cave;
 	Parameters->OreNoiseOrigin = Origins.Ore;
+	Parameters->ReliefNoiseOrigin = Origins.Relief;
+	Parameters->ReliefMaskNoiseOrigin = Origins.ReliefMask;
 	Parameters->PlanetAnchorLocal = Origins.AnchorLocal;
 	Parameters->PlanetAnchorDir = FVector3f(AnchorDir);
 	Parameters->PlanetAnchorDist = static_cast<float>(AnchorDist);
@@ -937,8 +1025,15 @@ void FVoxelGPUNoiseGenerator::DispatchComputeShader(
 			FVoxelChunkWaterColumns::Build(CapturedRequest, WaterColumns);
 			const FRDGBufferSRVRef WaterColumnSRV = WaterColumns.IsEmpty() ? nullptr
 				: CreateFloat4StructuredSRV(GraphBuilder, WaterColumns.Data, TEXT("VoxelWaterColumns"));
+			// The chunk's keep weights for the 3D relief (zones, lines, valleys, water bodies), as the CPU generator builds
+			// them from the same request; empty without the relief (a stand-in is uploaded).
+			FVoxelChunkReliefColumns ReliefKeep;
+			if (UsesGpuRelief3D(CapturedRequest))
+			{
+				FVoxelChunkReliefColumns::Build(CapturedRequest, ReliefKeep);
+			}
 
-			FGenerateVoxelDensityCS::FParameters* Parameters = BuildDensityShaderParameters(GraphBuilder, CapturedRequest, VoxelBuffer, WaterColumns, WaterColumnSRV);
+			FGenerateVoxelDensityCS::FParameters* Parameters = BuildDensityShaderParameters(GraphBuilder, CapturedRequest, VoxelBuffer, WaterColumns, WaterColumnSRV, ReliefKeep);
 
 			// Get shader
 			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
@@ -1024,8 +1119,15 @@ FVoxelGenerationHandle FVoxelGPUNoiseGenerator::BeginGenerateChunkGPU(const FVox
 			FVoxelChunkWaterColumns::Build(CapturedRequest, WaterColumns);
 			const FRDGBufferSRVRef WaterColumnSRV = WaterColumns.IsEmpty() ? nullptr
 				: CreateFloat4StructuredSRV(GraphBuilder, WaterColumns.Data, TEXT("VoxelWaterColumns"));
+			// The chunk's keep weights for the 3D relief (zones, lines, valleys, water bodies), as the CPU generator builds
+			// them from the same request; empty without the relief (a stand-in is uploaded).
+			FVoxelChunkReliefColumns ReliefKeep;
+			if (UsesGpuRelief3D(CapturedRequest))
+			{
+				FVoxelChunkReliefColumns::Build(CapturedRequest, ReliefKeep);
+			}
 
-			FGenerateVoxelDensityCS::FParameters* Parameters = BuildDensityShaderParameters(GraphBuilder, CapturedRequest, VoxelBuffer, WaterColumns, WaterColumnSRV);
+			FGenerateVoxelDensityCS::FParameters* Parameters = BuildDensityShaderParameters(GraphBuilder, CapturedRequest, VoxelBuffer, WaterColumns, WaterColumnSRV, ReliefKeep);
 
 			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 

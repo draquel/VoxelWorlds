@@ -6,6 +6,7 @@
 #include "IVoxelWorldMode.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
+#include "VoxelTerrainShapeConfiguration.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -427,6 +428,77 @@ bool FLODVerticalWindowWaterPlaneWithOriginTest::RunTest(const FString& Paramete
 			Case.OriginZ, Case.WaterLevel, Columns, UnderSea, Raised));
 		TestTrue(*FString::Printf(TEXT("WorldOrigin.Z %.0f: columns under the sea (non-vacuous)"), Case.OriginZ), UnderSea >= 5);
 		TestEqual(*FString::Printf(TEXT("WorldOrigin.Z %.0f: every far column's slab reaches the water plane, and no further"), Case.OriginZ), Wrong, 0);
+	}
+	return true;
+}
+
+/**
+ * A world with the 3D relief: its ground lies up to the reach under and over the height, and the column's slab holds every
+ * layer the widened surface range crosses (the plain world's slab does not).
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FLODVerticalWindowReliefTest,
+	"VoxelWorlds.LOD.VerticalWindow.Relief",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FLODVerticalWindowReliefTest::RunTest(const FString& Parameters)
+{
+	using namespace VerticalWindowTestHelpers;
+
+	const EWorldMode Modes[] = { EWorldMode::InfinitePlane, EWorldMode::IslandBowl };
+	const double Slack = 1.5 * ChunkWorldSize;
+	for (const EWorldMode Mode : Modes)
+	{
+		const TCHAR* ModeName = (Mode == EWorldMode::IslandBowl) ? TEXT("IslandBowl") : TEXT("InfinitePlane");
+		UVoxelWorldConfiguration* Plain = MakeConfig(Mode);
+		UVoxelWorldConfiguration* Relief = MakeConfig(Mode);
+		UVoxelTerrainShapeConfiguration* Asset = NewObject<UVoxelTerrainShapeConfiguration>();
+		Asset->Settings.Relief3D.bEnabled = true;
+		Asset->Settings.Relief3D.Amplitude = 1800.0f;
+		Asset->Settings.Relief3D.Bias = 0.0f;
+		Asset->Settings.Relief3D.AboveHeightPull = 1.5f;
+		Relief->TerrainShapeConfiguration = Asset;
+
+		FProbeStrategy PlainStrategy;
+		PlainStrategy.Initialize(Plain);
+		FProbeStrategy ReliefStrategy;
+		ReliefStrategy.Initialize(Relief);
+		const TSharedRef<IVoxelWorldMode> World = FVoxelWorldModeFactory::Create(*Relief);
+
+		TestEqual(*FString::Printf(TEXT("%s: the height bounds' minimum falls by the reach under"), ModeName),
+			ReliefStrategy.TerrainMinHeight, PlainStrategy.TerrainMinHeight - 1800.0f, 0.5f);
+		TestEqual(*FString::Printf(TEXT("%s: the height bounds' maximum rises by the reach over"), ModeName),
+			ReliefStrategy.TerrainMaxHeight, PlainStrategy.TerrainMaxHeight + 1200.0f, 0.5f);
+
+		int32 BoundsMin = 0, BoundsMax = -1;
+		Layers(ReliefStrategy.TerrainMinHeight, ReliefStrategy.TerrainMaxHeight, BoundsMin, BoundsMax);
+		int32 Checked = 0, Missing = 0, PlainMissing = 0;
+		const FLODQueryContext Context = MakeContext(Mode, 0);
+		const TSet<FIntVector> Got = Visible(ReliefStrategy, Context);
+		const TSet<FIntVector> PlainGot = Visible(PlainStrategy, Context);
+		for (int32 X = -10; X <= 10; ++X)
+		{
+			for (int32 Y = -10; Y <= 10; ++Y)
+			{
+				if (ColumnDistance(X, Y, Context.ViewerPosition) > 40000.0)
+				{
+					continue;
+				}
+				const FFloatInterval Surface = World->GetSurfaceRange(
+					FVector2D(X * ChunkWorldSize, Y * ChunkWorldSize), FVector2D((X + 1) * ChunkWorldSize, (Y + 1) * ChunkWorldSize), Relief->NoiseParams);
+				int32 SlabMin = 0, SlabMax = -1;
+				Layers(Surface.Min - Slack, FMath::Max(Surface.Max, Relief->WaterLevel) + Slack, SlabMin, SlabMax);
+				for (int32 Z = FMath::Max(SlabMin, BoundsMin); Z <= FMath::Min(SlabMax, BoundsMax); ++Z)
+				{
+					++Checked;
+					Missing += Got.Contains(FIntVector(X, Y, Z)) ? 0 : 1;
+					PlainMissing += PlainGot.Contains(FIntVector(X, Y, Z)) ? 0 : 1;
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d slab layers checked, %d missing with the relief, %d missing from the plain world's window"), ModeName, Checked, Missing, PlainMissing));
+		TestTrue(*FString::Printf(TEXT("%s: layers checked"), ModeName), Checked > 0);
+		TestEqual(*FString::Printf(TEXT("%s: the relief world's window holds every layer its widened range crosses"), ModeName), Missing, 0);
+		TestTrue(*FString::Printf(TEXT("%s: the plain world's window does not (the test is not vacuous)"), ModeName), PlainMissing > 0);
 	}
 	return true;
 }

@@ -1169,6 +1169,17 @@ public:
 	FVoxelWaterLevels GatherWaterLevelsForChunk(const FIntVector& ChunkCoord) const;
 
 	/**
+	 * The water levels a reader of a chunk's generated voxels is handed (scatter's extraction, SetWaterGatherer):
+	 * complete, over the chunk's box grown by two voxels (an extraction reads points on and past the chunk's faces) and,
+	 * on a world with the 3D relief, by its water margin in X and Y (FVoxelRelief3D::GrowWaterGatherBox), so the reader's
+	 * keep weight (FVoxelRelief3D::KeepAt) sees the bodies the generation requests of the chunk and of its neighbours
+	 * were built with. A world without the relief gathers over the box grown by two voxels alone.
+	 * @param ChunkBox The chunk's world box
+	 * @return The snapshot
+	 */
+	FVoxelWaterLevels GatherWaterLevelsForChunkReader(const FBox& ChunkBox) const;
+
+	/**
 	 * The water levels around a world position: the snapshot of the place the point gather keeps (a cell a chunk
 	 * across), complete. For a reader that samples a few points close together; one point asks SampleWater.
 	 * @param WorldPos World position
@@ -1531,6 +1542,20 @@ public:
 	 * @return World mode interface, or nullptr if not initialized
 	 */
 	const IVoxelWorldMode* GetWorldMode() const { return WorldMode.Get(); }
+
+	/**
+	 * The generation request the streaming sends for a chunk at LOD 0 (world mode, biomes, caves, the water bodies and the
+	 * conditioning gathered over it): a diagnostic reads the voxels the world would fill the chunk with from it. It builds
+	 * the request as the streaming does, so it counts as a request: the request counters (GetNumWaterColumnRequests and
+	 * the requests built) go up with each call. Game thread.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param OutRequest The filled request
+	 */
+	void GetGenerationRequestForChunk(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest& OutRequest) const
+	{
+		BuildChunkGenerationRequest(ChunkCoord, 0, OutRequest);
+	}
 
 	/**
 	 * Get the scatter manager.
@@ -3335,7 +3360,10 @@ private:
 	mutable int32 LastChunkWaterReader = INDEX_NONE;
 	mutable uint32 ChunkWaterReaderClock = 0;
 
-	/** Generation requests that carried bodies (GetNumWaterColumnRequests) */
+	/**
+	 * Generation requests that carried bodies (GetNumWaterColumnRequests); on a world with the 3D relief this counts too
+	 * the chunks whose own water is uniform but which lie within the relief's water margin of a body
+	 */
 	mutable int64 WaterColumnRequests = 0;
 
 	/**

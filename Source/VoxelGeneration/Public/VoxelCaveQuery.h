@@ -30,6 +30,10 @@ public:
 	 * Mirrors generation-time carving exactly (FVoxelCPUNoiseGenerator::GenerateChunkHeightmap):
 	 * depth below the surface is measured in voxels, and only positions strictly BELOW the terrain
 	 * surface carve — at or above the surface this returns 0 (there is no solid terrain to carve).
+	 * It reads the vertical depth under SurfaceHeight. On a world with the 3D relief the generator's caves read, in a
+	 * column whose relief amplitude is over 0, the depth under the lowest ground the relief can make there
+	 * (FVoxelRelief3D::CaveDepthVoxels), which this query has no world mode to work out: there it shows caves nearer the
+	 * surface than the generator carves (FVoxelSurfaceQuery::GenerateVoxelAt gives the generator's carve).
 	 *
 	 * @param WorldPos      World position to sample.
 	 * @param SurfaceHeight Terrain surface Z at WorldPos.XY (e.g. FVoxelSurfaceQuery::GetSurfaceHeight).

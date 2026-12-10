@@ -5,12 +5,18 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelGenerationShared.ush"
 
+bool FVoxelTerrainShape::AppliesToWorld(const UVoxelWorldConfiguration& Config)
+{
+	return (Config.WorldMode == EWorldMode::InfinitePlane || Config.WorldMode == EWorldMode::IslandBowl)
+		&& Config.MeshingMode != EMeshingMode::Cubic;
+}
+
 bool FVoxelTerrainShape::UsesSlopeCorrectedDensity(const UVoxelWorldConfiguration& Config)
 {
+	// The 3D relief brings the steep-face density with it
 	return Config.TerrainShapeConfiguration != nullptr
-		&& Config.TerrainShapeConfiguration->Settings.bSlopeCorrectedDensity
-		&& (Config.WorldMode == EWorldMode::InfinitePlane || Config.WorldMode == EWorldMode::IslandBowl)
-		&& Config.MeshingMode != EMeshingMode::Cubic;
+		&& (Config.TerrainShapeConfiguration->Settings.bSlopeCorrectedDensity || Config.TerrainShapeConfiguration->Settings.Relief3D.IsActive())
+		&& AppliesToWorld(Config);
 }
 
 FString FVoxelTerrainShape::GetFingerprintTerm(const UVoxelWorldConfiguration& Config)

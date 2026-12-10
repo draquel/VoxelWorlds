@@ -17,8 +17,15 @@ struct VOXELGENERATION_API FVoxelTerrainShape
 	static constexpr int32 FingerprintVersion = 1;
 
 	/**
+	 * The worlds the terrain shape settings apply to (D220): the one copy of that rule.
 	 * @param Config The world's configuration
-	 * @return True when an asset is named, its flag is on, the world is an InfinitePlane or an IslandBowl, and the
+	 * @return True when the world is an InfinitePlane or an IslandBowl and the meshing mode is not Cubic
+	 */
+	static bool AppliesToWorld(const UVoxelWorldConfiguration& Config);
+
+	/**
+	 * @param Config The world's configuration
+	 * @return True when an asset is named, its flag or its 3D relief is on, the world is an InfinitePlane or an IslandBowl, and the
 	 *         meshing mode is not Cubic
 	 */
 	static bool UsesSlopeCorrectedDensity(const UVoxelWorldConfiguration& Config);

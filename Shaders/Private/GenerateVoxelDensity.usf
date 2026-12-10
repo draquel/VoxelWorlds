@@ -127,6 +127,35 @@ StructuredBuffer<float4> ValleyData;
 // VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's four
 // neighbours' heights (SlopeDensityDivisor). With it the line and valley segment lists reach one voxel past the chunk.
 uint SlopeCorrectedDensity;
+// The 3D relief (FVoxelRelief3DParams; Relief3D.ush): one parameter per member the shader reads. Relief3DEnabled 1 on a
+// heightmap world with the relief and the steep-face density, as the CPU generator reads it; 0 leaves every voxel as
+// without it and the others unread.
+uint Relief3DEnabled;
+float ReliefAmplitude;
+float ReliefFrequency;
+float ReliefVerticalScale;
+float ReliefBias;
+float ReliefAboveHeightPull;
+int ReliefOctaves;
+int ReliefSeed;
+int ReliefMaskSeed;
+uint ReliefRegionMaskEnabled;
+float ReliefMaskFrequency;
+float ReliefMaskThreshold;
+float ReliefMaskFade;
+uint ReliefSlopeWeightEnabled;
+float ReliefSlopeWeightStart;
+float ReliefSlopeWeightFull;
+float ReliefMinSlopeWeight;
+float ReliefWaterMargin;
+uint ReliefSuppressUnderSea;
+// The relief's and the region mask's slots in NoiseOrigins (BuildNoiseOrigins)
+int ReliefNoiseOrigin;
+int ReliefMaskNoiseOrigin;
+// The chunk's keep weights (FVoxelChunkReliefColumns), a column each, X + Y x ChunkSize; ReliefKeepEnabled 0: every column
+// keeps 1 and the buffer is a stand-in.
+int ReliefKeepEnabled;
+StructuredBuffer<float> ReliefKeepData;
 
 // IslandBowl world-mode params (Phase C) — see IslandFalloff.ush.
 int IslandShape;
@@ -189,6 +218,8 @@ RWStructuredBuffer<uint> OutputVoxelData;
 // The planet noise (references NoiseOrigins) and the chunk frame.
 #include "/Plugin/VoxelWorlds/Private/VoxelNoise.ush"
 #include "/Plugin/VoxelWorlds/Private/PlanetFrame.ush"
+// The 3D relief (references the Relief* globals declared above and the noise).
+#include "/Plugin/VoxelWorlds/Private/Relief3D.ush"
 // IslandBowl edge falloff (references the IslandBowl globals declared above).
 #include "/Plugin/VoxelWorlds/Private/IslandFalloff.ush"
 // The climate the blend reads, shaped as on the CPU (references the climate-shaping globals declared above).
@@ -444,6 +475,9 @@ uint ApplyCaveCarve(uint Density, float CaveCarve)
 /** A column's four neighbours, in SlopeDensityDivisor's order: X - 1, X + 1, Y - 1, Y + 1. */
 static const int2 SlopeNeighbourOffsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
 
+/** A voxel's six neighbours for the relief noise's gradient, in pairs along each axis: X + 1, X - 1, Y + 1, Y - 1, Z + 1, Z - 1. */
+static const int3 ReliefNoiseNeighbourOffsets[6] = { int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1) };
+
 /**
  * The generated height of the chunk's column Column on a heightmap world (InfinitePlane, IslandBowl), in the CPU's order
  * (FVoxelColumnHeights): the continentalness on the terrain params, the terrain noise, NoiseToTerrainHeight, the island's
@@ -568,11 +602,62 @@ void MainCS(
         // more from the height the density is saturated whatever the divisor, so the neighbours are sampled only nearer
         // than that, in one loop (one inlined copy of the height for the four: FXC inlines every call).
         const float SignedDistance = CalculateSignedDistance(WorldPos.z, TerrainHeight);
-        float DensityDistance = SignedDistance;
+        const float DensityReach = VOXELGEN_DENSITY_REACH_VOXELS * EffectiveVoxelSize;
+        bool bNeedNeighbours = SlopeCorrectedDensity != 0u && abs(SignedDistance) < DensityReach;
+
+        // The 3D relief (Relief3D.ush, FVoxelRelief3D): the column's amplitude in the CPU's order, the setting times the
+        // region mask, the slope weight, the sea term and the keep weight (FVoxelColumnHeights::Build). The slope weight
+        // is at most 1, so the product without it bounds the amplitude (and is the amplitude without the slope weight): a
+        // voxel outside the bound's band is outside the band, and samples no noise. The relief's noise at the voxel is
+        // sampled once, for a voxel in the bound's band; the field and the depths follow from it.
+        float ReliefMaskedAmplitude = 0.0f;
+        float ReliefSeaTerm = 1.0f;
+        float ReliefKeepTerm = 1.0f;
+        float ReliefColumnAmplitude = 0.0f;
+        float ReliefNoiseValue = 0.0f;
+        float ReliefFieldValue = 0.0f;
+        bool bReliefSampled = false;
         [branch]
-        if (SlopeCorrectedDensity != 0u && abs(SignedDistance) < VOXELGEN_DENSITY_REACH_VOXELS * EffectiveVoxelSize)
+        if (Relief3DEnabled != 0u)
         {
-            float NeighbourHeights[4];
+            ReliefMaskedAmplitude = ReliefAmplitude * ReliefRegionMask(Offset2D.xy);
+            ReliefSeaTerm = ReliefSeaKeep(TerrainHeight);
+            ReliefKeepTerm = (ReliefKeepEnabled != 0) ? ReliefKeepData[VoxelCoord.x + VoxelCoord.y * ChunkSize] : 1.0f;
+            const float AmplitudeBound = ReliefMaskedAmplitude * ReliefSeaTerm * ReliefKeepTerm;
+            [branch]
+            if (ReliefInBand(TerrainHeight, WorldPos.z, AmplitudeBound))
+            {
+                ReliefNoiseValue = ReliefNoise(VoxelOffset);
+                bReliefSampled = true;
+            }
+            if (ReliefSlopeWeightEnabled != 0u)
+            {
+                // The slope weight reads the four neighbours' heights: wherever the voxel may be in the band, and where the
+                // caves may read the column's amplitude (ReliefCaveDepthVoxels). Outside the band only the carve reads it, and
+                // only with a cave depth over 0; the cave depth is at most the vertical depth (the bias is at most 1,
+                // FVoxelRelief3D::MakeParams) and is the vertical depth in a column whose bound is 0, so a voxel at or above
+                // the height, or in such a column, carves the same without the slope weight's amplitude.
+                bNeedNeighbours = bNeedNeighbours || bReliefSampled
+                    || (CaveEnabled != 0 && AmplitudeBound > 0.0f && TerrainHeight - WorldPos.z > 0.0f);
+            }
+            else
+            {
+                ReliefColumnAmplitude = AmplitudeBound;
+                if (bReliefSampled)
+                {
+                    ReliefFieldValue = ReliefField(TerrainHeight, WorldPos.z, ReliefColumnAmplitude, ReliefNoiseValue);
+                    // Within the density's reach the field's gradient reads the height's, from the four neighbours
+                    bNeedNeighbours = bNeedNeighbours || abs(ReliefFieldValue) < DensityReach;
+                }
+            }
+        }
+
+        // The four neighbours' heights, once, for every reader (the slope divisor, the slope weight, the field's gradient),
+        // in one loop: one inlined copy of the height for the four (FXC inlines every call).
+        float NeighbourHeights[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        [branch]
+        if (bNeedNeighbours)
+        {
             [loop]
             for (int Neighbour = 0; Neighbour < 4; ++Neighbour)
             {
@@ -581,13 +666,74 @@ void MainCS(
                 NeighbourHeights[Neighbour] = GpuHeightmapHeightAt(Column + SlopeNeighbourOffsets[Neighbour], NeighbourContinentalness,
                     NeighbourLineSurface);
             }
-            DensityDistance = SignedDistance / SlopeDensityDivisor(NeighbourHeights[0], NeighbourHeights[1], NeighbourHeights[2],
-                NeighbourHeights[3], EffectiveVoxelSize);
         }
-        Density = SignedDistanceToDensity(DensityDistance, EffectiveVoxelSize);
+        // The height's gradient, the unclamped central difference (FVoxelColumnHeights::HeightGradients)
+        const float2 HeightGradient = float2((NeighbourHeights[1] - NeighbourHeights[0]) / (2.0f * EffectiveVoxelSize),
+            (NeighbourHeights[3] - NeighbourHeights[2]) / (2.0f * EffectiveVoxelSize));
+        if (Relief3DEnabled != 0u && ReliefSlopeWeightEnabled != 0u && bNeedNeighbours)
+        {
+            ReliefColumnAmplitude = ReliefMaskedAmplitude * ReliefSlopeWeight(sqrt(HeightGradient.x * HeightGradient.x + HeightGradient.y * HeightGradient.y))
+                * ReliefSeaTerm * ReliefKeepTerm;
+            if (bReliefSampled)
+            {
+                ReliefFieldValue = ReliefField(TerrainHeight, WorldPos.z, ReliefColumnAmplitude, ReliefNoiseValue);
+            }
+        }
 
-        // Depth below the terrain surface, in voxels (matches CPU: (TerrainHeight - WorldPos.Z) / VoxelSize).
-        float DepthBelowSurface = (TerrainHeight - WorldPos.z) / EffectiveVoxelSize;
+        // Depth below the terrain surface, in voxels (matches CPU: (TerrainHeight - WorldPos.Z) / VoxelSize): the vertical
+        // depth, which the underwater test's column, the line band and every voxel outside the relief's band read.
+        const float DepthBelowSurface = (TerrainHeight - WorldPos.z) / EffectiveVoxelSize;
+        // The depth the materials read: the vertical depth, and in the relief's band the depth under the relief's surface
+        float MaterialDepth = DepthBelowSurface;
+        // The depth the caves read: in a column with the relief, the depth under the lowest ground it can make there
+        const float CaveDepth = (Relief3DEnabled != 0u && ReliefColumnAmplitude > 0.0f)
+            ? ReliefCaveDepthVoxels(DepthBelowSurface, ReliefColumnAmplitude, EffectiveVoxelSize)
+            : DepthBelowSurface;
+        const bool bInReliefBand = bReliefSampled && ReliefInBand(TerrainHeight, WorldPos.z, ReliefColumnAmplitude);
+
+        [branch]
+        if (bInReliefBand)
+        {
+            // The relief's field. Within the density's reach, over its gradient's length: the noise's gradient by central
+            // differences of the voxel's six neighbours (their offsets from the chunk's origin corner, as a neighbouring
+            // chunk's own voxels), in one loop: one inlined copy of the noise for the six. Beyond it the density is
+            // saturated either way.
+            [branch]
+            if (abs(ReliefFieldValue) < DensityReach)
+            {
+                float NeighbourNoise[6];
+                [loop]
+                for (int NoiseNeighbour = 0; NoiseNeighbour < 6; ++NoiseNeighbour)
+                {
+                    NeighbourNoise[NoiseNeighbour] = ReliefNoise(float3(int3(VoxelCoord) + ReliefNoiseNeighbourOffsets[NoiseNeighbour]) * EffectiveVoxelSize);
+                }
+                const float Step = 2.0f * EffectiveVoxelSize;
+                const float3 NoiseGradient = float3((NeighbourNoise[0] - NeighbourNoise[1]) / Step, (NeighbourNoise[2] - NeighbourNoise[3]) / Step,
+                    (NeighbourNoise[4] - NeighbourNoise[5]) / Step);
+                const float3 FieldGradient = ReliefFieldGradient(TerrainHeight, WorldPos.z, ReliefColumnAmplitude, HeightGradient, NoiseGradient);
+                Density = SignedDistanceToDensity(ReliefFieldValue / ReliefGradientDivisor(FieldGradient), EffectiveVoxelSize);
+                MaterialDepth = ReliefMaterialDepthVoxels(ReliefFieldValue, FieldGradient, true, EffectiveVoxelSize);
+            }
+            else
+            {
+                Density = SignedDistanceToDensity(ReliefFieldValue, EffectiveVoxelSize);
+                MaterialDepth = ReliefMaterialDepthVoxels(ReliefFieldValue, float3(0.0f, 0.0f, 0.0f), false, EffectiveVoxelSize);
+            }
+        }
+        else
+        {
+            // The density from the signed distance. With the steep-face density, near the surface, the distance over the
+            // slope divisor of the column's four neighbours' heights (FVoxelColumnHeights' divisors), so across a steep face
+            // the density ramps across the face; in each column the surface does not move. VOXELGEN_DENSITY_REACH_VOXELS or
+            // more from the height the density is saturated whatever the divisor, so the neighbours are read only nearer.
+            float DensityDistance = SignedDistance;
+            if (SlopeCorrectedDensity != 0u && abs(SignedDistance) < DensityReach)
+            {
+                DensityDistance = SignedDistance / SlopeDensityDivisor(NeighbourHeights[0], NeighbourHeights[1], NeighbourHeights[2],
+                    NeighbourHeights[3], EffectiveVoxelSize);
+            }
+            Density = SignedDistanceToDensity(DensityDistance, EffectiveVoxelSize);
+        }
 
         // The biome blend comes before the caves, as on the CPU: the caves read the dominant biome's cave scale and
         // minimum-depth override (the cave configuration's BiomeOverrides).
@@ -631,9 +777,9 @@ void MainCS(
         const bool bUnderwaterColumn = bColumnWater && (TerrainHeight < ColumnWaterLevel);
         uint PreCaveDensity = Density;
         float CaveCarve = 0.0f;
-        if (CaveEnabled != 0 && Density >= 127u && DepthBelowSurface > 0.0f)
+        if (CaveEnabled != 0 && Density >= 127u && CaveDepth > 0.0f)
         {
-            CaveCarve = GpuCaveCarve(VoxelOffset, (PlanetVoxelFrame)0, DepthBelowSurface, BiomeID, bUnderwaterColumn, false, ColumnMinCaveDepth);
+            CaveCarve = GpuCaveCarve(VoxelOffset, (PlanetVoxelFrame)0, CaveDepth, BiomeID, bUnderwaterColumn, false, ColumnMinCaveDepth);
             Density = ApplyCaveCarve(Density, CaveCarve);
         }
 
@@ -642,10 +788,10 @@ void MainCS(
         {
             // Underwater materials when the column's terrain is under the sea (GetBlendedMaterialWithWater)
             const bool bUnderwaterMaterial = bUnderwaterColumn && (EnableUnderwaterMaterials != 0);
-            MaterialID = GpuBlendedMaterial(Blend, DepthBelowSurface, bUnderwaterMaterial, BlendDitherBase + int3(VoxelCoord));
+            MaterialID = GpuBlendedMaterial(Blend, MaterialDepth, bUnderwaterMaterial, BlendDitherBase + int3(VoxelCoord));
 
             // Height-based material overrides (snow at peaks, rock at altitude, etc.)
-            MaterialID = ApplyGpuHeightRules(MaterialID, WorldPos.z, DepthBelowSurface);
+            MaterialID = ApplyGpuHeightRules(MaterialID, WorldPos.z, MaterialDepth);
 
             // A conditioning line's band: its material to the band's depth, after the height rules and before the cave
             // walls and the ores (FVoxelChunkLineSurface::HasBandAt)
@@ -656,7 +802,7 @@ void MainCS(
 
             // Cave-wall material override (still-solid voxels partially carved near a cave boundary)
             if (CaveWallOverrideEnabled != 0 && CaveCarve > 0.0f && CaveCarve < 1.0f
-                && Density >= 127u && DepthBelowSurface >= CaveWallMaterialMinDepth)
+                && Density >= 127u && CaveDepth >= CaveWallMaterialMinDepth)
             {
                 MaterialID = CaveWallMaterialID;
             }
@@ -665,11 +811,11 @@ void MainCS(
             // planet's ore path on a heightmap world too (GpuCheckPlanetOreVein): the ore noise at the chunk's ore origin +
             // the voxel's offset through the streak's linear map, the Rarity hash on the absolute position rounded to
             // whole uu (the chunk's integer base + the voxel's offset; the CPU's OreRarityKey)
-            if (Density >= 127u && DepthBelowSurface > 10.0f)
+            if (Density >= 127u && MaterialDepth > 10.0f)
             {
                 uint OreMat;
                 const int3 RarityKey = ChunkBaseInt + int3(floor(ChunkBaseFrac + VoxelOffset + 0.5f));
-                if (GpuCheckPlanetOreVein(VoxelOffset, RarityKey, DepthBelowSurface, OreStart, OreCount, NoiseSeed, OreMat))
+                if (GpuCheckPlanetOreVein(VoxelOffset, RarityKey, MaterialDepth, OreStart, OreCount, NoiseSeed, OreMat))
                 {
                     MaterialID = OreMat;
                 }
@@ -677,7 +823,10 @@ void MainCS(
         }
         else
         {
-            MaterialID = GetMaterialForInfinitePlane(WorldPos.z, TerrainHeight, EffectiveVoxelSize);
+            // The world mode's depth, in uu: in the relief's band the depth under the relief's surface (the CPU's
+            // GetMaterialAtDepth(MaterialDepth x VoxelSize))
+            MaterialID = bInReliefBand ? GetMaterialForInfinitePlaneAtDepth(MaterialDepth * EffectiveVoxelSize, EffectiveVoxelSize)
+                : GetMaterialForInfinitePlane(WorldPos.z, TerrainHeight, EffectiveVoxelSize);
             if (LineSurface.BandMaterial >= 0 && DepthBelowSurface < LineSurface.BandDepth)
             {
                 MaterialID = (uint)LineSurface.BandMaterial;

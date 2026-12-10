@@ -134,6 +134,22 @@ public:
 	virtual void SetSlopeCorrectedDensity(bool bInSlopeCorrected) override { bSlopeCorrectedDensity = bInSlopeCorrected; }
 	virtual bool UsesSlopeCorrectedDensity() const override { return bSlopeCorrectedDensity; }
 
+	/** The 3D relief (the terrain variety plan); a params with bEnabled false is stored as none */
+	virtual void SetRelief3D(const FVoxelRelief3DParams& InRelief) override { Relief3D = InRelief; }
+	virtual const FVoxelRelief3DParams* GetRelief3D() const override { return Relief3D.bEnabled ? &Relief3D : nullptr; }
+	/**
+	 * How far the ground can lie from the terrain height in a column: the relief's ReachBelow() and ReachAbove() when
+	 * the world has the relief, 0 and 0 when it has none.
+	 *
+	 * @param OutBelow How far the ground can lie under the height, in uu
+	 * @param OutAbove How far the ground can lie over the height, in uu
+	 */
+	virtual void GetReliefReach(float& OutBelow, float& OutAbove) const override
+	{
+		OutBelow = Relief3D.bEnabled ? Relief3D.ReachBelow() : 0.0f;
+		OutAbove = Relief3D.bEnabled ? Relief3D.ReachAbove() : 0.0f;
+	}
+
 	/**
 	 * The biome snapshot by value (SetBiomeContext snapshots a configuration): a synthetic continentalness, as the POI
 	 * placement tests give a plane (code review CR2, POI-15).
@@ -327,6 +343,9 @@ private:
 
 	/** Whether the density ramps across a steep face (SetSlopeCorrectedDensity; D222) */
 	bool bSlopeCorrectedDensity = false;
+
+	/** The 3D relief's parameters (SetRelief3D) */
+	FVoxelRelief3DParams Relief3D;
 
 	/** Practical vertical limits for chunk generation */
 	static constexpr int32 MIN_Z_CHUNKS = -64;

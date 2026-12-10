@@ -133,6 +133,35 @@ public:
 		// within VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's
 		// four neighbours' heights (SlopeDensityDivisor); 0 leaves the density the vertical distance
 		SHADER_PARAMETER(uint32, SlopeCorrectedDensity)
+		// The 3D relief (FVoxelRelief3DParams, Relief3D.ush): one parameter per member the shader reads. Relief3DEnabled 1
+		// on a heightmap world with the relief and the steep-face density (as the CPU generator reads it), else 0 and the
+		// others unread.
+		SHADER_PARAMETER(uint32, Relief3DEnabled)
+		SHADER_PARAMETER(float, ReliefAmplitude)
+		SHADER_PARAMETER(float, ReliefFrequency)
+		SHADER_PARAMETER(float, ReliefVerticalScale)
+		SHADER_PARAMETER(float, ReliefBias)
+		SHADER_PARAMETER(float, ReliefAboveHeightPull)
+		SHADER_PARAMETER(int32, ReliefOctaves)
+		SHADER_PARAMETER(int32, ReliefSeed)
+		SHADER_PARAMETER(int32, ReliefMaskSeed)
+		SHADER_PARAMETER(uint32, ReliefRegionMaskEnabled)
+		SHADER_PARAMETER(float, ReliefMaskFrequency)
+		SHADER_PARAMETER(float, ReliefMaskThreshold)
+		SHADER_PARAMETER(float, ReliefMaskFade)
+		SHADER_PARAMETER(uint32, ReliefSlopeWeightEnabled)
+		SHADER_PARAMETER(float, ReliefSlopeWeightStart)
+		SHADER_PARAMETER(float, ReliefSlopeWeightFull)
+		SHADER_PARAMETER(float, ReliefMinSlopeWeight)
+		SHADER_PARAMETER(float, ReliefWaterMargin)
+		SHADER_PARAMETER(uint32, ReliefSuppressUnderSea)
+		// The relief's and the region mask's noise origins: slots in NoiseOrigins (BuildNoiseOrigins)
+		SHADER_PARAMETER(int32, ReliefNoiseOrigin)
+		SHADER_PARAMETER(int32, ReliefMaskNoiseOrigin)
+		// The chunk's keep weights (FVoxelChunkReliefColumns), ChunkSize x ChunkSize; 0: the table is empty (every column
+		// keeps 1) and the buffer a stand-in
+		SHADER_PARAMETER(int32, ReliefKeepEnabled)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, ReliefKeepData)
 		// IslandBowl world-mode params (Phase C) — applied when WorldMode == ISLAND_BOWL (2): edge falloff
 		// on the continentalness-modulated height. IslandShape 0=circular/1=rectangle;
 		// IslandFalloffType 0=Linear/1=Smooth/2=Squared/3=Exponential.

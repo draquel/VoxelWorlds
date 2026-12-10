@@ -17,9 +17,10 @@ float FVoxelCaveQuery::SampleCaveDensityAt(
 		return 0.0f;
 	}
 
-	// Depth below the terrain surface, in voxels — identical to what the CPU generator computes
-	// per voxel: DepthBelowSurface = (TerrainHeight - WorldPos.Z) / VoxelSize. Caves only carve
-	// solid terrain below the surface; at or above the surface there is nothing to carve.
+	// Depth below the terrain surface, in voxels: the vertical depth the CPU generator's caves read,
+	// (TerrainHeight - WorldPos.Z) / VoxelSize, on a world without the 3D relief (with it, a column whose
+	// relief amplitude is over 0 carves from FVoxelRelief3D::CaveDepthVoxels, which this query does not
+	// take). Caves only carve solid terrain below the surface; at or above the surface there is nothing to carve.
 	const float DepthBelowSurface = (SurfaceHeight - static_cast<float>(WorldPos.Z)) / VoxelSize;
 	if (DepthBelowSurface <= 0.0f)
 	{

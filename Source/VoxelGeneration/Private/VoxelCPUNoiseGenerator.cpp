@@ -19,7 +19,96 @@
 #include "VoxelDownLines.h"
 #include "VoxelChunkWaterColumns.h"
 #include "VoxelNoise.h"
+#include "VoxelRelief3D.h"
 #include "Async/Async.h"
+
+namespace VoxelCPUNoiseGeneratorPrivate
+{
+	/**
+	 * Whether any column's relief band reaches a chunk's voxels: the band's test (FVoxelRelief3D::InBand) at the chunk's
+	 * top voxel for the bound under the height and at its bottom voxel for the bound over it. Both bounds are monotonic in
+	 * Z, so a column that fails here has no voxel in its band.
+	 * @param Relief The relief
+	 * @param Columns The chunk's columns, with their amplitudes
+	 * @param ChunkWorldPos The chunk's origin
+	 * @param ChunkSize The chunk's voxels along an axis
+	 * @param VoxelSize The voxel size
+	 * @return Whether a voxel of the chunk may be in its column's band
+	 */
+	static bool ReliefBandReachesChunk(const FVoxelRelief3DParams& Relief, const FVoxelColumnHeights& Columns, const FVector& ChunkWorldPos,
+		int32 ChunkSize, float VoxelSize)
+	{
+		// The lowest and the highest voxel's Z as the voxel loop forms them
+		const float LowZ = static_cast<float>(ChunkWorldPos.Z);
+		const float HighZ = static_cast<float>((ChunkWorldPos + FVector(0.0f, 0.0f, (ChunkSize - 1) * VoxelSize)).Z);
+		for (int32 Column = 0; Column < Columns.ReliefAmplitudes.Num(); ++Column)
+		{
+			const float Amplitude = Columns.ReliefAmplitudes[Column];
+			if (Amplitude <= 0.0f)
+			{
+				continue;
+			}
+			const float Height = Columns.Heights[Column];
+			const float Reach = FVoxelRelief3D::Reach(Relief, Amplitude);
+			if (Height - HighZ <= Reach && (LowZ - Height) * Relief.AboveHeightPull <= Reach)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * The relief's noise over a chunk and a voxel beyond each face, each position sampled once (FVoxelRelief3D::Noise, at
+	 * the chunk's origin plus the index times the voxel size): a voxel's six neighbours are other voxels' own samples.
+	 */
+	struct FReliefNoise
+	{
+		/** Marks a position not sampled yet (the noise is in [-1, 1]) */
+		static constexpr float Unsampled = 2.0f;
+
+		/**
+		 * A cache over one chunk, every position unsampled.
+		 * @param InRelief The relief (held by reference)
+		 * @param InOrigin The chunk's origin
+		 * @param InChunkSize The chunk's voxels along an axis
+		 * @param InVoxelSize The voxel size
+		 * @param bAllocate Whether the chunk samples the relief at all (nothing is allocated otherwise)
+		 */
+		FReliefNoise(const FVoxelRelief3DParams& InRelief, const FVector& InOrigin, int32 InChunkSize, float InVoxelSize, bool bAllocate)
+			: Relief(InRelief), Origin(InOrigin), Span(InChunkSize + 2), VoxelSize(InVoxelSize)
+		{
+			if (bAllocate)
+			{
+				Values.Init(Unsampled, Span * Span * Span);
+			}
+		}
+
+		/**
+		 * The relief's noise at a voxel index, sampled on the first read and kept.
+		 * @param X The voxel's index along X, -1 to the chunk size
+		 * @param Y Along Y
+		 * @param Z Along Z
+		 * @return The noise there
+		 */
+		float At(int32 X, int32 Y, int32 Z)
+		{
+			float& Value = Values[(X + 1) + (Y + 1) * Span + (Z + 1) * Span * Span];
+			if (Value == Unsampled)
+			{
+				Value = FVoxelRelief3D::Noise(Relief, Origin, FVector3f(X * VoxelSize, Y * VoxelSize, Z * VoxelSize));
+			}
+			return Value;
+		}
+
+	private:
+		const FVoxelRelief3DParams& Relief;
+		FVector Origin;
+		int32 Span;
+		float VoxelSize;
+		TArray<float> Values;
+	};
+}
 
 FVoxelCPUNoiseGenerator::FVoxelCPUNoiseGenerator()
 {
@@ -235,6 +324,20 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 		UE_LOG(LogVoxelGeneration, Warning, TEXT("GenerateChunkHeightmap: %d slope divisors for chunk %s, not %d; the chunk's density takes the vertical distance"),
 			Columns.SlopeDivisors.Num(), *Request.ChunkCoord.ToString(), ChunkSize * ChunkSize);
 	}
+	// The 3D relief (the terrain variety plan): a voxel in its column's band takes the field (FVoxelRelief3D::Field) over its
+	// gradient's length; every other voxel, and every voxel of a column of amplitude 0, keeps the density above. A chunk
+	// whose Z range no column's band reaches samples no noise.
+	const FVoxelRelief3DParams& Relief = Request.Relief3D;
+	const bool bRelief = Relief.bEnabled
+		&& Columns.ReliefAmplitudes.Num() == ChunkSize * ChunkSize
+		&& Columns.HeightGradients.Num() == ChunkSize * ChunkSize
+		&& VoxelCPUNoiseGeneratorPrivate::ReliefBandReachesChunk(Relief, Columns, ChunkWorldPos, ChunkSize, VoxelSize);
+	VoxelCPUNoiseGeneratorPrivate::FReliefNoise ReliefNoise(Relief, ChunkWorldPos, ChunkSize, VoxelSize, bRelief);
+	// The caves of a column with the relief read the depth under the lowest ground the relief can make there, in the
+	// band and under it (FVoxelRelief3D::CaveDepthVoxels): the column's amplitude alone, no noise, so a chunk the band
+	// does not reach takes it too.
+	const bool bReliefCaves = Relief.bEnabled && Columns.ReliefAmplitudes.Num() == ChunkSize * ChunkSize;
+
 	// The water over each column: the request's one level, or with a lake or a river reach near the column's own row
 	// (FVoxelChunkWaterColumns: the level its terrain is compared with, a lake's minimum cave depth).
 	const bool bWaterColumns = !WaterColumns.IsEmpty();
@@ -327,14 +430,58 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 				float SignedDistance = FInfinitePlaneWorldMode::CalculateSignedDistance(
 					WorldPos.Z, TerrainHeight);
 
+				// Calculate depth below surface (in voxels): the vertical depth under the column's height, which the
+				// underwater test's column, the line band and every voxel outside the relief's band read
+				const float DepthBelowSurface = (TerrainHeight - WorldPos.Z) / VoxelSize;
+				// The depth the materials (the biomes', the height rules', the legacy path's, the ores') read: the vertical
+				// depth, and in the relief's band the depth under the relief's surface, deep on an underside
+				// (FVoxelRelief3D::MaterialDepthVoxels).
+				float MaterialDepth = DepthBelowSurface;
+				// The depth the caves (their carve and their wall material's minimum depth) read: the vertical depth, and in
+				// a column with the relief the depth under the lowest ground the relief can make there, in the band and
+				// under it, so a cave stays its minimum depth under the relief's surface (FVoxelRelief3D::CaveDepthVoxels).
+				const float ReliefAmplitude = bReliefCaves ? Columns.ReliefAmplitudes[X + Y * ChunkSize] : 0.0f;
+				const float CaveDepth = ReliefAmplitude > 0.0f
+					? FVoxelRelief3D::CaveDepthVoxels(Relief, DepthBelowSurface, ReliefAmplitude, VoxelSize)
+					: DepthBelowSurface;
+
 				// Convert to density. With the steep-face density the distance over the column's slope divisor, so across
 				// a steep face the density ramps across the face rather than straight up; in each column its zero, the surface,
 				// does not move, and the depth below the surface and everything after it keep the vertical distance.
-				uint8 Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(
-					bSlopeDivisors ? SignedDistance / Columns.SlopeDivisors[X + Y * ChunkSize] : SignedDistance, VoxelSize);
-
-				// Calculate depth below surface for material assignment (in voxels)
-				float DepthBelowSurface = (TerrainHeight - WorldPos.Z) / VoxelSize;
+				uint8 Density;
+				const int32 ReliefColumn = X + Y * ChunkSize;
+				const float VoxelZ = static_cast<float>(WorldPos.Z);
+				if (bRelief && FVoxelRelief3D::InBand(Relief, TerrainHeight, VoxelZ, Columns.ReliefAmplitudes[ReliefColumn]))
+				{
+					// The relief's field at the voxel. Within the density's reach, over its gradient's length: the noise's
+					// gradient by central differences of the voxel's six neighbours (positions from the chunk's origin, so
+					// a neighbouring chunk reads the same ones), the height's from the column. Beyond it the density is
+					// saturated either way.
+					const float Amplitude = Columns.ReliefAmplitudes[ReliefColumn];
+					const float Field = FVoxelRelief3D::Field(Relief, TerrainHeight, VoxelZ, Amplitude, ReliefNoise.At(X, Y, Z));
+					if (FMath::Abs(Field) < VOXELGEN_DENSITY_REACH_VOXELS * VoxelSize)
+					{
+						const float Step = 2.0f * VoxelSize;
+						const FVector3f NoiseGradient(
+							(ReliefNoise.At(X + 1, Y, Z) - ReliefNoise.At(X - 1, Y, Z)) / Step,
+							(ReliefNoise.At(X, Y + 1, Z) - ReliefNoise.At(X, Y - 1, Z)) / Step,
+							(ReliefNoise.At(X, Y, Z + 1) - ReliefNoise.At(X, Y, Z - 1)) / Step);
+						const FVector3f Gradient = FVoxelRelief3D::FieldGradient(Relief, TerrainHeight, VoxelZ, Amplitude,
+							Columns.HeightGradients[ReliefColumn], NoiseGradient);
+						Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(Field / FVoxelRelief3D::GradientDivisor(Gradient), VoxelSize);
+						MaterialDepth = FVoxelRelief3D::MaterialDepthVoxels(Field, &Gradient, VoxelSize);
+					}
+					else
+					{
+						Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(Field, VoxelSize);
+						MaterialDepth = FVoxelRelief3D::MaterialDepthVoxels(Field, nullptr, VoxelSize);
+					}
+				}
+				else
+				{
+					Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(
+						bSlopeDivisors ? SignedDistance / Columns.SlopeDivisors[X + Y * ChunkSize] : SignedDistance, VoxelSize);
+				}
 
 				// Save pre-cave density to detect cave carving (solid → air transition)
 				const uint8 PreCaveDensity = Density;
@@ -351,10 +498,10 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 
 					// Cave carving: subtract density for underground cavities
 					float CaveDensity = 0.0f;
-					if (Request.bEnableCaves && Density >= VOXEL_SURFACE_THRESHOLD && DepthBelowSurface > 0.0f)
+					if (Request.bEnableCaves && Density >= VOXEL_SURFACE_THRESHOLD && CaveDepth > 0.0f)
 					{
 						const bool bUnderwater = bColumnWater && TerrainHeight < ColumnWaterLevel;
-						CaveDensity = CalculateCaveDensity(WorldPos, DepthBelowSurface, BiomeID, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth);
+						CaveDensity = CalculateCaveDensity(WorldPos, CaveDepth, BiomeID, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth);
 						if (CaveDensity > 0.0f)
 						{
 							float NewDensity = FMath::Max(0.0f, static_cast<float>(Density) - CaveDensity * 255.0f);
@@ -366,16 +513,16 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					if (bColumnWater)
 					{
 						MaterialID = BiomeConfig->GetBlendedMaterialWithWater(
-							Blend, DepthBelowSurface, TerrainHeight, ColumnWaterLevel, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
+							Blend, MaterialDepth, TerrainHeight, ColumnWaterLevel, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
 					}
 					else
 					{
-						MaterialID = BiomeConfig->GetBlendedMaterial(Blend, DepthBelowSurface, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
+						MaterialID = BiomeConfig->GetBlendedMaterial(Blend, MaterialDepth, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
 					}
 
 					// Apply height-based material overrides (snow at peaks, rock at altitude, etc.)
 					// Height rules still apply after water (snow on peaks even if base is underwater)
-					MaterialID = BiomeConfig->ApplyHeightMaterialRules(MaterialID, WorldPos.Z, DepthBelowSurface);
+					MaterialID = BiomeConfig->ApplyHeightMaterialRules(MaterialID, WorldPos.Z, MaterialDepth);
 
 					// A conditioning line's band: its material to the band's depth, after the height rules and before
 					// the cave walls and the ores.
@@ -389,7 +536,7 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 						&& Request.CaveConfiguration->bOverrideCaveWallMaterial
 						&& CaveDensity > 0.0f && CaveDensity < 1.0f
 						&& Density >= VOXEL_SURFACE_THRESHOLD
-						&& DepthBelowSurface >= Request.CaveConfiguration->CaveWallMaterialMinDepth)
+						&& CaveDepth >= Request.CaveConfiguration->CaveWallMaterialMinDepth)
 					{
 						MaterialID = Request.CaveConfiguration->CaveWallMaterialID;
 					}
@@ -397,13 +544,13 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					// Apply ore vein overrides (only for solid voxels well below surface)
 					// Use depth > 10 to ensure ores aren't visible on smooth terrain surfaces
 					// (smooth mesher scans up to 8 voxels for material selection)
-					if (Density >= VOXEL_SURFACE_THRESHOLD && DepthBelowSurface > 10.0f)
+					if (Density >= VOXEL_SURFACE_THRESHOLD && MaterialDepth > 10.0f)
 					{
 						TArray<FOreVeinConfig> ApplicableOres;
 						BiomeConfig->GetOreVeinsForBiome(BiomeID, ApplicableOres);
 
 						uint8 OreMaterial = 0;
-						if (CheckOreVeinPlacement(WorldPos, DepthBelowSurface, ApplicableOres, Request.NoiseParams.Seed, OreMaterial))
+						if (CheckOreVeinPlacement(WorldPos, MaterialDepth, ApplicableOres, Request.NoiseParams.Seed, OreMaterial))
 						{
 							MaterialID = OreMaterial;
 						}
@@ -414,17 +561,17 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					// Fallback to static registry if no BiomeConfiguration provided: the column's blend from the pass
 					const FBiomeBlend& Blend = ColumnBlends[X + Y * ChunkSize];
 					BiomeID = ColumnBiomeIDs[X + Y * ChunkSize];
-					MaterialID = FVoxelBiomeRegistry::GetBlendedMaterial(Blend, DepthBelowSurface, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
+					MaterialID = FVoxelBiomeRegistry::GetBlendedMaterial(Blend, MaterialDepth, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
 					if (LineSurface.HasBandAt(DepthBelowSurface))
 					{
 						MaterialID = static_cast<uint8>(LineSurface.BandMaterial);
 					}
 
 					// Cave carving for fallback path
-					if (Request.bEnableCaves && Density >= VOXEL_SURFACE_THRESHOLD && DepthBelowSurface > 0.0f)
+					if (Request.bEnableCaves && Density >= VOXEL_SURFACE_THRESHOLD && CaveDepth > 0.0f)
 					{
 						const bool bUnderwater = bColumnWater && TerrainHeight < ColumnWaterLevel;
-						float CaveDensity = CalculateCaveDensity(WorldPos, DepthBelowSurface, BiomeID, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth);
+						float CaveDensity = CalculateCaveDensity(WorldPos, CaveDepth, BiomeID, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth);
 						if (CaveDensity > 0.0f)
 						{
 							float NewDensity = FMath::Max(0.0f, static_cast<float>(Density) - CaveDensity * 255.0f);
@@ -435,17 +582,18 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 				else
 				{
 					// Legacy behavior: use world mode's material assignment
-					MaterialID = WorldMode.GetMaterialAtDepth(WorldPos, TerrainHeight, DepthBelowSurface * VoxelSize);
+					// The world mode takes its depth in uu
+					MaterialID = WorldMode.GetMaterialAtDepth(WorldPos, TerrainHeight, MaterialDepth * VoxelSize);
 					if (LineSurface.HasBandAt(DepthBelowSurface))
 					{
 						MaterialID = static_cast<uint8>(LineSurface.BandMaterial);
 					}
 
 					// Cave carving for non-biome path
-					if (Request.bEnableCaves && Density >= VOXEL_SURFACE_THRESHOLD && DepthBelowSurface > 0.0f)
+					if (Request.bEnableCaves && Density >= VOXEL_SURFACE_THRESHOLD && CaveDepth > 0.0f)
 					{
 						const bool bUnderwater = bColumnWater && TerrainHeight < ColumnWaterLevel;
-						float CaveDensity = CalculateCaveDensity(WorldPos, DepthBelowSurface, 0, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth);
+						float CaveDensity = CalculateCaveDensity(WorldPos, CaveDepth, 0, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth);
 						if (CaveDensity > 0.0f)
 						{
 							float NewDensity = FMath::Max(0.0f, static_cast<float>(Density) - CaveDensity * 255.0f);

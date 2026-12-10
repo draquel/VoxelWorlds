@@ -349,6 +349,16 @@ public:
 	double ApplyToHeight(double X, double Y, double Natural) const;
 
 	/**
+	 * The largest carve weight of the valleys at a world (X, Y) of a heightmap world: 1 on a floor (but for a head's
+	 * taper), falling across the side, 0 off any valley. The point form of FVoxelChunkValleyColumns' entries (their X),
+	 * from the same segments ApplyToHeight reads, whatever the natural height. A valley's floor keeps the 3D relief off
+	 * itself (FVoxelRelief3D::KeepAt). Any thread.
+	 * @param X, Y The place
+	 * @return The weight in [0, 1]; 0 on a planet
+	 */
+	float GetCarveWeightAt(double X, double Y) const;
+
+	/**
 	 * A planet's altitude with the valleys along a direction: ApplyToHeight's evaluation at the direction's point on the
 	 * datum sphere, from the segments that reach its lattice cell. Any thread.
 	 * @param Direction A unit direction from the planet's centre
