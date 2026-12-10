@@ -15,7 +15,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 // ---------------------------------------------------------------------------
-// A chunk's heights worked out once per column (FVoxelColumnHeights; the terrain variety plan, task 3).
+// A chunk's heights worked out once per column (FVoxelColumnHeights; the terrain variety plan's T1).
 //
 // - Generation.ColumnHeights.Layout: one height and one continentalness a column, no slope divisor and no margin without the steep-face density's flag.
 // - Generation.ColumnHeights.MatchesGeneratedSurface: every column's height is the generated surface the analytic query

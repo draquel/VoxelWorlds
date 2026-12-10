@@ -7,6 +7,9 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "VoxelCPUNoiseGenerator.h"
+#include "VoxelColumnHeights.h"
+#include "VoxelBiomeSnapshot.h"
+#include "VoxelGenerationShared.ush"
 #include "VoxelNoiseTypes.h"
 #include "VoxelData.h"
 #include "VoxelSeaSurface.h"
@@ -785,6 +788,117 @@ namespace VoxelGenerationTestRequests
 		Request.bEnableBiomes = false;
 		Request.bEnableCaves = false;
 		return Request;
+	}
+
+	/** What a chunk of the steep plane with caves and water holds where the steep-face density reaches. */
+	struct FSlopeCavesWaterCounts
+	{
+		/** Voxels solid without the caves and air with them, under their column's height by less than the reach */
+		int32 CarvedInReach = 0;
+		/** Voxels the water fill flagged */
+		int32 Water = 0;
+		/** Voxels whose density the steep-face density's flag changes */
+		int32 FlagChanged = 0;
+		/** Voxels in the chunk */
+		int32 Total = 0;
+	};
+
+	/**
+	 * Counts, on the CPU generator, what a request with the steep-face density, the caves and a water level holds: the
+	 * voxels a cave carved within VOXELGEN_DENSITY_REACH_VOXELS under the column's height (the request against itself
+	 * with the caves off), the water voxels, and the voxels the flag changes (against itself with the flag off).
+	 * @param CPUGenerator An initialized CPU generator
+	 * @param Request A heightmap request on the plane
+	 * @return The counts (all 0 when a chunk could not be generated)
+	 */
+	inline FSlopeCavesWaterCounts CountSlopeCavesWater(FVoxelCPUNoiseGenerator& CPUGenerator, const FVoxelNoiseGenerationRequest& Request)
+	{
+		FSlopeCavesWaterCounts Counts;
+		FVoxelNoiseGenerationRequest NoCaves = Request;
+		NoCaves.bEnableCaves = false;
+		NoCaves.CaveConfiguration = nullptr;
+		FVoxelNoiseGenerationRequest NoFlag = Request;
+		NoFlag.bSlopeCorrectedDensity = false;
+		TArray<FVoxelData> With, Without, Plain;
+		if (!CPUGenerator.GenerateChunkCPU(Request, With) || !CPUGenerator.GenerateChunkCPU(NoCaves, Without)
+			|| !CPUGenerator.GenerateChunkCPU(NoFlag, Plain) || Without.Num() != With.Num() || Plain.Num() != With.Num())
+		{
+			return Counts;
+		}
+		const int32 ChunkSize = Request.ChunkSize;
+		const float VoxelSize = Request.VoxelSize;
+		const FInfinitePlaneWorldMode Mode(FWorldModeTerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight));
+		FVoxelColumnHeights Columns;
+		FVoxelColumnHeights::Build(Request, Mode, FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration), Columns);
+		if (Columns.Heights.Num() != ChunkSize * ChunkSize || With.Num() != ChunkSize * ChunkSize * ChunkSize)
+		{
+			return Counts;
+		}
+		Counts.Total = With.Num();
+		const FVector ChunkWorldPos = Request.GetChunkWorldPosition();
+		for (int32 Z = 0; Z < ChunkSize; ++Z)
+		{
+			// The voxel's Z as the generator forms it
+			const double WorldZ = (ChunkWorldPos + FVector(0.0f, 0.0f, Z * VoxelSize)).Z;
+			for (int32 Column = 0; Column < ChunkSize * ChunkSize; ++Column)
+			{
+				const int32 Index = Column + Z * ChunkSize * ChunkSize;
+				const double Depth = (static_cast<double>(Columns.Heights[Column]) - WorldZ) / VoxelSize;
+				Counts.CarvedInReach += (Depth > 0.0 && Depth < VOXELGEN_DENSITY_REACH_VOXELS && Without[Index].IsSolid() && !With[Index].IsSolid()) ? 1 : 0;
+				Counts.Water += With[Index].HasWaterFlag() ? 1 : 0;
+				Counts.FlagChanged += With[Index].Density != Plain[Index].Density ? 1 : 0;
+			}
+		}
+		return Counts;
+	}
+
+	/**
+	 * GPUvsCPUSlopeDensityParity's case with the caves and the water: the steep plane at a voxel size of 100 and a chunk
+	 * of 16 (the grid origin about 10 km and 20 km out, as the steep cases), the steep-face density on, the water parity
+	 * test's biomes (distinct underwater materials), the caves parity test's caves and a water level through the middle
+	 * of the chunk. The first chunk, X and Y 0 to 3 and Z -2 to 1, in which a cave carved a voxel within the reach of the
+	 * surface, the water fill flagged a voxel and the flag changes at least 1 % of the densities.
+	 * @param BiomeConfig The biomes (MakeWaterParityBiomes)
+	 * @param CaveConfig The caves (MakeCavesParityCaves)
+	 * @param CPUGenerator An initialized CPU generator, for the search
+	 * @param OutRequest The request found
+	 * @param OutCounts Its counts (CountSlopeCavesWater)
+	 * @return Whether a chunk was found
+	 */
+	inline bool MakeSlopeCavesWaterRequest(UVoxelBiomeConfiguration* BiomeConfig, UVoxelCaveConfiguration* CaveConfig,
+		FVoxelCPUNoiseGenerator& CPUGenerator, FVoxelNoiseGenerationRequest& OutRequest, FSlopeCavesWaterCounts& OutCounts)
+	{
+		FVoxelNoiseGenerationRequest Base = MakeSteepPlane();
+		Base.WorldOrigin = FVector(1000037.5, -1999887.5, 0.0);
+		Base.VoxelSize = 100.0f;
+		Base.ChunkSize = 16;
+		Base.bSlopeCorrectedDensity = true;
+		Base.bEnableBiomes = true;
+		Base.BiomeConfiguration = BiomeConfig;
+		Base.bEnableCaves = true;
+		Base.CaveConfiguration = CaveConfig;
+		Base.bEnableWaterLevel = true;
+		for (int32 Z = -2; Z <= 1; ++Z)
+		{
+			for (int32 Y = 0; Y <= 3; ++Y)
+			{
+				for (int32 X = 0; X <= 3; ++X)
+				{
+					FVoxelNoiseGenerationRequest Request = Base;
+					Request.ChunkCoord = FIntVector(X, Y, Z);
+					// The water fill scans the chunk the level passes through from the level down
+					Request.WaterLevel = static_cast<float>(Request.GetChunkWorldPosition().Z) + 0.5f * Request.ChunkSize * Request.VoxelSize;
+					const FSlopeCavesWaterCounts Counts = CountSlopeCavesWater(CPUGenerator, Request);
+					if (Counts.CarvedInReach > 0 && Counts.Water > 0 && Counts.FlagChanged * 100 >= Counts.Total && Counts.Total > 0)
+					{
+						OutRequest = Request;
+						OutCounts = Counts;
+						return true;
+					}
+				}
+			}
+		}
+		return false;
 	}
 
 	// ---- The digest's cases ----

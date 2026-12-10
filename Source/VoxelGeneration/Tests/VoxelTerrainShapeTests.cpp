@@ -13,7 +13,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 // ---------------------------------------------------------------------------
-// The terrain shape setting: the steep-face density (D220, D222; the terrain variety plan, task 2).
+// The terrain shape setting: the steep-face density (D220, D222; the terrain variety plan's T1).
 //
 // - Generation.TerrainShape.Fingerprint: a world that names the asset with the flag on, on a smooth plane or island,
 //   has the save fingerprint's term; one that names none, names one with the flag off, or is a planet or a block world

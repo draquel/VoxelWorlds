@@ -2813,8 +2813,10 @@ bool FVoxelGPUvsCPUValleyPlanetParityTest::RunTest(const FString& Parameters)
 // SlopeDivisor), at LOD 0/1/2 with the harness's default thresholds. The cases: the steep plane with its grid
 // origin about 10 km and 20 km out along X and Y at a voxel size of 75 and of 100 (a neighbour's position formed from
 // its column index, a float world position 0.06 uu coarse there), the island's falloff edge with continentalness, a
-// valley's side, and a levelled line on a grade (the segment lists gathered one voxel wider). A CPU run without the flag shows the flag changes the
-// density of at least 1 % of each case's voxels (non-vacuous).
+// valley's side, a levelled line on a grade (the segment lists gathered one voxel wider), and the steep plane at 100 with
+// the caves and a water level through the chunk (the cave carve on the divided density, the cave flags and the underwater
+// test; the CPU chunk must hold a voxel a cave carved within the reach of the surface and a water voxel). A CPU run
+// without the flag shows the flag changes the density of at least 1 % of each case's voxels (non-vacuous).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUSlopeDensityParityTest, "VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -2856,6 +2858,27 @@ bool FVoxelGPUvsCPUSlopeDensityParityTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("valleys: a valley's side was found"), bValleyFound);
 	// A diagonal levelled line on a grade (GPUvsCPULineParity's first site)
 	Cases.Add({ TEXT("lines"), VoxelGenerationTestRequests::MakeLineParityDiagonalRequest(DefaultBiomes) });
+	// The steep plane at 100 with the caves and the water (MakeSlopeCavesWaterRequest): the first chunk in which a cave
+	// carved a voxel within the reach of the surface and the water fill flagged a voxel, on the CPU
+	UVoxelBiomeConfiguration* WaterBiomes = VoxelGenerationTestRequests::MakeWaterParityBiomes();
+	UVoxelCaveConfiguration* Caves = VoxelGenerationTestRequests::MakeCavesParityCaves();
+	{
+		FVoxelCPUNoiseGenerator SearchGenerator;
+		SearchGenerator.Initialize();
+		FVoxelNoiseGenerationRequest CavesWater;
+		VoxelGenerationTestRequests::FSlopeCavesWaterCounts Counts;
+		const bool bCavesWaterFound = VoxelGenerationTestRequests::MakeSlopeCavesWaterRequest(WaterBiomes, Caves, SearchGenerator, CavesWater, Counts);
+		SearchGenerator.Shutdown();
+		if (bCavesWaterFound)
+		{
+			AddInfo(FString::Printf(TEXT("caves_water: chunk (%d, %d, %d), water level %.0f: %d voxels a cave carved within %.2f voxels under the surface, %d water voxels, of %d"),
+				CavesWater.ChunkCoord.X, CavesWater.ChunkCoord.Y, CavesWater.ChunkCoord.Z, CavesWater.WaterLevel, Counts.CarvedInReach,
+				VOXELGEN_DENSITY_REACH_VOXELS, Counts.Water, Counts.Total));
+			Cases.Add({ TEXT("caves_water"), CavesWater });
+		}
+		TestTrue(TEXT("caves_water: a chunk holds a voxel a cave carved within the reach of the surface and a water voxel"),
+			bCavesWaterFound && Counts.CarvedInReach > 0 && Counts.Water > 0);
+	}
 
 	for (FCase& Case : Cases)
 	{
@@ -2924,6 +2947,8 @@ bool FVoxelGPUvsCPUSlopeDensityParityTest::RunTest(const FString& Parameters)
 	GPUGenerator.Shutdown();
 	IslandBiomes->RemoveFromRoot();
 	DefaultBiomes->RemoveFromRoot();
+	WaterBiomes->RemoveFromRoot();
+	Caves->RemoveFromRoot();
 	TestTrue(TEXT("GPU==CPU parity with the steep-face density, across LOD 0/1/2"), bAllPass);
 	return true;
 }

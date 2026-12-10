@@ -115,7 +115,10 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkCPU(
 		FWorldModeTerrainParams TerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight);
 		FInfinitePlaneWorldMode WorldMode(TerrainParams);
 
-		GenerateChunkHeightmap(Request, WorldMode, WaterColumns, OutVoxelData);
+		if (!GenerateChunkHeightmap(Request, WorldMode, WaterColumns, OutVoxelData))
+		{
+			return false;
+		}
 	}
 	else if (Request.WorldMode == EWorldMode::IslandBowl)
 	{
@@ -125,7 +128,10 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkCPU(
 		// The request carries the island params as FVoxelWorldModeFactory built them (absolute centre).
 		FIslandBowlWorldMode WorldMode(TerrainParams, Request.IslandParams);
 
-		GenerateChunkHeightmap(Request, WorldMode, WaterColumns, OutVoxelData);
+		if (!GenerateChunkHeightmap(Request, WorldMode, WaterColumns, OutVoxelData))
+		{
+			return false;
+		}
 	}
 	else if (Request.WorldMode == EWorldMode::SphericalPlanet)
 	{
@@ -151,7 +157,7 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkCPU(
 	return true;
 }
 
-void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
+bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	const FVoxelNoiseGenerationRequest& Request,
 	const IVoxelWorldMode& WorldMode,
 	const FVoxelChunkWaterColumns& WaterColumns,
@@ -215,9 +221,9 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	FVoxelColumnHeights::Build(Request, WorldMode, BiomeSnapshot, Columns);
 	if (Columns.Heights.Num() != ChunkSize * ChunkSize)
 	{
-		UE_LOG(LogVoxelGeneration, Error, TEXT("GenerateChunkHeightmap: no column heights for chunk %s; the chunk is left empty"),
-			*Request.ChunkCoord.ToString());
-		return;
+		UE_LOG(LogVoxelGeneration, Error, TEXT("GenerateChunkHeightmap: %d column heights for chunk %s, not %d; the generation fails"),
+			Columns.Heights.Num(), *Request.ChunkCoord.ToString(), ChunkSize * ChunkSize);
+		return false;
 	}
 	const bool bLineSurfaces = Columns.LineColumns.HasSurfaces();
 	const FVoxelChunkLineSurface NoLineSurface;
@@ -322,8 +328,8 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					WorldPos.Z, TerrainHeight);
 
 				// Convert to density. With the steep-face density the distance over the column's slope divisor, so across
-				// a steep face the density ramps across the face rather than straight up; its zero, the surface, does not
-				// move, and the depth below the surface and everything after it keep the vertical distance.
+				// a steep face the density ramps across the face rather than straight up; in each column its zero, the surface,
+				// does not move, and the depth below the surface and everything after it keep the vertical distance.
 				uint8 Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(
 					bSlopeDivisors ? SignedDistance / Columns.SlopeDivisors[X + Y * ChunkSize] : SignedDistance, VoxelSize);
 
@@ -461,6 +467,7 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 			}
 		}
 	}
+	return true;
 }
 
 float FVoxelCPUNoiseGenerator::SampleNoiseAt(
