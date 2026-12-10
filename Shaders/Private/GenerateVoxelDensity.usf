@@ -460,6 +460,8 @@ static const int2 SlopeNeighbourOffsets[4] = { int2(-1, 0), int2(1, 0), int2(0, 
 float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out ConditioningLineSurface OutLineSurface)
 {
     // The column's world position (X and Y) and its offset from the chunk's origin corner, as MainCS forms a voxel's
+    // (VoxelSize here is MainCS's EffectiveVoxelSize: MainCS sets that to VoxelSize on every path, generating at the base
+    // voxel size at every LOD.)
     const float2 ColumnPos = ChunkWorldPosition.xy + float2(Column) * VoxelSize;
     const float2 ColumnOffset = float2(Column) * VoxelSize;
     // The 2D fields (terrain, continentalness) sample (X, Y, 0): their origins are the corner's (X, Y, 0).

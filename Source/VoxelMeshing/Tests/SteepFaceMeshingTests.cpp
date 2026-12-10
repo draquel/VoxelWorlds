@@ -95,7 +95,7 @@ namespace SteepFaceMeshingTestHelpers
 
 	/**
 	 * Meshes the steep plane at LOD 0, 1 and 2 with both ramps through Mesher and checks the vertices' distance from it.
-	 * MinCountLOD2 is the fewest vertices measured at LOD 2 that still counts as a sample (LOD 0 and 1 need more than 50).
+	 * Each LOD and ramp must measure more than a minimum of vertices: 50 at LOD 0 and 1, MinCountLOD2 at LOD 2.
 	 */
 	void RunSteepFaceTest(FAutomationTestBase& Test, IVoxelMesher& Mesher, EVoxelMeshCellDomain Domain, int32 MinCountLOD2)
 	{

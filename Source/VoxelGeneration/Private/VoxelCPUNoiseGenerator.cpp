@@ -207,7 +207,7 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 		MoistureNoiseParams.Frequency = 0.00007f;
 	}
 
-	// The height once per column (the terrain variety plan, task 3): the height depends on (X, Y) alone, so the noise,
+	// The height once per column: the height depends on (X, Y) alone, so the noise,
 	// the continentalness, the island's falloff, the valleys, the conditioning lines and the zones are worked out for
 	// each column before the loop, which reads the column's height, its continentalness and the surface the lines leave
 	// there (the band, the caves' minimum depth).
@@ -233,7 +233,7 @@ void FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	// (FVoxelChunkWaterColumns: the level its terrain is compared with, a lake's minimum cave depth).
 	const bool bWaterColumns = !WaterColumns.IsEmpty();
 
-	// The climate and the biome blend once per column (the terrain variety plan, task 4): temperature and moisture are
+	// The climate and the biome blend once per column: temperature and moisture are
 	// sampled at the column's (X, Y) with Z = 0, and the temperature's lapse reads the column's height, so the blend and
 	// its dominant biome depend on the column alone. Each column's are worked out here, by the biome configuration when
 	// the chunk has one and by the static registry otherwise, with the same calls and arguments the voxel loop made;

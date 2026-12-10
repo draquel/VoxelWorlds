@@ -2810,10 +2810,10 @@ bool FVoxelGPUvsCPUValleyPlanetParityTest::RunTest(const FString& Parameters)
 // The steep-face density on the GPU (Request.bSlopeCorrectedDensity): within the reach of the surface the density
 // shader divides the signed distance by the slope divisor of the column's four neighbours' heights
 // (GpuHeightmapHeightAt, SlopeDensityDivisor) as the CPU generator does (FVoxelColumnHeights, FVoxelTerrainShape::
-// SlopeDivisor), at LOD 0/1/2 with the harness's default thresholds. The cases: the steep plane 1,000 km from the
-// world's origin at a voxel size of 75 and of 100 (a neighbour's position formed from its column index, a float
-// world position 0.06 uu coarse there), the island's falloff edge with continentalness, a valley floor, and a levelled
-// line on a grade (the segment lists gathered one voxel wider). A CPU run without the flag shows the flag changes the
+// SlopeDivisor), at LOD 0/1/2 with the harness's default thresholds. The cases: the steep plane with its grid
+// origin about 10 km and 20 km out along X and Y at a voxel size of 75 and of 100 (a neighbour's position formed from
+// its column index, a float world position 0.06 uu coarse there), the island's falloff edge with continentalness, a
+// valley's side, and a levelled line on a grade (the segment lists gathered one voxel wider). A CPU run without the flag shows the flag changes the
 // density of at least 1 % of each case's voxels (non-vacuous).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUSlopeDensityParityTest, "VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -2832,7 +2832,7 @@ bool FVoxelGPUvsCPUSlopeDensityParityTest::RunTest(const FString& Parameters)
 	};
 	TArray<FCase> Cases;
 
-	// The steep plane with its grid origin 1,000 km from the world's, at a voxel size that is not a power of two
+	// The steep plane with its grid origin about 10 km and 20 km from the world's, at a voxel size that is not a power of two
 	FVoxelNoiseGenerationRequest Steep = VoxelGenerationTestRequests::MakeSteepPlane();
 	Steep.WorldOrigin = FVector(1000037.5, -1999887.5, 0.0);
 	Cases.Add({ TEXT("steep"), Steep });
@@ -2843,32 +2843,15 @@ bool FVoxelGPUvsCPUSlopeDensityParityTest::RunTest(const FString& Parameters)
 	Cases.Add({ TEXT("steep100"), Steep100 });
 	// The island's smooth falloff edge, continentalness on (GPUvsCPUIslandBowlParity's first request)
 	Cases.Add({ TEXT("island"), VoxelGenerationTestRequests::MakeIslandBowlParityRequest(IslandBiomes) });
-	// A valley's side (GPUvsCPUValleyParity's world and request): the first full-taper segment of the plane origin's tiles
-	// cut 6 m or more under the natural height (MakeValleyParityFloorRequest's), the chunk at the carved height halfway
-	// between the floor's edge and the valley's, across the segment's middle. The floor itself is flat: the flag changes
-	// none of its chunk's voxels.
+	// A valley's side (GPUvsCPUValleyParity's world and request; MakeValleyParitySideRequest): the chunk at the carved
+	// height halfway between the floor's edge and the valley's, across the middle of MakeValleyParityFloorRequest's
+	// segment. The floor itself is flat: the flag changes none of its chunk's voxels.
 	const VoxelGenerationTestRequests::FValleyParityWorld ValleyWorld(DefaultBiomes);
-	bool bValleyFound = false;
+	FVoxelNoiseGenerationRequest ValleySide;
+	const bool bValleyFound = VoxelGenerationTestRequests::MakeValleyParitySideRequest(ValleyWorld, ValleySide);
+	if (bValleyFound)
 	{
-		const FIntPoint OriginTile = ValleyWorld.Network->TileOf(ValleyWorld.Network->CellOf(FVector2D(ValleyWorld.PlaneOrigin)));
-		for (int32 Tile = 0; Tile < 4 && !bValleyFound; ++Tile)
-		{
-			for (const FVoxelValleySegment& Segment : ValleyWorld.Network->GetTile(OriginTile + FIntPoint(Tile % 2, Tile / 2))->Segments)
-			{
-				const FVector2D Middle = FVector2D(0.5 * (Segment.A + Segment.B));
-				const double Floor = 0.5 * (Segment.FloorA + Segment.FloorB);
-				if (ValleyWorld.Ground.Height(Middle.X, Middle.Y) - Floor < 600.0 || Segment.TaperA < 1.0f)
-				{
-					continue;
-				}
-				const FVector2D Across = FVector2D(Segment.B - Segment.A).GetSafeNormal().GetRotated(90.0);
-				const FVector2D P = Middle + Across * (0.5 * (Segment.FloorHalfWidth + Segment.ValleyHalfWidth));
-				const double Carved = ValleyWorld.Network->ApplyToHeight(P.X, P.Y, ValleyWorld.Ground.Height(P.X, P.Y));
-				Cases.Add({ TEXT("valleys"), ValleyWorld.MakeRequest(FVector(P, Carved)) });
-				bValleyFound = true;
-				break;
-			}
-		}
+		Cases.Add({ TEXT("valleys"), ValleySide });
 	}
 	TestTrue(TEXT("valleys: a valley's side was found"), bValleyFound);
 	// A diagonal levelled line on a grade (GPUvsCPULineParity's first site)
@@ -2930,7 +2913,8 @@ bool FVoxelGPUvsCPUSlopeDensityParityTest::RunTest(const FString& Parameters)
 		}
 	}
 	// The flag does not make steep's material agreement worse: flag on within 0.25 points of flag off at each LOD
-	TestEqual(TEXT("steep: material(density==) measured at 3 LODs with the flag on and off"), SteepOn.Num() * 10 + SteepOff.Num(), 33);
+	TestEqual(TEXT("steep: material(density==) measured at 3 LODs with the flag on"), SteepOn.Num(), 3);
+	TestEqual(TEXT("steep: material(density==) measured at 3 LODs with the flag off"), SteepOff.Num(), 3);
 	for (int32 LOD = 0; LOD < SteepOn.Num() && LOD < SteepOff.Num(); ++LOD)
 	{
 		AddInfo(FString::Printf(TEXT("steep LOD%d: material(density==) %.2f %% with the flag, %.2f %% without"), LOD, SteepOn[LOD], SteepOff[LOD]));

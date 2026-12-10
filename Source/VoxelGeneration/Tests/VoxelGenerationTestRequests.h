@@ -723,6 +723,41 @@ namespace VoxelGenerationTestRequests
 		return false;
 	}
 
+	/**
+	 * GPUvsCPUSlopeDensityParity's valley side: MakeValleyParityFloorRequest's segment (the same walk and test), the chunk
+	 * at the carved height halfway between the floor's edge and the valley's, across the segment's middle.
+	 * @param World The world
+	 * @param OutRequest The request
+	 * @return Whether such a segment was found
+	 */
+	inline bool MakeValleyParitySideRequest(const FValleyParityWorld& World, FVoxelNoiseGenerationRequest& OutRequest)
+	{
+		const FIntPoint OriginTile = World.Network->TileOf(World.Network->CellOf(FVector2D(World.PlaneOrigin)));
+		for (int32 TY = 0; TY < 2; ++TY)
+		{
+			for (int32 TX = 0; TX < 2; ++TX)
+			{
+				const TSharedRef<const FVoxelValleyTile> Tile = World.Network->GetTile(OriginTile + FIntPoint(TX, TY));
+				for (const FVoxelValleySegment& Segment : Tile->Segments)
+				{
+					const FVector2D Middle = FVector2D(0.5 * (Segment.A + Segment.B));
+					const double Natural = World.Ground.Height(Middle.X, Middle.Y);
+					const double Floor = 0.5 * (Segment.FloorA + Segment.FloorB);
+					if (Natural - Floor < 600.0 || Segment.TaperA < 1.0f)
+					{
+						continue;
+					}
+					const FVector2D Across = FVector2D(Segment.B - Segment.A).GetSafeNormal().GetRotated(90.0);
+					const FVector2D P = Middle + Across * (0.5 * (Segment.FloorHalfWidth + Segment.ValleyHalfWidth));
+					const double Carved = World.Network->ApplyToHeight(P.X, P.Y, World.Ground.Height(P.X, P.Y));
+					OutRequest = World.MakeRequest(FVector(P, Carved));
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	// ---- The steep plane (the terrain variety plan) ----
 
 	/**

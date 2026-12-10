@@ -36,7 +36,9 @@
 // - Generation.SlopeDensity.Timing: "[GenTiming] steep_slopedensity ms=<mean ms a chunk>", the steep plane with the flag,
 //   measured as the digest measures "steep" (VoxelGenerationDigestTests.cpp): its four chunks generated once, then three
 //   more times timed. Then a full world off and on, timed the same way: "plane_all" / "plane_all_slopedensity" and
-//   "island_all" / "island_all_slopedensity", the DigestExtra cases' requests (VoxelGenerationTestRequests.h).
+//   "island_all" / "island_all_slopedensity", the DigestExtra cases' requests (VoxelGenerationTestRequests.h). The test
+//   logs these [GenTiming] lines and asserts nothing about the times (only that each chunk generates and each world's
+//   site is found): the 15 % budget of the flag's cost is a gate read from the log, not a test result.
 // - Generation.SlopeDensity.VoxelAtMatchesChunk: on a flagged plane with a flatten zone across the border of two chunks,
 //   the single-voxel reader (FVoxelSurfaceQuery::GenerateVoxelAt) gives the density of the flagged chunk's voxels within
 //   10 voxels of their column's height (within 2 steps, 99 %); a reader of the same world without the flag does not.

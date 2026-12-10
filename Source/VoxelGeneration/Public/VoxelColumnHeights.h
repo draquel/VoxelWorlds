@@ -14,7 +14,7 @@ class IVoxelWorldMode;
  *
  * The heightmap generator (FVoxelCPUNoiseGenerator::GenerateChunkHeightmap) reads each column's height here instead of
  * evaluating it at every voxel: the height depends on (X, Y) alone. Build runs the same operations, in the same order
- * with the same operands, as the voxel loop ran them, so the voxels are unchanged (the terrain variety plan, task 3).
+ * with the same operands, as the voxel loop ran them, so the voxels are unchanged.
  */
 struct VOXELGENERATION_API FVoxelColumnHeights
 {
