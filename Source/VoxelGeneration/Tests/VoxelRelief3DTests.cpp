@@ -73,7 +73,9 @@
 //   the band reaches, with the relief and with the flag alone); plane_world_masked_relief and plane_world_slopedensity
 //   (the plane_live world with the relief at its settings' defaults, the region mask on, and with the flag alone, over
 //   64 chunk columns on a lattice over a 480,000 uu square, each through every layer the band reaches: a default
-//   world's mean, the budget's figure). "[ReliefStats] <case> ..." gives each relief case's
+//   world's mean, the budget's figure); plane_world_nocaves_masked_relief / plane_world_nocaves_slopedensity and
+//   plane_live_nocaves_relief / plane_live_nocaves_slopedensity (the same two pairs with the caves off on both sides:
+//   the relief's noise cost without the caves' saving under live columns). "[ReliefStats] <case> ..." gives each relief case's
 //   live columns, columns of keep 0 (and with the valleys alone), voxels in the band and noise samples a chunk; and
 //   "[ReliefStats] mask_live_share=<share> mask_mean=<mean>" the default region mask over a 480,000 uu square.
 // ---------------------------------------------------------------------------
@@ -2125,6 +2127,20 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			TimeCase(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
 			TimeCase(TEXT("plane_world_slopedensity"), WorldFlag, WorldChunks);
 			LogReliefStats(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
+				// The same two pairs with the caves off on both sides: since the caves start under the lowest ground the
+				// relief can make, a live column carves fewer cave voxels, and that saving hides the relief's own noise
+				// cost in the pairs above. Same chunks, same settings, the caves alone taken out.
+				const auto WithoutCaves = [](const FVoxelNoiseGenerationRequest& Request)
+				{
+					FVoxelNoiseGenerationRequest Out = Request;
+					Out.bEnableCaves = false;
+					Out.CaveConfiguration = nullptr;
+					return Out;
+				};
+				TimeCase(TEXT("plane_world_nocaves_masked_relief"), WithoutCaves(WorldRelief), WorldChunks);
+				TimeCase(TEXT("plane_world_nocaves_slopedensity"), WithoutCaves(WorldFlag), WorldChunks);
+				TimeCase(TEXT("plane_live_nocaves_relief"), WithoutCaves(LiveRelief), LiveChunks);
+				TimeCase(TEXT("plane_live_nocaves_slopedensity"), WithoutCaves(WithRelief(Live, false)), LiveChunks);
 		}
 	}
 	{
