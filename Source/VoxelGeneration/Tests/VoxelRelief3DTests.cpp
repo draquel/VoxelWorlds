@@ -70,7 +70,10 @@
 //   steep_relief and steep_relief_base (the relief plane with the relief, and with the flag alone, on the digest's
 //   chunks); plane_all_relief and island_all_relief (the DigestExtra worlds' chunks); plane_live_relief and
 //   plane_live_slopedensity (the plane_all world with its valleys, line, zone and lake taken out, over every chunk layer
-//   the band reaches, with the relief and with the flag alone). "[ReliefStats] <case> ..." gives each relief case's
+//   the band reaches, with the relief and with the flag alone); plane_world_masked_relief and plane_world_slopedensity
+//   (the plane_live world with the relief at its settings' defaults, the region mask on, and with the flag alone, over
+//   64 chunk columns on a lattice over a 480,000 uu square, each through every layer the band reaches: a default
+//   world's mean, the budget's figure). "[ReliefStats] <case> ..." gives each relief case's
 //   live columns, columns of keep 0 (and with the valleys alone), voxels in the band and noise samples a chunk; and
 //   "[ReliefStats] mask_live_share=<share> mask_mean=<mean>" the default region mask over a 480,000 uu square.
 // ---------------------------------------------------------------------------
@@ -2071,6 +2074,57 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			TimeCase(TEXT("plane_live_relief"), LiveRelief, LiveChunks);
 			TimeCase(TEXT("plane_live_slopedensity"), WithRelief(Live, false), LiveChunks);
 			LogReliefStats(TEXT("plane_live_relief"), LiveRelief, LiveChunks);
+
+			// plane_world: the plane_live world with the relief at its settings' defaults (the region mask on), resolved as
+			// a world resolves them, against the same world with the flag alone. The chunks: 64 chunk columns on an 8 x 8
+			// lattice over a 480,000 uu square (one every 60,000 uu, so the mask's regions are sampled fairly), each through
+			// every layer the setting's band reaches from its lowest to its highest height; the same chunks on both sides.
+			UVoxelTerrainShapeConfiguration* DefaultAsset = NewObject<UVoxelTerrainShapeConfiguration>();
+			DefaultAsset->Settings.Relief3D.bEnabled = true;
+			UVoxelWorldConfiguration* DefaultConfig = NewObject<UVoxelWorldConfiguration>();
+			DefaultConfig->WorldMode = EWorldMode::InfinitePlane;
+			DefaultConfig->MeshingMode = EMeshingMode::DualContouring;
+			DefaultConfig->TerrainShapeConfiguration = DefaultAsset;
+			DefaultConfig->NoiseParams = Live.NoiseParams;
+			DefaultConfig->ChunkSize = Live.ChunkSize;
+			DefaultConfig->VoxelSize = Live.VoxelSize;
+			FVoxelNoiseGenerationRequest WorldRelief = Live;
+			WorldRelief.Relief3D = FVoxelRelief3D::MakeParams(*DefaultConfig);
+			WorldRelief.bSlopeCorrectedDensity = true;
+			TestTrue(TEXT("plane_world: the default relief resolves on, its region mask on"),
+				WorldRelief.Relief3D.bEnabled && WorldRelief.Relief3D.bRegionMask);
+			FVoxelNoiseGenerationRequest WorldFlag = WorldRelief;
+			WorldFlag.Relief3D.bEnabled = false;
+
+			constexpr int32 Lattice = 8;
+			constexpr double LatticeSpacing = 60000.0;
+			const double ChunkWorldSize = Live.ChunkSize * Live.VoxelSize;
+			const int32 Step = FMath::Max(1, FMath::RoundToInt32(LatticeSpacing / ChunkWorldSize));
+			TArray<FIntVector> WorldChunks;
+			for (int32 LY = 0; LY < Lattice; ++LY)
+			{
+				for (int32 LX = 0; LX < Lattice; ++LX)
+				{
+					const FIntVector Column0(LX * Step, LY * Step, 0);
+					FVoxelColumnHeights Columns;
+					BuildPlaneColumns(At(WorldRelief, Column0), Columns);
+					if (Columns.Heights.Num() != Live.ChunkSize * Live.ChunkSize)
+					{
+						bGenerated = false;
+						continue;
+					}
+					int32 MinZ = 0;
+					int32 MaxZ = 0;
+					FieldLayers(At(WorldRelief, Column0), Columns, WorldRelief.Relief3D, MinZ, MaxZ);
+					for (int32 CZ = MinZ; CZ <= MaxZ; ++CZ)
+					{
+						WorldChunks.Add(FIntVector(Column0.X, Column0.Y, CZ));
+					}
+				}
+			}
+			TimeCase(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
+			TimeCase(TEXT("plane_world_slopedensity"), WorldFlag, WorldChunks);
+			LogReliefStats(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
 		}
 	}
 	{
