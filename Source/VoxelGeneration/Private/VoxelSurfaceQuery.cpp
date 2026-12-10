@@ -394,10 +394,11 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 
 		// The 3D relief: the column's amplitude is the bound (the setting's amplitude, the region mask, the keep weight)
 		// times the sea term and the slope weight, as FVoxelColumnHeights makes it. A world without the relief, or a column
-		// whose bound is 0, takes none of what follows.
+		// whose bound is 0, takes none of what follows. Nor does a voxel outside the band of the setting's own amplitude (the
+		// most any column has) that no cave can carve (over the height, or with caves off): nothing reads the amplitude there.
 		const FVoxelRelief3DParams* Relief = WorldMode.GetRelief3D();
 		float AmplitudeBound = 0.0f;
-		if (Relief)
+		if (Relief && (FVoxelRelief3D::InBand(*Relief, GeneratedHeight, VoxelZ, Relief->Amplitude) || (Caves && DepthBelowSurface > 0.0f)))
 		{
 			AmplitudeBound = FVoxelRelief3D::AmplitudeBoundAt(WorldMode, WorldPos.X, WorldPos.Y, Conditioning, Water);
 			if (AmplitudeBound > 0.0f)
