@@ -100,6 +100,16 @@ struct FScatterExtractionContext
 	float GetGeneratedTerrainHeight(double WorldX, double WorldY) const;
 
 	/**
+	 * How far under the generated height the 3D relief can put the ground at a column (the terrain variety plan):
+	 * FVoxelRelief3D::AmplitudeBoundAt * (1 + |Bias|), with Conditioning and Water's bodies. The reach over the height is
+	 * this over the relief's AboveHeightPull. Nothing is sampled on a world with no relief (or no WorldMode).
+	 * @param X World X of the column
+	 * @param Y World Y of the column
+	 * @return The reach, in uu; 0 on a world with none
+	 */
+	float GetReliefReachBelow(double X, double Y) const;
+
+	/**
 	 * A voxel just outside the chunk that its extraction reads, which the chunk's own data cannot show, as generation
 	 * makes it (FVoxelSurfaceQuery::GenerateVoxelAt: the signed distance to the generated surface, the cave carve where it
 	 * is solid under the ground, CaveConfiguration), with the neighbour's edit there applied (OutsideEdits). On a heightmap

@@ -14,6 +14,7 @@
 #include "VoxelCubeSphere.h"
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelTerrainConditioning.h"
+#include "VoxelRelief3D.h"
 #include "VoxelCaveConfiguration.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelNoise.h"
@@ -2750,8 +2751,12 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 
 	// A chunk whose top sits more than this far below the analytic terrain surface is treated as
 	// buried (its surface points are covered by terrain in the chunk(s) above). ~1.5 voxels absorbs
-	// isosurface-interpolation jitter around the real surface.
+	// isosurface-interpolation jitter around the real surface. On a world with the 3D relief the surface is
+	// the height less the column's relief reach (below).
 	const float CoverThreshold = VoxelSize * 1.5f;
+
+	// The world's 3D relief (the terrain variety plan; null: none, and every column's reach is 0)
+	const FVoxelRelief3DParams* Relief = Context.WorldMode != nullptr ? Context.WorldMode->GetRelief3D() : nullptr;
 
 	// World Z of this chunk's top. The cross-chunk coverage test below compares the CHUNK top (not the
 	// per-point Z) against the analytic surface, so it only fires when the whole chunk is buried under a
@@ -2843,6 +2848,18 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 					ChunkWorldOrigin.X + X * VoxelSize,
 					ChunkWorldOrigin.Y + Y * VoxelSize);
 				bHaveColumnHeight = true;
+			}
+
+			// The 3D relief's reach at the column, once per column: the ground can lie this far under the height (and this
+			// over AboveHeightPull over it), so the buried-chunk test compares the chunk's top with the lowest ground the relief
+			// can make, and an underground point within the reach lies under a roof the relief made (D230 (a)). 0, 0 with
+			// no relief: nothing is sampled and both tests are what they were.
+			float ReliefReachBelow = 0.0f;
+			float ReliefReachAbove = 0.0f;
+			if (bHaveColumnHeight && Relief != nullptr)
+			{
+				ReliefReachBelow = Context.GetReliefReachBelow(ChunkWorldOrigin.X + X * VoxelSize, ChunkWorldOrigin.Y + Y * VoxelSize);
+				ReliefReachAbove = ReliefReachBelow / Relief->AboveHeightPull;
 			}
 
 			// The voxel over the top layer is the chunk above's bottom voxel, which this chunk's data cannot show (world
@@ -2972,9 +2989,15 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 				// buried beneath the analytic terrain surface — solid terrain covers it from a NEIGHBORING
 				// chunk (the cross-chunk cave floor the flag and column scan miss). The buried-chunk test is
 				// edit-independent (see ChunkTopWorldZ), so carving into a surface chunk reclassifies
-				// exposed floors to surface instead of pinning them underground.
-				const bool bCoveredByTerrain = bHaveColumnHeight && (ChunkTopWorldZ < ColumnTerrainHeight - CoverThreshold);
+				// exposed floors to surface instead of pinning them underground. With the 3D relief the chunk is buried
+				// only under the lowest ground the relief can make in the column (the height less its reach).
+				const bool bCoveredByTerrain = bHaveColumnHeight && (ChunkTopWorldZ < ColumnTerrainHeight - ReliefReachBelow - CoverThreshold);
 				Point.bIsUnderground = bAirAboveIsUnderground || Voxel.HasUndergroundFlag() || bFoundColumnTop || bCoveredByTerrain;
+				// Underground within the column's relief reach of the height (a voxel more): under an overhang or in a hollow
+				// the relief made, not a cave, so nothing grows there (D230 (a)). Never on a world with no relief.
+				Point.bIsUnderRelief = Point.bIsUnderground && ReliefReachBelow > 0.0f
+					&& WorldPos.Z >= ColumnTerrainHeight - ReliefReachBelow - VoxelSize
+					&& WorldPos.Z <= ColumnTerrainHeight + ReliefReachAbove + VoxelSize;
 
 				// Submerged: open water above it (water flag on the air voxel above) OR the point is below
 				// the world water level. The water-level test catches submerged seabeds even where the
@@ -3022,6 +3045,17 @@ float FScatterExtractionContext::GetGeneratedTerrainHeight(double WorldX, double
 	check(WorldMode != nullptr);
 	return static_cast<float>(FVoxelSurfaceQuery::GetGeneratedSurface(*WorldMode, FVector(WorldX, WorldY, 0.0), NoiseParams,
 		Conditioning.IsValid() ? Conditioning.Get() : nullptr).Position.Z);
+}
+
+float FScatterExtractionContext::GetReliefReachBelow(double X, double Y) const
+{
+	// No relief: nothing sampled, no reach
+	const FVoxelRelief3DParams* Relief = WorldMode != nullptr ? WorldMode->GetRelief3D() : nullptr;
+	if (Relief == nullptr)
+	{
+		return 0.0f;
+	}
+	return FVoxelRelief3D::Reach(*Relief, FVoxelRelief3D::AmplitudeBoundAt(*WorldMode, X, Y, Conditioning.IsValid() ? Conditioning.Get() : nullptr, Water));
 }
 
 FVoxelData FScatterExtractionContext::GetVoxelOutsideChunk(const FIntVector& LocalCoord, const FVector& WorldPos, float VoxelSize, int32 BiomeHint,
