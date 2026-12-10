@@ -156,7 +156,8 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 
 	/**
 	 * The 3D relief the world mode resolved (the terrain variety plan): set by FVoxelWorldModeFactory::FillGenerationRequest,
-	 * not a UPROPERTY. bEnabled false is no relief; nothing reads it yet.
+	 * not a UPROPERTY. bEnabled false is no relief. The CPU and GPU generators read it, and the keep table
+	 * (FVoxelChunkReliefColumns).
 	 */
 	FVoxelRelief3DParams Relief3D;
 

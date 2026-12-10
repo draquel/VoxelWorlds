@@ -326,7 +326,10 @@ public:
 	 * @param Water The world's water levels (UVoxelChunkManager::GetWaterLevels), sampled at the position; with the
 	 *        relief its sea and its bodies also weigh the column's amplitude. The relief's sea term reads this object's
 	 *        sea, so it must be built from the same configuration as the chunks (FVoxelWaterLevels::FromConfig or the
-	 *        chunk manager's)
+	 *        chunk manager's). With the relief it must also hold every body within the relief's WaterMargin of the
+	 *        position, as the chunk's generation request does: gathered over the positions' box grown by
+	 *        FVoxelRelief3D::GrowWaterGatherBox (UVoxelChunkManager::GatherWaterLevelsForChunkReader); a narrower gather
+	 *        gives a column a keep weight its chunk does not have
 	 * @param bEnableBiomes Whether the world's biomes are on (the planet's biome for the cave overrides)
 	 * @param BiomeHint The biome generation gives the position (a heightmap column's, which its chunk's voxels carry), or
 	 *        -1: on a planet derived from its climate when a cave override needs it, behind

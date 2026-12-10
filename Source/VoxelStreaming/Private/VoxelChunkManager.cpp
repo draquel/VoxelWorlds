@@ -30,6 +30,7 @@
 #include "VoxelSurfaceQuery.h"
 #include "VoxelBlockSurface.h"
 #include "VoxelNoiseTypes.h"
+#include "VoxelRelief3D.h"
 #include "VoxelCPUCubicMesher.h"
 #include "VoxelCPUMarchingCubesMesher.h"
 #include "VoxelCPUDualContourMesher.h"
@@ -1561,11 +1562,11 @@ void UVoxelChunkManager::Initialize(
 					EVoxelConditioningGather::Complete, Out);
 			}
 		});
-		// The water levels over a chunk (the sea, and the lakes and river reaches there): complete, as its conditioning.
-		// The box is grown by two voxels: an extraction tests points on the chunk's faces.
+		// The water levels over a chunk (the sea, and the lakes and river reaches there): complete, as its conditioning,
+		// over the box a reader of the chunk's voxels needs (GatherWaterLevelsForChunkReader).
 		ScatterManager->SetWaterGatherer([this](const FBox& ChunkBox)
 		{
-			return GatherWaterLevels(ChunkBox.ExpandBy(2.0 * (Configuration ? Configuration->VoxelSize : 100.0f)), EVoxelConditioningGather::Complete);
+			return GatherWaterLevelsForChunkReader(ChunkBox);
 		});
 		// The edit layers, so a heightmap chunk's extraction knows the voxel over its top layer, the chunk above's bottom
 		// voxel with that chunk's edits applied (world modes review G26).
@@ -3526,7 +3527,7 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	if (!WaterBodySources.IsEmpty())
 	{
 		const FVoxelRelief3DParams* Relief = WorldMode.IsValid() ? WorldMode->GetRelief3D() : nullptr;
-		const FBox BodiesBox = Relief ? ChunkBox.ExpandBy(FVector(Relief->WaterMargin, Relief->WaterMargin, 0.0)) : ChunkBox;
+		const FBox BodiesBox = FVoxelRelief3D::GrowWaterGatherBox(ChunkBox, Relief);
 		FVoxelWaterLevels Gathered = Relief ? GatherWaterLevels(BodiesBox, EVoxelConditioningGather::Complete) : GatherWaterLevelsForChunk(ChunkCoord);
 		if (!Gathered.GetRange(BodiesBox).bUniform)
 		{
@@ -4066,6 +4067,16 @@ FVoxelWaterLevels UVoxelChunkManager::GatherWaterLevelsOnSphere(const FVector& D
 FVoxelWaterLevels UVoxelChunkManager::GatherWaterLevelsForChunk(const FIntVector& ChunkCoord) const
 {
 	return GatherWaterLevels(GetChunkWorldBox(ChunkCoord), EVoxelConditioningGather::Complete);
+}
+
+FVoxelWaterLevels UVoxelChunkManager::GatherWaterLevelsForChunkReader(const FBox& ChunkBox) const
+{
+	// Two voxels: an extraction tests points on the chunk's faces and reads the voxels past them
+	const FBox PointsBox = ChunkBox.ExpandBy(2.0 * (Configuration ? Configuration->VoxelSize : 100.0f));
+	// On a relief world, and by the relief's water margin: the keep weight at each of those points reads the bodies within
+	// the margin of it, as the generation requests of the chunk and its neighbours gathered them; no relief, no growth
+	const FVoxelRelief3DParams* Relief = WorldMode.IsValid() ? WorldMode->GetRelief3D() : nullptr;
+	return GatherWaterLevels(FVoxelRelief3D::GrowWaterGatherBox(PointsBox, Relief), EVoxelConditioningGather::Complete);
 }
 
 FVoxelWaterLevelRange UVoxelChunkManager::GetWaterRange(const FBox& Box, EVoxelConditioningGather Need) const

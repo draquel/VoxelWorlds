@@ -141,7 +141,9 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @param X World X
 	 * @param Y World Y
 	 * @param Conditioning The conditioning there (null: none)
-	 * @param Water The water levels there (the sea alone: no body)
+	 * @param Water The water levels there (the sea alone: no body). It must hold every body within WaterMargin of the
+	 *        point, as the chunk's generation request does: gathered over the points' box grown by GrowWaterGatherBox. A
+	 *        narrower gather misses a body near the point and gives a weight the generated chunk does not have
 	 * @return The weight; 1 when the world mode has no relief
 	 */
 	static float KeepAt(const IVoxelWorldMode& WorldMode, double X, double Y, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Water);
@@ -155,7 +157,8 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @param Y World Y of the column
 	 * @param Conditioning The conditioning there (null: none)
 	 * @param Water The water levels there (the sea alone: no body); only its bodies are read here (the keep weight's
-	 *        distance to them), not its sea: the sea term is the caller's (SeaKeep)
+	 *        distance to them), not its sea: the sea term is the caller's (SeaKeep). Gathered as KeepAt's: every body
+	 *        within WaterMargin of the column (GrowWaterGatherBox)
 	 * @return The bound, in uu; 0 on a world with no relief
 	 */
 	static float AmplitudeBoundAt(const IVoxelWorldMode& WorldMode, double X, double Y,
@@ -168,6 +171,20 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @return The distance to pass to FVoxelWaterLevels::GetDistanceToBodies
 	 */
 	static float WaterMaxDistance(const FVoxelRelief3DParams& Relief) { return FMath::Max(Relief.WaterMargin, 1.0f); }
+
+	/**
+	 * The box to gather the water levels over for points inside PointsBox, so that KeepAt, AmplitudeBoundAt and
+	 * FVoxelSurfaceQuery::GenerateVoxelAt see every body within the relief's water margin of each point: PointsBox grown
+	 * by WaterMargin in X and Y. The one rule of a chunk's generation request and of a reader of its voxels
+	 * (UVoxelChunkManager::GatherWaterLevelsForChunkReader), so both weigh a column with the same bodies.
+	 * @param PointsBox The box holding every point the water will be read at
+	 * @param Relief The world mode's relief (IVoxelWorldMode::GetRelief3D), or null
+	 * @return PointsBox grown by Relief->WaterMargin in X and Y; PointsBox itself when Relief is null
+	 */
+	static FBox GrowWaterGatherBox(const FBox& PointsBox, const FVoxelRelief3DParams* Relief)
+	{
+		return Relief ? PointsBox.ExpandBy(FVector(Relief->WaterMargin, Relief->WaterMargin, 0.0)) : PointsBox;
+	}
 
 	/**
 	 * A column's reach: how far under its height the relief's band goes, and how far over it once the distance over the
