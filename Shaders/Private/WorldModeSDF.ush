@@ -67,6 +67,27 @@ uint SignedDistanceToDensity(float SignedDistance, float VoxelSize)
     return (uint)clamp(Density, 0.0f, 255.0f);
 }
 
+/**
+ * The steep-face density's divisor for a column (FVoxelTerrainShape::SlopeDivisor, the same operations in the same
+ * order): the column's gradient by central differences over its four neighbours' heights, its square clamped at
+ * VOXELGEN_MAX_DENSITY_SLOPE squared, sqrt(1 + that). The signed distance over it ramps across a steep face rather than
+ * straight up.
+ *
+ * @param HeightXMinus The height of the column at X - 1
+ * @param HeightXPlus The height of the column at X + 1
+ * @param HeightYMinus The height of the column at Y - 1
+ * @param HeightYPlus The height of the column at Y + 1
+ * @param VoxelSize The distance between neighbouring columns
+ * @return The divisor, in [1, sqrt(1 + VOXELGEN_MAX_DENSITY_SLOPE^2)]
+ */
+float SlopeDensityDivisor(float HeightXMinus, float HeightXPlus, float HeightYMinus, float HeightYPlus, float VoxelSize)
+{
+    const float Gx = (HeightXPlus - HeightXMinus) / (2.0f * VoxelSize);
+    const float Gy = (HeightYPlus - HeightYMinus) / (2.0f * VoxelSize);
+    const float SlopeSquared = min(Gx * Gx + Gy * Gy, VOXELGEN_MAX_DENSITY_SLOPE * VOXELGEN_MAX_DENSITY_SLOPE);
+    return sqrt(1.0f + SlopeSquared);
+}
+
 // The monolithic ApplyInfinitePlaneSDF (noise -> height -> density in one call) is gone with the classic noise (MP4):
 // GenerateVoxelDensity.usf samples the noise at the chunk's origins and calls the steps below in order.
 

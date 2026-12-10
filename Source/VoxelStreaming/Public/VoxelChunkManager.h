@@ -3397,7 +3397,9 @@ private:
 
 	/**
 	 * Collect the conditioning over a chunk into Out (game thread): its XY footprint on a heightmap world, the cap its
-	 * box subtends on a planet. Complete: a chunk's voxels are generated once, so it takes every line.
+	 * box subtends on a planet. Complete: a chunk's voxels are generated once, so it takes every line. With the steep-face
+	 * density (the world mode's UsesSlopeCorrectedDensity) the footprint is grown by a voxel each way, for the columns
+	 * just outside the chunk its divisors read.
 	 */
 	void GatherConditioningForChunk(const FIntVector& ChunkCoord, FVoxelConditioning& Out) const;
 

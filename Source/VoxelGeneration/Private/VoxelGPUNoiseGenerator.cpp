@@ -734,6 +734,10 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	Parameters->ValleySeaLevel = ValleySegments.SeaLevel;
 	Parameters->ValleyData = CreateFloat4StructuredSRV(GraphBuilder, ValleySegments.Data, TEXT("VoxelValleyData"));
 
+	// The steep-face density, as the CPU generator reads it (FVoxelColumnHeights::Build): with the flag the line and valley
+	// segment lists above were gathered one voxel wider, so a column one voxel outside the chunk sees what reaches it.
+	Parameters->SlopeCorrectedDensity = Request.bSlopeCorrectedDensity ? 1u : 0u;
+
 	// The chunk's water columns where a lake or a river reach may reach it: the same float4s the CPU generator reads
 	// (FVoxelChunkWaterColumns), a level per column or, on a planet, per down-line (the shift rows first, with the
 	// lines' axis and direction, so the density pass finds a voxel's line). A chunk with one level uploads nothing: the

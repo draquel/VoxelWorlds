@@ -101,8 +101,10 @@ private:
 	 * @param WaterColumns The chunk's water columns (FVoxelChunkWaterColumns::Build from the request), empty for a
 	 *        chunk with one level: with them the underwater materials and the caves' minimum depth read each
 	 *        column's own level in place of the request's
+	 * @param OutVoxelData The chunk's voxels, sized by the caller
+	 * @return false when the chunk's column heights could not be worked out (the chunk is not generated), true otherwise
 	 */
-	void GenerateChunkHeightmap(
+	bool GenerateChunkHeightmap(
 		const FVoxelNoiseGenerationRequest& Request,
 		const IVoxelWorldMode& WorldMode,
 		const FVoxelChunkWaterColumns& WaterColumns,

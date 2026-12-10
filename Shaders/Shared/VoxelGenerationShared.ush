@@ -50,6 +50,14 @@
 // The most cave layers the density shader takes (one int4 / float4 per layer parameter).
 #define VOXELGEN_MAX_GPU_CAVE_LAYERS 4
 
+// ==================== The steep-face density (FVoxelTerrainShape::SlopeDivisor) ====================
+
+// The slope the steep face's divisor stops growing at: the divisor is sqrt(1 + min(slope^2, this^2)), about 83 degrees.
+#define VOXELGEN_MAX_DENSITY_SLOPE 8.0f
+// Beyond this many voxels from the column's height the density is saturated whatever the slope (over sqrt(65), the
+// largest divisor): only voxels nearer than this change with the flag.
+#define VOXELGEN_DENSITY_REACH_VOXELS 8.07f
+
 // ==================== The biome blend dither (FVoxelBiomeBlendDither, GpuBiomeBlendDither) ====================
 
 // Added to the world seed, so the dither is not correlated with other hashes of it.

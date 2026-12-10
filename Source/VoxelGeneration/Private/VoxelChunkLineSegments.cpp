@@ -38,7 +38,14 @@ void FVoxelChunkLineSegments::Build(const FVoxelNoiseGenerationRequest& Request,
 
 	const FVector ChunkOrigin = Request.GetChunkWorldPosition();
 	const FVector2D Origin(ChunkOrigin.X, ChunkOrigin.Y);
-	const FBox2D ChunkBox(Origin, Origin + FVector2D(ChunkWorldSize, ChunkWorldSize));
+	FBox2D ChunkBox(Origin, Origin + FVector2D(ChunkWorldSize, ChunkWorldSize));
+	if (Request.bSlopeCorrectedDensity)
+	{
+		// The steep-face density reads the height one voxel outside the chunk (FVoxelColumnHeights' margin columns), so
+		// the list takes the segments that reach those columns too. Only with the flag: a world without it keeps the list
+		// it had.
+		ChunkBox = ChunkBox.ExpandBy(Request.VoxelSize);
+	}
 	for (int32 Index = 0; Index < Lines.Num(); ++Index)
 	{
 		Lines[Index]->AppendChunkSegments(ChunkBox, Origin, Index, Out.Data, Out.Bounds);

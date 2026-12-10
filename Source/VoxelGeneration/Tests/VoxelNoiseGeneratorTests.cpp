@@ -22,6 +22,7 @@
 #include "VoxelChunkWaterColumns.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelWaterLevels.h"
+#include "VoxelGenerationTestRequests.h"
 #include "RenderingThread.h"
 #include "RHI.h"             // GUsingNullRHI: GPU tests skip under -nullrhi
 
@@ -248,14 +249,16 @@ namespace VoxelParityHarness
 
 	// Runs GPU-vs-CPU parity for a configured request across the given LODs. Emits per-LOD stats via AddInfo
 	// and per-channel failures via AddError. Returns true iff every channel passed at every LOD.
-	// Request is taken by value: the helper owns LODLevel across the sweep.
+	// Request is taken by value: the helper owns LODLevel across the sweep. OutMatWhenDensEqPct, when given, receives
+	// each LOD's material(density==) percentage in LODs' order.
 	static bool RunGpuCpuParity(
 		FAutomationTestBase& Test,
 		FVoxelGPUNoiseGenerator& Generator,
 		FVoxelNoiseGenerationRequest Request,
 		const TCHAR* Label,
 		const FParityThresholds& Thr = FParityThresholds(),
-		const TArray<int32>& LODs = { 0, 1, 2 })
+		const TArray<int32>& LODs = { 0, 1, 2 },
+		TArray<float>* OutMatWhenDensEqPct = nullptr)
 	{
 		bool bAllPass = true;
 		for (int32 LOD : LODs)
@@ -324,6 +327,10 @@ namespace VoxelParityHarness
 			const float BiomePct = 100.0f * BiomeMatch / Total;
 			const float MetaPct = 100.0f * MetaMatch / Total;
 			const float MatWhenDensEqPct = DensityEqualCount > 0 ? 100.0f * MatMatchWhenDensEqual / DensityEqualCount : 100.0f;
+			if (OutMatWhenDensEqPct)
+			{
+				OutMatWhenDensEqPct->Add(MatWhenDensEqPct);
+			}
 
 			// A CRC of the GPU output, so a change to the shader that must not move a heightmap's voxels can be checked
 			// bit for bit against the previous build's log (spherical Phase 2 refactored the heightmap branch's helpers).
@@ -359,53 +366,13 @@ bool FVoxelGPUvsCPUMaterialParityTest::RunTest(const FString& Parameters)
 {
 	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
 
-	UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
-	BiomeConfig->AddToRoot();
-	BiomeConfig->InitializeDefaults(); // Plains / Forest / Mountain / Ocean
-
-	// Height rule: exercise ApplyHeightMaterialRules (snow-like override above a height, on the surface).
-	BiomeConfig->bEnableHeightMaterials = true;
-	BiomeConfig->HeightMaterialRules.Empty();
-	{
-		FHeightMaterialRule Rule;
-		Rule.MinHeight = 2500.0f; Rule.MaxHeight = MAX_FLT; Rule.MaterialID = 6;
-		Rule.bSurfaceOnly = true; Rule.MaxDepthBelowSurface = 2.0f; Rule.Priority = 10;
-		BiomeConfig->HeightMaterialRules.Add(Rule);
-	}
-
-	// Global ore vein (Rarity 1.0 so the precision-sensitive rarity hash is not exercised).
-	BiomeConfig->bEnableOreVeins = true;
-	BiomeConfig->GlobalOreVeins.Empty();
-	{
-		FOreVeinConfig Ore;
-		Ore.Name = TEXT("Iron"); Ore.MaterialID = 8; Ore.MinDepth = 12.0f; Ore.MaxDepth = 0.0f;
-		Ore.Shape = EOreVeinShape::Blob; Ore.Frequency = 0.02f; Ore.Threshold = 0.55f;
-		Ore.SeedOffset = 111; Ore.Rarity = 1.0f; Ore.Priority = 0;
-		BiomeConfig->GlobalOreVeins.Add(Ore);
-	}
-	BiomeConfig->BuildGpuData(); // bake GPU arrays (also triggers the sort/index cache rebuilds it needs)
+	// The biomes (a height rule and an ore vein) and the request: VoxelGenerationTestRequests.h, shared with the digest
+	UVoxelBiomeConfiguration* BiomeConfig = VoxelGenerationTestRequests::MakeMaterialParityBiomes();
 
 	FVoxelGPUNoiseGenerator GPUGenerator;
 	GPUGenerator.Initialize();
 
-	FVoxelNoiseGenerationRequest Request;
-	Request.ChunkCoord = FIntVector(3, 1, 0);
-	Request.ChunkSize = 16;
-	Request.VoxelSize = 100.0f;
-	Request.NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
-	Request.NoiseParams.Seed = 4325;
-	Request.NoiseParams.Frequency = 0.0025f;
-	Request.NoiseParams.Octaves = 4;
-	Request.NoiseParams.Lacunarity = 2.0f;
-	Request.NoiseParams.Persistence = 0.5f;
-	Request.WorldMode = EWorldMode::InfinitePlane;
-	Request.SeaLevel = 0.0f;
-	Request.HeightScale = 4000.0f;
-	Request.BaseHeight = 0.0f;
-	Request.bEnableBiomes = true;
-	Request.BiomeConfiguration = BiomeConfig;
-	// Conditioning zone overlapping the chunk (exercise the GPU height-flatten before the SDF).
-	Request.Conditioning.Zones.Add(FVoxelConditioningZone(FVector2D(4800.0, 1600.0), 800.0f, 1200.0f, 500.0f, 1.0f));
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeMaterialParityRequest(BiomeConfig);
 
 	// Density near-identical (Phase A). Material/biome/meta exact except at density boundaries; when the
 	// density is identical, material must match almost exactly (isolates logic errors from FP boundaries).
@@ -490,52 +457,14 @@ bool FVoxelGPUvsCPUIslandBowlParityTest::RunTest(const FString& Parameters)
 {
 	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
 
-	UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
-	BiomeConfig->AddToRoot();
-	BiomeConfig->InitializeDefaults();
-
-	// Enable continentalness (internal oceans/mountains) so we exercise the continentalness->height +
-	// island-falloff composition. Give it non-trivial curves so the modulation is meaningful.
-	BiomeConfig->bEnableContinentalness = true;
-	if (FRichCurve* HC = BiomeConfig->ContinentalnessHeightCurve.GetRichCurve())
-	{
-		HC->Reset(); HC->AddKey(-1.0f, -2000.0f); HC->AddKey(0.0f, 0.0f); HC->AddKey(1.0f, 1000.0f);
-	}
-	if (FRichCurve* SC = BiomeConfig->ContinentalnessHeightScaleCurve.GetRichCurve())
-	{
-		SC->Reset(); SC->AddKey(-1.0f, 0.3f); SC->AddKey(1.0f, 1.0f);
-	}
-	BiomeConfig->RebuildBakedCurves();
-	BiomeConfig->BuildGpuData();
+	// The biomes (continentalness with non-trivial curves) and the first request, a circular island's smooth falloff
+	// edge: VoxelGenerationTestRequests.h, shared with the digest
+	UVoxelBiomeConfiguration* BiomeConfig = VoxelGenerationTestRequests::MakeIslandBowlParityBiomes();
 
 	FVoxelGPUNoiseGenerator GPUGenerator;
 	GPUGenerator.Initialize();
 
-	FVoxelNoiseGenerationRequest Request;
-	Request.ChunkCoord = FIntVector(2, 0, 0);
-	Request.ChunkSize = 16;
-	Request.VoxelSize = 100.0f;
-	Request.NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
-	Request.NoiseParams.Seed = 4325;
-	Request.NoiseParams.Frequency = 0.0025f;
-	Request.NoiseParams.Octaves = 4;
-	Request.NoiseParams.Lacunarity = 2.0f;
-	Request.NoiseParams.Persistence = 0.5f;
-	Request.WorldMode = EWorldMode::IslandBowl;
-	Request.SeaLevel = 0.0f;
-	Request.HeightScale = 3000.0f;
-	Request.BaseHeight = 0.0f;
-	Request.bEnableBiomes = true;
-	Request.BiomeConfiguration = BiomeConfig;
-	// Circular island whose falloff edge (radius 3500 + falloff 1500) crosses the test chunk (world ~3200-4800).
-	Request.IslandParams.Shape = EIslandShape::Circular;
-	Request.IslandParams.IslandRadius = 3500.0f;
-	Request.IslandParams.SizeY = 3500.0f;
-	Request.IslandParams.FalloffWidth = 1500.0f;
-	Request.IslandParams.FalloffType = EIslandFalloffType::Smooth;
-	Request.IslandParams.CenterX = 0.0f;
-	Request.IslandParams.CenterY = 0.0f;
-	Request.IslandParams.EdgeHeight = -1000.0f;
+	FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeIslandBowlParityRequest(BiomeConfig);
 
 	const bool bAllPass = VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Request, TEXT("IslandBowl"));
 
@@ -578,65 +507,16 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 {
 	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
 
-	UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
-	BiomeConfig->AddToRoot();
-	BiomeConfig->InitializeDefaults();
-	BiomeConfig->BuildGpuData();
-
-	// Global cave config: one cheese + one tunnel (spaghetti) layer, cave-wall override on. First no biome
-	// overrides and no underwater minimum depth: the core carving path.
-	UVoxelCaveConfiguration* CaveConfig = NewObject<UVoxelCaveConfiguration>();
-	CaveConfig->AddToRoot();
-	CaveConfig->bEnableCaves = true;
-	CaveConfig->BiomeOverrides.Empty();     // GetBiomeCaveScale() == 1.0, GetBiomeMinDepthOverride() == -1
-	CaveConfig->UnderwaterMinDepth = 0.0f;
-	CaveConfig->bOverrideCaveWallMaterial = true;
-	CaveConfig->CaveWallMaterialID = 2;
-	CaveConfig->CaveWallMaterialMinDepth = 8.0f;
-	CaveConfig->CaveLayers.Empty();
-	{
-		FCaveLayerConfig Cheese;
-		Cheese.bEnabled = true;
-		Cheese.CaveType = ECaveType::Cheese;
-		Cheese.SeedOffset = 1234;
-		Cheese.Frequency = 0.010f; Cheese.Octaves = 3; Cheese.Persistence = 0.5f; Cheese.Lacunarity = 2.0f;
-		Cheese.Threshold = 0.30f; Cheese.CarveStrength = 1.0f; Cheese.CarveFalloff = 0.25f;
-		Cheese.MinDepth = 4.0f; Cheese.MaxDepth = 0.0f; Cheese.DepthFadeWidth = 4.0f; Cheese.VerticalScale = 0.6f;
-		CaveConfig->CaveLayers.Add(Cheese);
-
-		FCaveLayerConfig Tunnel;
-		Tunnel.bEnabled = true;
-		Tunnel.CaveType = ECaveType::Spaghetti;
-		Tunnel.SeedOffset = 5678;
-		Tunnel.Frequency = 0.012f; Tunnel.Octaves = 3; Tunnel.Persistence = 0.5f; Tunnel.Lacunarity = 2.0f;
-		Tunnel.Threshold = 0.30f; Tunnel.CarveStrength = 1.0f; Tunnel.CarveFalloff = 0.20f;
-		Tunnel.MinDepth = 4.0f; Tunnel.MaxDepth = 0.0f; Tunnel.DepthFadeWidth = 4.0f; Tunnel.VerticalScale = 0.7f;
-		Tunnel.SecondNoiseSeedOffset = 7777; Tunnel.SecondNoiseFrequencyScale = 1.2f;
-		CaveConfig->CaveLayers.Add(Tunnel);
-	}
+	// The default biomes, the caves (one cheese + one tunnel layer, cave-wall override on, no biome overrides and no
+	// underwater minimum depth: the core carving path) and the first request, the material test's chunk with the water
+	// off: VoxelGenerationTestRequests.h, shared with the digest
+	UVoxelBiomeConfiguration* BiomeConfig = VoxelGenerationTestRequests::MakeDefaultParityBiomes();
+	UVoxelCaveConfiguration* CaveConfig = VoxelGenerationTestRequests::MakeCavesParityCaves();
 
 	FVoxelGPUNoiseGenerator GPUGenerator;
 	GPUGenerator.Initialize();
 
-	FVoxelNoiseGenerationRequest Request;
-	Request.ChunkCoord = FIntVector(3, 1, 0); // same chunk as the InfinitePlane material test (has real terrain)
-	Request.ChunkSize = 16;
-	Request.VoxelSize = 100.0f;
-	Request.NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
-	Request.NoiseParams.Seed = 4325;
-	Request.NoiseParams.Frequency = 0.0025f;
-	Request.NoiseParams.Octaves = 4;
-	Request.NoiseParams.Lacunarity = 2.0f;
-	Request.NoiseParams.Persistence = 0.5f;
-	Request.WorldMode = EWorldMode::InfinitePlane;
-	Request.SeaLevel = 0.0f;
-	Request.HeightScale = 4000.0f;
-	Request.BaseHeight = 0.0f;
-	Request.bEnableBiomes = true;
-	Request.BiomeConfiguration = BiomeConfig;
-	Request.bEnableCaves = true;
-	Request.CaveConfiguration = CaveConfig;
-	Request.bEnableWaterLevel = false; // terrain above water → bUnderwater=false (no underwater suppression)
+	FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeCavesParityRequest(BiomeConfig, CaveConfig);
 
 	// Guard against a vacuous pass: confirm caves actually carved voxels. The CAVE flag is temporary
 	// (cleared by the water-fill pass), so count the persistent UNDERGROUND flag on air voxels — in a
@@ -843,43 +723,14 @@ bool FVoxelGPUvsCPUWaterParityTest::RunTest(const FString& Parameters)
 {
 	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
 
-	UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
-	BiomeConfig->AddToRoot();
-	BiomeConfig->InitializeDefaults();
-	BiomeConfig->bEnableUnderwaterMaterials = true;
-	// Distinct underwater materials so the underwater branch is observably different from the surface path
-	// (which Phase B already covered). Any solid surface/subsurface voxel below water becomes 20/21.
-	for (FBiomeDefinition& Biome : BiomeConfig->Biomes)
-	{
-		Biome.UnderwaterSurfaceMaterial = 20;
-		Biome.UnderwaterSubsurfaceMaterial = 21;
-	}
-	BiomeConfig->BuildGpuData();
+	// The biomes with distinct underwater materials (20/21) and the first request, the water level at 800 inside the
+	// chunk: VoxelGenerationTestRequests.h, shared with the digest
+	UVoxelBiomeConfiguration* BiomeConfig = VoxelGenerationTestRequests::MakeWaterParityBiomes();
 
 	FVoxelGPUNoiseGenerator GPUGenerator;
 	GPUGenerator.Initialize();
 
-	FVoxelNoiseGenerationRequest Request;
-	Request.ChunkCoord = FIntVector(3, 1, 0);
-	Request.ChunkSize = 16;
-	Request.VoxelSize = 100.0f;
-	Request.NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
-	Request.NoiseParams.Seed = 4325;
-	Request.NoiseParams.Frequency = 0.0025f;
-	Request.NoiseParams.Octaves = 4;
-	Request.NoiseParams.Lacunarity = 2.0f;
-	Request.NoiseParams.Persistence = 0.5f;
-	Request.WorldMode = EWorldMode::InfinitePlane;
-	Request.SeaLevel = 0.0f;
-	Request.HeightScale = 3000.0f;
-	Request.BaseHeight = 0.0f;
-	Request.bEnableBiomes = true;
-	Request.BiomeConfiguration = BiomeConfig;
-	Request.bEnableWaterLevel = true;
-	// Water level must sit inside this chunk's Z span [0,1600): ApplyWaterFillPass only column-scans the
-	// chunk that CONTAINS the water level (bChunkContainsWaterLevel). Most columns' terrain surface is below
-	// 800 (HeightScale 3000, mean ~0) → their in-chunk surface voxels are underwater.
-	Request.WaterLevel = 800.0f;
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeWaterParityRequest(BiomeConfig);
 
 	// Guard against a vacuous pass: confirm water actually filled voxels AND underwater materials appeared.
 	{
@@ -1973,10 +1824,7 @@ bool FVoxelGPUvsCPULineParityTest::RunTest(const FString& Parameters)
 	using namespace VoxelSphericalParity;
 	using EBlend = EVoxelConditioningLineBlend;
 
-	UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
-	BiomeConfig->AddToRoot();
-	BiomeConfig->InitializeDefaults();
-	BiomeConfig->BuildGpuData();
+	UVoxelBiomeConfiguration* BiomeConfig = VoxelGenerationTestRequests::MakeDefaultParityBiomes();
 
 	FVoxelGPUNoiseGenerator GPUGenerator;
 	GPUGenerator.Initialize();
@@ -1989,36 +1837,20 @@ bool FVoxelGPUvsCPULineParityTest::RunTest(const FString& Parameters)
 		FVoxelNoiseGenerationRequest Request;
 	};
 	TArray<FSite> Sites;
-	const float VoxelSize = 75.0f;
-	const int32 ChunkSize = 32;
+	// The plane's sizes and widths: VoxelGenerationTestRequests.h (LineParity), shared with the digest
+	const float VoxelSize = VoxelGenerationTestRequests::LineParity::VoxelSize;
+	const int32 ChunkSize = VoxelGenerationTestRequests::LineParity::ChunkSize;
 	const double ChunkWorldSize = ChunkSize * VoxelSize;
-	const float HalfWidth = 3.0f * VoxelSize;
-	const float Falloff = 4.0f * VoxelSize;
-	const double Spacing = 2.0 * VoxelSize;
+	const float HalfWidth = VoxelGenerationTestRequests::LineParity::HalfWidth;
+	const float Falloff = VoxelGenerationTestRequests::LineParity::Falloff;
+	const double Spacing = VoxelGenerationTestRequests::LineParity::Spacing;
 
 	// ---- The plane, its grid origin 1,000 km from the world's: a float world position is 0.06 uu coarse there, and
-	// the segment list is in the chunk's frame.
-	const FVector PlaneOrigin(1.0e6 + 37.5, -2.0e6 + 112.5, 0.0);
+	// the segment list is in the chunk's frame. Its request at a chunk: VoxelGenerationTestRequests.h.
+	const FVector PlaneOrigin = VoxelGenerationTestRequests::LineParity::PlaneOrigin();
 	auto MakePlaneRequest = [&](const FIntVector& ChunkCoord)
 	{
-		FVoxelNoiseGenerationRequest Request;
-		Request.ChunkCoord = ChunkCoord;
-		Request.ChunkSize = ChunkSize;
-		Request.VoxelSize = VoxelSize;
-		Request.WorldOrigin = PlaneOrigin;
-		Request.NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
-		Request.NoiseParams.Seed = 4325;
-		Request.NoiseParams.Frequency = 0.0006f;
-		Request.NoiseParams.Octaves = 4;
-		Request.NoiseParams.Lacunarity = 2.0f;
-		Request.NoiseParams.Persistence = 0.5f;
-		Request.WorldMode = EWorldMode::InfinitePlane;
-		Request.SeaLevel = 0.0f;
-		Request.HeightScale = 1400.0f;
-		Request.BaseHeight = 1200.0f;
-		Request.bEnableBiomes = true;
-		Request.BiomeConfiguration = BiomeConfig;
-		return Request;
+		return VoxelGenerationTestRequests::MakeLineParityPlaneRequest(ChunkCoord, BiomeConfig);
 	};
 	// A cave layer that opens at the surface and carves about half the ground, with the cave-wall override: what a
 	// line's minimum cave depth holds back.
@@ -2052,31 +1884,18 @@ bool FVoxelGPUvsCPULineParityTest::RunTest(const FString& Parameters)
 		return Surface;
 	};
 
-	// A straight line between two points given relative to the grid origin.
-	auto PlaneLine = [&](const FVector2D& A, const FVector2D& B, float TargetA, float TargetB, EBlend Blend, int64 Id,
+	// A straight line between two points given relative to the grid origin: VoxelGenerationTestRequests.h.
+	auto PlaneLine = [](const FVector2D& A, const FVector2D& B, float TargetA, float TargetB, EBlend Blend, int64 Id,
 		const FVoxelConditioningLineSurface& Surface = FVoxelConditioningLineSurface(), float Strength = 1.0f)
 	{
-		FVoxelConditioningLineParams Params;
-		Params.FalloffWidth = Falloff;
-		Params.Blend = Blend;
-		Params.Id = Id;
-		Params.Surface = Surface;
-		Params.Strength = Strength;
-		const int32 Steps = FMath::Max(1, FMath::CeilToInt32((B - A).Size() / Spacing));
-		for (int32 Step = 0; Step <= Steps; ++Step)
-		{
-			const double T = static_cast<double>(Step) / Steps;
-			const FVector2D P = FMath::Lerp(A, B, T);
-			Params.Vertices.Add(FVoxelConditioningLineVertex(FVector(PlaneOrigin.X + P.X, PlaneOrigin.Y + P.Y, 0.0), FMath::Lerp(TargetA, TargetB, static_cast<float>(T)), HalfWidth));
-		}
-		return FVoxelConditioningLine::Make(Params);
+		return VoxelGenerationTestRequests::MakeLineParityPlaneLine(A, B, TargetA, TargetB, Blend, Id, Surface, Strength);
 	};
 	{
-		// Chunk (3, 1, 0): X 7,200 to 9,600, Y 2,400 to 4,800, Z 0 to 2,400 from the grid origin.
+		// Chunk (3, 1, 0): X 7,200 to 9,600, Y 2,400 to 4,800, Z 0 to 2,400 from the grid origin, a diagonal levelled
+		// line: VoxelGenerationTestRequests.h, shared with the digest.
 		FSite& Diagonal = Sites.AddDefaulted_GetRef();
 		Diagonal.Name = TEXT("Line plane diagonal on a grade");
-		Diagonal.Request = MakePlaneRequest(FIntVector(3, 1, 0));
-		Diagonal.Request.Conditioning.Lines.Add(PlaneLine(FVector2D(6600.0, 1900.0), FVector2D(10200.0, 5300.0), 700.0f, 1700.0f, EBlend::Level, 1));
+		Diagonal.Request = VoxelGenerationTestRequests::MakeLineParityDiagonalRequest(BiomeConfig);
 
 		// A line through the corner (7,200, 2,400) the four chunks (2..3, 0..1, 0) share.
 		const FVoxelConditioningLineRef Corner = PlaneLine(FVector2D(5700.0, 3650.0), FVector2D(8700.0, 1150.0), 1250.0f, 1250.0f, EBlend::Level, 1);
@@ -2342,25 +2161,10 @@ bool FVoxelGPUvsCPUWaterBodiesParityTest::RunTest(const FString& Parameters)
 	using namespace VoxelSphericalParity;
 	using EBlend = EVoxelConditioningLineBlend;
 
-	// Underwater materials no biome gives on dry land, so a lake's bed shows in the material channel.
-	auto MakeBiomes = [](bool bContinentalness)
-	{
-		UVoxelBiomeConfiguration* Biomes = NewObject<UVoxelBiomeConfiguration>();
-		Biomes->AddToRoot();
-		Biomes->InitializeDefaults();
-		Biomes->bEnableUnderwaterMaterials = true;
-		for (FBiomeDefinition& Biome : Biomes->Biomes)
-		{
-			Biome.UnderwaterSurfaceMaterial = 20;
-			Biome.UnderwaterSubsurfaceMaterial = 21;
-		}
-		Biomes->bEnableContinentalness = bContinentalness;
-		Biomes->RebuildCaches();
-		Biomes->BuildGpuData();
-		return Biomes;
-	};
-	UVoxelBiomeConfiguration* BiomeConfig = MakeBiomes(false);
-	UVoxelBiomeConfiguration* PlanetBiomes = MakeBiomes(true);
+	// Underwater materials no biome gives on dry land, so a lake's bed shows in the material channel:
+	// VoxelGenerationTestRequests.h, shared with the digest.
+	UVoxelBiomeConfiguration* BiomeConfig = VoxelGenerationTestRequests::MakeWaterBodiesParityBiomes(false);
+	UVoxelBiomeConfiguration* PlanetBiomes = VoxelGenerationTestRequests::MakeWaterBodiesParityBiomes(true);
 
 	FVoxelGPUNoiseGenerator GPUGenerator;
 	GPUGenerator.Initialize();
@@ -2377,8 +2181,9 @@ bool FVoxelGPUvsCPUWaterBodiesParityTest::RunTest(const FString& Parameters)
 		int32 MinWater = 200;
 	};
 	TArray<FSite> Sites;
-	const float VoxelSize = 75.0f;
-	const int32 ChunkSize = 32;
+	// The sizes, the plane's origin, sea and lake: VoxelGenerationTestRequests.h (WaterBodiesParity), shared with the digest
+	const float VoxelSize = VoxelGenerationTestRequests::WaterBodiesParity::VoxelSize;
+	const int32 ChunkSize = VoxelGenerationTestRequests::WaterBodiesParity::ChunkSize;
 	const double ChunkWorldSize = ChunkSize * VoxelSize;
 	const float BedHalfWidth = 3.0f * VoxelSize;
 	const float BedFalloff = 4.0f * VoxelSize;
@@ -2405,84 +2210,35 @@ bool FVoxelGPUvsCPUWaterBodiesParityTest::RunTest(const FString& Parameters)
 	// The water levels a chunk's request carries: the sea and the bodies, over the chunk's box.
 	auto Carry = [](FVoxelNoiseGenerationRequest& Request, const FVoxelSeaSurface& Sea, const FVoxelWaterFrame& Frame, TArray<FVoxelWaterBody> Bodies)
 	{
-		const FVector Min = Request.GetChunkWorldPosition();
-		Request.WaterBodies = MakeShared<const FVoxelWaterLevels>(FVoxelWaterLevels::Make(Sea, Frame,
-			FBox(Min, Min + FVector(Request.ChunkSize * Request.VoxelSize)), MoveTemp(Bodies)));
+		VoxelGenerationTestRequests::CarryWaterLevels(Request, Sea, Frame, MoveTemp(Bodies));
 	};
 
 	// ---- The plane, its grid origin 1,000 km from the world's, a sea at 300 under its ground.
-	const FVector PlaneOrigin(1.0e6 + 37.5, -2.0e6 + 112.5, 0.0);
-	const float PlaneSeaLevel = 300.0f;
+	const FVector PlaneOrigin = VoxelGenerationTestRequests::WaterBodiesParity::PlaneOrigin();
+	const float PlaneSeaLevel = VoxelGenerationTestRequests::WaterBodiesParity::PlaneSeaLevel;
 	auto MakePlaneRequest = [&](const FIntVector& ChunkCoord, bool bSea)
 	{
-		FVoxelNoiseGenerationRequest Request;
-		Request.ChunkCoord = ChunkCoord;
-		Request.ChunkSize = ChunkSize;
-		Request.VoxelSize = VoxelSize;
-		Request.WorldOrigin = PlaneOrigin;
-		Request.NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
-		Request.NoiseParams.Seed = 4325;
-		Request.NoiseParams.Frequency = 0.0006f;
-		Request.NoiseParams.Octaves = 4;
-		Request.NoiseParams.Lacunarity = 2.0f;
-		Request.NoiseParams.Persistence = 0.5f;
-		Request.WorldMode = EWorldMode::InfinitePlane;
-		Request.SeaLevel = 0.0f;
-		Request.HeightScale = 1400.0f;
-		Request.BaseHeight = 1200.0f;
-		Request.bEnableBiomes = true;
-		Request.BiomeConfiguration = BiomeConfig;
-		Request.bEnableWaterLevel = bSea;
-		Request.WaterLevel = bSea ? PlaneSeaLevel : 0.0f;
-		return Request;
+		return VoxelGenerationTestRequests::MakeWaterBodiesParityPlaneRequest(ChunkCoord, bSea, BiomeConfig);
 	};
 	const FVoxelWaterFrame PlaneFrame;
 	const FVoxelSeaSurface PlaneSea = FVoxelSeaSurface::MakePlane(PlaneSeaLevel);
 	{
 		// Chunk (3, 1, 0): X 7,200 to 9,600, Y 2,400 to 4,800, Z 0 to 2,400 from the grid origin. The lake's footprint:
 		// 10 x 10 cells of 150 uu from (7,650, 2,850), so it ends inside the chunk on every side.
-		const FIntVector Chunk(3, 1, 0);
-		const FVector2D FootMin(7650.0, 2850.0);
-		const double FootSize = 1500.0;
-		const TSharedRef<const FVoxelWaterLake> Footprint = FVoxelWaterLake::Make(FVector2D(PlaneOrigin.X + FootMin.X, PlaneOrigin.Y + FootMin.Y),
-			150.0, FIntPoint(10, 10), TBitArray<>(true, 100));
+		const FIntVector Chunk = VoxelGenerationTestRequests::WaterBodiesParity::LakeChunk();
+		const TSharedRef<const FVoxelWaterLake> Footprint = VoxelGenerationTestRequests::MakeWaterBodiesParityFootprint();
 
 		// The lake's level: over the median ground of the footprint's columns by a fraction of a voxel, so about half of
 		// them hold water and the shore lies inside the footprint. The ground is read from a CPU run without water.
-		TArray<FVoxelData> Dry;
-		CPUGenerator.GenerateChunkCPU(MakePlaneRequest(Chunk, false), Dry);
 		TArray<int32> Tops;
-		for (int32 Y = 0; Y < ChunkSize; ++Y)
-		{
-			for (int32 X = 0; X < ChunkSize; ++X)
-			{
-				const FVector2D P(Chunk.X * ChunkWorldSize + X * VoxelSize, Chunk.Y * ChunkWorldSize + Y * VoxelSize);
-				if (P.X < FootMin.X || P.X >= FootMin.X + FootSize || P.Y < FootMin.Y || P.Y >= FootMin.Y + FootSize)
-				{
-					continue;
-				}
-				int32 Top = 0;
-				for (int32 Z = ChunkSize - 1; Z >= 0; --Z)
-				{
-					if (Dry[X + Y * ChunkSize + Z * ChunkSize * ChunkSize].IsSolid())
-					{
-						Top = Z;
-						break;
-					}
-				}
-				Tops.Add(Top);
-			}
-		}
-		Tops.Sort();
-		const double LakeLevel = Chunk.Z * ChunkWorldSize + (Tops[Tops.Num() / 2] + 1.4) * VoxelSize;
+		const double LakeLevel = VoxelGenerationTestRequests::MakeWaterBodiesParityLakeLevel(CPUGenerator, BiomeConfig, Tops);
 		AddInfo(FString::Printf(TEXT("Plane lake: %d columns in the footprint, ground tops %d to %d voxels (median %d), level %.1f"),
 			Tops.Num(), Tops[0], Tops.Last(), Tops[Tops.Num() / 2], LakeLevel));
-		auto Lake = [&](float MinCaveDepth) { return FVoxelWaterBody::MakeLake(21, LakeLevel, Footprint, PlaneFrame, 3000.0, MinCaveDepth); };
+		auto Lake = [&](float MinCaveDepth) { return VoxelGenerationTestRequests::MakeWaterBodiesParityLake(LakeLevel, Footprint, MinCaveDepth); };
 
 		FSite& Plain = Sites.AddDefaulted_GetRef();
 		Plain.Name = TEXT("Water plane lake, its shore and its footprint's edge in the chunk");
-		Plain.Request = MakePlaneRequest(Chunk, true);
-		Carry(Plain.Request, PlaneSea, PlaneFrame, { Lake(0.0f) });
+		Plain.Request = VoxelGenerationTestRequests::MakeWaterBodiesParityLakeRequest(BiomeConfig, LakeLevel, Footprint);
 
 		FSite& NoSea = Sites.AddDefaulted_GetRef();
 		NoSea.Name = TEXT("Water plane lake in a world with the sea off");
@@ -2702,52 +2458,24 @@ bool FVoxelGPUvsCPUValleyParityTest::RunTest(const FString& Parameters)
 {
 	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
 
-	UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
-	BiomeConfig->AddToRoot();
-	BiomeConfig->InitializeDefaults();
-	BiomeConfig->BuildGpuData();
+	UVoxelBiomeConfiguration* BiomeConfig = VoxelGenerationTestRequests::MakeDefaultParityBiomes();
 	FVoxelGPUNoiseGenerator GPUGenerator;
 	GPUGenerator.Initialize();
 	FVoxelCPUNoiseGenerator CPUGenerator;
 	CPUGenerator.Initialize();
 
-	const float VoxelSize = 75.0f;
-	const int32 ChunkSize = 32;
-	const double ChunkWorldSize = ChunkSize * VoxelSize;
-	const FVector PlaneOrigin(1.0e6 + 37.5, -2.0e6 + 112.5, 0.0);
-	FVoxelNoiseParams Noise;
-	Noise.NoiseType = EVoxelNoiseType::Simplex;
-	Noise.Seed = 248675;
-	Noise.Frequency = 6e-6f;
-	Noise.Octaves = 5;
-	Noise.Lacunarity = 2.0f;
-	Noise.Persistence = 0.5f;
-	const FWorldModeTerrainParams Terrain(0.0f, 8000.0f, 3000.0f);
-	FVoxelValleyGround Ground;
-	Ground.Height = [Noise, Terrain](double X, double Y)
-	{
-		return static_cast<double>(FInfinitePlaneWorldMode::SampleTerrainHeight(static_cast<float>(X), static_cast<float>(Y), Terrain, Noise, nullptr));
-	};
-	Ground.Seed = Noise.Seed;
-	const TSharedRef<FVoxelValleyNetwork> Network = MakeShared<FVoxelValleyNetwork>(FVoxelValleySettings(), Ground);
+	// The plane, its natural height and the network, and the request at a point: VoxelGenerationTestRequests.h, shared
+	// with the digest
+	const VoxelGenerationTestRequests::FValleyParityWorld World(BiomeConfig);
+	const float VoxelSize = World.VoxelSize;
+	const double ChunkWorldSize = World.ChunkWorldSize;
+	const FVector PlaneOrigin = World.PlaneOrigin;
+	const FVoxelValleyGround& Ground = World.Ground;
+	const TSharedRef<FVoxelValleyNetwork> Network = World.Network.ToSharedRef();
 
 	auto MakeRequest = [&](const FVector& At)
 	{
-		FVoxelNoiseGenerationRequest Request;
-		const FVector Local = (At - PlaneOrigin) / ChunkWorldSize;
-		Request.ChunkCoord = FIntVector(FMath::FloorToInt(Local.X), FMath::FloorToInt(Local.Y), FMath::FloorToInt(Local.Z));
-		Request.ChunkSize = ChunkSize;
-		Request.VoxelSize = VoxelSize;
-		Request.WorldOrigin = PlaneOrigin;
-		Request.NoiseParams = Noise;
-		Request.WorldMode = EWorldMode::InfinitePlane;
-		Request.SeaLevel = Terrain.SeaLevel;
-		Request.HeightScale = Terrain.HeightScale;
-		Request.BaseHeight = Terrain.BaseHeight;
-		Request.bEnableBiomes = true;
-		Request.BiomeConfiguration = BiomeConfig;
-		Request.Valleys = Network;
-		return Request;
+		return World.MakeRequest(At);
 	};
 
 	// The sites: segments near the plane's origin, the chunk at the floor's (or the carved side's) height
@@ -3076,6 +2804,152 @@ bool FVoxelGPUvsCPUValleyPlanetParityTest::RunTest(const FString& Parameters)
 	PlanetBiomes->RemoveFromRoot();
 	TestTrue(TEXT("The valleys move every test chunk"), bAllMoved);
 	TestTrue(TEXT("GPU==CPU parity with valleys on a planet, across LOD 0/1/2"), bAllPass);
+	return true;
+}
+
+// The steep-face density on the GPU (Request.bSlopeCorrectedDensity): within the reach of the surface the density
+// shader divides the signed distance by the slope divisor of the column's four neighbours' heights
+// (GpuHeightmapHeightAt, SlopeDensityDivisor) as the CPU generator does (FVoxelColumnHeights, FVoxelTerrainShape::
+// SlopeDivisor), at LOD 0/1/2 with the harness's default thresholds. The cases: the steep plane with its grid
+// origin about 10 km and 20 km out along X and Y at a voxel size of 75 and of 100 (a neighbour's position formed from
+// its column index, a float world position 0.06 uu coarse there), the island's falloff edge with continentalness, a
+// valley's side, a levelled line on a grade (the segment lists gathered one voxel wider), and the steep plane at 100 with
+// the caves and a water level through the chunk (the cave carve on the divided density, the cave flags and the underwater
+// test; the CPU chunk must hold a voxel a cave carved within the reach of the surface and a water voxel). A CPU run
+// without the flag shows the flag changes the density of at least 1 % of each case's voxels (non-vacuous).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUSlopeDensityParityTest, "VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelGPUvsCPUSlopeDensityParityTest::RunTest(const FString& Parameters)
+{
+	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
+
+	UVoxelBiomeConfiguration* IslandBiomes = VoxelGenerationTestRequests::MakeIslandBowlParityBiomes();
+	UVoxelBiomeConfiguration* DefaultBiomes = VoxelGenerationTestRequests::MakeDefaultParityBiomes();
+
+	struct FCase
+	{
+		const TCHAR* Label;
+		FVoxelNoiseGenerationRequest Request;
+	};
+	TArray<FCase> Cases;
+
+	// The steep plane with its grid origin about 10 km and 20 km from the world's, at a voxel size that is not a power of two
+	FVoxelNoiseGenerationRequest Steep = VoxelGenerationTestRequests::MakeSteepPlane();
+	Steep.WorldOrigin = FVector(1000037.5, -1999887.5, 0.0);
+	Cases.Add({ TEXT("steep"), Steep });
+	// The same at a voxel size of 100 and a chunk of 16
+	FVoxelNoiseGenerationRequest Steep100 = Steep;
+	Steep100.VoxelSize = 100.0f;
+	Steep100.ChunkSize = 16;
+	Cases.Add({ TEXT("steep100"), Steep100 });
+	// The island's smooth falloff edge, continentalness on (GPUvsCPUIslandBowlParity's first request)
+	Cases.Add({ TEXT("island"), VoxelGenerationTestRequests::MakeIslandBowlParityRequest(IslandBiomes) });
+	// A valley's side (GPUvsCPUValleyParity's world and request; MakeValleyParitySideRequest): the chunk at the carved
+	// height halfway between the floor's edge and the valley's, across the middle of MakeValleyParityFloorRequest's
+	// segment. The floor itself is flat: the flag changes none of its chunk's voxels.
+	const VoxelGenerationTestRequests::FValleyParityWorld ValleyWorld(DefaultBiomes);
+	FVoxelNoiseGenerationRequest ValleySide;
+	const bool bValleyFound = VoxelGenerationTestRequests::MakeValleyParitySideRequest(ValleyWorld, ValleySide);
+	if (bValleyFound)
+	{
+		Cases.Add({ TEXT("valleys"), ValleySide });
+	}
+	TestTrue(TEXT("valleys: a valley's side was found"), bValleyFound);
+	// A diagonal levelled line on a grade (GPUvsCPULineParity's first site)
+	Cases.Add({ TEXT("lines"), VoxelGenerationTestRequests::MakeLineParityDiagonalRequest(DefaultBiomes) });
+	// The steep plane at 100 with the caves and the water (MakeSlopeCavesWaterRequest): the first chunk in which a cave
+	// carved a voxel within the reach of the surface and the water fill flagged a voxel, on the CPU
+	UVoxelBiomeConfiguration* WaterBiomes = VoxelGenerationTestRequests::MakeWaterParityBiomes();
+	UVoxelCaveConfiguration* Caves = VoxelGenerationTestRequests::MakeCavesParityCaves();
+	{
+		FVoxelCPUNoiseGenerator SearchGenerator;
+		SearchGenerator.Initialize();
+		FVoxelNoiseGenerationRequest CavesWater;
+		VoxelGenerationTestRequests::FSlopeCavesWaterCounts Counts;
+		const bool bCavesWaterFound = VoxelGenerationTestRequests::MakeSlopeCavesWaterRequest(WaterBiomes, Caves, SearchGenerator, CavesWater, Counts);
+		SearchGenerator.Shutdown();
+		if (bCavesWaterFound)
+		{
+			AddInfo(FString::Printf(TEXT("caves_water: chunk (%d, %d, %d), water level %.0f: %d voxels a cave carved within %.2f voxels under the surface, %d water voxels, of %d"),
+				CavesWater.ChunkCoord.X, CavesWater.ChunkCoord.Y, CavesWater.ChunkCoord.Z, CavesWater.WaterLevel, Counts.CarvedInReach,
+				VOXELGEN_DENSITY_REACH_VOXELS, Counts.Water, Counts.Total));
+			Cases.Add({ TEXT("caves_water"), CavesWater });
+		}
+		TestTrue(TEXT("caves_water: a chunk holds a voxel a cave carved within the reach of the surface and a water voxel"),
+			bCavesWaterFound && Counts.CarvedInReach > 0 && Counts.Water > 0);
+	}
+
+	for (FCase& Case : Cases)
+	{
+		Case.Request.bSlopeCorrectedDensity = true;
+	}
+
+	// CPU with the flag against CPU without: each case exercises the divisor
+	FVoxelCPUNoiseGenerator CPUGenerator;
+	CPUGenerator.Initialize();
+	for (const FCase& Case : Cases)
+	{
+		FVoxelNoiseGenerationRequest Without = Case.Request;
+		Without.bSlopeCorrectedDensity = false;
+		TArray<FVoxelData> With, Plain;
+		CPUGenerator.GenerateChunkCPU(Case.Request, With);
+		CPUGenerator.GenerateChunkCPU(Without, Plain);
+		const int32 Total = With.Num();
+		int32 Changed = 0;
+		for (int32 Index = 0; Index < With.Num() && Index < Plain.Num(); ++Index)
+		{
+			Changed += With[Index].Density != Plain[Index].Density ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("%s: chunk (%d, %d, %d), the flag changes the density of %d of %d voxels (%.2f %%)"), Case.Label,
+			Case.Request.ChunkCoord.X, Case.Request.ChunkCoord.Y, Case.Request.ChunkCoord.Z, Changed, Total,
+			Total > 0 ? 100.0 * Changed / Total : 0.0));
+		TestTrue(FString::Printf(TEXT("%s: the CPU gives a chunk with and without the flag"), Case.Label), Total > 0 && Plain.Num() == Total);
+		TestTrue(*FString::Printf(TEXT("%s: the flag changes the density of at least 1 %% of the voxels"), Case.Label), Changed * 100 >= Total);
+	}
+	CPUGenerator.Shutdown();
+
+	FVoxelGPUNoiseGenerator GPUGenerator;
+	GPUGenerator.Initialize();
+	// steep's material threshold: with biomes off the two generators' material bands under the surface differ at a voxel
+	// size other than 100 (the CPU's FInfinitePlaneWorldMode::GetMaterialAtDepth at fixed depths of 100 and 400 uu, the
+	// shader's GetMaterialForInfinitePlane at 1 and 4 voxel sizes; G363), so at 75 a few percent of the near-surface
+	// voxels differ with the flag off as with it on. Its material(density==) threshold is one point under the flag-off
+	// value (97.57 %), rounded down; steep100 checks the materials of the same terrain at the default threshold, and the
+	// flag-off run below checks that the flag makes the agreement no worse.
+	VoxelParityHarness::FParityThresholds SteepThresholds;
+	SteepThresholds.MatWhenDensEq = 96.0f;
+	bool bAllPass = true;
+	TArray<float> SteepOn, SteepOff;
+	for (const FCase& Case : Cases)
+	{
+		const bool bSteep = FCString::Strcmp(Case.Label, TEXT("steep")) == 0;
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Case.Request, *FString::Printf(TEXT("Slope density %s"), Case.Label),
+			bSteep ? SteepThresholds : VoxelParityHarness::FParityThresholds(), { 0, 1, 2 }, bSteep ? &SteepOn : nullptr);
+		if (bSteep)
+		{
+			// The same request with the flag off: the generators' existing material agreement at voxel size 75
+			FVoxelNoiseGenerationRequest Off = Case.Request;
+			Off.bSlopeCorrectedDensity = false;
+			bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Off, TEXT("Slope density steep, flag off"),
+				SteepThresholds, { 0, 1, 2 }, &SteepOff);
+		}
+	}
+	// The flag does not make steep's material agreement worse: flag on within 0.25 points of flag off at each LOD
+	TestEqual(TEXT("steep: material(density==) measured at 3 LODs with the flag on"), SteepOn.Num(), 3);
+	TestEqual(TEXT("steep: material(density==) measured at 3 LODs with the flag off"), SteepOff.Num(), 3);
+	for (int32 LOD = 0; LOD < SteepOn.Num() && LOD < SteepOff.Num(); ++LOD)
+	{
+		AddInfo(FString::Printf(TEXT("steep LOD%d: material(density==) %.2f %% with the flag, %.2f %% without"), LOD, SteepOn[LOD], SteepOff[LOD]));
+		TestTrue(*FString::Printf(TEXT("steep LOD%d: the flag does not lower the material agreement by more than 0.25 points"), LOD),
+			SteepOn[LOD] >= SteepOff[LOD] - 0.25f);
+	}
+	GPUGenerator.Shutdown();
+	IslandBiomes->RemoveFromRoot();
+	DefaultBiomes->RemoveFromRoot();
+	WaterBiomes->RemoveFromRoot();
+	Caves->RemoveFromRoot();
+	TestTrue(TEXT("GPU==CPU parity with the steep-face density, across LOD 0/1/2"), bAllPass);
 	return true;
 }
 

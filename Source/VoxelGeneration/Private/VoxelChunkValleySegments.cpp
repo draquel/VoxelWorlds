@@ -44,7 +44,15 @@ void FVoxelChunkValleySegments::Build(const FVoxelNoiseGenerationRequest& Reques
 	const FVector ChunkOrigin = Request.GetChunkWorldPosition();
 	const FVector Origin(ChunkOrigin.X, ChunkOrigin.Y, 0.0);
 	TArray<FVoxelValleySegment> Segments;
-	Request.Valleys->GatherSegments(FBox2D(FVector2D(Origin), FVector2D(Origin) + FVector2D(ChunkWorldSize)), Segments);
+	FBox2D Box(FVector2D(Origin), FVector2D(Origin) + FVector2D(ChunkWorldSize));
+	if (Request.bSlopeCorrectedDensity)
+	{
+		// The steep-face density reads the height one voxel outside the chunk (FVoxelColumnHeights' margin columns), so
+		// the list takes the segments whose valley reaches those columns too. Only with the flag: a world without it keeps
+		// the list it had.
+		Box = Box.ExpandBy(Request.VoxelSize);
+	}
+	Request.Valleys->GatherSegments(Box, Segments);
 	Out.Data.Reserve(Segments.Num() * VoxelValleyCarve::SegmentStride);
 	for (const FVoxelValleySegment& Segment : Segments)
 	{

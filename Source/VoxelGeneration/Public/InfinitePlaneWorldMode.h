@@ -130,6 +130,10 @@ public:
 	virtual void SetValleyNetwork(TSharedPtr<const FVoxelValleyNetwork> InValleys) override { Valleys = MoveTemp(InValleys); }
 	virtual TSharedPtr<const FVoxelValleyNetwork> GetValleyNetwork() const override { return Valleys; }
 
+	/** Whether the density ramps across a steep face (the terrain variety plan, D222) */
+	virtual void SetSlopeCorrectedDensity(bool bInSlopeCorrected) override { bSlopeCorrectedDensity = bInSlopeCorrected; }
+	virtual bool UsesSlopeCorrectedDensity() const override { return bSlopeCorrectedDensity; }
+
 	/**
 	 * The biome snapshot by value (SetBiomeContext snapshots a configuration): a synthetic continentalness, as the POI
 	 * placement tests give a plane (code review CR2, POI-15).
@@ -320,6 +324,9 @@ private:
 
 	/** The world's valleys (null: none), applied after continentalness, before the conditioning (SetValleyNetwork) */
 	TSharedPtr<const FVoxelValleyNetwork> Valleys;
+
+	/** Whether the density ramps across a steep face (SetSlopeCorrectedDensity; D222) */
+	bool bSlopeCorrectedDensity = false;
 
 	/** Practical vertical limits for chunk generation */
 	static constexpr int32 MIN_Z_CHUNKS = -64;
