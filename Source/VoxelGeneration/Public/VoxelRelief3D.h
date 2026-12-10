@@ -80,4 +80,41 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @return The parameters; bEnabled false unless UsesRelief3D
 	 */
 	static FVoxelRelief3DParams MakeParams(const UVoxelWorldConfiguration& Config, bool* bOutAmplitudeClamped = nullptr);
+
+	/**
+	 * The relief's noise at a point, in the cave layers' origin + offset form (FVoxelNoise::FBM3D(Origin, Offset)), which
+	 * the shader samples: simplex, Octaves octaves at Frequency, VOXELGEN_RELIEF_LACUNARITY and _PERSISTENCE, seed Seed,
+	 * on (x, y, z * VerticalScale): the scale multiplies the origin's Z and the offset's Z.
+	 * @param Relief The parameters
+	 * @param Origin The chunk's origin (a double position)
+	 * @param Offset The point's offset from the origin
+	 * @return The noise, clamped to [-1, 1]
+	 */
+	static float Noise(const FVoxelRelief3DParams& Relief, const FVector& Origin, const FVector3f& Offset);
+
+	/**
+	 * A column's region mask: M = 0.5 + 0.5 * fBm(x, y, 0; MaskFrequency, VOXELGEN_RELIEF_MASK_OCTAVES, MaskSeed) and the
+	 * mask is smoothstep(MaskThreshold - MaskFade, MaskThreshold + MaskFade, M).
+	 * @param Relief The parameters
+	 * @param Origin The chunk's origin
+	 * @param Offset The column's offset from the origin (its Z is ignored)
+	 * @return The mask in [0, 1]; 1 without bRegionMask
+	 */
+	static float RegionMask(const FVoxelRelief3DParams& Relief, const FVector& Origin, const FVector3f& Offset);
+
+	/**
+	 * @param Relief The parameters
+	 * @param Slope The height's gradient magnitude at the column
+	 * @return 1 without bSlopeWeight; else lerp(MinSlopeWeight, 1, smoothstep(SlopeWeightStart, SlopeWeightFull, Slope))
+	 */
+	static float SlopeWeight(const FVoxelRelief3DParams& Relief, float Slope);
+
+	/**
+	 * @param Relief The parameters
+	 * @param Height The column's height
+	 * @param bWaterLevel The world has a water level
+	 * @param WaterLevel The water level (read only with bWaterLevel)
+	 * @return 1 unless bSuppressUnderSea and the world has a water level; else saturate((Height - WaterLevel) / WaterMargin)
+	 */
+	static float SeaKeep(const FVoxelRelief3DParams& Relief, float Height, bool bWaterLevel, float WaterLevel);
 };

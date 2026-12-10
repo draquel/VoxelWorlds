@@ -10,6 +10,10 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
 #include "IVoxelWorldMode.h"
+#include "VoxelColumnHeights.h"
+#include "VoxelBiomeSnapshot.h"
+#include "InfinitePlaneWorldMode.h"
+#include "VoxelGenerationTestRequests.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -43,6 +47,20 @@ namespace VoxelRelief3DTest
 	void ReliefOff(FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = false; }
 	void FlagOnly(FVoxelTerrainShapeSettings& S) { S.bSlopeCorrectedDensity = true; }
 	void Nothing(FVoxelTerrainShapeSettings&) {}
+
+	/** The default relief's parameters on a plane, with the mask and the slope weight as asked */
+	FVoxelRelief3DParams MakeParamsWith(bool bMask, bool bSlope, bool bSea = false)
+	{
+		const UVoxelWorldConfiguration* Config = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
+			[&](FVoxelTerrainShapeSettings& S)
+			{
+				S.Relief3D.bEnabled = true;
+				S.Relief3D.bRegionMask = bMask;
+				S.Relief3D.bSlopeWeight = bSlope;
+				S.Relief3D.bSuppressUnderSea = bSea;
+			});
+		return FVoxelRelief3D::MakeParams(*Config);
+	}
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DFingerprintTest,
@@ -153,6 +171,162 @@ bool FVoxelRelief3DParamsTest::RunTest(const FString& Parameters)
 		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.SlopeWeightStart = 1.0f; S.Relief3D.SlopeWeightFull = 0.5f; });
 	const FVoxelRelief3DParams InvertedParams = FVoxelRelief3D::MakeParams(*Inverted);
 	TestTrue(TEXT("the slope weight's full is over its start"), InvertedParams.SlopeWeightFull > InvertedParams.SlopeWeightStart);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DNoiseTest,
+	"VoxelWorlds.Generation.Relief3D.Noise",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DNoiseTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	FVoxelRelief3DParams Relief = MakeParamsWith(false, false);
+	const FVector Origin(1000037.5, -1999887.5, 0.0);
+	float Min = TNumericLimits<float>::Max();
+	float Max = TNumericLimits<float>::Lowest();
+	int32 OutOfRange = 0;
+	float WorstSplit = 0.0f;
+	float WorstScale = 0.0f;
+	FVoxelRelief3DParams Scaled = Relief;
+	Scaled.VerticalScale = 2.0f;
+	for (int32 Index = 0; Index < 4096; ++Index)
+	{
+		const FVector3f Offset(300.0f * (Index % 16), 300.0f * ((Index / 16) % 16), 300.0f * (Index / 256));
+		const float Value = FVoxelRelief3D::Noise(Relief, Origin, Offset);
+		OutOfRange += (Value < -1.0f || Value > 1.0f) ? 1 : 0;
+		Min = FMath::Min(Min, Value);
+		Max = FMath::Max(Max, Value);
+		const float Moved = FVoxelRelief3D::Noise(Relief, Origin + FVector(Offset), FVector3f::ZeroVector);
+		WorstSplit = FMath::Max(WorstSplit, FMath::Abs(Value - Moved));
+		const float ScaledValue = FVoxelRelief3D::Noise(Scaled, Origin, Offset);
+		const float Doubled = FVoxelRelief3D::Noise(Relief, Origin, FVector3f(Offset.X, Offset.Y, 2.0f * Offset.Z));
+		WorstScale = FMath::Max(WorstScale, FMath::Abs(ScaledValue - Doubled));
+	}
+	TestEqual(TEXT("every value is in [-1, 1]"), OutOfRange, 0);
+	TestTrue(FString::Printf(TEXT("the values span at least 1.0 (%.3f to %.3f)"), Min, Max), Max - Min >= 1.0f);
+	TestTrue(FString::Printf(TEXT("origin + offset is the position's noise (worst %g)"), WorstSplit), WorstSplit <= 1e-3f);
+	TestTrue(FString::Printf(TEXT("the vertical scale multiplies z (worst %g)"), WorstScale), WorstScale <= 1e-3f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DMaskTest,
+	"VoxelWorlds.Generation.Relief3D.Mask",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DMaskTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	const FVector Origin(1000037.5, -1999887.5, 0.0);
+	const FVoxelRelief3DParams Off = MakeParamsWith(false, false);
+	const FVoxelRelief3DParams On = MakeParamsWith(true, false);
+	int32 NotOne = 0;
+	int32 OutOfRange = 0;
+	int32 Zeros = 0;
+	int32 Ones = 0;
+	int32 Over = 0;
+	for (int32 Y = 0; Y < 64; ++Y)
+	{
+		for (int32 X = 0; X < 64; ++X)
+		{
+			const FVector3f Offset(2000.0f * X, 2000.0f * Y, 0.0f);
+			NotOne += FVoxelRelief3D::RegionMask(Off, Origin, Offset) != 1.0f ? 1 : 0;
+			const float Mask = FVoxelRelief3D::RegionMask(On, Origin, Offset);
+			OutOfRange += (Mask < 0.0f || Mask > 1.0f) ? 1 : 0;
+			Zeros += Mask == 0.0f ? 1 : 0;
+			Ones += Mask == 1.0f ? 1 : 0;
+			Over += Mask > 0.0f ? 1 : 0;
+		}
+	}
+	TestEqual(TEXT("no mask is 1 everywhere"), NotOne, 0);
+	TestEqual(TEXT("the mask is in [0, 1]"), OutOfRange, 0);
+	TestTrue(TEXT("the mask has a 0 and a 1"), Zeros > 0 && Ones > 0);
+	TestTrue(FString::Printf(TEXT("between 20%% and 80%% of the columns are over 0 (%d of 4096)"), Over), Over >= 819 && Over <= 3277);
+
+	const FVoxelRelief3DParams SlopeOff = MakeParamsWith(false, false);
+	const FVoxelRelief3DParams SlopeOn = MakeParamsWith(false, true);
+	TestEqual(TEXT("no slope weight is 1"), FVoxelRelief3D::SlopeWeight(SlopeOff, 0.0f), 1.0f);
+	TestTrue(TEXT("the weight at 0.5"), FMath::IsNearlyEqual(FVoxelRelief3D::SlopeWeight(SlopeOn, 0.5f), 0.25f, 1e-4f));
+	TestTrue(TEXT("the weight at 1.5"), FMath::IsNearlyEqual(FVoxelRelief3D::SlopeWeight(SlopeOn, 1.5f), 1.0f, 1e-4f));
+	TestTrue(TEXT("the weight at 1.0"), FMath::IsNearlyEqual(FVoxelRelief3D::SlopeWeight(SlopeOn, 1.0f), 0.625f, 1e-4f));
+
+	FVoxelRelief3DParams SeaOff = MakeParamsWith(false, false, false);
+	FVoxelRelief3DParams SeaOn = MakeParamsWith(false, false, true);
+	SeaOn.WaterMargin = 800.0f;
+	TestEqual(TEXT("no suppression keeps 1"), FVoxelRelief3D::SeaKeep(SeaOff, -10.0f, true, 0.0f), 1.0f);
+	TestEqual(TEXT("no water level keeps 1"), FVoxelRelief3D::SeaKeep(SeaOn, -10.0f, false, 0.0f), 1.0f);
+	TestEqual(TEXT("under the sea"), FVoxelRelief3D::SeaKeep(SeaOn, -10.0f, true, 0.0f), 0.0f);
+	TestTrue(TEXT("half the margin"), FMath::IsNearlyEqual(FVoxelRelief3D::SeaKeep(SeaOn, 400.0f, true, 0.0f), 0.5f, 1e-4f));
+	TestEqual(TEXT("past the margin"), FVoxelRelief3D::SeaKeep(SeaOn, 900.0f, true, 0.0f), 1.0f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DColumnAmplitudesTest,
+	"VoxelWorlds.Generation.Relief3D.ColumnAmplitudes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DColumnAmplitudesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	auto BuildColumns = [](const FVoxelNoiseGenerationRequest& Request, FVoxelColumnHeights& Out)
+	{
+		const FWorldModeTerrainParams TerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight);
+		FInfinitePlaneWorldMode Mode(TerrainParams);
+		Mode.SetBiomeContext(Request.BiomeConfiguration);
+		const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration);
+		FVoxelColumnHeights::Build(Request, Mode, Snapshot, Out);
+	};
+
+	FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeSteepPlane();
+	Request.bSlopeCorrectedDensity = true;
+	Request.Relief3D = MakeParamsWith(false, false);
+	const int32 N = Request.ChunkSize;
+	FVoxelColumnHeights Columns;
+	BuildColumns(Request, Columns);
+	TestEqual(TEXT("an amplitude a column"), Columns.ReliefAmplitudes.Num(), N * N);
+	TestEqual(TEXT("a gradient a column"), Columns.HeightGradients.Num(), N * N);
+	int32 Wrong = 0;
+	for (const float Amplitude : Columns.ReliefAmplitudes)
+	{
+		Wrong += Amplitude != Request.Relief3D.Amplitude ? 1 : 0;
+	}
+	TestEqual(TEXT("every amplitude is the setting's"), Wrong, 0);
+	if (Columns.HeightGradients.Num() == N * N)
+	{
+		const int32 Column = 5 + 7 * N;
+		const FVector2f Expected((Columns.Heights[Column + 1] - Columns.Heights[Column - 1]) / (2.0f * Request.VoxelSize),
+			(Columns.Heights[Column + N] - Columns.Heights[Column - N]) / (2.0f * Request.VoxelSize));
+		TestTrue(TEXT("an interior gradient is the central difference"), Columns.HeightGradients[Column].Equals(Expected, 1e-6f));
+	}
+
+	// Off: nothing is built
+	FVoxelNoiseGenerationRequest OffRequest = VoxelGenerationTestRequests::MakeSteepPlane();
+	OffRequest.bSlopeCorrectedDensity = true;
+	FVoxelColumnHeights OffColumns;
+	BuildColumns(OffRequest, OffColumns);
+	TestEqual(TEXT("off: no amplitudes"), OffColumns.ReliefAmplitudes.Num(), 0);
+	TestEqual(TEXT("off: no gradients"), OffColumns.HeightGradients.Num(), 0);
+
+	// The slope weight scales each column
+	FVoxelNoiseGenerationRequest Weighted = Request;
+	Weighted.Relief3D = MakeParamsWith(false, true);
+	FVoxelColumnHeights WeightedColumns;
+	BuildColumns(Weighted, WeightedColumns);
+	float Worst = 0.0f;
+	if (WeightedColumns.ReliefAmplitudes.Num() == N * N)
+	{
+		for (int32 Column = 0; Column < N * N; ++Column)
+		{
+			const float Expected = Weighted.Relief3D.Amplitude
+				* FVoxelRelief3D::SlopeWeight(Weighted.Relief3D, WeightedColumns.HeightGradients[Column].Size());
+			Worst = FMath::Max(Worst, FMath::Abs(WeightedColumns.ReliefAmplitudes[Column] - Expected));
+		}
+	}
+	else
+	{
+		AddError(TEXT("the weighted build has no amplitudes"));
+	}
+	TestTrue(FString::Printf(TEXT("a weighted amplitude is Amplitude * SlopeWeight (worst %g)"), Worst), Worst <= 1e-3f);
 	return true;
 }
 

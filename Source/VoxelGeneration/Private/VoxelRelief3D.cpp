@@ -5,6 +5,7 @@
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelGenerationShared.ush"
+#include "VoxelNoise.h"
 
 float FVoxelRelief3DParams::ReachBelow() const
 {
@@ -69,4 +70,64 @@ FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& 
 	Params.WaterMargin = FMath::Max(S.WaterMargin, 0.0f);
 	Params.bSuppressUnderSea = S.bSuppressUnderSea;
 	return Params;
+}
+
+float FVoxelRelief3D::Noise(const FVoxelRelief3DParams& Relief, const FVector& Origin, const FVector3f& Offset)
+{
+	FVoxelNoiseParams Params;
+	Params.NoiseType = EVoxelNoiseType::Simplex;
+	Params.Seed = Relief.Seed;
+	Params.Frequency = Relief.Frequency;
+	Params.Octaves = Relief.Octaves;
+	Params.Lacunarity = VOXELGEN_RELIEF_LACUNARITY;
+	Params.Persistence = VOXELGEN_RELIEF_PERSISTENCE;
+	// The vertical scale multiplies the height of the origin and of the offset, as the cave layers' does
+	const FVector ScaledOrigin(Origin.X, Origin.Y, Origin.Z * Relief.VerticalScale);
+	const FVector3f ScaledOffset(Offset.X, Offset.Y, Offset.Z * Relief.VerticalScale);
+	return FMath::Clamp(FVoxelNoise::FBM3D(ScaledOrigin, ScaledOffset, Params), -1.0f, 1.0f);
+}
+
+float FVoxelRelief3D::RegionMask(const FVoxelRelief3DParams& Relief, const FVector& Origin, const FVector3f& Offset)
+{
+	if (!Relief.bRegionMask)
+	{
+		return 1.0f;
+	}
+	FVoxelNoiseParams Params;
+	Params.NoiseType = EVoxelNoiseType::Simplex;
+	Params.Seed = Relief.MaskSeed;
+	Params.Frequency = Relief.MaskFrequency;
+	Params.Octaves = VOXELGEN_RELIEF_MASK_OCTAVES;
+	Params.Lacunarity = VOXELGEN_RELIEF_LACUNARITY;
+	Params.Persistence = VOXELGEN_RELIEF_PERSISTENCE;
+	// Sampled at z = 0 (the column's), whatever the origin's and the offset's heights
+	const float M = 0.5f + 0.5f * FVoxelNoise::FBM3D(FVector(Origin.X, Origin.Y, 0.0), FVector3f(Offset.X, Offset.Y, 0.0f), Params);
+	const float Low = Relief.MaskThreshold - Relief.MaskFade;
+	const float High = Relief.MaskThreshold + Relief.MaskFade;
+	if (High <= Low)
+	{
+		return M >= Relief.MaskThreshold ? 1.0f : 0.0f;
+	}
+	const float T = FMath::Clamp((M - Low) / (High - Low), 0.0f, 1.0f);
+	return T * T * (3.0f - 2.0f * T);
+}
+
+float FVoxelRelief3D::SlopeWeight(const FVoxelRelief3DParams& Relief, float Slope)
+{
+	if (!Relief.bSlopeWeight)
+	{
+		return 1.0f;
+	}
+	const float Range = FMath::Max(Relief.SlopeWeightFull - Relief.SlopeWeightStart, UE_SMALL_NUMBER);
+	const float T = FMath::Clamp((Slope - Relief.SlopeWeightStart) / Range, 0.0f, 1.0f);
+	return FMath::Lerp(Relief.MinSlopeWeight, 1.0f, T * T * (3.0f - 2.0f * T));
+}
+
+float FVoxelRelief3D::SeaKeep(const FVoxelRelief3DParams& Relief, float Height, bool bWaterLevel, float WaterLevel)
+{
+	if (!Relief.bSuppressUnderSea || !bWaterLevel)
+	{
+		return 1.0f;
+	}
+	return FMath::Clamp((Height - WaterLevel) / FMath::Max(Relief.WaterMargin, UE_SMALL_NUMBER), 0.0f, 1.0f);
 }
