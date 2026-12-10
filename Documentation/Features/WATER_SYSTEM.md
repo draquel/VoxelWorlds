@@ -405,7 +405,9 @@ lies under the level; the footprint does not draw the shore, it keeps the body's
   relief reads it for its keep weight: the relief returns from 0 at a body's edge over the relief's `WaterMargin`
   (`WORLD_MODES.md`, "The 3D relief"), so a lake's or a river's bed is left as the height makes it. On a world with the relief a
   chunk's generation request gathers the bodies over its box grown by that margin, so a chunk near a body carries the
-  body though its own water is one level; `UVoxelChunkManager::FindChunkWaterReader` still makes a reader only where one
+  body though its own water is one level, and a reader of the chunk's voxels gathers as wide
+  (`FVoxelRelief3D::GrowWaterGatherBox`; scatter's `UVoxelChunkManager::GatherWaterLevelsForChunkReader`, the chunk's box
+  grown by two voxels and the margin); `UVoxelChunkManager::FindChunkWaterReader` still makes a reader only where one
   level does not hold over the chunk's own box, which gives each of its own columns the same level as the request's
   rows.
 

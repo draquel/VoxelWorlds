@@ -303,7 +303,11 @@ scan reads the height or what lies past the chunk:
   `FVoxelRelief3D::AmplitudeBoundAt` times 1 + |Bias|), less 1.5 voxels. Test `Scatter.Relief3D.TopsAreSurface`: over the
   relief carving at a bias of -0.5, at least 95 % of the columns' topmost points are not underground (all of them in
   the run that added it); with the test as it was, under 80 %.
-- **The voxels past the chunk** come from `GenerateVoxelAt`, which takes the relief as the chunk loop does.
+- **The voxels past the chunk** come from `GenerateVoxelAt`, which takes the relief as the chunk loop does. The
+  extraction's water levels (`FScatterExtractionContext::Water`) are gathered over the chunk's box grown by two voxels
+  and, on a relief world, by the relief's `WaterMargin` (`UVoxelChunkManager::GatherWaterLevelsForChunkReader`), so the
+  reach and the voxels it reads beside a lake, a pond or a river reach weigh the column with the bodies the chunk was
+  generated with (`Streaming.Relief3D.ReaderWaterNearLake`).
 - **Nothing grows under a roof** (D230 (a)). A point that is underground within its column's reach of the height (from
   the height less the reach below to the height plus the reach above, a voxel more each way) lies under an overhang
   or in a hollow the relief made, not in a cave: it is flagged `FVoxelSurfacePoint::bIsUnderRelief`, and
@@ -315,9 +319,10 @@ scan reads the height or what lies past the chunk:
   is a roof: the point is underground and flagged. Test `Scatter.Relief3D.NothingUnderARoof`: at a bias of 0, by brute
   force over the generated voxels, every point within the reach under a roof is flagged, its roof in its own chunk or
   past its top face (114 such points, 35 of them with the roof past the face), and no point under open sky is; cave
-  floors under the reach are not flagged. The scan costs a chunk that cuts a band about 0.21 ms of extraction (0.17 to
-  0.39 ms in the test that measured it: 2,819 columns scanned, 24,367 voxels read, 1.2 % of the columns found a roof),
-  about 1.5 % of that chunk's generation; in the chord bench the game thread's time was no higher on the relief worlds,
+  floors under the reach are not flagged. The scan cost a chunk that cuts a band about 0.21 ms of extraction, 0.172 to
+  0.385 ms, measured while it was built (2,819 columns scanned, 24,367 voxels read, 1.2 % of the columns found a roof),
+  about 1.5 % of that chunk's generation; the timing loop was removed afterwards, so no current test reproduces the
+  figure; in the chord bench the game thread's time was no higher on the relief worlds,
   and the bench's reports carry no scatter timing of their own, so the scan's cost there is not measured. Past the first voxel layer over the face the scan reads
   generated voxels: only that layer has the chunk above's edits applied (`GatherFaceLayerEdits`), so a roof the player
   dug away from the second layer up still flags the floor under it (G369).

@@ -824,7 +824,8 @@ writes them from a control file's `terrain_shape.relief3d`.
   region mask, the slope weight, the sea term and the keep weight:
   - the region mask (`FVoxelRelief3D::RegionMask`): M = 0.5 + 0.5 x a two-octave 2D fBm at the column, through
     smoothstep(threshold - fade, threshold + fade, M), so a world has outcrop regions and plain ground; 1 with the mask
-    off. At the defaults the relief dies away over a few hundred metres at a region's edge, with no line or step;
+    off. At the defaults the relief dies away over a few hundred metres at a region's edge; at the one edge looked at in
+    a world (`T2_Relief18Masked`) it showed no line or step;
   - the slope weight (`FVoxelRelief3D::SlopeWeight`): from `MinSlopeWeight` on gentle ground to 1, a smoothstep of the
     height's slope (its gradient's length) from `SlopeWeightStart` to `SlopeWeightFull`: crags on cliffs, little on
     meadows; 1 with it off;
@@ -840,7 +841,12 @@ writes them from a control file's `terrain_shape.relief3d`.
     (`FVoxelChunkReliefColumns`, from the request's zones, the chunk's line segments and valley columns and the
     request's water bodies); `FVoxelRelief3D::KeepAt` gives the same weight at a point. On a relief world a chunk's
     request gathers the water bodies over its box grown by `WaterMargin`, so a chunk near a body carries it though its
-    own water is one level.
+    own water is one level. A reader of the chunk's voxels must weigh a column with the same bodies: the water it hands
+    `KeepAt`, `AmplitudeBoundAt` and `FVoxelSurfaceQuery::GenerateVoxelAt` is gathered over its points' box grown by
+    `WaterMargin` (`FVoxelRelief3D::GrowWaterGatherBox`, which the request's gather uses too). Scatter's is
+    `UVoxelChunkManager::GatherWaterLevelsForChunkReader`: the chunk's box grown by two voxels (the points on and past
+    its faces) and, on a relief world, by the margin (`Streaming.Relief3D.ReaderWaterNearLake`: a lake 300 uu past a
+    chunk's face, the reader's amplitude bound and voxels the chunk's and its neighbour's).
 
   `FVoxelRelief3D::AmplitudeBoundAt` is the product without the slope weight and the sea term, the most a column's
   amplitude can be, for the readers that need a column's reach at a point (scatter).
@@ -868,8 +874,9 @@ writes them from a control file's `terrain_shape.relief3d`.
   relief's hollows; it takes no noise sample and is continuous across columns as the amplitude fades. Where the
   amplitude is 0 nothing changes. This departs from the design's wording, the lesser of the depth under the height and
   the field, which let a cave lie one or two voxels under a hollow at the band's edge (579 carved voxels in the test
-  that found it); it is open for the user's word as D232. Its size: a cave starts up to one amplitude deeper under a
-  relief column (18 m at the defaults), and a layer with a `MaxDepth` carves a thinner range there. In the timing
+  that found it); it is open for the user's word as D232. Its size: a cave starts Amplitude x (1 - Bias) deeper under a
+  relief column, one amplitude at a bias of 0 (18 m at the defaults) and up to two at a bias of -1; a layer with a
+  `MaxDepth` keeps its thickness, its whole range moved down by the same distance. In the timing
   test's near-surface chunks with the region mask off the caves' work fell from about 6.1 ms a chunk to 0.7 ms, so
   relief ground has far fewer caves near the surface.
 - **The single-voxel reader and the window.** `FVoxelSurfaceQuery::GenerateVoxelAt` gives a chunk's voxel on a relief
