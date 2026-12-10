@@ -362,8 +362,8 @@ float FInfinitePlaneWorldMode::GetDensityAt(const FVector& WorldPos, int32 LODLe
 
 The generators make a voxel's density from that distance over one voxel (`SignedDistanceToDensity`). On a world whose
 terrain shape has the steep-face density on ("Terrain shape" below) they divide it first, within 8.07 voxels of the
-surface, by the column's slope divisor, so the ramp runs across a steep face rather than straight up; the surface does
-not move.
+surface, by the column's slope divisor, so the ramp runs across a steep face rather than straight up; in each column
+the surface does not move.
 
 ### Streaming window and LOD
 
@@ -755,16 +755,21 @@ Since the plan's T1 it holds one setting, the steep face's density.
 - **The setting.** `bSlopeCorrectedDensity`. It is read on the plane and the island when the meshing is not cubic
   (`FVoxelTerrainShape::UsesSlopeCorrectedDensity`, D220): `FVoxelWorldModeFactory::Create` sets it on the mode
   (`IVoxelWorldMode::UsesSlopeCorrectedDensity`) and `FillGenerationRequest` on each generation request
-  (`FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity`). `Scripts/setup_demo_world.py` makes a world's asset from
-  its control file's `terrain_shape`.
+  (`FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity`). It is read when a world starts: the chunk manager's world
+  mode takes it when the mode is created, and each generation request reads the asset; changing the asset while a
+  world is live is not supported. `Scripts/setup_demo_world.py` makes a world's asset from its control file's
+  `terrain_shape`.
 - **The density.** Without it the density is the vertical distance to the height over one voxel, so across a face
   steeper than about 63 degrees a horizontal edge of the grid crosses the surface between two saturated voxels and the
   smooth meshers put its vertex mid-edge: a washboard of steps a voxel high (G361). With it, a voxel within 8.07 voxels
   of its column's height (`VOXELGEN_DENSITY_REACH_VOXELS`) takes the distance over the column's slope divisor,
   `sqrt(1 + min(Gx^2 + Gy^2, 64))` (`FVoxelTerrainShape::SlopeDivisor`; `VOXELGEN_MAX_DENSITY_SLOPE` 8, about 83
   degrees), Gx and Gy the central differences of the heights of the column's four neighbours over two voxel sizes:
-  the distance to the surface rather than straight up. The surface does not move (the zero is where it was), and a
-  face steeper than the clamp degrades toward the old ramp. Past 8.07 voxels the density is saturated whatever the
+  the distance to the surface rather than straight up. In each column the surface does not move (the zero is where it
+  was), and a face steeper than the clamp degrades toward the old ramp. Between two columns of different slope a
+  mesher's crossing on the edge joining them moves by a fraction of a voxel, since its two densities are divided
+  differently: for divisors 2 and 4 at equal distances either side it moves from the edge's middle to two thirds along
+  it, 0.17 of a voxel. Past 8.07 voxels the density is saturated whatever the
   slope, so nothing further changes. The CPU generator reads each column's divisor from its heights worked out once
   per column, the chunk's and one voxel outside it (`FVoxelColumnHeights::SlopeDivisors`, `MarginHeights`; the
   valleys' and lines' segment lists and the chunk manager's conditioning gather one voxel wider); the density shader

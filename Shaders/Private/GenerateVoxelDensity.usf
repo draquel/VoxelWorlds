@@ -564,9 +564,9 @@ void MainCS(
 
         // The density from the signed distance. With the steep-face density, near the surface, the distance over the
         // slope divisor of the column's four neighbours' heights (FVoxelColumnHeights' divisors), so across a steep face
-        // the density ramps across the face; the surface does not move. VOXELGEN_DENSITY_REACH_VOXELS or more from the
-        // height the density is saturated whatever the divisor, so the neighbours are sampled only nearer than that, in
-        // one loop (one inlined copy of the height for the four: FXC inlines every call).
+        // the density ramps across the face; in each column the surface does not move. VOXELGEN_DENSITY_REACH_VOXELS or
+        // more from the height the density is saturated whatever the divisor, so the neighbours are sampled only nearer
+        // than that, in one loop (one inlined copy of the height for the four: FXC inlines every call).
         const float SignedDistance = CalculateSignedDistance(WorldPos.z, TerrainHeight);
         float DensityDistance = SignedDistance;
         [branch]

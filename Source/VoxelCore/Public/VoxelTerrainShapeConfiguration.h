@@ -15,7 +15,11 @@ struct VOXELCORE_API FVoxelTerrainShapeSettings
 {
 	GENERATED_BODY()
 
-	/** The density ramps across a steep face, not straight up (D222): the signed distance over sqrt(1 + slope^2). */
+	/**
+	 * The density ramps across a steep face, not straight up (D222): the signed distance over sqrt(1 + slope^2). Read
+	 * when a world starts: the world mode takes it when it is created and each generation request reads the asset, so
+	 * changing it while a world is live is not supported.
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Steep faces")
 	bool bSlopeCorrectedDensity = false;
 

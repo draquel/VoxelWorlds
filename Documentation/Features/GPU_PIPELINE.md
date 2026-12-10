@@ -207,10 +207,13 @@ Generation on the GPU must equal the CPU's within float rounding. The `VoxelWorl
 `Generation.GPUNoiseGeneratorAsync` compare whole chunks and log a CRC per case. They need a real RHI: under
 `-nullrhi` they skip themselves, so run them in the editor (the project `CLAUDE.md`, "Running correctness tests").
 `GPUvsCPUSlopeDensityParity` holds the steep-face density to the CPU's at LOD 0, 1 and 2: the steep plane at voxel
-sizes 75 and 100 with its origin about 10 and 20 km out, the island's falloff edge, a valley's side and a levelled line
-on a grade, each also generated on the CPU without the flag to show the flag changes it; the steep plane at 75 takes a
-material threshold of 96 % for G363 (the CPU's and the shader's material bands without biomes differ at voxel sizes
-other than 100) and runs again with the flag off to show the flag makes the agreement no worse.
+sizes 75 and 100 with its origin about 10 and 20 km out, the island's falloff edge, a valley's side, a levelled line
+on a grade, and the steep plane at 100 with the caves and a water level through the chunk (the cave carve on the
+divided density, the cave flags and the underwater test; the test asserts its CPU chunk holds a voxel a cave carved
+within the reach of the surface and a water voxel), six cases, each also generated on the CPU without the flag to show
+the flag changes it; the steep plane at 75 takes a material threshold of 96 % for G363 (the CPU's and the shader's
+material bands without biomes differ at voxel sizes other than 100) and runs again with the flag off to show the flag
+makes the agreement no worse.
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;
