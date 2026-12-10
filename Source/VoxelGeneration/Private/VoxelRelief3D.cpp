@@ -183,6 +183,23 @@ float FVoxelRelief3D::KeepAt(const IVoxelWorldMode& WorldMode, double X, double 
 	return KeepFromTerms(*Relief, ZoneKeep, LineProfile, ValleyWeight, WaterDistance);
 }
 
+float FVoxelRelief3D::AmplitudeBoundAt(const IVoxelWorldMode& WorldMode, double X, double Y,
+	const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Water)
+{
+	const FVoxelRelief3DParams* Relief = WorldMode.GetRelief3D();
+	if (!Relief)
+	{
+		return 0.0f;
+	}
+	// The column's mask at (X, Y): the column's position as the origin, no offset
+	const float Mask = RegionMask(*Relief, FVector(X, Y, 0.0), FVector3f::ZeroVector);
+	if (Mask <= 0.0f)
+	{
+		return 0.0f;
+	}
+	return Relief->Amplitude * Mask * KeepAt(WorldMode, X, Y, Conditioning, Water);
+}
+
 bool FVoxelRelief3D::InBand(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude)
 {
 	if (Amplitude <= 0.0f)

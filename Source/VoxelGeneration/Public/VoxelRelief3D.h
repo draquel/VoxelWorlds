@@ -147,6 +147,20 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	static float KeepAt(const IVoxelWorldMode& WorldMode, double X, double Y, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Water);
 
 	/**
+	 * Amplitude * RegionMask * KeepAt at a column: the most its amplitude can be (the slope weight and the sea term only
+	 * lower it). A column's amplitude (FVoxelColumnHeights::ReliefAmplitudes) is this times SlopeWeight and SeaKeep. The
+	 * keep weight is not read where the mask is 0.
+	 * @param WorldMode The world mode (its relief and its valley network)
+	 * @param X World X of the column
+	 * @param Y World Y of the column
+	 * @param Conditioning The conditioning there (null: none)
+	 * @param Water The water levels there (the sea alone: no body)
+	 * @return The bound, in uu; 0 on a world with no relief
+	 */
+	static float AmplitudeBoundAt(const IVoxelWorldMode& WorldMode, double X, double Y,
+		const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Water);
+
+	/**
 	 * The water term's MaxDistance, as KeepFromTerms reads it: the margin, and at least a unit so a point outside a body
 	 * is told from one inside with a margin of 0.
 	 * @param Relief The parameters

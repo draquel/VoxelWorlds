@@ -305,6 +305,14 @@ public:
 	 * Y (four more GetGeneratedSurface samples with Conditioning), as the chunk makes it; the depth below the surface and
 	 * the cave carve keep the vertical distance. Without the flag, or past the reach, no extra sample is taken.
 	 *
+	 * On a world with the 3D relief (IVoxelWorldMode::GetRelief3D) the column's amplitude is FVoxelRelief3D::AmplitudeBoundAt
+	 * times the sea term (Water's sea) and the slope weight (from the same four neighbour heights, taken only when the
+	 * weight is on and the voxel is within the bound's band). A voxel in its column's band (FVoxelRelief3D::InBand) takes
+	 * the relief's field, over its gradient's length within the density's reach (the relief's noise at the voxel and at its
+	 * six neighbours a voxel away, the height's gradient from the neighbour heights): 7 noise samples, 1 beyond the reach,
+	 * none outside the band. In a column whose amplitude is over 0 the cave carve reads FVoxelRelief3D::CaveDepthVoxels,
+	 * in the band and under it, with no noise. A world without the relief takes none of this.
+	 *
 	 * @param WorldMode World mode
 	 * @param WorldPos The voxel's sample position, as generation samples it
 	 * @param VoxelSize Voxel size (depths are in voxels)
@@ -312,7 +320,8 @@ public:
 	 * @param Conditioning The conditioning there, or null: the generated surface when Surface is null, and the minimum
 	 *        cave depth under its lines (FVoxelConditioning::GetMinCaveDepthAt) in either case
 	 * @param Caves The world's cave configuration when its caves are on, else null
-	 * @param Water The world's water levels (UVoxelChunkManager::GetWaterLevels), sampled at the position
+	 * @param Water The world's water levels (UVoxelChunkManager::GetWaterLevels), sampled at the position; with the
+	 *        relief its sea and its bodies also weigh the column's amplitude
 	 * @param bEnableBiomes Whether the world's biomes are on (the planet's biome for the cave overrides)
 	 * @param BiomeHint The biome generation gives the position (a heightmap column's, which its chunk's voxels carry), or
 	 *        -1: on a planet derived from its climate when a cave override needs it, behind
