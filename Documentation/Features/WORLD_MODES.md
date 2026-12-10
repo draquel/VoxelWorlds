@@ -360,6 +360,11 @@ float FInfinitePlaneWorldMode::GetDensityAt(const FVector& WorldPos, int32 LODLe
 }
 ```
 
+The generators make a voxel's density from that distance over one voxel (`SignedDistanceToDensity`). On a world whose
+terrain shape has the steep-face density on ("Terrain shape" below) they divide it first, within 8.07 voxels of the
+surface, by the column's slope divisor, so the ramp runs across a steep face rather than straight up; the surface does
+not move.
+
 ### Streaming window and LOD
 
 - **Vertical window from the terrain** (D8): every chunk column streams its own surface slab (the world mode's
@@ -739,6 +744,45 @@ also generates hydrology has a river on every valley's floor (`WATER_SYSTEM.md`,
   does. A valley river's bed steps a block a column at most (`WATER_SYSTEM.md`, "Valley rivers").
 - **The survey.** `voxel.World.Valleys.Survey` builds a window's tiles (a planet's every tile) and logs the nodes,
   sinks, breaches, valley links and length and the longest valley (`Documentation/EDITOR_CONSOLE_GUIDE.md`).
+
+## Terrain shape
+
+A world configuration that names a `UVoxelTerrainShapeConfiguration` (`UVoxelWorldConfiguration::TerrainShapeConfiguration`;
+`Documentation/TERRAIN_VARIETY_PLAN.md` at the project root, D220-D222) opts in to its settings
+(`FVoxelTerrainShapeSettings`); a world that names none, or names one with every setting off, generates what it did.
+Since the plan's T1 it holds one setting, the steep face's density.
+
+- **The setting.** `bSlopeCorrectedDensity`. It is read on the plane and the island when the meshing is not cubic
+  (`FVoxelTerrainShape::UsesSlopeCorrectedDensity`, D220): `FVoxelWorldModeFactory::Create` sets it on the mode
+  (`IVoxelWorldMode::UsesSlopeCorrectedDensity`) and `FillGenerationRequest` on each generation request
+  (`FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity`). `Scripts/setup_demo_world.py` makes a world's asset from
+  its control file's `terrain_shape`.
+- **The density.** Without it the density is the vertical distance to the height over one voxel, so across a face
+  steeper than about 63 degrees a horizontal edge of the grid crosses the surface between two saturated voxels and the
+  smooth meshers put its vertex mid-edge: a washboard of steps a voxel high (G361). With it, a voxel within 8.07 voxels
+  of its column's height (`VOXELGEN_DENSITY_REACH_VOXELS`) takes the distance over the column's slope divisor,
+  `sqrt(1 + min(Gx^2 + Gy^2, 64))` (`FVoxelTerrainShape::SlopeDivisor`; `VOXELGEN_MAX_DENSITY_SLOPE` 8, about 83
+  degrees), Gx and Gy the central differences of the heights of the column's four neighbours over two voxel sizes:
+  the distance to the surface rather than straight up. The surface does not move (the zero is where it was), and a
+  face steeper than the clamp degrades toward the old ramp. Past 8.07 voxels the density is saturated whatever the
+  slope, so nothing further changes. The CPU generator reads each column's divisor from its heights worked out once
+  per column, the chunk's and one voxel outside it (`FVoxelColumnHeights::SlopeDivisors`, `MarginHeights`; the
+  valleys' and lines' segment lists and the chunk manager's conditioning gather one voxel wider); the density shader
+  works out the four neighbours' heights in the voxel's thread (`GpuHeightmapHeightAt`, `SlopeDensityDivisor`;
+  `GPU_PIPELINE.md`); the single-voxel reader (`FVoxelSurfaceQuery::GenerateVoxelAt`) samples the four neighbours'
+  surfaces. The three run the same arithmetic in the same order (`Generation.GPUvsCPUSlopeDensityParity`,
+  `Generation.SlopeDensity.VoxelAtMatchesChunk`).
+- **What does not read it.** Caves, the materials, the ores, the water and the depth under the surface keep the
+  vertical distance (a cave carve still subtracts from the divided density near the surface). The height itself, and
+  so every reader of the height (the far field, the map, the surface queries' heights, POI placement and the roads),
+  is unchanged. A planet or a block world that names the asset generates as before, and
+  `FInfinitePlaneWorldMode::GetDensityAt` above stays the vertical distance.
+- **Saves.** The fingerprint gains `TerrainShape=<version>:<hash of the settings>` (`FVoxelTerrainShape::GetFingerprintTerm`)
+  where the flag is read, so a save made without it is refused; a world with none, the flag off, a planet or a block
+  world keeps its fingerprint, and `GenerationVersion` does not move.
+- **The meshers** are unchanged: across the face a horizontal edge now crosses the surface on the ramp, so its vertex
+  lands on the surface (`Meshing.SteepFace.MarchingCubes`, `.DualContouring`; `MARCHING_CUBES_MESHING.md`,
+  `DUAL_CONTOURING.md`).
 
 ---
 

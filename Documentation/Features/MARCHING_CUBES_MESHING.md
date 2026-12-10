@@ -195,7 +195,8 @@ in the voxel layer (bands; G62). Where the voxels on the ramp do not span three 
 Tests `Meshing.CrossingGradient.Planes`, `Streaming.{Planet,Plane}.GradientBands`.
 
 **Normals at a stride (G61).** Generated density saturates a voxel either side of the surface
-(`SignedDistanceToDensity`), so taps `Stride` voxels apart read 0 or 255 on every axis the surface crosses between them:
+(`SignedDistanceToDensity`; along local up, or across the face on a world whose terrain shape has the steep-face
+density on, `WORLD_MODES.md`, "Terrain shape"), so taps `Stride` voxels apart read 0 or 255 on every axis the surface crosses between them:
 at LOD 2 each gradient component is a sign and the normal snaps toward one of the 26 cube directions (a bright ring on
 planets, streaks on heightmap slopes). So at stride > 1 an edge vertex's normal is LOD 0's (`CalculateShadingNormal`) at
 the voxel crossing on its edge nearest it (`CalculateEdgeShadingNormal`: the edge walked from its min end in voxel steps). It is a function of the

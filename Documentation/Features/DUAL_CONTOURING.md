@@ -139,7 +139,8 @@ Each cell owns three edges emanating from its minimum corner in the +X, +Y, and 
 5. Append the edge index to a compact valid-edge list (used by Pass 3)
 
 **Crossings at a stride (G80).** Generated density saturates a voxel either side of the surface
-(`SignedDistanceToDensity`), so a crossing interpolated between two samples a stride apart lands toward the edge's
+(`SignedDistanceToDensity`; along local up, or across the face on a world whose terrain shape has the steep-face
+density on, `WORLD_MODES.md`, "Terrain shape"), so a crossing interpolated between two samples a stride apart lands toward the edge's
 middle whatever the surface does between them: LOD 1 and 2 would be terraced a stride apart, the "ribs" visible in
 their own shadows under a low sun. At a stride the crossing is LOD 0's on the edge: the first voxel step along it that
 changes sign, interpolated within that step (`VoxelLODCrossing::FindVoxelCrossing`), and its QEF normal is the fitted

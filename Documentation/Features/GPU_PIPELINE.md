@@ -73,9 +73,18 @@ The shader classes are declared in `Source/VoxelGeneration/Private/VoxelGenerati
 `MainCS` generates at the base voxel size whatever the chunk's LOD (the LOD stride is applied by the meshers, as on
 the CPU). Per voxel, in the CPU generator's order:
 
-1. **Terrain.** On a heightmap world (InfinitePlane, IslandBowl, cubic on either) the terrain noise at the chunk's
-   noise origin plus the voxel's offset (`NoiseOrigins`, MP4), continentalness, the island falloff, the conditioning
-   lines and zones, then the signed distance to the surface. On a planet the radial height along the voxel's direction
+1. **Terrain.** On a heightmap world (InfinitePlane, IslandBowl, cubic on either) the column's height
+   (`GpuHeightmapHeightAt`, in the CPU's order, `FVoxelColumnHeights`): the terrain noise at the chunk's noise origin
+   plus the column's offset (`NoiseOrigins`, MP4), continentalness, the island falloff, the valleys, the conditioning
+   lines and zones; then the signed distance to the surface. With the steep-face density (`SlopeCorrectedDensity`,
+   from the request's `bSlopeCorrectedDensity`; `WORLD_MODES.md`, "Terrain shape"), a voxel within
+   `VOXELGEN_DENSITY_REACH_VOXELS` (8.07) voxels of the height works out the heights of its column's four neighbours
+   too, one `[loop]` over `SlopeNeighbourOffsets` calling the same helper with the neighbour's column index (-1 and
+   `ChunkSize` included, its position formed as a voxel's), and divides the distance by `SlopeDensityDivisor`
+   (`WorldModeSDF.ush`, `FVoxelTerrainShape::SlopeDivisor`'s operations in the same order) before
+   `SignedDistanceToDensity`; the depth under the surface, the materials and the caves keep the undivided distance.
+   Two copies of the height are inlined (the centre's and the loop's): FGenerateVoxelDensityCS compiled in 0.56 s for
+   SM6 (DXC) and 12.12 s for SM5 (FXC) after the change (the terrain variety plan's T1). On a planet the radial height along the voxel's direction
    (`SphericalPlanet.ush`), with the planet's lines and zones.
 
    **Conditioning lines** (`ConditioningLines.ush`; `WORLD_MODES.md`, "Conditioning lines"). The upload builds the
@@ -194,9 +203,14 @@ server process"). `-VoxelForceCPU` and
 
 Generation on the GPU must equal the CPU's within float rounding. The `VoxelWorlds.Generation.GPUvsCPU*Parity` tests
 (`Material`, `BlendDither`, `IslandBowl`, `Caves`, `NoiseType`, `Water`, `OreVariant`, `Spherical`, `ClimateShaping`,
-`Line`, `WaterBodies`) and
+`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, and `GPUvsCPUValleyPlanetParity`) and
 `Generation.GPUNoiseGeneratorAsync` compare whole chunks and log a CRC per case. They need a real RHI: under
 `-nullrhi` they skip themselves, so run them in the editor (the project `CLAUDE.md`, "Running correctness tests").
+`GPUvsCPUSlopeDensityParity` holds the steep-face density to the CPU's at LOD 0, 1 and 2: the steep plane at voxel
+sizes 75 and 100 with its origin about 10 and 20 km out, the island's falloff edge, a valley's side and a levelled line
+on a grade, each also generated on the CPU without the flag to show the flag changes it; the steep plane at 75 takes a
+material threshold of 96 % for G363 (the CPU's and the shader's material bands without biomes differ at voxel sizes
+other than 100) and runs again with the flag off to show the flag makes the agreement no worse.
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;
