@@ -250,4 +250,15 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @return DepthUnderHeightVoxels - Amplitude * (1 - Bias) / VoxelSize
 	 */
 	static float CaveDepthVoxels(const FVoxelRelief3DParams& Relief, float DepthUnderHeightVoxels, float Amplitude, float VoxelSize);
+
+	/**
+	 * The solid components of a volume that are not joined (6-connected) to its bottom layer and do not touch a side face:
+	 * rock that floats (the survey's count). Solid[X + Y * Size.X + Z * Size.X * Size.Y]; OutSizes gets one voxel count per
+	 * component. A component touching the top face is counted: the survey's volume reaches over the highest ground.
+	 * @param Solid One byte per voxel, non-zero where the voxel is solid
+	 * @param Size The volume's size in voxels
+	 * @param OutSizes Reset, then one voxel count per floating component
+	 * @return The number of floating components (OutSizes.Num())
+	 */
+	static int32 CountFloatingComponents(TConstArrayView<uint8> Solid, const FIntVector& Size, TArray<int32>& OutSizes);
 };

@@ -2640,4 +2640,53 @@ bool FVoxelRelief3DSurfaceInsideSlabTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DFloatingCountTest,
+	"VoxelWorlds.Generation.Relief3D.FloatingCount",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DFloatingCountTest::RunTest(const FString& Parameters)
+{
+	const FIntVector Size(8, 8, 8);
+	TArray<uint8> Solid;
+	Solid.Init(0, Size.X * Size.Y * Size.Z);
+	const auto Fill = [&](int32 X0, int32 X1, int32 Y0, int32 Y1, int32 Z0, int32 Z1)
+	{
+		for (int32 Z = Z0; Z <= Z1; ++Z)
+		{
+			for (int32 Y = Y0; Y <= Y1; ++Y)
+			{
+				for (int32 X = X0; X <= X1; ++X)
+				{
+					Solid[X + Y * Size.X + Z * Size.X * Size.Y] = 1;
+				}
+			}
+		}
+	};
+	Fill(0, 7, 0, 7, 0, 1);  // the ground: a slab two layers thick
+	Fill(3, 4, 3, 4, 4, 5);  // a 2 x 2 x 2 cube in the air at the centre: floats
+	Fill(0, 1, 3, 4, 4, 5);  // a cube in the air touching a side face: held by the volume's edge
+	Fill(6, 6, 6, 6, 2, 4);  // a pillar standing on the slab
+	TArray<int32> Sizes;
+	TestEqual(TEXT("one floating component"), FVoxelRelief3D::CountFloatingComponents(Solid, Size, Sizes), 1);
+	TestEqual(TEXT("one size"), Sizes.Num(), 1);
+	TestEqual(TEXT("the cube's eight voxels"), Sizes.Num() == 1 ? Sizes[0] : -1, 8);
+
+	// Voxels that touch nothing by a face are components of their own (6-connected)
+	Fill(5, 5, 5, 5, 6, 6);
+	Fill(2, 2, 2, 2, 6, 6);
+	Sizes.Reset();
+	TestEqual(TEXT("two more singles are floating"), FVoxelRelief3D::CountFloatingComponents(Solid, Size, Sizes), 3);
+	Sizes.Sort();
+	TestTrue(TEXT("sizes 1, 1, 8"), Sizes.Num() == 3 && Sizes[0] == 1 && Sizes[1] == 1 && Sizes[2] == 8);
+
+	TArray<uint8> Air;
+	Air.Init(0, Size.X * Size.Y * Size.Z);
+	TArray<uint8> Full;
+	Full.Init(1, Size.X * Size.Y * Size.Z);
+	TestEqual(TEXT("all air: none"), FVoxelRelief3D::CountFloatingComponents(Air, Size, Sizes), 0);
+	TestEqual(TEXT("all air: no sizes"), Sizes.Num(), 0);
+	TestEqual(TEXT("all solid: none"), FVoxelRelief3D::CountFloatingComponents(Full, Size, Sizes), 0);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

@@ -252,3 +252,57 @@ float FVoxelRelief3D::CaveDepthVoxels(const FVoxelRelief3DParams& Relief, float 
 {
 	return DepthUnderHeightVoxels - Amplitude * (1.0f - Relief.Bias) / VoxelSize;
 }
+
+int32 FVoxelRelief3D::CountFloatingComponents(TConstArrayView<uint8> Solid, const FIntVector& Size, TArray<int32>& OutSizes)
+{
+	OutSizes.Reset();
+	const int64 Total = static_cast<int64>(Size.X) * Size.Y * Size.Z;
+	if (Size.X <= 0 || Size.Y <= 0 || Size.Z <= 0 || static_cast<int64>(Solid.Num()) != Total)
+	{
+		return 0;
+	}
+	const int32 LayerSize = Size.X * Size.Y;
+	TBitArray<> Seen(false, static_cast<int32>(Total));
+	TArray<int32> Stack;
+	for (int32 Start = 0; Start < Total; ++Start)
+	{
+		if (!Solid[Start] || Seen[Start])
+		{
+			continue;
+		}
+		// Flood the component from its first voxel, noting whether it reaches the bottom layer or a side face
+		int32 Count = 0;
+		bool bHeld = false;
+		Seen[Start] = true;
+		Stack.Reset();
+		Stack.Add(Start);
+		while (!Stack.IsEmpty())
+		{
+			const int32 Index = Stack.Pop(EAllowShrinking::No);
+			++Count;
+			const int32 Z = Index / LayerSize;
+			const int32 X = (Index % LayerSize) % Size.X;
+			const int32 Y = (Index % LayerSize) / Size.X;
+			bHeld |= Z == 0 || X == 0 || X == Size.X - 1 || Y == 0 || Y == Size.Y - 1;
+			const auto Visit = [&](int32 Neighbour)
+			{
+				if (Solid[Neighbour] && !Seen[Neighbour])
+				{
+					Seen[Neighbour] = true;
+					Stack.Add(Neighbour);
+				}
+			};
+			if (X > 0) { Visit(Index - 1); }
+			if (X < Size.X - 1) { Visit(Index + 1); }
+			if (Y > 0) { Visit(Index - Size.X); }
+			if (Y < Size.Y - 1) { Visit(Index + Size.X); }
+			if (Z > 0) { Visit(Index - LayerSize); }
+			if (Z < Size.Z - 1) { Visit(Index + LayerSize); }
+		}
+		if (!bHeld)
+		{
+			OutSizes.Add(Count);
+		}
+	}
+	return OutSizes.Num();
+}

@@ -1533,6 +1533,18 @@ public:
 	const IVoxelWorldMode* GetWorldMode() const { return WorldMode.Get(); }
 
 	/**
+	 * The generation request the streaming sends for a chunk at LOD 0 (world mode, biomes, caves, the water bodies and the
+	 * conditioning gathered over it): a diagnostic reads the voxels the world would fill the chunk with from it.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param OutRequest The filled request
+	 */
+	void GetGenerationRequestForChunk(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest& OutRequest) const
+	{
+		BuildChunkGenerationRequest(ChunkCoord, 0, OutRequest);
+	}
+
+	/**
 	 * Get the scatter manager.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Voxel|ChunkManager")
