@@ -72,10 +72,11 @@
 //   chunks); plane_all_relief and island_all_relief (the DigestExtra worlds' chunks); plane_live_relief and
 //   plane_live_slopedensity (the plane_all world with its valleys, line, zone and lake taken out, over every chunk
 //   layer the band reaches, with the relief and with the flag alone); plane_world_masked_relief,
-//   plane_world_slope_relief and plane_world_slopedensity (the plane_live world with the relief at its settings'
-//   defaults and the region mask on, the same with the slope weight on, and the flag alone, over 100 chunk columns on
-//   a 10 x 10 lattice one every 19 chunks, each through every layer the band reaches: a default world's mean, the
-//   budget's figure); the same three with the caves off on both sides (plane_world_nocaves_*), and
+//   plane_world_slope_relief, plane_world_slopemid_relief and plane_world_slopedensity (the plane_live world with the
+//   relief at its settings' defaults and the region mask on, the same with the slope weight on, the slope weight with
+//   its minimum at 0.5, and the flag alone, over 100 chunk columns on a 10 x 10 lattice one every 19 chunks, each
+//   through every layer the band reaches: a default world's mean, the budget's figure); the same four with the caves
+//   off on both sides (plane_world_nocaves_*), and
 //   plane_live_nocaves_relief / plane_live_nocaves_slopedensity: the relief's noise cost without the caves' saving
 //   under live columns. With the environment variable VOXEL_RELIEF_TIMING_FLAG_FIRST=1 the flag side of each pair runs
 //   first. "[ReliefStats] <case> ..." gives each relief case's live columns, columns of keep 0 (and with the valleys
@@ -2114,6 +2115,20 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("plane_world: the slope weight resolves on, the region mask on"),
 				WorldSlope.Relief3D.bEnabled && WorldSlope.Relief3D.bRegionMask && WorldSlope.Relief3D.bSlopeWeight);
 
+			// The slope weight with its minimum at 0.5 (a middle candidate between the slope weight's default 0.25 and
+			// none), the mask on: the gentle ground keeps half the amplitude
+			UVoxelTerrainShapeConfiguration* SlopeMidAsset = NewObject<UVoxelTerrainShapeConfiguration>();
+			SlopeMidAsset->Settings.Relief3D.bEnabled = true;
+			SlopeMidAsset->Settings.Relief3D.bSlopeWeight = true;
+			SlopeMidAsset->Settings.Relief3D.MinSlopeWeight = 0.5f;
+			UVoxelWorldConfiguration* SlopeMidConfig = DuplicateObject<UVoxelWorldConfiguration>(DefaultConfig, GetTransientPackage());
+			SlopeMidConfig->TerrainShapeConfiguration = SlopeMidAsset;
+			FVoxelNoiseGenerationRequest WorldSlopeMid = WorldRelief;
+			WorldSlopeMid.Relief3D = FVoxelRelief3D::MakeParams(*SlopeMidConfig);
+			TestTrue(TEXT("plane_world: the slope weight at minimum 0.5 resolves on, the region mask on"),
+				WorldSlopeMid.Relief3D.bEnabled && WorldSlopeMid.Relief3D.bRegionMask && WorldSlopeMid.Relief3D.bSlopeWeight
+				&& FMath::IsNearlyEqual(WorldSlopeMid.Relief3D.MinSlopeWeight, 0.5f));
+
 			constexpr int32 Lattice = 10;
 			constexpr int32 Step = 19;
 			TArray<FIntVector> WorldChunks;
@@ -2186,11 +2201,14 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			};
 			TimeAgainstFlag(TEXT("plane_world_masked_relief"), WorldRelief, TEXT("plane_world_slopedensity"), WorldFlag);
 			TimeCase(TEXT("plane_world_slope_relief"), WorldSlope, WorldChunks);
+			TimeCase(TEXT("plane_world_slopemid_relief"), WorldSlopeMid, WorldChunks);
 			TimeAgainstFlag(TEXT("plane_world_nocaves_masked_relief"), WithoutCaves(WorldRelief), TEXT("plane_world_nocaves_slopedensity"),
 				WorldFlagNoCaves);
 			TimeCase(TEXT("plane_world_nocaves_slope_relief"), WithoutCaves(WorldSlope), WorldChunks);
+			TimeCase(TEXT("plane_world_nocaves_slopemid_relief"), WithoutCaves(WorldSlopeMid), WorldChunks);
 			LogReliefStats(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
 			LogReliefStats(TEXT("plane_world_slope_relief"), WorldSlope, WorldChunks);
+			LogReliefStats(TEXT("plane_world_slopemid_relief"), WorldSlopeMid, WorldChunks);
 			if (bFlagFirst)
 			{
 				TimeCase(TEXT("plane_live_nocaves_slopedensity"), WithoutCaves(WithRelief(Live, false)), LiveChunks);
