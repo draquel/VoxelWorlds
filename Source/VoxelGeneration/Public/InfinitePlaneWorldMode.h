@@ -137,6 +137,13 @@ public:
 	/** The 3D relief (the terrain variety plan); a params with bEnabled false is stored as none */
 	virtual void SetRelief3D(const FVoxelRelief3DParams& InRelief) override { Relief3D = InRelief; }
 	virtual const FVoxelRelief3DParams* GetRelief3D() const override { return Relief3D.bEnabled ? &Relief3D : nullptr; }
+	/**
+	 * How far the ground can lie from the terrain height in a column: the relief's ReachBelow() and ReachAbove() when
+	 * the world has the relief, 0 and 0 when it has none.
+	 *
+	 * @param OutBelow How far the ground can lie under the height, in uu
+	 * @param OutAbove How far the ground can lie over the height, in uu
+	 */
 	virtual void GetReliefReach(float& OutBelow, float& OutAbove) const override
 	{
 		OutBelow = Relief3D.bEnabled ? Relief3D.ReachBelow() : 0.0f;

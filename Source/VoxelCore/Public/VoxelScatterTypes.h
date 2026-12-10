@@ -164,13 +164,6 @@ struct VOXELCORE_API FChunkSurfaceData
 	/** Average spacing between sample points */
 	float AveragePointSpacing = 100.0f;
 
-	/**
-	 * Diagnostics of the 3D relief's roof scan (the column scan looks past the chunk's top face for ground the relief made
-	 * over a column's topmost point): the columns that scanned and the voxels read. 0 on a world with no relief.
-	 */
-	int32 ReliefRoofScanColumns = 0;
-	int32 ReliefRoofScanReads = 0;
-
 	FChunkSurfaceData() = default;
 
 	explicit FChunkSurfaceData(const FIntVector& InChunkCoord)

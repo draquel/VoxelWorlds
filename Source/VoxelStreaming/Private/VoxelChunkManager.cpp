@@ -4222,8 +4222,11 @@ FVoxelChunkWaterReader* UVoxelChunkManager::FindChunkWaterReader(const FIntVecto
 		}
 	}
 
-	// The chunk's request's own gather and test (BuildChunkGenerationRequest): a reader where the request carried the
-	// bodies, none where it kept the one level.
+	// The water over the chunk's own box: a reader where one level does not hold over it, none where it does. This is
+	// the request's gather and test on a world without the 3D relief (BuildChunkGenerationRequest). On a relief world the
+	// request gathers over the box grown by the relief's water margin, so it can carry the bodies for a chunk whose own
+	// water is uniform; that chunk gets no reader here, and the one level answers for each of its own columns as the
+	// request's rows do.
 	TSharedPtr<FVoxelChunkWaterReader> Reader;
 	FVoxelWaterLevels Gathered = GatherWaterLevelsForChunk(ChunkCoord);
 	if (!Gathered.GetRange(GetChunkWorldBox(ChunkCoord)).bUniform)

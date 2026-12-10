@@ -2991,11 +2991,9 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 					const double ScanTopZ = ColumnTerrainHeight + ReliefReachAbove + VoxelSize;
 					if (ChunkTopWorldZ <= ScanTopZ)
 					{
-						++OutSurfaceData.ReliefRoofScanColumns;
 						// A crossing in the top layer has already read the voxel on the top face
 						for (int32 ScanZ = Z + 1 < ChunkSize ? ChunkSize : ChunkSize + 1; ChunkWorldOrigin.Z + ScanZ * VoxelSize <= ScanTopZ; ++ScanZ)
 						{
-							++OutSurfaceData.ReliefRoofScanReads;
 							const FVoxelData Above = Context.GetVoxelOutsideChunk(FIntVector(X, Y, ScanZ),
 								ChunkWorldOrigin + FVector(X * VoxelSize, Y * VoxelSize, ScanZ * VoxelSize), VoxelSize, Voxel.BiomeID, &ColumnTerrainHeight);
 							if (Above.IsSolid())

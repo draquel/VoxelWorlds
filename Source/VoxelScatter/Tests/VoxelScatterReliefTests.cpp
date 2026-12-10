@@ -30,8 +30,7 @@
 //   relief and every cave layer from 40 voxels, over the chunk columns X, Y 0..1 down to six layers under the band, the cave
 //   floors under the reach are not flagged. By brute force over the generated voxels (and those of the layer over the
 //   band): every point within the reach with solid ground over it up to the column's height plus its reach above is
-//   flagged, its roof in its own chunk or past its top face (at least 10 of these); no point under open sky is. An info
-//   line "[ReliefScatterTiming]" gives the extraction's median time a chunk and a surface chunk and the roof scan's counts.
+//   flagged, its roof in its own chunk or past its top face (at least 10 of these); no point under open sky is.
 // Pure: the extractor on chunks generated on the CPU.
 // ---------------------------------------------------------------------------
 
@@ -98,11 +97,6 @@ namespace VoxelScatterReliefTestUtils
 	{
 		/** Every chunk's voxels, and those of the layer over the highest, by chunk coordinate */
 		TMap<FIntVector, TArray<FVoxelData>> Voxels;
-		/** The chunks extracted, in order */
-		TArray<FIntVector> Extracted;
-		/** The roof scan's columns and voxel reads, summed (FChunkSurfaceData) */
-		int64 ScanColumns = 0;
-		int64 ScanReads = 0;
 	};
 
 	/**
@@ -112,7 +106,7 @@ namespace VoxelScatterReliefTestUtils
 	 * @param Columns The chunk columns along X and along Y
 	 * @param ExtraLayersBelow Chunk layers added under the lowest
 	 * @param Out The points
-	 * @param OutExtraction Optional: the voxels (the layer over the highest generated too, not extracted), the chunks and the scan's counts
+	 * @param OutExtraction Optional: the voxels (the layer over the highest generated too, not extracted)
 	 * @return Whether every chunk generated
 	 */
 	bool ExtractChunks(const FReliefWorld& World, int32 Columns, int32 ExtraLayersBelow, TArray<FExtracted>& Out, FExtraction* OutExtraction = nullptr)
@@ -160,17 +154,11 @@ namespace VoxelScatterReliefTestUtils
 						{
 							continue; // the brute force's layer over the band
 						}
-						OutExtraction->Extracted.Add(Request.ChunkCoord);
 					}
 					const FVector Origin = Request.GetChunkWorldPosition();
 					FChunkSurfaceData Surface;
 					UVoxelScatterManager::ExtractChunkSurfacePoints(false, Voxels, Request.ChunkCoord, Origin, N, VoxelSize, VoxelSize, {},
 						World.Context, Surface);
-					if (OutExtraction)
-					{
-						OutExtraction->ScanColumns += Surface.ReliefRoofScanColumns;
-						OutExtraction->ScanReads += Surface.ReliefRoofScanReads;
-					}
 					for (const FVoxelSurfacePoint& Point : Surface.SurfacePoints)
 					{
 						FExtracted& E = Out.AddDefaulted_GetRef();
@@ -419,46 +407,6 @@ bool FVoxelScatterReliefNothingUnderARoofTest::RunTest(const FString& Parameters
 		TestTrue(FString::Printf(TEXT("at least 10 of them have their roof past their chunk's top face (%d)"), PastFace), PastFace >= 10);
 		TestEqual(TEXT("no point under open sky is flagged"), OpenSkyFlagged, 0);
 		TestEqual(TEXT("every point's column is decided"), Unknown, 0);
-
-		// The extraction's cost: each chunk extracted five times, its median; the chunks the roof scan runs in (it scans a
-		// column, or the chunk has a point not underground: the surface chunks) apart
-		constexpr int32 Repetitions = 5;
-		TArray<TArray<double>> Times;
-		Times.SetNum(Extraction.Extracted.Num());
-		TArray<bool> Affected;
-		Affected.Init(false, Extraction.Extracted.Num());
-		for (int32 Repetition = 0; Repetition < Repetitions; ++Repetition)
-		{
-			for (int32 Chunk = 0; Chunk < Extraction.Extracted.Num(); ++Chunk)
-			{
-				const FIntVector Coord = Extraction.Extracted[Chunk];
-				FVoxelNoiseGenerationRequest Request = World.Request;
-				Request.ChunkCoord = Coord;
-				FChunkSurfaceData Timed;
-				const double Start = FPlatformTime::Seconds();
-				UVoxelScatterManager::ExtractChunkSurfacePoints(false, Extraction.Voxels.FindChecked(Coord), Coord, Request.GetChunkWorldPosition(), N,
-					VoxelSize, VoxelSize, {}, World.Context, Timed);
-				Times[Chunk].Add((FPlatformTime::Seconds() - Start) * 1000.0);
-				if (Repetition == 0)
-				{
-					Affected[Chunk] = Timed.ReliefRoofScanColumns > 0
-						|| Timed.SurfacePoints.ContainsByPredicate([](const FVoxelSurfacePoint& P) { return !P.bIsUnderground; });
-				}
-			}
-		}
-		double AllMs = 0.0, AffectedMs = 0.0;
-		int32 AffectedChunks = 0;
-		for (int32 Chunk = 0; Chunk < Times.Num(); ++Chunk)
-		{
-			Times[Chunk].Sort();
-			const double Median = Times[Chunk][Repetitions / 2];
-			AllMs += Median;
-			AffectedMs += Affected[Chunk] ? Median : 0.0;
-			AffectedChunks += Affected[Chunk] ? 1 : 0;
-		}
-		AddInfo(FString::Printf(TEXT("[ReliefScatterTiming] chunks=%d ms_per_chunk=%.4f surface_chunks=%d ms_per_surface_chunk=%.4f scan_columns=%lld scan_reads=%lld"),
-			Times.Num(), Times.Num() > 0 ? AllMs / Times.Num() : 0.0, AffectedChunks, AffectedChunks > 0 ? AffectedMs / AffectedChunks : 0.0,
-			Extraction.ScanColumns, Extraction.ScanReads));
 	}
 
 	// Cave floors under the reach: plane_caves with the relief at bias 0 and every layer from 40 voxels, so a cave lies at

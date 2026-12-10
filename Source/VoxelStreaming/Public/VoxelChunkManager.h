@@ -1534,7 +1534,9 @@ public:
 
 	/**
 	 * The generation request the streaming sends for a chunk at LOD 0 (world mode, biomes, caves, the water bodies and the
-	 * conditioning gathered over it): a diagnostic reads the voxels the world would fill the chunk with from it.
+	 * conditioning gathered over it): a diagnostic reads the voxels the world would fill the chunk with from it. It builds
+	 * the request as the streaming does, so it counts as a request: the request counters (GetNumWaterColumnRequests and
+	 * the requests built) go up with each call. Game thread.
 	 *
 	 * @param ChunkCoord The chunk
 	 * @param OutRequest The filled request
@@ -3347,7 +3349,10 @@ private:
 	mutable int32 LastChunkWaterReader = INDEX_NONE;
 	mutable uint32 ChunkWaterReaderClock = 0;
 
-	/** Generation requests that carried bodies (GetNumWaterColumnRequests) */
+	/**
+	 * Generation requests that carried bodies (GetNumWaterColumnRequests); on a world with the 3D relief this counts too
+	 * the chunks whose own water is uniform but which lie within the relief's water margin of a body
+	 */
 	mutable int64 WaterColumnRequests = 0;
 
 	/**
