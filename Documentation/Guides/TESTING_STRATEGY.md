@@ -181,6 +181,13 @@ its passes, and the mean and the meshes a second with four at once. It fails onl
 runs. The four-at-once figure is the one to read after a change to a mesher's working memory: a job bound by memory
 slows beside its own kind (G275).
 
+`VoxelWorlds.Generation.SlopeDensity.Timing` (`Source/VoxelGeneration/Tests/VoxelSlopeDensityTests.cpp`) and
+`VoxelWorlds.Generation.Relief3D.Timing` (`Source/VoxelGeneration/Tests/VoxelRelief3DTests.cpp`) run headless and log a
+`[GenTiming] <case> ms=<mean ms a chunk>` line per case; they assert nothing about the times. The relief's cases come in
+pairs over the same chunks, the 3D relief and the steep-face density alone, the relief side first; with the
+environment variable `VOXEL_RELIEF_TIMING_FLAG_FIRST=1` the other side of each pair runs first, to see whether the
+order moves a ratio. The header of each test file lists its cases.
+
 ## Test worlds and the garbage collector
 
 Tests that build worlds (`UWorld::CreateWorld`, then `DestroyWorld`) leave them to the garbage collector, and nothing

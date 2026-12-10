@@ -121,6 +121,21 @@ the CPU). Per voxel, in the CPU generator's order:
    and moves no height. The cave carve takes the depth (`GpuCaveCarve`'s `MinDepthUnderLines`: every layer's minimum
    depth is at least it), and the material step writes the band's material down to its depth after the height rules
    and before the cave-wall override and the ores, in the biome pipeline and in the depth-only one.
+
+   **The 3D relief** (`Relief3D.ush`; `WORLD_MODES.md`, "The 3D relief"). With `Relief3DEnabled` (a heightmap world with
+   the relief, from the request's `Relief3D`; one parameter a member the shader reads, `ReliefAmplitude` to
+   `ReliefSuppressUnderSea`, and the relief's and the mask's slots in `NoiseOrigins`) the heightmap branch works out the
+   column's amplitude in the CPU's order: the setting times the region mask, the sea term and the keep weight (the
+   table below), and the slope weight from the four neighbours' heights when it is on. The product without the slope
+   weight bounds the amplitude, so a voxel outside that bound's band samples no noise. A voxel in the band samples the
+   relief's noise once and takes the field; within the density's reach of the relief's surface it samples its six
+   neighbours' noise in one loop (one inlined copy of the noise) for the gradient and divides the field by the
+   gradient's length, beyond it takes the field alone; the material depth follows from the same field and gradient.
+   The four neighbours' heights are taken once for every reader that needs them (the steep face's divisor, the slope
+   weight, the field's gradient), and with the slope weight and the caves only in a voxel under the height of a column
+   whose bound is over 0. The cave depth of a column whose amplitude is over 0 is shifted by Amplitude x (1 - Bias), in
+   the band and under it (`ReliefCaveDepthVoxels`). Every function mirrors its `FVoxelRelief3D` twin operation for
+   operation. FGenerateVoxelDensityCS compiles in 13.35 s for SM5 (FXC) with the relief.
 2. **Biome blend** from temperature, moisture and continentalness, before the caves (the caves read the leading
    biome's cave overrides).
 3. **Caves**: `GpuCaveCarve` with the biome's overrides and the sea's minimum depth.
@@ -142,6 +157,12 @@ the CPU). Per voxel, in the CPU generator's order:
    cave depth over its footprint and deepens the caves' as a line's does. A chunk with one level uploads nothing: the
    parameter stands on the line data's buffer and nothing reads it.
    `VoxelWorlds.Generation.GPUvsCPUWaterBodiesParity` holds the two sides to each other.
+
+   **The relief's keep table.** On a world with the 3D relief the dispatch builds the chunk's keep weights with the
+   function the CPU generator uses (`FVoxelChunkReliefColumns::Build`: the request's zones, the chunk's line segments and
+   valley columns, the request's water bodies) on the render thread, beside the water columns, and uploads them once as
+   `ReliefKeepData`, a `StructuredBuffer<float>` of a weight a column (X + Y x the chunk size) with `ReliefKeepEnabled`
+   set. A chunk whose every column keeps 1 uploads nothing and reads 1.
 5. Pack density, material, biome and flags into one `uint` per voxel.
 
 ### Stage 2: Post-passes
@@ -203,7 +224,7 @@ server process"). `-VoxelForceCPU` and
 
 Generation on the GPU must equal the CPU's within float rounding. The `VoxelWorlds.Generation.GPUvsCPU*Parity` tests
 (`Material`, `BlendDither`, `IslandBowl`, `Caves`, `NoiseType`, `Water`, `OreVariant`, `Spherical`, `ClimateShaping`,
-`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, and `GPUvsCPUValleyPlanetParity`) and
+`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, `Relief3D`, and `GPUvsCPUValleyPlanetParity`) and
 `Generation.GPUNoiseGeneratorAsync` compare whole chunks and log a CRC per case. They need a real RHI: under
 `-nullrhi` they skip themselves, so run them in the editor (the project `CLAUDE.md`, "Running correctness tests").
 `GPUvsCPUSlopeDensityParity` holds the steep-face density to the CPU's at LOD 0, 1 and 2: the steep plane at voxel
@@ -214,6 +235,12 @@ within the reach of the surface and a water voxel), six cases, each also generat
 the flag changes it; the steep plane at 75 takes a material threshold of 96 % for G363 (the CPU's and the shader's
 material bands without biomes differ at voxel sizes other than 100) and runs again with the flag off to show the flag
 makes the agreement no worse.
+`GPUvsCPURelief3DParity` holds the 3D relief to the CPU's at LOD 0, 1 and 2 on nine cases: the plain relief, the region
+mask, a zone and a line, a valley, a lake, caves under a water level, the same with the slope weight, the island, and
+a shaped field; each is also generated on the CPU without the relief to show it changes the chunk. On DirectX 12 and
+DirectX 11 every case passes at the default thresholds (at most 85 voxels of the zone and line case's 32,768 differ in
+density, none by more than 2 steps), and its 27 lines joined the record
+(`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-10_t2a.txt`).
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;
