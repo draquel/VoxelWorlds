@@ -878,7 +878,8 @@ writes them from a control file's `terrain_shape.relief3d`.
   relief's hollows; it takes no noise sample and is continuous across columns as the amplitude fades. Where the
   amplitude is 0 nothing changes. This departs from the design's wording, the lesser of the depth under the height and
   the field, which let a cave lie one or two voxels under a hollow at the band's edge (579 carved voxels in the test
-  that found it); D232 keeps it (put to the user with the default on 2026-12-10). Its size: a cave starts Amplitude x
+  that found it); under D232 (a) it stands as built, put to the user with the default on 2026-12-10 and not
+  objected to, the user's word asked again before the terrain variety line lands. Its size: a cave starts Amplitude x
   (1 - Bias) deeper under a relief column, the column's amplitude at a bias of 0 (at most 18 m at the defaults, about
   6 m on average over the columns with relief, 607 uu, against 11.4 m with the region mask alone) and up to two
   amplitudes at a bias of -1; a layer with a
