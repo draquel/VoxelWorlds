@@ -2499,4 +2499,145 @@ bool FVoxelRelief3DVoxelAtTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DWindowTest,
+	"VoxelWorlds.Generation.Relief3D.Window",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DWindowTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	// Reach 1800 under the height, 1200 over it
+	const auto Reach = [](FVoxelTerrainShapeSettings& S)
+	{
+		S.Relief3D.bEnabled = true;
+		S.Relief3D.Amplitude = 1800.0f;
+		S.Relief3D.Bias = 0.0f;
+		S.Relief3D.AboveHeightPull = 1.5f;
+	};
+	const FVector2D MinXY(0.0, 0.0);
+	const FVector2D MaxXY(4800.0, 4800.0);
+
+	for (const EWorldMode Mode : { EWorldMode::InfinitePlane, EWorldMode::IslandBowl })
+	{
+		const TCHAR* Name = Mode == EWorldMode::IslandBowl ? TEXT("island") : TEXT("plane");
+		const UVoxelWorldConfiguration* ReliefConfig = MakeConfig(Mode, EMeshingMode::DualContouring, Reach);
+		const UVoxelWorldConfiguration* PlainConfig = MakeConfig(Mode, EMeshingMode::DualContouring, Nothing);
+		const TSharedRef<IVoxelWorldMode> ReliefMode = FVoxelWorldModeFactory::Create(*ReliefConfig);
+		const TSharedRef<IVoxelWorldMode> PlainMode = FVoxelWorldModeFactory::Create(*PlainConfig);
+
+		float Below = -1.0f, Above = -1.0f;
+		ReliefMode->GetReliefReach(Below, Above);
+		TestEqual(*FString::Printf(TEXT("%s: the reach under the height"), Name), Below, 1800.0f);
+		TestEqual(*FString::Printf(TEXT("%s: the reach over the height"), Name), Above, 1200.0f);
+		PlainMode->GetReliefReach(Below, Above);
+		TestEqual(*FString::Printf(TEXT("%s: no relief, no reach under"), Name), Below, 0.0f);
+		TestEqual(*FString::Printf(TEXT("%s: no relief, no reach over"), Name), Above, 0.0f);
+
+		const FFloatInterval Plain = PlainMode->GetSurfaceRange(MinXY, MaxXY, PlainConfig->GetNoiseParams());
+		const FFloatInterval Wide = ReliefMode->GetSurfaceRange(MinXY, MaxXY, ReliefConfig->GetNoiseParams());
+		TestEqual(*FString::Printf(TEXT("%s: the surface range's minimum falls by the reach under"), Name), Wide.Min, Plain.Min - 1800.0f, 0.5f);
+		TestEqual(*FString::Printf(TEXT("%s: the surface range's maximum rises by the reach over"), Name), Wide.Max, Plain.Max + 1200.0f, 0.5f);
+
+		const FVoxelWorldBounds PlainBounds = PlainMode->GetWorldBounds();
+		const FVoxelWorldBounds WideBounds = ReliefMode->GetWorldBounds();
+		TestEqual(*FString::Printf(TEXT("%s: the world's bounds fall by the reach under"), Name), WideBounds.MinZ, PlainBounds.MinZ - 1800.0f, 0.5f);
+		TestEqual(*FString::Printf(TEXT("%s: the world's bounds rise by the reach over"), Name), WideBounds.MaxZ, PlainBounds.MaxZ + 1200.0f, 0.5f);
+
+		float PlainMin = 0.0f, PlainMax = 0.0f, WideMin = 0.0f, WideMax = 0.0f;
+		PlainMode->GetAltitudeBounds(PlainMin, PlainMax);
+		ReliefMode->GetAltitudeBounds(WideMin, WideMax);
+		TestEqual(*FString::Printf(TEXT("%s: the altitude bounds fall by the reach under"), Name), WideMin, PlainMin - 1800.0f, 0.5f);
+		TestEqual(*FString::Printf(TEXT("%s: the altitude bounds rise by the reach over"), Name), WideMax, PlainMax + 1200.0f, 0.5f);
+	}
+
+	// A planet that names the relief generates without it: its range and bounds are the plain planet's
+	const UVoxelWorldConfiguration* ReliefPlanet = MakeConfig(EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, Reach);
+	const UVoxelWorldConfiguration* PlainPlanet = MakeConfig(EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, Nothing);
+	const TSharedRef<IVoxelWorldMode> ReliefPlanetMode = FVoxelWorldModeFactory::Create(*ReliefPlanet);
+	const TSharedRef<IVoxelWorldMode> PlainPlanetMode = FVoxelWorldModeFactory::Create(*PlainPlanet);
+	const FFloatInterval PlanetRange = ReliefPlanetMode->GetSurfaceRange(MinXY, MaxXY, ReliefPlanet->GetNoiseParams());
+	const FFloatInterval PlainPlanetRange = PlainPlanetMode->GetSurfaceRange(MinXY, MaxXY, PlainPlanet->GetNoiseParams());
+	TestEqual(TEXT("planet: the surface range's minimum is unchanged"), PlanetRange.Min, PlainPlanetRange.Min);
+	TestEqual(TEXT("planet: the surface range's maximum is unchanged"), PlanetRange.Max, PlainPlanetRange.Max);
+	TestEqual(TEXT("planet: the bounds' minimum is unchanged"), ReliefPlanetMode->GetWorldBounds().MinZ, PlainPlanetMode->GetWorldBounds().MinZ);
+	TestEqual(TEXT("planet: the bounds' maximum is unchanged"), ReliefPlanetMode->GetWorldBounds().MaxZ, PlainPlanetMode->GetWorldBounds().MaxZ);
+	float PlanetBelow = -1.0f, PlanetAbove = -1.0f;
+	ReliefPlanetMode->GetReliefReach(PlanetBelow, PlanetAbove);
+	TestTrue(TEXT("planet: no reach"), PlanetBelow == 0.0f && PlanetAbove == 0.0f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DSurfaceInsideSlabTest,
+	"VoxelWorlds.Generation.Relief3D.SurfaceInsideSlab",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DSurfaceInsideSlabTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	FVoxelNoiseGenerationRequest Base = VoxelGenerationTestRequests::MakeReliefPlane();
+	Base.bEnableCaves = false;
+	const TSharedRef<FInfinitePlaneWorldMode> Mode = MakeReliefMode(Base);
+	FVoxelNoiseGenerationRequest PlainRequest = Base;
+	PlainRequest.Relief3D.bEnabled = false;
+	const TSharedRef<FInfinitePlaneWorldMode> PlainMode = MakeReliefMode(PlainRequest);
+
+	const float ChunkWorldSize = Base.ChunkSize * Base.VoxelSize;
+	const double Slack = 1.5 * ChunkWorldSize;
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	int32 Mixed = 0, Outside = 0, ReliefOnly = 0;
+	bool bGenerated = true;
+	for (int32 CY = 0; CY <= 2; ++CY)
+	{
+		for (int32 CX = 0; CX <= 2; ++CX)
+		{
+			FVoxelNoiseGenerationRequest Request = Base;
+			Request.ChunkCoord = FIntVector(CX, CY, 0);
+			const FVector Origin = Request.GetChunkWorldPosition();
+			const FVector2D MinXY(Origin.X, Origin.Y);
+			const FVector2D MaxXY = MinXY + FVector2D(ChunkWorldSize, ChunkWorldSize);
+			const FFloatInterval Plain = PlainMode->GetSurfaceRange(MinXY, MaxXY, Request.NoiseParams);
+			const FFloatInterval Wide = Mode->GetSurfaceRange(MinXY, MaxXY, Request.NoiseParams);
+			// Every layer the relief's ground could reach, a chunk beyond them
+			const int32 FirstLayer = FMath::FloorToInt32((Plain.Min - Base.Relief3D.ReachBelow()) / ChunkWorldSize) - 1;
+			const int32 LastLayer = FMath::FloorToInt32((Plain.Max + Base.Relief3D.ReachAbove()) / ChunkWorldSize) + 1;
+			for (int32 Layer = FirstLayer; Layer <= LastLayer; ++Layer)
+			{
+				Request.ChunkCoord.Z = Layer;
+				TArray<FVoxelData> Voxels;
+				bGenerated &= Generator.GenerateChunkCPU(Request, Voxels);
+				bool bSolid = false, bAir = false;
+				for (const FVoxelData& Voxel : Voxels)
+				{
+					const bool bIsSolid = Voxel.Density >= VOXEL_SURFACE_THRESHOLD;
+					bSolid |= bIsSolid;
+					bAir |= !bIsSolid;
+				}
+				if (!(bSolid && bAir))
+				{
+					continue;
+				}
+				++Mixed;
+				const double Bottom = Request.GetChunkWorldPosition().Z;
+				const double Top = Bottom + ChunkWorldSize;
+				if (Top < Wide.Min - Slack || Bottom > Wide.Max + Slack)
+				{
+					++Outside;
+				}
+				if (Top < Plain.Min || Bottom > Plain.Max)
+				{
+					++ReliefOnly;
+				}
+			}
+		}
+	}
+	Generator.Shutdown();
+	AddInfo(FString::Printf(TEXT("%d chunks holding the surface; %d outside the widened range; %d outside the plain range (without the slack)"), Mixed, Outside, ReliefOnly));
+	TestTrue(TEXT("generation succeeds"), bGenerated);
+	TestTrue(TEXT("chunks hold the surface"), Mixed > 0);
+	TestEqual(TEXT("every chunk holding the surface is within the widened range"), Outside, 0);
+	TestTrue(TEXT("the relief puts chunks holding the surface outside the plain range (the test is not vacuous)"), ReliefOnly > 0);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

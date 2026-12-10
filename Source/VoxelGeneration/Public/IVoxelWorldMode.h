@@ -206,6 +206,16 @@ public:
 	virtual const FVoxelRelief3DParams* GetRelief3D() const { return nullptr; }
 
 	/**
+	 * How far the ground can lie from the terrain height in a column: under it and over it, in uu. 0, 0 by default; the plane
+	 * and the island give the relief's ReachBelow() and ReachAbove() when they have one. GetSurfaceRange and the heightmap
+	 * modes' GetWorldBounds widen by it, so a window made from them holds the relief's ground.
+	 *
+	 * @param OutBelow How far the ground can lie under the height
+	 * @param OutAbove How far the ground can lie over the height
+	 */
+	virtual void GetReliefReach(float& OutBelow, float& OutAbove) const { OutBelow = 0.0f; OutAbove = 0.0f; }
+
+	/**
 	 * Worst-case terrain bounds as altitudes above the datum (GetAltitude), over the whole world (spherical SP-A4; code
 	 * review CR2, CORE-26: the interface's one bounds method). Heightmap modes: their world-Z height bounds
 	 * (GetWorldBounds().MinZ / MaxZ, the authority for vertical chunk-culling) through GetAltitude (Z - SeaLevel); a
@@ -256,6 +266,12 @@ public:
 			Range.Max = FMath::Max(Range.Max, Height);
 		}
 		AddValleyFloorsToRange(MinXY, MaxXY, Range);
+		// The 3D relief puts the ground under and over the height by up to its reach; 0, 0 without one, which changes nothing
+		float ReachBelow = 0.0f;
+		float ReachAbove = 0.0f;
+		GetReliefReach(ReachBelow, ReachAbove);
+		Range.Min -= ReachBelow;
+		Range.Max += ReachAbove;
 		return Range;
 	}
 

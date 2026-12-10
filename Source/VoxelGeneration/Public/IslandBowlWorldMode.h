@@ -225,6 +225,11 @@ public:
 	/** The 3D relief (the terrain variety plan); a params with bEnabled false is stored as none */
 	virtual void SetRelief3D(const FVoxelRelief3DParams& InRelief) override { Relief3D = InRelief; }
 	virtual const FVoxelRelief3DParams* GetRelief3D() const override { return Relief3D.bEnabled ? &Relief3D : nullptr; }
+	virtual void GetReliefReach(float& OutBelow, float& OutAbove) const override
+	{
+		OutBelow = Relief3D.bEnabled ? Relief3D.ReachBelow() : 0.0f;
+		OutAbove = Relief3D.bEnabled ? Relief3D.ReachAbove() : 0.0f;
+	}
 
 	/**
 	 * This mode's vertical-cull bounds (GetWorldBounds' MinZ / MaxZ): the base continentalness extent, with the minimum

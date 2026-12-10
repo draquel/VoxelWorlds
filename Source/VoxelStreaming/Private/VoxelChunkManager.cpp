@@ -2440,7 +2440,12 @@ bool UVoxelChunkManager::QueryEditMergedSurfacePoint(const FVector& WorldPos, FV
 			// from an off-grid Z or (X, Y) placed the surface up to a voxel above the mesh, more on a slope (G165). The
 			// height at (X, Y) is the bilinear blend of the four grid columns around it, as the mesh between them is, and
 			// the normal that blend's slope.
-			const int32 Window = ChunkSize;
+			// The relief's ground can lie that far under or over the height: the window grows by the reach, either way (the
+			// larger of the two, which is the one under unless the world pulls the ground over the height steeper than 1)
+			float ReliefBelow = 0.0f;
+			float ReliefAbove = 0.0f;
+			WM->GetReliefReach(ReliefBelow, ReliefAbove);
+			const int32 Window = ChunkSize + FMath::CeilToInt(FMath::Max(ReliefBelow, ReliefAbove) / VoxelSize);
 			const int32 Count = 2 * Window + 1;
 			const FVector& Origin = Configuration->WorldOrigin;
 			const double GridX = (WorldPos.X - Origin.X) / VoxelSize;

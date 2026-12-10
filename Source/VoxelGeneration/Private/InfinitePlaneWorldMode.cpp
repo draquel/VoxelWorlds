@@ -211,6 +211,12 @@ FVoxelWorldBounds FInfinitePlaneWorldMode::GetWorldBounds() const
 	Bounds.Shape = EVoxelWorldBoundsShape::Unbounded;
 	Bounds.Center = FVector(0.0, 0.0, TerrainParams.SeaLevel);
 	GetTerrainHeightBounds(Bounds.MinZ, Bounds.MaxZ);
+	// The relief's ground lies under and over the height by up to its reach (0, 0 without one: nothing changes)
+	float ReachBelow = 0.0f;
+	float ReachAbove = 0.0f;
+	GetReliefReach(ReachBelow, ReachAbove);
+	Bounds.MinZ -= ReachBelow;
+	Bounds.MaxZ += ReachAbove;
 	return Bounds;
 }
 

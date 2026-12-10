@@ -101,6 +101,12 @@ FVoxelWorldBounds FIslandBowlWorldMode::GetWorldBounds() const
 		Bounds.OuterRadius = IslandParams.GetTotalExtent();
 	}
 	GetTerrainHeightBounds(Bounds.MinZ, Bounds.MaxZ);
+	// The relief's ground lies under and over the height by up to its reach (0, 0 without one: nothing changes)
+	float ReachBelow = 0.0f;
+	float ReachAbove = 0.0f;
+	GetReliefReach(ReachBelow, ReachAbove);
+	Bounds.MinZ -= ReachBelow;
+	Bounds.MaxZ += ReachAbove;
 	return Bounds;
 }
 
