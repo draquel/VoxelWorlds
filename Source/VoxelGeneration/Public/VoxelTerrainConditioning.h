@@ -156,6 +156,25 @@ struct VOXELGENERATION_API FVoxelConditioningZone
 		return GetWeightAtDistance(FMath::Sqrt(Dx * Dx + Dy * Dy));
 	}
 
+	/**
+	 * The zone's weight without its strength: 1 inside the inner radius, a smoothstep to 0 across the falloff, on the
+	 * distance GetWeightAt measures. A zone of strength 0 still has a profile. What stands on a pad keeps the 3D relief off
+	 * it (FVoxelRelief3D::KeepAt).
+	 * @param X World X
+	 * @param Y World Y
+	 * @return The profile in [0, 1]; 0 for a planet zone
+	 */
+	float GetProfileAt(double X, double Y) const
+	{
+		if (IsRadial())
+		{
+			return 0.0f;
+		}
+		const double Dx = X - Center.X;
+		const double Dy = Y - Center.Y;
+		return GetProfileAtDistance(FMath::Sqrt(Dx * Dx + Dy * Dy));
+	}
+
 	/** The weight at a distance from the centre: Strength inside InnerRadius, smoothstep to 0 across FalloffWidth, 0 beyond. */
 	float GetWeightAtDistance(double Dist) const
 	{
@@ -171,6 +190,26 @@ struct VOXELGENERATION_API FVoxelConditioningZone
 		const double T = (Dist - InnerRadius) / Falloff;        // 0 at inner edge, 1 at outer edge
 		const double S = 1.0 - (T * T * (3.0 - 2.0 * T));       // smoothstep 1 -> 0
 		return static_cast<float>(Strength * S);
+	}
+
+	/**
+	 * GetWeightAtDistance for a strength of 1.
+	 * @param Dist The distance from the centre
+	 * @return 1 inside InnerRadius, a smoothstep to 0 across FalloffWidth, 0 beyond
+	 */
+	float GetProfileAtDistance(double Dist) const
+	{
+		if (Dist <= InnerRadius)
+		{
+			return 1.0f;
+		}
+		const double Falloff = FMath::Max(1.0, static_cast<double>(FalloffWidth));
+		if (Dist >= static_cast<double>(InnerRadius) + Falloff)
+		{
+			return 0.0f;
+		}
+		const double T = (Dist - InnerRadius) / Falloff;
+		return static_cast<float>(1.0 - (T * T * (3.0 - 2.0 * T)));
 	}
 
 	/** XY world-space bounds of the zone's influence (center +/- (InnerRadius + FalloffWidth)). */
@@ -380,6 +419,16 @@ struct VOXELGENERATION_API FVoxelConditioning
 	 * @return The depth, 0 where no line asks for one
 	 */
 	float GetMinCaveDepthAt(double X, double Y) const;
+
+	/**
+	 * The largest profile of the heightmap lines that reach a heightmap (X, Y): each line's weight for a strength of 1 (1
+	 * on its core, a smoothstep to 0 across its falloff; FVoxelChunkLineSample::Profile in the generators), honouring
+	 * LeastHalfWidth as the height does. A road keeps the 3D relief off itself (FVoxelRelief3D::KeepAt).
+	 * @param X World X
+	 * @param Y World Y
+	 * @return The profile, 0 where no line reaches
+	 */
+	float GetLineProfileAt(double X, double Y) const;
 
 	/** GetMinCaveDepthAt along a planet direction. */
 	float GetMinCaveDepthOnSphere(const FVector& Direction, double PlanetRadius) const;

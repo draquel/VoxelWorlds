@@ -5,6 +5,9 @@
 #include "CoreMinimal.h"
 
 class UVoxelWorldConfiguration;
+class IVoxelWorldMode;
+class FVoxelWaterLevels;
+struct FVoxelConditioning;
 
 /**
  * The 3D relief as generation reads it: the settings of the terrain shape asset resolved for one world (the terrain
@@ -117,4 +120,37 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @return 1 unless bSuppressUnderSea and the world has a water level; else saturate((Height - WaterLevel) / WaterMargin)
 	 */
 	static float SeaKeep(const FVoxelRelief3DParams& Relief, float Height, bool bWaterLevel, float WaterLevel);
+
+	/**
+	 * The keep weight from its four terms, in this order: ZoneKeep (each zone's 1 - profile, multiplied); * (1 - LineProfile);
+	 * * (1 - smoothstep(VOXELGEN_RELIEF_VALLEY_FLOOR_WEIGHT, 1, ValleyWeight)); * smoothstep(0, WaterMargin, WaterDistance).
+	 * With a WaterMargin of 0 the water's term is 0 inside a body and 1 outside it.
+	 * @param Relief The parameters (WaterMargin)
+	 * @param ZoneKeep The product of 1 - FVoxelConditioningZone::GetProfileAt over the zones
+	 * @param LineProfile The lines' largest profile (FVoxelConditioning::GetLineProfileAt)
+	 * @param ValleyWeight The valleys' largest carve weight (FVoxelValleyNetwork::GetCarveWeightAt)
+	 * @param WaterDistance The distance to the nearest water body (FVoxelWaterLevels::GetDistanceToBodies)
+	 * @return 0 where the relief is suppressed, 1 where nothing stands
+	 */
+	static float KeepFromTerms(const FVoxelRelief3DParams& Relief, float ZoneKeep, float LineProfile, float ValleyWeight, float WaterDistance);
+
+	/**
+	 * The keep weight at a point, from the point forms (the zones' and the lines' of the conditioning, the world mode's
+	 * valley network, the water levels' distance to their bodies): what FVoxelChunkReliefColumns holds at that column.
+	 * @param WorldMode The world mode (its relief and its valley network)
+	 * @param X World X
+	 * @param Y World Y
+	 * @param Conditioning The conditioning there (null: none)
+	 * @param Water The water levels there (the sea alone: no body)
+	 * @return The weight; 1 when the world mode has no relief
+	 */
+	static float KeepAt(const IVoxelWorldMode& WorldMode, double X, double Y, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Water);
+
+	/**
+	 * The water term's MaxDistance, as KeepFromTerms reads it: the margin, and at least a unit so a point outside a body
+	 * is told from one inside with a margin of 0.
+	 * @param Relief The parameters
+	 * @return The distance to pass to FVoxelWaterLevels::GetDistanceToBodies
+	 */
+	static float WaterMaxDistance(const FVoxelRelief3DParams& Relief) { return FMath::Max(Relief.WaterMargin, 1.0f); }
 };

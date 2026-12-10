@@ -6,6 +6,7 @@
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelChunkValleySegments.h"
+#include "VoxelChunkReliefColumns.h"
 #include "VoxelTerrainShape.h"
 #include "IVoxelWorldMode.h"
 #include "InfinitePlaneWorldMode.h"
@@ -213,10 +214,14 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 
 	Out.SlopeDivisors.SetNumUninitialized(NumColumns);
 	const bool bRelief = Request.Relief3D.bEnabled;
+	// What stands on the height keeps the relief off it: each column's keep weight, from the line segments and the valley
+	// columns built above for the height
+	FVoxelChunkReliefColumns ReliefKeep;
 	if (bRelief)
 	{
 		Out.HeightGradients.SetNumUninitialized(NumColumns);
 		Out.ReliefAmplitudes.SetNumUninitialized(NumColumns);
+		FVoxelChunkReliefColumns::Build(Request, LineSegments, ValleyColumns, ReliefKeep);
 	}
 	for (int32 Y = 0; Y < ChunkSize; ++Y)
 	{
@@ -230,14 +235,16 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 			Out.SlopeDivisors[Column] = FVoxelTerrainShape::SlopeDivisor(HeightXMinus, HeightXPlus, HeightYMinus, HeightYPlus, VoxelSize);
 			if (bRelief)
 			{
-				// The unclamped central difference; the amplitude is the setting's, weighted by the region, the slope and the sea.
+				// The unclamped central difference; the amplitude is the setting's, weighted by the region, the slope, the sea
+				// and what stands on the height.
 				const FVector2f Gradient((HeightXPlus - HeightXMinus) / (2.0f * VoxelSize), (HeightYPlus - HeightYMinus) / (2.0f * VoxelSize));
 				Out.HeightGradients[Column] = Gradient;
 				const FVector3f Offset(static_cast<float>(X) * VoxelSize, static_cast<float>(Y) * VoxelSize, 0.0f);
 				Out.ReliefAmplitudes[Column] = Request.Relief3D.Amplitude
 					* FVoxelRelief3D::RegionMask(Request.Relief3D, ChunkWorldPos, Offset)
 					* FVoxelRelief3D::SlopeWeight(Request.Relief3D, Gradient.Size())
-					* FVoxelRelief3D::SeaKeep(Request.Relief3D, Out.Heights[Column], Request.bEnableWaterLevel, Request.WaterLevel);
+					* FVoxelRelief3D::SeaKeep(Request.Relief3D, Out.Heights[Column], Request.bEnableWaterLevel, Request.WaterLevel)
+					* ReliefKeep.Get(Column);
 			}
 		}
 	}

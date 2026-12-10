@@ -1020,6 +1020,30 @@ double FVoxelValleyNetwork::ApplyToHeight(double X, double Y, double Natural) co
 	return Evaluate(Reach, BY * Reach.Buckets + BX, FVector3f(static_cast<float>(Local.X), static_cast<float>(Local.Y), 0.0f), Natural);
 }
 
+float FVoxelValleyNetwork::GetCarveWeightAt(double X, double Y) const
+{
+	if (Ground.bRadial)
+	{
+		return 0.0f;
+	}
+	// ApplyToHeight's bucket, each of its segments' weight in the tile's frame
+	const FReach& Reach = FindReach(TileOf(CellOf(FVector2D(X, Y))));
+	const FVector2D Local = FVector2D(X, Y) - FVector2D(Reach.Origin.X, Reach.Origin.Y);
+	const int32 BX = FMath::Clamp(FMath::FloorToInt32(Local.X / Reach.BucketSize), 0, Reach.Buckets - 1);
+	const int32 BY = FMath::Clamp(FMath::FloorToInt32(Local.Y / Reach.BucketSize), 0, Reach.Buckets - 1);
+	const int32 Bucket = BY * Reach.Buckets + BX;
+	const FVector3f P(static_cast<float>(Local.X), static_cast<float>(Local.Y), 0.0f);
+	float Best = 0.0f;
+	for (int32 Item = Reach.First[Bucket]; Item < Reach.First[Bucket + 1]; ++Item)
+	{
+		const FVector4f* Rows = &Reach.Rows[Reach.Items[Item] * VoxelValleyCarve::SegmentStride];
+		float Weight = 0.0f, Floor = 0.0f;
+		VoxelValleyCarve::SegmentAt(P, Rows[0], Rows[1], Rows[2], Weight, Floor);
+		Best = FMath::Max(Best, Weight);
+	}
+	return Best;
+}
+
 double FVoxelValleyNetwork::ApplyToAltitude(const FVector& Direction, double Natural) const
 {
 	if (!Ground.bRadial || (Ground.bSea && Natural < Ground.SeaLevel))

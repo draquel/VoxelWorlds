@@ -33,8 +33,8 @@ struct VOXELGENERATION_API FVoxelColumnHeights
 	/** A column's height gradient, ((X+ - X-) / (2 * VoxelSize), (Y+ - Y-) / (2 * VoxelSize)), unclamped; empty unless Request.Relief3D.bEnabled. */
 	TArray<FVector2f> HeightGradients;
 	/**
-	 * Relief.Amplitude * RegionMask * SlopeWeight(|HeightGradient|) * SeaKeep, a column (the keep weight of the chunk's
-	 * water bodies and conditioning multiplies in later); empty unless Request.Relief3D.bEnabled.
+	 * Relief.Amplitude * RegionMask * SlopeWeight(|HeightGradient|) * SeaKeep * Keep, a column, Keep the chunk's keep
+	 * weight there (FVoxelChunkReliefColumns: its zones, lines, valleys and water bodies); empty unless Request.Relief3D.bEnabled.
 	 */
 	TArray<float> ReliefAmplitudes;
 

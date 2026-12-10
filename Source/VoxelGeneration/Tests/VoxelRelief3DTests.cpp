@@ -13,6 +13,10 @@
 #include "VoxelColumnHeights.h"
 #include "VoxelBiomeSnapshot.h"
 #include "InfinitePlaneWorldMode.h"
+#include "VoxelChunkReliefColumns.h"
+#include "VoxelChunkWaterColumns.h"
+#include "VoxelWaterLevels.h"
+#include "VoxelValleyNetwork.h"
 #include "VoxelGenerationTestRequests.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -25,6 +29,9 @@
 //   world have no term; the flag's term is unchanged.
 // - Generation.Relief3D.Params: the relief reaches the request and the world mode, with the flag, on the same worlds;
 //   the parameters resolved from the settings; an amplitude past the reach limit is clamped, with a warning.
+// - Generation.Relief3D.Keep.*: the keep weight (what stands on the height takes the relief's amplitude to 0): its four
+//   terms, and per kind (a zone, a line, a valley, a water body) the chunk's table against the point form.
+// - Generation.Relief3D.ColumnAmplitudes.Product: a column's amplitude is the product of every weight and the keep.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRelief3DTest
@@ -60,6 +67,75 @@ namespace VoxelRelief3DTest
 				S.Relief3D.bSuppressUnderSea = bSea;
 			});
 		return FVoxelRelief3D::MakeParams(*Config);
+	}
+
+	/**
+	 * How closely a chunk's keep table (chunk forms, float, the chunk's frame) and KeepAt (point forms, double) agree: 6.3e-6
+	 * at most measured (a valley's side; a zone, a lake and a floor agree exactly, a line within 4e-7), with headroom
+	 */
+	constexpr float KeepAgreement = 1e-4f;
+
+	/** A plane world mode of a request's terrain, carrying its relief and its valley network */
+	TSharedRef<FInfinitePlaneWorldMode> MakeReliefMode(const FVoxelNoiseGenerationRequest& Request)
+	{
+		const FWorldModeTerrainParams TerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight);
+		TSharedRef<FInfinitePlaneWorldMode> Mode = MakeShared<FInfinitePlaneWorldMode>(TerrainParams);
+		Mode->SetRelief3D(Request.Relief3D);
+		Mode->SetValleyNetwork(Request.Valleys);
+		return Mode;
+	}
+
+	/** @return A column's position, as FVoxelColumnHeights forms it: the chunk's origin plus X and Y times the voxel size */
+	FVector ColumnPosition(const FVoxelNoiseGenerationRequest& Request, int32 X, int32 Y)
+	{
+		return Request.GetChunkWorldPosition() + FVector(X * Request.VoxelSize, Y * Request.VoxelSize, 0.0f);
+	}
+
+	/** @return The worst difference between a chunk's table and KeepAt at each of its columns' positions */
+	float WorstTableVsPoint(const FVoxelNoiseGenerationRequest& Request, const FVoxelChunkReliefColumns& Table)
+	{
+		const TSharedRef<FInfinitePlaneWorldMode> Mode = MakeReliefMode(Request);
+		const FVoxelWaterLevels Water = Request.WaterBodies.IsValid() ? *Request.WaterBodies : FVoxelWaterLevels();
+		const int32 N = Request.ChunkSize;
+		float Worst = 0.0f;
+		for (int32 Y = 0; Y < N; ++Y)
+		{
+			for (int32 X = 0; X < N; ++X)
+			{
+				const FVector P = ColumnPosition(Request, X, Y);
+				const float Point = FVoxelRelief3D::KeepAt(*Mode, P.X, P.Y, &Request.Conditioning, Water);
+				Worst = FMath::Max(Worst, FMath::Abs(Table.Get(X + Y * N) - Point));
+			}
+		}
+		return Worst;
+	}
+
+	/** Reports how closely a table and KeepAt agree, and tests it against KeepAgreement */
+	void CheckAgreement(FAutomationTestBase& Test, const FString& What, float Worst)
+	{
+		Test.AddInfo(FString::Printf(TEXT("%s: the table and KeepAt differ by %g at most"), *What, Worst));
+		Test.TestTrue(FString::Printf(TEXT("%s: the table is KeepAt (worst %g)"), *What, Worst), Worst <= KeepAgreement);
+	}
+
+	/** @return How many of a table's columns hold exactly a value */
+	int32 CountKeep(const FVoxelChunkReliefColumns& Table, int32 NumColumns, float Value)
+	{
+		int32 Count = 0;
+		for (int32 Column = 0; Column < NumColumns; ++Column)
+		{
+			Count += Table.Get(Column) == Value ? 1 : 0;
+		}
+		return Count;
+	}
+
+	/** Builds a plane request's column heights */
+	void BuildPlaneColumns(const FVoxelNoiseGenerationRequest& Request, FVoxelColumnHeights& Out)
+	{
+		const FWorldModeTerrainParams TerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight);
+		FInfinitePlaneWorldMode Mode(TerrainParams);
+		Mode.SetBiomeContext(Request.BiomeConfiguration);
+		const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration);
+		FVoxelColumnHeights::Build(Request, Mode, Snapshot, Out);
 	}
 }
 
@@ -327,6 +403,326 @@ bool FVoxelRelief3DColumnAmplitudesTest::RunTest(const FString& Parameters)
 		AddError(TEXT("the weighted build has no amplitudes"));
 	}
 	TestTrue(FString::Printf(TEXT("a weighted amplitude is Amplitude * SlopeWeight (worst %g)"), Worst), Worst <= 1e-3f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DColumnAmplitudesProductTest,
+	"VoxelWorlds.Generation.Relief3D.ColumnAmplitudes.Product",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DColumnAmplitudesProductTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	// Every weight on: the region mask (a threshold of 0 and a wide fade, so it is between 0.5 and 1 here), the slope, the
+	// sea at 0 on hills either side of it, and a zone in the middle of the chunk.
+	FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeSteepPlane();
+	Request.bSlopeCorrectedDensity = true;
+	Request.Relief3D = MakeParamsWith(true, true, true);
+	Request.Relief3D.MaskThreshold = 0.0f;
+	Request.Relief3D.MaskFade = 0.5f;
+	Request.bEnableWaterLevel = true;
+	Request.WaterLevel = 0.0f;
+	Request.Conditioning.Zones.Add(FVoxelConditioningZone(FVector2D(1200.0, 1200.0), 300.0f, 600.0f, 500.0f, 1.0f));
+	const int32 N = Request.ChunkSize;
+
+	FVoxelColumnHeights Columns;
+	BuildPlaneColumns(Request, Columns);
+	FVoxelChunkReliefColumns Table;
+	FVoxelChunkReliefColumns::Build(Request, Table);
+	if (Columns.ReliefAmplitudes.Num() != N * N || Columns.HeightGradients.Num() != N * N)
+	{
+		AddError(TEXT("the build has no amplitudes"));
+		return false;
+	}
+	const FVector ChunkWorldPos = Request.GetChunkWorldPosition();
+	float Worst = 0.0f;
+	int32 Over = 0;
+	int32 Kept = 0;
+	for (int32 Y = 0; Y < N; ++Y)
+	{
+		for (int32 X = 0; X < N; ++X)
+		{
+			const int32 Column = X + Y * N;
+			const FVector3f Offset(static_cast<float>(X) * Request.VoxelSize, static_cast<float>(Y) * Request.VoxelSize, 0.0f);
+			const float Expected = Request.Relief3D.Amplitude
+				* FVoxelRelief3D::RegionMask(Request.Relief3D, ChunkWorldPos, Offset)
+				* FVoxelRelief3D::SlopeWeight(Request.Relief3D, Columns.HeightGradients[Column].Size())
+				* FVoxelRelief3D::SeaKeep(Request.Relief3D, Columns.Heights[Column], true, Request.WaterLevel)
+				* Table.Get(Column);
+			Worst = FMath::Max(Worst, FMath::Abs(Columns.ReliefAmplitudes[Column] - Expected));
+			Over += Columns.ReliefAmplitudes[Column] > 0.0f ? 1 : 0;
+			Kept += Table.Get(Column) == 0.0f ? 1 : 0;
+		}
+	}
+	TestTrue(FString::Printf(TEXT("an amplitude is Amplitude * RegionMask * SlopeWeight * SeaKeep * Keep (worst %g)"), Worst), Worst <= 1e-3f);
+	TestTrue(FString::Printf(TEXT("some columns keep an amplitude (%d)"), Over), Over > 0);
+	TestTrue(FString::Printf(TEXT("the zone takes some columns' to 0 (%d)"), Kept), Kept > 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DKeepTermsTest,
+	"VoxelWorlds.Generation.Relief3D.Keep.Terms",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DKeepTermsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	FVoxelRelief3DParams R = MakeParamsWith(false, false);
+	R.WaterMargin = 800.0f;
+	TestEqual(TEXT("nothing stands: 1"), FVoxelRelief3D::KeepFromTerms(R, 1.0f, 0.0f, 0.0f, R.WaterMargin), 1.0f);
+	TestEqual(TEXT("a zone's keep of 0"), FVoxelRelief3D::KeepFromTerms(R, 0.0f, 0.0f, 0.0f, R.WaterMargin), 0.0f);
+	TestEqual(TEXT("a line's profile of 1"), FVoxelRelief3D::KeepFromTerms(R, 1.0f, 1.0f, 0.0f, R.WaterMargin), 0.0f);
+	TestEqual(TEXT("a valley's floor"), FVoxelRelief3D::KeepFromTerms(R, 1.0f, 0.0f, 1.0f, R.WaterMargin), 0.0f);
+	TestEqual(TEXT("in a water body"), FVoxelRelief3D::KeepFromTerms(R, 1.0f, 0.0f, 0.0f, 0.0f), 0.0f);
+	TestEqual(TEXT("a valley weight of 0.5"), FVoxelRelief3D::KeepFromTerms(R, 1.0f, 0.0f, 0.5f, R.WaterMargin), 1.0f);
+	TestTrue(TEXT("a valley weight of 0.75"), FMath::IsNearlyEqual(FVoxelRelief3D::KeepFromTerms(R, 1.0f, 0.0f, 0.75f, R.WaterMargin), 0.5f, 1e-5f));
+	TestTrue(TEXT("400 uu from a body with a margin of 800"), FMath::IsNearlyEqual(FVoxelRelief3D::KeepFromTerms(R, 1.0f, 0.0f, 0.0f, 400.0f), 0.5f, 1e-5f));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DKeepZoneTest,
+	"VoxelWorlds.Generation.Relief3D.Keep.Zone",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DKeepZoneTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeMaterialParityRequest(nullptr);
+	Request.Relief3D = MakeParamsWith(false, false);
+	const FVoxelConditioningZone& Zone = Request.Conditioning.Zones[0];
+	const double Beyond = Zone.InnerRadius + Zone.FalloffWidth + 1.0;
+	const double Across = Zone.InnerRadius + 0.5 * Zone.FalloffWidth;
+	TestEqual(TEXT("the profile is 1 at the centre"), Zone.GetProfileAt(Zone.Center.X, Zone.Center.Y), 1.0f);
+	TestEqual(TEXT("the profile is 0 beyond the falloff"), Zone.GetProfileAt(Zone.Center.X + Beyond, Zone.Center.Y), 0.0f);
+	FVoxelConditioningZone Weak = Zone;
+	Weak.Strength = 0.0f;
+	TestEqual(TEXT("strength 0: the same profile at the centre"), Weak.GetProfileAt(Zone.Center.X, Zone.Center.Y), 1.0f);
+	TestEqual(TEXT("strength 0: the same profile across the falloff"), Weak.GetProfileAt(Zone.Center.X + Across, Zone.Center.Y),
+		Zone.GetProfileAt(Zone.Center.X + Across, Zone.Center.Y));
+	TestEqual(TEXT("strength 0: no weight"), Weak.GetWeightAt(Zone.Center.X, Zone.Center.Y), 0.0f);
+
+	FVoxelChunkReliefColumns Table;
+	FVoxelChunkReliefColumns::Build(Request, Table);
+	const int32 NumColumns = Request.ChunkSize * Request.ChunkSize;
+	TestEqual(TEXT("a weight a column"), Table.Keep.Num(), NumColumns);
+	TestTrue(TEXT("a column at 0"), CountKeep(Table, NumColumns, 0.0f) > 0);
+	TestTrue(TEXT("a column at 1"), CountKeep(Table, NumColumns, 1.0f) > 0);
+	const float Worst = WorstTableVsPoint(Request, Table);
+	CheckAgreement(*this, TEXT("the zone"), Worst);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DKeepLineTest,
+	"VoxelWorlds.Generation.Relief3D.Keep.Line",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DKeepLineTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeLineParityDiagonalRequest(nullptr);
+	Request.Relief3D = MakeParamsWith(false, false);
+	FVoxelChunkReliefColumns Table;
+	FVoxelChunkReliefColumns::Build(Request, Table);
+	const int32 N = Request.ChunkSize;
+	TestEqual(TEXT("a weight a column"), Table.Keep.Num(), N * N);
+	const FVoxelConditioningLine& Line = *Request.Conditioning.Lines[0];
+	int32 Core = 0, CoreWrong = 0, Outside = 0, OutsideWrong = 0;
+	for (int32 Y = 0; Y < N; ++Y)
+	{
+		for (int32 X = 0; X < N; ++X)
+		{
+			const FVector P = ColumnPosition(Request, X, Y);
+			const float Keep = Table.Get(X + Y * N);
+			FVoxelConditioningLineSample At;
+			const bool bReached = Line.Sample(P.X, P.Y, 0.0, At);
+			if (bReached && At.Distance <= At.HalfWidth - 1.0f)
+			{
+				++Core;
+				CoreWrong += Keep != 0.0f ? 1 : 0;
+			}
+			else if (!bReached || At.Distance >= At.HalfWidth + VoxelGenerationTestRequests::LineParity::Falloff + 1.0f)
+			{
+				++Outside;
+				OutsideWrong += Keep != 1.0f ? 1 : 0;
+			}
+		}
+	}
+	TestTrue(FString::Printf(TEXT("columns on the core (%d) and beyond the falloff (%d)"), Core, Outside), Core > 0 && Outside > 0);
+	TestEqual(TEXT("0 on the line's core"), CoreWrong, 0);
+	TestEqual(TEXT("1 beyond its falloff"), OutsideWrong, 0);
+	const float Worst = WorstTableVsPoint(Request, Table);
+	CheckAgreement(*this, TEXT("the line"), Worst);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DKeepValleyTest,
+	"VoxelWorlds.Generation.Relief3D.Keep.Valley",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DKeepValleyTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	VoxelGenerationTestRequests::FHeldRequest Held;
+	const VoxelGenerationTestRequests::FValleyParityWorld World(Held.Hold(VoxelGenerationTestRequests::MakeDefaultParityBiomes()));
+	FVoxelNoiseGenerationRequest Request;
+	if (!VoxelGenerationTestRequests::MakeValleyParityFloorRequest(World, Request))
+	{
+		AddError(TEXT("no valley floor found"));
+		return false;
+	}
+	Request.Relief3D = MakeParamsWith(false, false);
+	const int32 N = Request.ChunkSize;
+	FVoxelChunkReliefColumns Table;
+	FVoxelChunkReliefColumns::Build(Request, Table);
+	int32 Floor = 0;
+	float WorstFloor = 0.0f;
+	for (int32 Y = 0; Y < N; ++Y)
+	{
+		for (int32 X = 0; X < N; ++X)
+		{
+			const FVector P = ColumnPosition(Request, X, Y);
+			FVoxelValleySegment Segment;
+			if (World.Network->FindFloorAt(FVector(P.X, P.Y, 0.0), Segment) && Segment.TaperA >= 1.0f && Segment.TaperB >= 1.0f)
+			{
+				++Floor;
+				WorstFloor = FMath::Max(WorstFloor, Table.Get(X + Y * N));
+			}
+		}
+	}
+	TestTrue(FString::Printf(TEXT("columns on a floor at full taper (%d)"), Floor), Floor > 0);
+	TestTrue(FString::Printf(TEXT("0 on the floor (worst %g)"), WorstFloor), WorstFloor <= 1e-3f);
+	const float WorstFloorChunk = WorstTableVsPoint(Request, Table);
+	CheckAgreement(*this, TEXT("the floor"), WorstFloorChunk);
+
+	// A floor is kilometres wide: the chunk where the valley's side meets the hills, along X or Y from the floor's, has a
+	// column at 1 and a column under it.
+	bool bFound = false;
+	const FIntVector Directions[] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0) };
+	for (int32 Step = 1; Step <= 24 && !bFound; ++Step)
+	{
+		for (const FIntVector& Direction : Directions)
+		{
+			FVoxelNoiseGenerationRequest Side = Request;
+			Side.ChunkCoord = Request.ChunkCoord + Direction * Step;
+			FVoxelChunkReliefColumns SideTable;
+			FVoxelChunkReliefColumns::Build(Side, SideTable);
+			if (CountKeep(SideTable, N * N, 1.0f) > 0 && CountKeep(SideTable, N * N, 1.0f) < N * N)
+			{
+				bFound = true;
+				const float WorstSide = WorstTableVsPoint(Side, SideTable);
+				CheckAgreement(*this, FString::Printf(TEXT("the side (chunk %s)"), *Side.ChunkCoord.ToString()), WorstSide);
+				break;
+			}
+		}
+	}
+	TestTrue(TEXT("a chunk of the valley's side has a column at 1"), bFound);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DKeepWaterTest,
+	"VoxelWorlds.Generation.Relief3D.Keep.Water",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DKeepWaterTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	using namespace VoxelGenerationTestRequests;
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	FHeldRequest Held = MakeWaterBodies(Generator);
+	FVoxelNoiseGenerationRequest& Request = Held.Request;
+	Request.Relief3D = MakeParamsWith(false, false);
+	if (!Request.WaterBodies.IsValid())
+	{
+		AddError(TEXT("the lake's request carries no water bodies"));
+		return false;
+	}
+
+	// The lake: 10 x 10 cells of 150 uu from the footprint's corner
+	const FVoxelWaterLevels& Water = *Request.WaterBodies;
+	const FVector PlaneOrigin = WaterBodiesParity::PlaneOrigin();
+	const FVector FootMin(PlaneOrigin.X + WaterBodiesParity::FootMinX, PlaneOrigin.Y + WaterBodiesParity::FootMinY, 0.0);
+	const double MidY = FootMin.Y + 0.5 * WaterBodiesParity::FootSize;
+	TestEqual(TEXT("0 inside the lake"), Water.GetDistanceToBodies(FVector(FootMin.X + 0.5 * WaterBodiesParity::FootSize, MidY, 0.0), 800.0f), 0.0f);
+	const float Outside = Water.GetDistanceToBodies(FVector(FootMin.X - 200.0, MidY, 0.0), 800.0f);
+	TestTrue(FString::Printf(TEXT("200 uu off its edge (%g)"), Outside), Outside >= 150.0f && Outside <= 250.0f);
+	TestEqual(TEXT("MaxDistance 5,000 uu away"), Water.GetDistanceToBodies(FVector(FootMin.X - 5000.0, MidY, 0.0), 800.0f), 800.0f);
+
+	// A river reach: GPUvsCPUWaterBodiesParity's, its footprint 525 uu either side of a straight polyline
+	{
+		const float VoxelSize = WaterBodiesParity::VoxelSize;
+		const double HalfWidth = 7.0 * VoxelSize;
+		const FVector2D A(6600.0, 1900.0), B(10200.0, 5300.0);
+		const int32 Steps = FMath::CeilToInt32((B - A).Size() / (2.0 * VoxelSize));
+		TArray<FVoxelWaterReachVertex> Vertices;
+		for (int32 Step = 0; Step <= Steps; ++Step)
+		{
+			const double T = static_cast<double>(Step) / Steps;
+			const FVector2D P = FMath::Lerp(A, B, T);
+			const double Surface = FMath::Lerp(1500.0, 1100.0, T);
+			Vertices.Add(FVoxelWaterReachVertex(FVector(PlaneOrigin.X + P.X, PlaneOrigin.Y + P.Y, 0.0), Surface - 2.5 * VoxelSize, Surface, HalfWidth));
+		}
+		const FVoxelWaterFrame Frame;
+		const FVoxelWaterLevels River = FVoxelWaterLevels::Make(FVoxelSeaSurface::MakePlane(WaterBodiesParity::PlaneSeaLevel), Frame,
+			FVoxelWaterLevels::WholeWorld(), { FVoxelWaterBody::MakeReach(22, FVoxelWaterReach::Make(Vertices, false, 150.0f), Frame) });
+		const FVector2D Middle = 0.5 * (A + B);
+		const FVector2D Across = (B - A).GetSafeNormal().GetRotated(90.0);
+		const FVector2D Bank = Middle + Across * (HalfWidth + 300.0);
+		TestEqual(TEXT("0 on the reach"), River.GetDistanceToBodies(FVector(PlaneOrigin.X + Middle.X, PlaneOrigin.Y + Middle.Y, 0.0), 800.0f), 0.0f);
+		const float ToBank = River.GetDistanceToBodies(FVector(PlaneOrigin.X + Bank.X, PlaneOrigin.Y + Bank.Y, 0.0), 800.0f);
+		TestTrue(FString::Printf(TEXT("the distance to the bank outside (%g)"), ToBank), FMath::IsNearlyEqual(ToBank, 300.0f, 1.0f));
+	}
+
+	// The table of the lake's chunk: 0 on every column with the lake's water, over 0 only where there is none
+	FVoxelChunkReliefColumns Table;
+	FVoxelChunkReliefColumns::Build(Request, Table);
+	FVoxelChunkWaterColumns WaterColumns;
+	FVoxelChunkWaterColumns::Build(Request, WaterColumns);
+	const int32 NumColumns = Request.ChunkSize * Request.ChunkSize;
+	if (WaterColumns.NumColumns() != NumColumns || Table.Keep.Num() != NumColumns)
+	{
+		AddError(FString::Printf(TEXT("the chunk has %d water columns and %d keep weights"), WaterColumns.NumColumns(), Table.Keep.Num()));
+		return false;
+	}
+	int32 Wet = 0, WetWrong = 0, Over = 0, OverWrong = 0;
+	for (int32 Column = 0; Column < NumColumns; ++Column)
+	{
+		// A column under the lake's level rather than the sea's
+		const bool bWet = WaterColumns.GetRow(Column).X > WaterBodiesParity::PlaneSeaLevel + 1.0f;
+		Wet += bWet ? 1 : 0;
+		WetWrong += bWet && Table.Get(Column) != 0.0f ? 1 : 0;
+		Over += Table.Get(Column) > 0.0f ? 1 : 0;
+		OverWrong += Table.Get(Column) > 0.0f && bWet ? 1 : 0;
+	}
+	TestTrue(FString::Printf(TEXT("columns under the lake (%d) and over 0 (%d)"), Wet, Over), Wet > 0 && Over > 0);
+	TestEqual(TEXT("0 on every column with water"), WetWrong, 0);
+	TestEqual(TEXT("over 0 only where there is none"), OverWrong, 0);
+	const float Worst = WorstTableVsPoint(Request, Table);
+	CheckAgreement(*this, TEXT("the lake"), Worst);
+
+	// The sea alone: no body, an empty table
+	FVoxelNoiseGenerationRequest SeaOnly = MakeWaterBodiesParityPlaneRequest(WaterBodiesParity::LakeChunk(), true, nullptr);
+	SeaOnly.Relief3D = MakeParamsWith(false, false);
+	SeaOnly.WaterBodies = MakeShared<const FVoxelWaterLevels>(FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(WaterBodiesParity::PlaneSeaLevel)));
+	FVoxelChunkReliefColumns SeaTable;
+	FVoxelChunkReliefColumns::Build(SeaOnly, SeaTable);
+	TestEqual(TEXT("the sea alone: an empty table"), SeaTable.Keep.Num(), 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DKeepEmptyTest,
+	"VoxelWorlds.Generation.Relief3D.Keep.Empty",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DKeepEmptyTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeSteepPlane();
+	Request.Relief3D = MakeParamsWith(false, false);
+	FVoxelChunkReliefColumns Table;
+	FVoxelChunkReliefColumns::Build(Request, Table);
+	TestEqual(TEXT("nothing stands: an empty table"), Table.Keep.Num(), 0);
+	TestEqual(TEXT("an empty table reads 1"), Table.Get(0), 1.0f);
 	return true;
 }
 

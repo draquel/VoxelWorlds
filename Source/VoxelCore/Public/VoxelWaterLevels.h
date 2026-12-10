@@ -590,6 +590,19 @@ public:
 	}
 
 	/**
+	 * The horizontal distance from a point to the nearest body's footprint on a heightmap world (a lake, a pond, a river
+	 * reach; not the sea): 0 inside one, MaxDistance where none is nearer. A lake's footprint is its cells (what Sample
+	 * tests), a river reach's the polyline with its half width at the nearest place. Only the bodies whose bounds, grown
+	 * by MaxDistance, hold the point are measured. The 3D relief returns over this distance from a body
+	 * (FVoxelRelief3DParams::WaterMargin).
+	 *
+	 * @param WorldPos World position (its Z is not read)
+	 * @param MaxDistance The farthest distance measured
+	 * @return The distance in [0, MaxDistance]; MaxDistance on a planet, and with the sea alone
+	 */
+	float GetDistanceToBodies(const FVector& WorldPos, float MaxDistance) const;
+
+	/**
 	 * The water levels over a world box, by column: the bodies that lie over or under any part of the box's footprint,
 	 * whatever the box's own height.
 	 *

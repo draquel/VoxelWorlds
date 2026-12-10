@@ -3515,11 +3515,15 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	// levels gathered over the chunk (complete, as its conditioning) and the generators build its water columns from
 	// them, a level per column or per down-line (the hydrology plan's section 5.4). Every other chunk, and every chunk of
 	// a world with no body, keeps the one level above and builds nothing.
+	// On a world with the 3D relief the box grows by the relief's water margin in X and Y: the relief returns over that
+	// distance from a body (FVoxelChunkReliefColumns), so a chunk near a body carries it though its own water is uniform.
 	OutRequest.WaterBodies.Reset();
 	if (!WaterBodySources.IsEmpty())
 	{
-		FVoxelWaterLevels Gathered = GatherWaterLevelsForChunk(ChunkCoord);
-		if (!Gathered.GetRange(ChunkBox).bUniform)
+		const FVoxelRelief3DParams* Relief = WorldMode.IsValid() ? WorldMode->GetRelief3D() : nullptr;
+		const FBox BodiesBox = Relief ? ChunkBox.ExpandBy(FVector(Relief->WaterMargin, Relief->WaterMargin, 0.0)) : ChunkBox;
+		FVoxelWaterLevels Gathered = Relief ? GatherWaterLevels(BodiesBox, EVoxelConditioningGather::Complete) : GatherWaterLevelsForChunk(ChunkCoord);
+		if (!Gathered.GetRange(BodiesBox).bUniform)
 		{
 			OutRequest.WaterBodies = MakeShared<const FVoxelWaterLevels>(MoveTemp(Gathered));
 			++WaterColumnRequests;

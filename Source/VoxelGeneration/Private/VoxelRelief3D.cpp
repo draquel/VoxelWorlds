@@ -6,6 +6,10 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelGenerationShared.ush"
 #include "VoxelNoise.h"
+#include "IVoxelWorldMode.h"
+#include "VoxelTerrainConditioning.h"
+#include "VoxelValleyNetwork.h"
+#include "VoxelWaterLevels.h"
 
 float FVoxelRelief3DParams::ReachBelow() const
 {
@@ -130,4 +134,51 @@ float FVoxelRelief3D::SeaKeep(const FVoxelRelief3DParams& Relief, float Height, 
 		return 1.0f;
 	}
 	return FMath::Clamp((Height - WaterLevel) / FMath::Max(Relief.WaterMargin, UE_SMALL_NUMBER), 0.0f, 1.0f);
+}
+
+namespace VoxelRelief3DPrivate
+{
+	/** smoothstep(Low, High, Value), the shaders' */
+	FORCEINLINE float SmoothStep(float Low, float High, float Value)
+	{
+		const float T = FMath::Clamp((Value - Low) / (High - Low), 0.0f, 1.0f);
+		return T * T * (3.0f - 2.0f * T);
+	}
+}
+
+float FVoxelRelief3D::KeepFromTerms(const FVoxelRelief3DParams& Relief, float ZoneKeep, float LineProfile, float ValleyWeight, float WaterDistance)
+{
+	using namespace VoxelRelief3DPrivate;
+	float Keep = ZoneKeep;
+	Keep *= 1.0f - LineProfile;
+	Keep *= 1.0f - SmoothStep(VOXELGEN_RELIEF_VALLEY_FLOOR_WEIGHT, 1.0f, ValleyWeight);
+	// A margin of 0: no return, the relief is off inside a body only
+	Keep *= Relief.WaterMargin > 0.0f ? SmoothStep(0.0f, Relief.WaterMargin, WaterDistance) : (WaterDistance > 0.0f ? 1.0f : 0.0f);
+	return Keep;
+}
+
+float FVoxelRelief3D::KeepAt(const IVoxelWorldMode& WorldMode, double X, double Y, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Water)
+{
+	const FVoxelRelief3DParams* Relief = WorldMode.GetRelief3D();
+	if (!Relief)
+	{
+		return 1.0f;
+	}
+	float ZoneKeep = 1.0f;
+	float LineProfile = 0.0f;
+	if (Conditioning)
+	{
+		for (const FVoxelConditioningZone& Zone : Conditioning->Zones)
+		{
+			ZoneKeep *= 1.0f - Zone.GetProfileAt(X, Y);
+		}
+		if (Conditioning->Lines.Num() > 0)
+		{
+			LineProfile = Conditioning->GetLineProfileAt(X, Y);
+		}
+	}
+	const TSharedPtr<const FVoxelValleyNetwork> Valleys = WorldMode.GetValleyNetwork();
+	const float ValleyWeight = Valleys.IsValid() ? Valleys->GetCarveWeightAt(X, Y) : 0.0f;
+	const float WaterDistance = Water.GetDistanceToBodies(FVector(X, Y, 0.0), WaterMaxDistance(*Relief));
+	return KeepFromTerms(*Relief, ZoneKeep, LineProfile, ValleyWeight, WaterDistance);
 }
