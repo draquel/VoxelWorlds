@@ -58,6 +58,21 @@
 // largest divisor): only voxels nearer than this change with the flag.
 #define VOXELGEN_DENSITY_REACH_VOXELS 8.07f
 
+// ==================== The 3D relief (FVoxelRelief3D) ====================
+
+// The most a relief reaches from the height, in voxels: Amplitude * (1 + |Bias|) is clamped to it when the parameters are made.
+#define VOXELGEN_RELIEF_MAX_REACH_VOXELS 64.0f
+// The least length of the relief field's gradient the density divides by.
+#define VOXELGEN_RELIEF_MIN_GRADIENT 0.25f
+// The depth, in voxels, a material reads on a face that looks down.
+#define VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS 64.0f
+// A valley's carve weight over which the relief starts to go.
+#define VOXELGEN_RELIEF_VALLEY_FLOOR_WEIGHT 0.5f
+// The noise's octaves: the frequency factor and the amplitude factor of each, and the region mask's octaves.
+#define VOXELGEN_RELIEF_LACUNARITY 2.0f
+#define VOXELGEN_RELIEF_PERSISTENCE 0.5f
+#define VOXELGEN_RELIEF_MASK_OCTAVES 2
+
 // ==================== The biome blend dither (FVoxelBiomeBlendDither, GpuBiomeBlendDither) ====================
 
 // Added to the world seed, so the dither is not correlated with other hashes of it.

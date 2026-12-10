@@ -222,6 +222,10 @@ public:
 	virtual void SetSlopeCorrectedDensity(bool bInSlopeCorrected) override { bSlopeCorrectedDensity = bInSlopeCorrected; }
 	virtual bool UsesSlopeCorrectedDensity() const override { return bSlopeCorrectedDensity; }
 
+	/** The 3D relief (the terrain variety plan, T2); a params with bEnabled false is stored as none */
+	virtual void SetRelief3D(const FVoxelRelief3DParams& InRelief) override { Relief3D = InRelief; }
+	virtual const FVoxelRelief3DParams* GetRelief3D() const override { return Relief3D.bEnabled ? &Relief3D : nullptr; }
+
 	/**
 	 * This mode's vertical-cull bounds (GetWorldBounds' MinZ / MaxZ): the base continentalness extent, with the minimum
 	 * lowered to the seabed's floor beyond the edge (EdgeHeight - SeabedDepth) when that is deeper.
@@ -396,6 +400,9 @@ private:
 
 	/** Whether the density ramps across a steep face (SetSlopeCorrectedDensity; D222) */
 	bool bSlopeCorrectedDensity = false;
+
+	/** The 3D relief's parameters (SetRelief3D) */
+	FVoxelRelief3DParams Relief3D;
 
 	/** Practical vertical limits for chunk generation */
 	static constexpr int32 MIN_Z_CHUNKS = -4;

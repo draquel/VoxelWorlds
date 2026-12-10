@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "VoxelCoreTypes.h"
 #include "VoxelTerrainConditioning.h"
+#include "VoxelRelief3D.h"
 #include "IslandBowlWorldMode.h"
 #include "SphericalPlanetWorldMode.h"
 #include "VoxelNoiseTypes.generated.h"
@@ -152,6 +153,12 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	 * generator's lists come from too).
 	 */
 	bool bSlopeCorrectedDensity = false;
+
+	/**
+	 * The 3D relief the world mode resolved (the terrain variety plan, T2): set by FVoxelWorldModeFactory::FillGenerationRequest,
+	 * not a UPROPERTY. bEnabled false is no relief; nothing reads it yet.
+	 */
+	FVoxelRelief3DParams Relief3D;
 
 	// ==================== Terrain Conditioning (Phase 6c) ====================
 

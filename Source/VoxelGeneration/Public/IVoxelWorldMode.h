@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "VoxelCoreTypes.h"
 #include "VoxelWorldModeTypes.h"
+#include "VoxelRelief3D.h"
 
 class UVoxelBiomeConfiguration;
 class FVoxelValleyNetwork;
@@ -194,6 +195,15 @@ public:
 
 	/** @return True when the mode's density is slope corrected */
 	virtual bool UsesSlopeCorrectedDensity() const { return false; }
+
+	/**
+	 * The 3D relief the world generates with (the terrain variety plan, T2). The plane and the island keep it; other modes
+	 * ignore it. Set once, by FVoxelWorldModeFactory::Create, before the mode is shared.
+	 */
+	virtual void SetRelief3D(const FVoxelRelief3DParams& /*InRelief*/) {}
+
+	/** @return The mode's relief parameters, or null when the world has none (bEnabled false is stored as none) */
+	virtual const FVoxelRelief3DParams* GetRelief3D() const { return nullptr; }
 
 	/**
 	 * Worst-case terrain bounds as altitudes above the datum (GetAltitude), over the whole world (spherical SP-A4; code

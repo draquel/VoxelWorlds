@@ -74,6 +74,8 @@ TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConf
 	// The terrain shape (the terrain variety plan, D220): the steep-face density, on the plane and the island with
 	// smooth meshing only
 	Mode->SetSlopeCorrectedDensity(FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config));
+	// The 3D relief (T2), on the same worlds; not on when the asset has none
+	Mode->SetRelief3D(FVoxelRelief3D::MakeParams(Config));
 	return Mode.ToSharedRef();
 }
 
@@ -184,6 +186,7 @@ void FVoxelWorldModeFactory::FillGenerationRequest(const UVoxelWorldConfiguratio
 	Request.HeightScale = TerrainParams.HeightScale;
 	Request.BaseHeight = TerrainParams.BaseHeight;
 	Request.bSlopeCorrectedDensity = FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config);
+	Request.Relief3D = FVoxelRelief3D::MakeParams(Config);
 
 	if (Config.WorldMode == EWorldMode::IslandBowl)
 	{
