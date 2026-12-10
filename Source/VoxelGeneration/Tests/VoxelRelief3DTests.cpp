@@ -64,20 +64,24 @@
 //   mask, bias 0.5, caves from 16 voxels, a flatten zone on a chunk border), and at the border's two voxel planes; a
 //   reader of the same world with the relief off disagrees; FVoxelRelief3D::AmplitudeBoundAt is at least each column's
 //   amplitude. A second pass, the same asserts, on a world with the slope weight on, the sea suppressed under a water
-//   level at the chunks' lower quartile height (columns under it at amplitude 0) and a region mask that is 0 on part of them.
+//   level at the chunks' lower quartile height (columns under it at amplitude 0) and a region mask that is 0 on part
+//   of them.
 // - Generation.Relief3D.Timing: "[GenTiming] <case> ms=<mean ms a chunk>", measured as Generation.SlopeDensity.Timing
 //   measures (each chunk generated once, then three more times timed); nothing is asserted about the times. The cases:
 //   steep_relief and steep_relief_base (the relief plane with the relief, and with the flag alone, on the digest's
 //   chunks); plane_all_relief and island_all_relief (the DigestExtra worlds' chunks); plane_live_relief and
-//   plane_live_slopedensity (the plane_all world with its valleys, line, zone and lake taken out, over every chunk layer
-//   the band reaches, with the relief and with the flag alone); plane_world_masked_relief and plane_world_slopedensity
-//   (the plane_live world with the relief at its settings' defaults, the region mask on, and with the flag alone, over
-//   64 chunk columns on a lattice over a 480,000 uu square, each through every layer the band reaches: a default
-//   world's mean, the budget's figure); plane_world_nocaves_masked_relief / plane_world_nocaves_slopedensity and
-//   plane_live_nocaves_relief / plane_live_nocaves_slopedensity (the same two pairs with the caves off on both sides:
-//   the relief's noise cost without the caves' saving under live columns). "[ReliefStats] <case> ..." gives each relief case's
-//   live columns, columns of keep 0 (and with the valleys alone), voxels in the band and noise samples a chunk; and
-//   "[ReliefStats] mask_live_share=<share> mask_mean=<mean>" the default region mask over a 480,000 uu square.
+//   plane_live_slopedensity (the plane_all world with its valleys, line, zone and lake taken out, over every chunk
+//   layer the band reaches, with the relief and with the flag alone); plane_world_masked_relief,
+//   plane_world_slope_relief and plane_world_slopedensity (the plane_live world with the relief at its settings'
+//   defaults and the region mask on, the same with the slope weight on, and the flag alone, over 100 chunk columns on
+//   a 10 x 10 lattice one every 19 chunks, each through every layer the band reaches: a default world's mean, the
+//   budget's figure); the same three with the caves off on both sides (plane_world_nocaves_*), and
+//   plane_live_nocaves_relief / plane_live_nocaves_slopedensity: the relief's noise cost without the caves' saving
+//   under live columns. With the environment variable VOXEL_RELIEF_TIMING_FLAG_FIRST=1 the flag side of each pair runs
+//   first. "[ReliefStats] <case> ..." gives each relief case's live columns, columns of keep 0 (and with the valleys
+//   alone), voxels in the band and noise samples a chunk; "[ReliefStats] plane_world sample: ...
+//   sample_mask_live_share=<share>" the region mask's share over the plane_world sample's columns; and "[ReliefStats]
+//   mask_live_share=<share> mask_mean=<mean>" the default region mask over a 480,000 uu square.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRelief3DTest
@@ -2078,9 +2082,10 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			LogReliefStats(TEXT("plane_live_relief"), LiveRelief, LiveChunks);
 
 			// plane_world: the plane_live world with the relief at its settings' defaults (the region mask on), resolved as
-			// a world resolves them, against the same world with the flag alone. The chunks: 64 chunk columns on an 8 x 8
-			// lattice over a 480,000 uu square (one every 60,000 uu, so the mask's regions are sampled fairly), each through
-			// every layer the setting's band reaches from its lowest to its highest height; the same chunks on both sides.
+			// a world resolves them, against the same world with the flag alone. The chunks: 100 chunk columns on a 10 x 10
+			// lattice one every 19 chunks (45,600 uu: no multiple or simple fraction of the mask's 60,000 uu wavelength, so the
+			// columns fall at different places in the mask's cells), over a square of about 456,000 uu, each through every
+			// layer the setting's band reaches from its lowest to its highest height; the same chunks on every side.
 			UVoxelTerrainShapeConfiguration* DefaultAsset = NewObject<UVoxelTerrainShapeConfiguration>();
 			DefaultAsset->Settings.Relief3D.bEnabled = true;
 			UVoxelWorldConfiguration* DefaultConfig = NewObject<UVoxelWorldConfiguration>();
@@ -2098,11 +2103,22 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			FVoxelNoiseGenerationRequest WorldFlag = WorldRelief;
 			WorldFlag.Relief3D.bEnabled = false;
 
-			constexpr int32 Lattice = 8;
-			constexpr double LatticeSpacing = 60000.0;
-			const double ChunkWorldSize = Live.ChunkSize * Live.VoxelSize;
-			const int32 Step = FMath::Max(1, FMath::RoundToInt32(LatticeSpacing / ChunkWorldSize));
+			// The same defaults with the slope weight on (its own defaults), the mask on
+			UVoxelTerrainShapeConfiguration* SlopeAsset = NewObject<UVoxelTerrainShapeConfiguration>();
+			SlopeAsset->Settings.Relief3D.bEnabled = true;
+			SlopeAsset->Settings.Relief3D.bSlopeWeight = true;
+			UVoxelWorldConfiguration* SlopeConfig = DuplicateObject<UVoxelWorldConfiguration>(DefaultConfig, GetTransientPackage());
+			SlopeConfig->TerrainShapeConfiguration = SlopeAsset;
+			FVoxelNoiseGenerationRequest WorldSlope = WorldRelief;
+			WorldSlope.Relief3D = FVoxelRelief3D::MakeParams(*SlopeConfig);
+			TestTrue(TEXT("plane_world: the slope weight resolves on, the region mask on"),
+				WorldSlope.Relief3D.bEnabled && WorldSlope.Relief3D.bRegionMask && WorldSlope.Relief3D.bSlopeWeight);
+
+			constexpr int32 Lattice = 10;
+			constexpr int32 Step = 19;
 			TArray<FIntVector> WorldChunks;
+			int64 SampleColumns = 0;
+			int64 SampleMaskLive = 0;
 			for (int32 LY = 0; LY < Lattice; ++LY)
 			{
 				for (int32 LX = 0; LX < Lattice; ++LX)
@@ -2115,6 +2131,17 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 						bGenerated = false;
 						continue;
 					}
+					// The mask alone over the column's voxel columns: the sample's share against the square's
+					const FVector ChunkWorldPos = At(WorldRelief, Column0).GetChunkWorldPosition();
+					for (int32 Y = 0; Y < Live.ChunkSize; ++Y)
+					{
+						for (int32 X = 0; X < Live.ChunkSize; ++X)
+						{
+							const FVector3f Offset(X * Live.VoxelSize, Y * Live.VoxelSize, 0.0f);
+							SampleMaskLive += FVoxelRelief3D::RegionMask(WorldRelief.Relief3D, ChunkWorldPos, Offset) > 0.0f ? 1 : 0;
+							++SampleColumns;
+						}
+					}
 					int32 MinZ = 0;
 					int32 MaxZ = 0;
 					FieldLayers(At(WorldRelief, Column0), Columns, WorldRelief.Relief3D, MinZ, MaxZ);
@@ -2124,23 +2151,56 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 					}
 				}
 			}
-			TimeCase(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
-			TimeCase(TEXT("plane_world_slopedensity"), WorldFlag, WorldChunks);
-			LogReliefStats(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
-				// The same two pairs with the caves off on both sides: since the caves start under the lowest ground the
-				// relief can make, a live column carves fewer cave voxels, and that saving hides the relief's own noise
-				// cost in the pairs above. Same chunks, same settings, the caves alone taken out.
-				const auto WithoutCaves = [](const FVoxelNoiseGenerationRequest& Request)
+			UE_LOG(LogTemp, Display, TEXT("[ReliefStats] plane_world sample: columns=%d chunks=%d sample_mask_live_share=%.4f"),
+				Lattice * Lattice, WorldChunks.Num(), SampleColumns > 0 ? static_cast<double>(SampleMaskLive) / SampleColumns : 0.0);
+
+			// The caves off on both sides: since the caves start under the lowest ground the relief can make, a live column
+			// carves fewer cave voxels, and that saving hides the relief's own noise cost in the pairs with caves. Same
+			// chunks, same settings, the caves alone taken out.
+			const auto WithoutCaves = [](const FVoxelNoiseGenerationRequest& Request)
+			{
+				FVoxelNoiseGenerationRequest Out = Request;
+				Out.bEnableCaves = false;
+				Out.CaveConfiguration = nullptr;
+				return Out;
+			};
+
+			// Which side of a pair runs first: the relief's by default, the flag's when the environment variable
+			// VOXEL_RELIEF_TIMING_FLAG_FIRST is 1 (a run of the three that flips the order)
+			const bool bFlagFirst = FPlatformMisc::GetEnvironmentVariable(TEXT("VOXEL_RELIEF_TIMING_FLAG_FIRST")) == TEXT("1");
+			UE_LOG(LogTemp, Display, TEXT("[GenTiming] order=%s"), bFlagFirst ? TEXT("flag_first") : TEXT("relief_first"));
+			const FVoxelNoiseGenerationRequest WorldFlagNoCaves = WithoutCaves(WorldFlag);
+			auto TimeAgainstFlag = [&](const TCHAR* ReliefLine, const FVoxelNoiseGenerationRequest& Relief, const TCHAR* FlagLine,
+				const FVoxelNoiseGenerationRequest& Flag)
+			{
+				if (bFlagFirst)
 				{
-					FVoxelNoiseGenerationRequest Out = Request;
-					Out.bEnableCaves = false;
-					Out.CaveConfiguration = nullptr;
-					return Out;
-				};
-				TimeCase(TEXT("plane_world_nocaves_masked_relief"), WithoutCaves(WorldRelief), WorldChunks);
-				TimeCase(TEXT("plane_world_nocaves_slopedensity"), WithoutCaves(WorldFlag), WorldChunks);
+					TimeCase(FlagLine, Flag, WorldChunks);
+					TimeCase(ReliefLine, Relief, WorldChunks);
+				}
+				else
+				{
+					TimeCase(ReliefLine, Relief, WorldChunks);
+					TimeCase(FlagLine, Flag, WorldChunks);
+				}
+			};
+			TimeAgainstFlag(TEXT("plane_world_masked_relief"), WorldRelief, TEXT("plane_world_slopedensity"), WorldFlag);
+			TimeCase(TEXT("plane_world_slope_relief"), WorldSlope, WorldChunks);
+			TimeAgainstFlag(TEXT("plane_world_nocaves_masked_relief"), WithoutCaves(WorldRelief), TEXT("plane_world_nocaves_slopedensity"),
+				WorldFlagNoCaves);
+			TimeCase(TEXT("plane_world_nocaves_slope_relief"), WithoutCaves(WorldSlope), WorldChunks);
+			LogReliefStats(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
+			LogReliefStats(TEXT("plane_world_slope_relief"), WorldSlope, WorldChunks);
+			if (bFlagFirst)
+			{
+				TimeCase(TEXT("plane_live_nocaves_slopedensity"), WithoutCaves(WithRelief(Live, false)), LiveChunks);
+				TimeCase(TEXT("plane_live_nocaves_relief"), WithoutCaves(LiveRelief), LiveChunks);
+			}
+			else
+			{
 				TimeCase(TEXT("plane_live_nocaves_relief"), WithoutCaves(LiveRelief), LiveChunks);
 				TimeCase(TEXT("plane_live_nocaves_slopedensity"), WithoutCaves(WithRelief(Live, false)), LiveChunks);
+			}
 		}
 	}
 	{
