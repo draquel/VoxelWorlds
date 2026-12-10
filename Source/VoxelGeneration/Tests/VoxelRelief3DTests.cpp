@@ -2689,4 +2689,38 @@ bool FVoxelRelief3DFloatingCountTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DFloatingComponentsTest,
+	"VoxelWorlds.Generation.Relief3D.FloatingComponents",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DFloatingComponentsTest::RunTest(const FString& Parameters)
+{
+	const FIntVector Size(8, 8, 8);
+	const auto Index = [&](int32 X, int32 Y, int32 Z) { return X + Y * Size.X + Z * Size.X * Size.Y; };
+	TArray<uint8> Solid;
+	Solid.Init(0, Size.X * Size.Y * Size.Z);
+	for (int32 Y = 0; Y < 8; ++Y) { for (int32 X = 0; X < 8; ++X) { Solid[Index(X, Y, 0)] = 1; } }  // the ground
+	for (int32 Z = 3; Z <= 4; ++Z) { for (int32 Y = 3; Y <= 4; ++Y) { for (int32 X = 3; X <= 4; ++X) { Solid[Index(X, Y, Z)] = 1; } } }  // a cube in the air
+	Solid[Index(6, 6, 5)] = 1;  // a single voxel in the air
+	TArray<TArray<int32>> Components;
+	TestEqual(TEXT("two floating components"), FVoxelRelief3D::FindFloatingComponents(Solid, Size, TConstArrayView<uint8>(), Components), 2);
+	if (Components.Num() == 2)
+	{
+		TestEqual(TEXT("the cube's voxels"), Components[0].Num(), 8);
+		TestTrue(TEXT("the cube holds its voxel (3, 3, 3)"), Components[0].Contains(Index(3, 3, 3)));
+		TestEqual(TEXT("the single voxel"), Components[1].Num(), 1);
+		TestEqual(TEXT("its index"), Components[1][0], Index(6, 6, 5));
+	}
+	// An anchor in the cube holds it; one elsewhere does not
+	TArray<uint8> Anchored;
+	Anchored.Init(0, Solid.Num());
+	Anchored[Index(4, 4, 4)] = 1;
+	TestEqual(TEXT("an anchored cube is held"), FVoxelRelief3D::FindFloatingComponents(Solid, Size, Anchored, Components), 1);
+	TestTrue(TEXT("the single voxel floats"), Components.Num() == 1 && Components[0].Num() == 1);
+	Anchored[Index(4, 4, 4)] = 0;
+	Anchored[Index(1, 1, 0)] = 1;
+	TestEqual(TEXT("an anchor in the ground holds nothing else"), FVoxelRelief3D::FindFloatingComponents(Solid, Size, Anchored, Components), 2);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

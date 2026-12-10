@@ -261,4 +261,16 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @return The number of floating components (OutSizes.Num())
 	 */
 	static int32 CountFloatingComponents(TConstArrayView<uint8> Solid, const FIntVector& Size, TArray<int32>& OutSizes);
+
+	/**
+	 * CountFloatingComponents' search, with each component's voxels and an optional set of anchoring voxels: a component is
+	 * held (not floating) when it touches the bottom layer or a side face, or holds a voxel with Anchored non-zero.
+	 * @param Solid One byte per voxel, non-zero where the voxel is solid (indexed as CountFloatingComponents)
+	 * @param Size The volume's size in voxels
+	 * @param Anchored Empty, or one byte per voxel: a solid voxel with a non-zero byte holds its component (ground known to be joined to the world)
+	 * @param OutComponents Reset, then one array of voxel indices per floating component, in the order the search finds them (by lowest index)
+	 * @return The number of floating components (OutComponents.Num())
+	 */
+	static int32 FindFloatingComponents(TConstArrayView<uint8> Solid, const FIntVector& Size, TConstArrayView<uint8> Anchored,
+		TArray<TArray<int32>>& OutComponents);
 };

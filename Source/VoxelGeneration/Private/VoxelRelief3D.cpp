@@ -255,35 +255,51 @@ float FVoxelRelief3D::CaveDepthVoxels(const FVoxelRelief3DParams& Relief, float 
 
 int32 FVoxelRelief3D::CountFloatingComponents(TConstArrayView<uint8> Solid, const FIntVector& Size, TArray<int32>& OutSizes)
 {
+	TArray<TArray<int32>> Components;
+	FindFloatingComponents(Solid, Size, TConstArrayView<uint8>(), Components);
 	OutSizes.Reset();
+	for (const TArray<int32>& Component : Components)
+	{
+		OutSizes.Add(Component.Num());
+	}
+	return OutSizes.Num();
+}
+
+int32 FVoxelRelief3D::FindFloatingComponents(TConstArrayView<uint8> Solid, const FIntVector& Size, TConstArrayView<uint8> Anchored,
+	TArray<TArray<int32>>& OutComponents)
+{
+	OutComponents.Reset();
 	const int64 Total = static_cast<int64>(Size.X) * Size.Y * Size.Z;
-	if (Size.X <= 0 || Size.Y <= 0 || Size.Z <= 0 || static_cast<int64>(Solid.Num()) != Total)
+	if (Size.X <= 0 || Size.Y <= 0 || Size.Z <= 0 || static_cast<int64>(Solid.Num()) != Total
+		|| (Anchored.Num() != 0 && static_cast<int64>(Anchored.Num()) != Total))
 	{
 		return 0;
 	}
+	const bool bAnchors = Anchored.Num() != 0;
 	const int32 LayerSize = Size.X * Size.Y;
 	TBitArray<> Seen(false, static_cast<int32>(Total));
 	TArray<int32> Stack;
+	TArray<int32> Members;
 	for (int32 Start = 0; Start < Total; ++Start)
 	{
 		if (!Solid[Start] || Seen[Start])
 		{
 			continue;
 		}
-		// Flood the component from its first voxel, noting whether it reaches the bottom layer or a side face
-		int32 Count = 0;
+		// Flood the component from its first voxel, noting whether it reaches the bottom layer, a side face or an anchor
 		bool bHeld = false;
+		Members.Reset();
 		Seen[Start] = true;
 		Stack.Reset();
 		Stack.Add(Start);
 		while (!Stack.IsEmpty())
 		{
 			const int32 Index = Stack.Pop(EAllowShrinking::No);
-			++Count;
+			Members.Add(Index);
 			const int32 Z = Index / LayerSize;
 			const int32 X = (Index % LayerSize) % Size.X;
 			const int32 Y = (Index % LayerSize) / Size.X;
-			bHeld |= Z == 0 || X == 0 || X == Size.X - 1 || Y == 0 || Y == Size.Y - 1;
+			bHeld |= Z == 0 || X == 0 || X == Size.X - 1 || Y == 0 || Y == Size.Y - 1 || (bAnchors && Anchored[Index]);
 			const auto Visit = [&](int32 Neighbour)
 			{
 				if (Solid[Neighbour] && !Seen[Neighbour])
@@ -301,8 +317,8 @@ int32 FVoxelRelief3D::CountFloatingComponents(TConstArrayView<uint8> Solid, cons
 		}
 		if (!bHeld)
 		{
-			OutSizes.Add(Count);
+			OutComponents.Add(Members);
 		}
 	}
-	return OutSizes.Num();
+	return OutComponents.Num();
 }
