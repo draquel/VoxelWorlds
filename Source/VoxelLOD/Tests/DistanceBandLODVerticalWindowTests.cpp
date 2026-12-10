@@ -456,6 +456,8 @@ bool FLODVerticalWindowReliefTest::RunTest(const FString& Parameters)
 		Asset->Settings.Relief3D.Amplitude = 1800.0f;
 		Asset->Settings.Relief3D.Bias = 0.0f;
 		Asset->Settings.Relief3D.AboveHeightPull = 1.5f;
+		Asset->Settings.Relief3D.bSlopeWeight = false;
+		Asset->Settings.Relief3D.MinSlopeWeight = 0.25f;
 		Relief->TerrainShapeConfiguration = Asset;
 
 		FProbeStrategy PlainStrategy;

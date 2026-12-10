@@ -52,6 +52,7 @@ namespace VoxelReliefReaderWaterTest
 			S.Bias = 0.0f;
 			S.bRegionMask = false;
 			S.bSlopeWeight = false;
+			S.MinSlopeWeight = 0.25f;
 			S.bSuppressUnderSea = false;
 			S.WaterMargin = Margin;
 			W.Config->TerrainShapeConfiguration = Asset;
