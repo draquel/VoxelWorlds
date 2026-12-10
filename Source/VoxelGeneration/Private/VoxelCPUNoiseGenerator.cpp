@@ -333,6 +333,10 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 		&& Columns.HeightGradients.Num() == ChunkSize * ChunkSize
 		&& VoxelCPUNoiseGeneratorPrivate::ReliefBandReachesChunk(Relief, Columns, ChunkWorldPos, ChunkSize, VoxelSize);
 	VoxelCPUNoiseGeneratorPrivate::FReliefNoise ReliefNoise(Relief, ChunkWorldPos, ChunkSize, VoxelSize, bRelief);
+	// The caves of a column with the relief read the depth under the lowest ground the relief can make there, in the
+	// band and under it (FVoxelRelief3D::CaveDepthVoxels): the column's amplitude alone, no noise, so a chunk the band
+	// does not reach takes it too.
+	const bool bReliefCaves = Relief.bEnabled && Columns.ReliefAmplitudes.Num() == ChunkSize * ChunkSize;
 
 	// The water over each column: the request's one level, or with a lake or a river reach near the column's own row
 	// (FVoxelChunkWaterColumns: the level its terrain is compared with, a lake's minimum cave depth).
@@ -429,13 +433,17 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 				// Calculate depth below surface (in voxels): the vertical depth under the column's height, which the
 				// underwater test's column, the line band and every voxel outside the relief's band read
 				const float DepthBelowSurface = (TerrainHeight - WorldPos.Z) / VoxelSize;
-				// The depth the materials (the biomes', the height rules', the legacy path's, the ores') read, and the depth
-				// the caves (their carve and their wall material's minimum depth) read. Outside the relief's band both are the vertical depth; in it, the material's is the depth
-				// under the relief's surface (an underside reads deep) and the cave's the lesser of the vertical depth and
-				// the field, so caves stay sealed under the relief's surface (FVoxelRelief3D::MaterialDepthVoxels,
-				// CaveDepthVoxels).
+				// The depth the materials (the biomes', the height rules', the legacy path's, the ores') read: the vertical
+				// depth, and in the relief's band the depth under the relief's surface, deep on an underside
+				// (FVoxelRelief3D::MaterialDepthVoxels).
 				float MaterialDepth = DepthBelowSurface;
-				float CaveDepth = DepthBelowSurface;
+				// The depth the caves (their carve and their wall material's minimum depth) read: the vertical depth, and in
+				// a column with the relief the depth under the lowest ground the relief can make there, in the band and
+				// under it, so a cave stays its minimum depth under the relief's surface (FVoxelRelief3D::CaveDepthVoxels).
+				const float ReliefAmplitude = bReliefCaves ? Columns.ReliefAmplitudes[X + Y * ChunkSize] : 0.0f;
+				const float CaveDepth = ReliefAmplitude > 0.0f
+					? FVoxelRelief3D::CaveDepthVoxels(Relief, DepthBelowSurface, ReliefAmplitude, VoxelSize)
+					: DepthBelowSurface;
 
 				// Convert to density. With the steep-face density the distance over the column's slope divisor, so across
 				// a steep face the density ramps across the face rather than straight up; in each column its zero, the surface,
@@ -468,7 +476,6 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 						Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(Field, VoxelSize);
 						MaterialDepth = FVoxelRelief3D::MaterialDepthVoxels(Field, nullptr, VoxelSize);
 					}
-					CaveDepth = FVoxelRelief3D::CaveDepthVoxels(DepthBelowSurface, Field, VoxelSize);
 				}
 				else
 				{

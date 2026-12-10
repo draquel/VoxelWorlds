@@ -47,12 +47,13 @@
 // - Generation.Relief3D.NearLakeWaterIdentical: a chunk beside a lake whose water columns are the sea's alone gives the
 //   voxels the request without the bodies gives.
 // - Generation.Relief3D.Depths: the depth a material reads in the band (up, down, slanted, beyond the reach) and the
-//   depth a cave reads, on given values.
+//   depth a cave reads (under the lowest ground the relief can make in the column), on given values.
 // - Generation.Relief3D.GrassOnTop: on the material parity request (chunks X 4..5, Y -4..-1), ground the relief moved
 //   more than 4 voxels takes the biomes' surface materials (those of the topmost solid voxels with the relief off), an
 //   underside in the band (rock with air under it and rock over it) does not.
-// - Generation.Relief3D.CavesStaySealed: on the caves parity request with every layer at 16 voxels, no cave-carved voxel
-//   in the band is nearer the relief's surface than that (its field under 16 voxels).
+// - Generation.Relief3D.CavesStaySealed: on the caves parity request with every layer at 16 voxels, over the field chunks
+//   and four layers under them, no cave-carved voxel, in the band or under it, is nearer the relief's surface (its field)
+//   or the height than that; the run without the relief carves voxels the run with it does not.
 // - Generation.Relief3D.Timing: "[GenTiming] <case> ms=<mean ms a chunk>", measured as Generation.SlopeDensity.Timing
 //   measures (each chunk generated once, then three more times timed); nothing is asserted about the times. The cases:
 //   steep_relief and steep_relief_base (the relief plane with the relief, and with the flag alone, on the digest's
@@ -211,10 +212,12 @@ namespace VoxelRelief3DTest
 	 * @param Generator An initialised CPU generator
 	 * @param Base The request (its relief on)
 	 * @param Visit Called per chunk with its request, its columns (built from the request) and its voxels
+	 * @param ExtraLayersBelow Chunk layers added under the lowest FieldLayers gives
 	 * @return Whether every chunk generated
 	 */
 	bool ForEachFieldChunk(FVoxelCPUNoiseGenerator& Generator, const FVoxelNoiseGenerationRequest& Base,
-		TFunctionRef<void(const FVoxelNoiseGenerationRequest&, const FVoxelColumnHeights&, const TArray<FVoxelData>&)> Visit)
+		TFunctionRef<void(const FVoxelNoiseGenerationRequest&, const FVoxelColumnHeights&, const TArray<FVoxelData>&)> Visit,
+		int32 ExtraLayersBelow = 0)
 	{
 		const int32 N = Base.ChunkSize;
 		bool bGenerated = true;
@@ -234,7 +237,7 @@ namespace VoxelRelief3DTest
 				int32 MinZ = 0;
 				int32 MaxZ = 0;
 				FieldLayers(Request, Columns, Base.Relief3D, MinZ, MaxZ);
-				for (int32 CZ = MinZ; CZ <= MaxZ; ++CZ)
+				for (int32 CZ = MinZ - ExtraLayersBelow; CZ <= MaxZ; ++CZ)
 				{
 					Request.ChunkCoord.Z = CZ;
 					TArray<FVoxelData> Voxels;
@@ -1408,8 +1411,17 @@ bool FVoxelRelief3DDepthsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("a slanted surface: over the gradient's length"), FVoxelRelief3D::MaterialDepthVoxels(150.f, &Slanted, 100.f),
 		150.0f / (FMath::Sqrt(10.0f) * 100.0f), 1e-6f);
 	TestEqual(TEXT("beyond the reach: the field over the voxel size"), FVoxelRelief3D::MaterialDepthVoxels(900.f, nullptr, 100.f), 9.0f);
-	TestEqual(TEXT("a cave: the field when it is less"), FVoxelRelief3D::CaveDepthVoxels(12.f, 300.f, 100.f), 3.0f);
-	TestEqual(TEXT("a cave: the depth under the height when it is less"), FVoxelRelief3D::CaveDepthVoxels(2.f, 900.f, 100.f), 2.0f);
+	// A cave's depth: under the lowest ground the relief can make, Amplitude * (1 - Bias) under the height
+	FVoxelRelief3DParams Cave;
+	Cave.bEnabled = true;
+	Cave.Bias = 0.0f;
+	TestEqual(TEXT("a cave, bias 0: the amplitude under the height"), FVoxelRelief3D::CaveDepthVoxels(Cave, 40.f, 1800.f, 75.f), 16.0f);
+	Cave.Bias = -0.5f;
+	TestEqual(TEXT("a cave, bias -0.5: one and a half amplitudes under it"), FVoxelRelief3D::CaveDepthVoxels(Cave, 40.f, 1800.f, 75.f), 4.0f);
+	Cave.Bias = 1.0f;
+	TestEqual(TEXT("a cave, bias 1: the height"), FVoxelRelief3D::CaveDepthVoxels(Cave, 40.f, 1800.f, 75.f), 40.0f);
+	Cave.Bias = 0.0f;
+	TestEqual(TEXT("a cave, amplitude 0: the height"), FVoxelRelief3D::CaveDepthVoxels(Cave, 40.f, 0.f, 75.f), 40.0f);
 	return true;
 }
 
@@ -1627,9 +1639,11 @@ bool FVoxelRelief3DCavesStaySealedTest::RunTest(const FString& Parameters)
 	using namespace VoxelRelief3DTest;
 	namespace Requests = VoxelGenerationTestRequests;
 	constexpr float MinDepth = 16.0f;
-	// The caves parity request, every layer opening at 16 voxels with no fade above it (so no layer carves nearer the
-	// surface than that), with the relief plane's relief carving (bias -0.5). A voxel under the band reads the vertical
-	// depth alone, so the field of a carved voxel there is only reported.
+	// The caves parity request, every layer opening at 16 voxels with no fade above it (with a fade a layer carves, faded,
+	// from MinDepth - DepthFadeWidth), with the relief plane's relief carving (bias -0.5: a cave's depth is shifted 27
+	// voxels down in every column with the relief). The field chunks and four layers under them, so caves open under the
+	// band as well as in it.
+	constexpr int32 ExtraLayersBelow = 4;
 	Requests::FHeldRequest Held = Requests::MakePlaneCaves();
 	if (!Held.Request.CaveConfiguration)
 	{
@@ -1650,12 +1664,16 @@ bool FVoxelRelief3DCavesStaySealedTest::RunTest(const FString& Parameters)
 
 	FVoxelCPUNoiseGenerator Generator;
 	Generator.Initialize();
-	int64 Carved = 0, CarvedInBand = 0, ShallowInBand = 0, CarvedOutside = 0, ShallowOutside = 0;
+	// The ruled run: every cave-carved voxel's true field (the noise sampled at the voxel, in the band or under it) and
+	// its vertical depth; and which voxels are carved, by chunk, for the control
+	TMap<FIntVector, TBitArray<>> RuledCarved;
+	int64 Carved = 0, CarvedInBand = 0, ShallowField = 0, ShallowVertical = 0;
 	float LeastField = TNumericLimits<float>::Max();
 	const bool bGenerated = ForEachFieldChunk(Generator, Held.Request,
 		[&](const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, const TArray<FVoxelData>& Voxels)
 		{
 			const FVector Origin = Request.GetChunkWorldPosition();
+			TBitArray<>& Flags = RuledCarved.Add(Request.ChunkCoord, TBitArray<>(false, N * N * N));
 			for (int32 Z = 0; Z < N; ++Z)
 			{
 				const float WorldZ = VoxelZ(Request, Z);
@@ -1664,36 +1682,60 @@ bool FVoxelRelief3DCavesStaySealedTest::RunTest(const FString& Parameters)
 					for (int32 X = 0; X < N; ++X)
 					{
 						const int32 Column = X + Y * N;
-						if (!Voxels[Column + Z * N * N].HasCaveFlag())
+						const int32 Index = Column + Z * N * N;
+						if (!Voxels[Index].HasCaveFlag())
 						{
 							continue;
 						}
+						Flags[Index] = true;
 						++Carved;
+						const float Height = Columns.Heights[Column];
 						const float Amplitude = Columns.ReliefAmplitudes[Column];
 						const float Noise = FVoxelRelief3D::Noise(Request.Relief3D, Origin, FVector3f(X * VoxelSize, Y * VoxelSize, Z * VoxelSize));
-						const float FieldVoxels = FVoxelRelief3D::Field(Request.Relief3D, Columns.Heights[Column], WorldZ, Amplitude, Noise) / VoxelSize;
-						if (FVoxelRelief3D::InBand(Request.Relief3D, Columns.Heights[Column], WorldZ, Amplitude))
-						{
-							++CarvedInBand;
-							ShallowInBand += FieldVoxels < MinDepth ? 1 : 0;
-							LeastField = FMath::Min(LeastField, FieldVoxels);
-						}
-						else
-						{
-							++CarvedOutside;
-							ShallowOutside += FieldVoxels < MinDepth ? 1 : 0;
-						}
+						const float FieldVoxels = FVoxelRelief3D::Field(Request.Relief3D, Height, WorldZ, Amplitude, Noise) / VoxelSize;
+						CarvedInBand += FVoxelRelief3D::InBand(Request.Relief3D, Height, WorldZ, Amplitude) ? 1 : 0;
+						ShallowField += FieldVoxels < MinDepth ? 1 : 0;
+						ShallowVertical += (Height - WorldZ) / VoxelSize < MinDepth ? 1 : 0;
+						LeastField = FMath::Min(LeastField, FieldVoxels);
 					}
 				}
 			}
-		});
+		}, ExtraLayersBelow);
+
+	// The control: the same chunks with the relief off (the caves read the vertical depth) carve voxels the ruled run
+	// does not, so the caves did move down
+	FVoxelNoiseGenerationRequest Control = Held.Request;
+	Control.Relief3D.bEnabled = false;
+	int64 ControlCarved = 0, ControlOnly = 0;
+	bool bControlGenerated = true;
+	for (const TPair<FIntVector, TBitArray<>>& Chunk : RuledCarved)
+	{
+		FVoxelNoiseGenerationRequest Request = Control;
+		Request.ChunkCoord = Chunk.Key;
+		TArray<FVoxelData> Voxels;
+		bControlGenerated &= Generator.GenerateChunkCPU(Request, Voxels);
+		if (Voxels.Num() != N * N * N)
+		{
+			bControlGenerated = false;
+			continue;
+		}
+		for (int32 Index = 0; Index < N * N * N; ++Index)
+		{
+			if (Voxels[Index].HasCaveFlag())
+			{
+				++ControlCarved;
+				ControlOnly += Chunk.Value[Index] ? 0 : 1;
+			}
+		}
+	}
 	Generator.Shutdown();
-	AddInfo(FString::Printf(TEXT("%lld cave-carved voxels: %lld in the band (the least field %.2f voxels, %lld under %g), %lld under it (%lld with a field under %g)"),
-		Carved, CarvedInBand, CarvedInBand > 0 ? LeastField : 0.0f, ShallowInBand, MinDepth, CarvedOutside, ShallowOutside, MinDepth));
-	TestTrue(TEXT("generation succeeds"), bGenerated);
-	TestTrue(TEXT("caves carve in these chunks"), Carved > 0);
-	TestTrue(TEXT("caves carve in the band"), CarvedInBand > 0);
-	TestEqual(TEXT("no cave-carved voxel in the band has a field under 16 voxels"), ShallowInBand, static_cast<int64>(0));
+	AddInfo(FString::Printf(TEXT("%d chunks; %lld cave-carved voxels with the relief (%lld in the band; the least field %.2f voxels, %lld under %g, %lld with a vertical depth under %g); with the relief off %lld, %lld of them not carved with it"),
+		RuledCarved.Num(), Carved, CarvedInBand, Carved > 0 ? LeastField : 0.0f, ShallowField, MinDepth, ShallowVertical, MinDepth, ControlCarved, ControlOnly));
+	TestTrue(TEXT("generation succeeds"), bGenerated && bControlGenerated);
+	TestTrue(FString::Printf(TEXT("at least 200 cave-carved voxels (%lld)"), Carved), Carved >= 200);
+	TestEqual(TEXT("no cave-carved voxel has a field under 16 voxels"), ShallowField, static_cast<int64>(0));
+	TestEqual(TEXT("no cave-carved voxel has a vertical depth under 16 voxels"), ShallowVertical, static_cast<int64>(0));
+	TestTrue(FString::Printf(TEXT("the relief moves caves: the run without it carves voxels the run with it does not (%lld)"), ControlOnly), ControlOnly > 0);
 	return true;
 }
 

@@ -224,12 +224,15 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	static float MaterialDepthVoxels(float Field, const FVector3f* Gradient, float VoxelSize);
 
 	/**
-	 * The depth a cave reads in the band, in voxels: the lesser of the depth under the height and the field in voxels,
-	 * so a cave opens no nearer the relief's surface than the layer's minimum depth, nor nearer the height than today.
+	 * The depth a cave reads in a column with the relief, in voxels: the depth under the lowest ground the relief can make
+	 * in the column, Height - Amplitude * (1 - Bias). Under the height the field is never less than the vertical distance
+	 * less Amplitude * (1 - Bias), so this depth is never more than the distance down to the relief's surface: a cave stays
+	 * its layer's minimum depth under the relief's surface, in the band and under it, with no noise sampled.
+	 * @param Relief The parameters (Bias)
 	 * @param DepthUnderHeightVoxels The voxel's vertical depth under its column's height, in voxels
-	 * @param Field The relief's field at the voxel (Field), in uu
+	 * @param Amplitude The column's amplitude, in uu
 	 * @param VoxelSize The voxel size, in uu
-	 * @return min(DepthUnderHeightVoxels, Field / VoxelSize)
+	 * @return DepthUnderHeightVoxels - Amplitude * (1 - Bias) / VoxelSize
 	 */
-	static float CaveDepthVoxels(float DepthUnderHeightVoxels, float Field, float VoxelSize);
+	static float CaveDepthVoxels(const FVoxelRelief3DParams& Relief, float DepthUnderHeightVoxels, float Amplitude, float VoxelSize);
 };

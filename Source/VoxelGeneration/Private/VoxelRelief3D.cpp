@@ -231,7 +231,7 @@ float FVoxelRelief3D::MaterialDepthVoxels(float Field, const FVector3f* Gradient
 	return Gradient->Z < 0.0f ? Depth : FMath::Max(Depth, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS);
 }
 
-float FVoxelRelief3D::CaveDepthVoxels(float DepthUnderHeightVoxels, float Field, float VoxelSize)
+float FVoxelRelief3D::CaveDepthVoxels(const FVoxelRelief3DParams& Relief, float DepthUnderHeightVoxels, float Amplitude, float VoxelSize)
 {
-	return FMath::Min(DepthUnderHeightVoxels, Field / VoxelSize);
+	return DepthUnderHeightVoxels - Amplitude * (1.0f - Relief.Bias) / VoxelSize;
 }
