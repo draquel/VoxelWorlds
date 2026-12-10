@@ -35,7 +35,8 @@
 //   metadata) with the flag and without; some nearer voxel differs; the heights do not move.
 // - Generation.SlopeDensity.Timing: "[GenTiming] steep_slopedensity ms=<mean ms a chunk>", the steep plane with the flag,
 //   measured as the digest measures "steep" (VoxelGenerationDigestTests.cpp): its four chunks generated once, then three
-//   more times timed.
+//   more times timed. Then a full world off and on, timed the same way: "plane_all" / "plane_all_slopedensity" and
+//   "island_all" / "island_all_slopedensity", the DigestExtra cases' requests (VoxelGenerationTestRequests.h).
 // - Generation.SlopeDensity.VoxelAtMatchesChunk: on a flagged plane with a flatten zone across the border of two chunks,
 //   the single-voxel reader (FVoxelSurfaceQuery::GenerateVoxelAt) gives the density of the flagged chunk's voxels within
 //   10 voxels of their column's height (within 2 steps, 99 %); a reader of the same world without the flag does not.
@@ -472,32 +473,63 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelSlopeDensityTimingTest, "VoxelWorlds.Gene
 bool FVoxelSlopeDensityTimingTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelSlopeDensityTest;
-	// The digest's chunks (VoxelGenerationDigest::ChunkOffsets) and repeats, so the line compares with "steep"'s
+	namespace Requests = VoxelGenerationTestRequests;
+	// The digest's chunks (VoxelGenerationDigest::ChunkOffsets) and repeats, so the lines compare with the digest's
 	constexpr int32 NumOffsets = 4;
 	const FIntVector Offsets[NumOffsets] = { FIntVector(0, 0, 0), FIntVector(1, 0, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
 	constexpr int32 Repeats = 3;
-	const FVoxelNoiseGenerationRequest Base = VoxelGenerationTestRequests::MakeSteepPlane();
 	FVoxelCPUNoiseGenerator Generator;
 	Generator.Initialize();
-
-	// Once, as the digest generates each chunk before it times them
 	bool bGenerated = true;
-	for (const FIntVector& Offset : Offsets)
-	{
-		TArray<FVoxelData> Voxels;
-		bGenerated &= Generator.GenerateChunkCPU(At(Base, Base.ChunkCoord + Offset, true), Voxels);
-	}
-	const double Start = FPlatformTime::Seconds();
-	for (int32 Repeat = 0; Repeat < Repeats; ++Repeat)
+
+	// One case timed as the digest times one: its four chunks generated once, then Repeats more times timed; the mean
+	// a chunk logged as "[GenTiming] <Line> ms=<ms>".
+	auto TimeCase = [&](const TCHAR* Line, const FVoxelNoiseGenerationRequest& Base, bool bSlope)
 	{
 		for (const FIntVector& Offset : Offsets)
 		{
 			TArray<FVoxelData> Voxels;
-			Generator.GenerateChunkCPU(At(Base, Base.ChunkCoord + Offset, true), Voxels);
+			bGenerated &= Generator.GenerateChunkCPU(At(Base, Base.ChunkCoord + Offset, bSlope), Voxels);
+		}
+		const double Start = FPlatformTime::Seconds();
+		for (int32 Repeat = 0; Repeat < Repeats; ++Repeat)
+		{
+			for (const FIntVector& Offset : Offsets)
+			{
+				TArray<FVoxelData> Voxels;
+				Generator.GenerateChunkCPU(At(Base, Base.ChunkCoord + Offset, bSlope), Voxels);
+			}
+		}
+		const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0 / (Repeats * NumOffsets);
+		UE_LOG(LogTemp, Display, TEXT("[GenTiming] %s ms=%.2f"), Line, Ms);
+	};
+
+	// The steep plane with the flag ("steep" without it is the digest's own line)
+	TimeCase(TEXT("steep_slopedensity"), Requests::MakeSteepPlane(), true);
+
+	// A full world, off and on: the DigestExtra cases' requests (biomes, valleys, a line, a zone; the plane also caves,
+	// a sea and a lake), so the flag's cost is measured on a world and not on the bare steep plane alone.
+	{
+		bool bFound = false;
+		const Requests::FHeldRequest Held = Requests::MakePlaneAll(bFound);
+		TestTrue(TEXT("plane_all: the valley floor site is found"), bFound);
+		if (bFound)
+		{
+			TimeCase(TEXT("plane_all"), Held.Request, false);
+			TimeCase(TEXT("plane_all_slopedensity"), Held.Request, true);
 		}
 	}
-	const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0 / (Repeats * NumOffsets);
-	UE_LOG(LogTemp, Display, TEXT("[GenTiming] steep_slopedensity ms=%.2f"), Ms);
+	{
+		bool bFound = false;
+		const Requests::FHeldRequest Held = Requests::MakeIslandAll(bFound);
+		TestTrue(TEXT("island_all: the valley floor site is found"), bFound);
+		if (bFound)
+		{
+			TimeCase(TEXT("island_all"), Held.Request, false);
+			TimeCase(TEXT("island_all_slopedensity"), Held.Request, true);
+		}
+	}
+
 	Generator.Shutdown();
 	TestTrue(TEXT("generation succeeds"), bGenerated);
 	return true;
