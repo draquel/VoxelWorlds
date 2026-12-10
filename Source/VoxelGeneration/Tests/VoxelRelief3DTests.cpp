@@ -37,6 +37,11 @@
 // - Generation.Relief3D.Keep.*: the keep weight (what stands on the height takes the relief's amplitude to 0): its four
 //   terms, and per kind (a zone, a line, a valley, a water body) the chunk's table against the point form.
 // - Generation.Relief3D.ColumnAmplitudes.Product: a column's amplitude is the product of every weight and the keep.
+// - Generation.Relief3D.Defaults: the settings' defaults have the slope weight on with its floor at 0.5 (D231); a world
+//   whose asset turns the relief on and names nothing else gets them, and on the steep plane where the region mask is 1
+//   a gentle column (a slope up to SlopeWeightStart) takes half the amplitude, a column at SlopeWeightFull or past it all.
+//   Every other test names the slope weight's values it generates with (off, or on with its floor at 0.25, the defaults
+//   it was written under) unless its subject is the settings' plumbing.
 //
 // The field and the density on the CPU, on the relief plane (MakeReliefPlane: chunks X, Y 0..1, every layer the band
 // reaches):
@@ -72,10 +77,12 @@
 //   chunks); plane_all_relief and island_all_relief (the DigestExtra worlds' chunks); plane_live_relief and
 //   plane_live_slopedensity (the plane_all world with its valleys, line, zone and lake taken out, over every chunk
 //   layer the band reaches, with the relief and with the flag alone); plane_world_masked_relief,
-//   plane_world_slope_relief and plane_world_slopedensity (the plane_live world with the relief at its settings'
-//   defaults and the region mask on, the same with the slope weight on, and the flag alone, over 100 chunk columns on
-//   a 10 x 10 lattice one every 19 chunks, each through every layer the band reaches: a default world's mean, the
-//   budget's figure); the same three with the caves off on both sides (plane_world_nocaves_*), and
+//   plane_world_slope_relief, plane_world_slopemid_relief and plane_world_slopedensity (the plane_live world with the
+//   relief at its settings' defaults with the region mask on and the slope weight off (masked), the same with the slope
+//   weight on and its floor at 0.25 (slope), the slope weight with its floor at 0.5 (slopemid: the settings' defaults
+//   since D231), and the flag alone, over 100 chunk columns on a 10 x 10 lattice one every 19 chunks, each through every
+//   layer the masked relief's band reaches: a world's mean, the budget's figure); the same four with the caves
+//   off on both sides (plane_world_nocaves_*), and
 //   plane_live_nocaves_relief / plane_live_nocaves_slopedensity: the relief's noise cost without the caves' saving
 //   under live columns. With the environment variable VOXEL_RELIEF_TIMING_FLAG_FIRST=1 the flag side of each pair runs
 //   first. "[ReliefStats] <case> ..." gives each relief case's live columns, columns of keep 0 (and with the valleys
@@ -105,7 +112,7 @@ namespace VoxelRelief3DTest
 	void FlagOnly(FVoxelTerrainShapeSettings& S) { S.bSlopeCorrectedDensity = true; }
 	void Nothing(FVoxelTerrainShapeSettings&) {}
 
-	/** The default relief's parameters on a plane, with the mask and the slope weight as asked */
+	/** The default relief's parameters on a plane, with the mask and the slope weight as asked, the slope weight's floor at 0.25 */
 	FVoxelRelief3DParams MakeParamsWith(bool bMask, bool bSlope, bool bSea = false)
 	{
 		const UVoxelWorldConfiguration* Config = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
@@ -114,6 +121,7 @@ namespace VoxelRelief3DTest
 				S.Relief3D.bEnabled = true;
 				S.Relief3D.bRegionMask = bMask;
 				S.Relief3D.bSlopeWeight = bSlope;
+				S.Relief3D.MinSlopeWeight = 0.25f;
 				S.Relief3D.bSuppressUnderSea = bSea;
 			});
 		return FVoxelRelief3D::MakeParams(*Config);
@@ -558,6 +566,85 @@ bool FVoxelRelief3DColumnAmplitudesTest::RunTest(const FString& Parameters)
 		AddError(TEXT("the weighted build has no amplitudes"));
 	}
 	TestTrue(FString::Printf(TEXT("a weighted amplitude is Amplitude * SlopeWeight (worst %g)"), Worst), Worst <= 1e-3f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DDefaultsTest,
+	"VoxelWorlds.Generation.Relief3D.Defaults",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DDefaultsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	// The settings' defaults (D231): the region mask and the slope weight on, the slope weight's floor at 0.5
+	const FVoxelRelief3DSettings Defaults;
+	TestTrue(TEXT("the region mask is on by default"), Defaults.bRegionMask);
+	TestTrue(TEXT("the slope weight is on by default"), Defaults.bSlopeWeight);
+	TestEqual(TEXT("the slope weight's floor is 0.5 by default"), Defaults.MinSlopeWeight, 0.5f);
+	const FVoxelTerrainShapeSettings ShapeDefaults;
+	TestTrue(TEXT("a terrain shape's relief takes the same defaults"),
+		ShapeDefaults.Relief3D.bSlopeWeight && ShapeDefaults.Relief3D.MinSlopeWeight == 0.5f);
+
+	// The path a world takes: an asset that turns the relief on and names nothing else, resolved by MakeParams
+	const UVoxelWorldConfiguration* Config = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, ReliefOn);
+	const FVoxelRelief3DParams Params = FVoxelRelief3D::MakeParams(*Config);
+	TestTrue(TEXT("the world's relief has the region mask"), Params.bEnabled && Params.bRegionMask);
+	TestTrue(TEXT("the world's relief has the slope weight"), Params.bSlopeWeight);
+	TestEqual(TEXT("the world's slope weight floor"), Params.MinSlopeWeight, 0.5f);
+
+	// A column's amplitude as a chunk builds it (FVoxelColumnHeights), on the steep plane's hills, where the region mask
+	// is 1: half the amplitude on gentle ground (a slope up to SlopeWeightStart), all of it at SlopeWeightFull or past it.
+	// The chunks: X and Y -10 to 10 in steps of 2 (about 48,000 uu a side, most of a mask wavelength), until both kinds of
+	// column are found often enough.
+	FVoxelNoiseGenerationRequest Base = VoxelGenerationTestRequests::MakeSteepPlane();
+	Base.bSlopeCorrectedDensity = true;
+	Base.Relief3D = Params;
+	const int32 N = Base.ChunkSize;
+	constexpr int32 Enough = 64;
+	int32 Gentle = 0;
+	int32 Steep = 0;
+	float WorstGentle = 0.0f;
+	float WorstSteep = 0.0f;
+	for (int32 Y = -10; Y <= 10 && (Gentle < Enough || Steep < Enough); Y += 2)
+	{
+		for (int32 X = -10; X <= 10 && (Gentle < Enough || Steep < Enough); X += 2)
+		{
+			FVoxelNoiseGenerationRequest Request = Base;
+			Request.ChunkCoord = FIntVector(X, Y, 0);
+			FVoxelColumnHeights Columns;
+			BuildPlaneColumns(Request, Columns);
+			if (Columns.ReliefAmplitudes.Num() != N * N || Columns.HeightGradients.Num() != N * N)
+			{
+				AddError(FString::Printf(TEXT("chunk (%d, %d): the build has no amplitudes"), X, Y));
+				return false;
+			}
+			const FVector ChunkWorldPos = Request.GetChunkWorldPosition();
+			for (int32 Column = 0; Column < N * N; ++Column)
+			{
+				const FVector3f Offset(static_cast<float>(Column % N) * Request.VoxelSize, static_cast<float>(Column / N) * Request.VoxelSize, 0.0f);
+				if (FVoxelRelief3D::RegionMask(Params, ChunkWorldPos, Offset) != 1.0f)
+				{
+					continue;
+				}
+				const float Slope = Columns.HeightGradients[Column].Size();
+				const float Amplitude = Columns.ReliefAmplitudes[Column];
+				if (Slope <= Params.SlopeWeightStart)
+				{
+					++Gentle;
+					WorstGentle = FMath::Max(WorstGentle, FMath::Abs(Amplitude - 0.5f * Params.Amplitude));
+				}
+				else if (Slope >= Params.SlopeWeightFull)
+				{
+					++Steep;
+					WorstSteep = FMath::Max(WorstSteep, FMath::Abs(Amplitude - Params.Amplitude));
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d gentle and %d steep columns where the mask is 1"), Gentle, Steep));
+	TestTrue(FString::Printf(TEXT("gentle and steep columns where the mask is 1 were found (%d, %d)"), Gentle, Steep), Gentle > 0 && Steep > 0);
+	TestTrue(FString::Printf(TEXT("a gentle column takes half the amplitude (worst %g uu off)"), WorstGentle), WorstGentle <= 1e-3f);
+	TestTrue(FString::Printf(TEXT("a steep column takes all of it (worst %g uu off)"), WorstSteep), WorstSteep <= 1e-3f);
 	return true;
 }
 
@@ -2081,13 +2168,16 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			TimeCase(TEXT("plane_live_slopedensity"), WithRelief(Live, false), LiveChunks);
 			LogReliefStats(TEXT("plane_live_relief"), LiveRelief, LiveChunks);
 
-			// plane_world: the plane_live world with the relief at its settings' defaults (the region mask on), resolved as
-			// a world resolves them, against the same world with the flag alone. The chunks: 100 chunk columns on a 10 x 10
-			// lattice one every 19 chunks (45,600 uu: no multiple or simple fraction of the mask's 60,000 uu wavelength, so the
-			// columns fall at different places in the mask's cells), over a square of about 456,000 uu, each through every
-			// layer the setting's band reaches from its lowest to its highest height; the same chunks on every side.
+			// plane_world: the plane_live world with the relief at its settings' defaults with the region mask on and the
+			// slope weight off (masked: the region mask alone), resolved as a world resolves them, against the same world
+			// with the flag alone. The chunks: 100 chunk columns on a 10 x 10 lattice one every 19 chunks (45,600 uu: no
+			// multiple or simple fraction of the mask's 60,000 uu wavelength, so the columns fall at different places in
+			// the mask's cells), over a square of about 456,000 uu, each through every layer the masked relief's band
+			// reaches from its lowest to its highest height; the same chunks on every side.
 			UVoxelTerrainShapeConfiguration* DefaultAsset = NewObject<UVoxelTerrainShapeConfiguration>();
 			DefaultAsset->Settings.Relief3D.bEnabled = true;
+			DefaultAsset->Settings.Relief3D.bSlopeWeight = false;
+			DefaultAsset->Settings.Relief3D.MinSlopeWeight = 0.25f;
 			UVoxelWorldConfiguration* DefaultConfig = NewObject<UVoxelWorldConfiguration>();
 			DefaultConfig->WorldMode = EWorldMode::InfinitePlane;
 			DefaultConfig->MeshingMode = EMeshingMode::DualContouring;
@@ -2098,21 +2188,36 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			FVoxelNoiseGenerationRequest WorldRelief = Live;
 			WorldRelief.Relief3D = FVoxelRelief3D::MakeParams(*DefaultConfig);
 			WorldRelief.bSlopeCorrectedDensity = true;
-			TestTrue(TEXT("plane_world: the default relief resolves on, its region mask on"),
-				WorldRelief.Relief3D.bEnabled && WorldRelief.Relief3D.bRegionMask);
+			TestTrue(TEXT("plane_world: the masked relief resolves on, its region mask on, no slope weight"),
+				WorldRelief.Relief3D.bEnabled && WorldRelief.Relief3D.bRegionMask && !WorldRelief.Relief3D.bSlopeWeight);
 			FVoxelNoiseGenerationRequest WorldFlag = WorldRelief;
 			WorldFlag.Relief3D.bEnabled = false;
 
-			// The same defaults with the slope weight on (its own defaults), the mask on
+			// The same with the slope weight on, its floor at 0.25, the mask on
 			UVoxelTerrainShapeConfiguration* SlopeAsset = NewObject<UVoxelTerrainShapeConfiguration>();
 			SlopeAsset->Settings.Relief3D.bEnabled = true;
 			SlopeAsset->Settings.Relief3D.bSlopeWeight = true;
+			SlopeAsset->Settings.Relief3D.MinSlopeWeight = 0.25f;
 			UVoxelWorldConfiguration* SlopeConfig = DuplicateObject<UVoxelWorldConfiguration>(DefaultConfig, GetTransientPackage());
 			SlopeConfig->TerrainShapeConfiguration = SlopeAsset;
 			FVoxelNoiseGenerationRequest WorldSlope = WorldRelief;
 			WorldSlope.Relief3D = FVoxelRelief3D::MakeParams(*SlopeConfig);
 			TestTrue(TEXT("plane_world: the slope weight resolves on, the region mask on"),
 				WorldSlope.Relief3D.bEnabled && WorldSlope.Relief3D.bRegionMask && WorldSlope.Relief3D.bSlopeWeight);
+
+			// The slope weight with its floor at 0.5 (the settings' defaults since D231, named here), the mask on: the
+			// gentle ground keeps half the amplitude
+			UVoxelTerrainShapeConfiguration* SlopeMidAsset = NewObject<UVoxelTerrainShapeConfiguration>();
+			SlopeMidAsset->Settings.Relief3D.bEnabled = true;
+			SlopeMidAsset->Settings.Relief3D.bSlopeWeight = true;
+			SlopeMidAsset->Settings.Relief3D.MinSlopeWeight = 0.5f;
+			UVoxelWorldConfiguration* SlopeMidConfig = DuplicateObject<UVoxelWorldConfiguration>(DefaultConfig, GetTransientPackage());
+			SlopeMidConfig->TerrainShapeConfiguration = SlopeMidAsset;
+			FVoxelNoiseGenerationRequest WorldSlopeMid = WorldRelief;
+			WorldSlopeMid.Relief3D = FVoxelRelief3D::MakeParams(*SlopeMidConfig);
+			TestTrue(TEXT("plane_world: the slope weight at minimum 0.5 resolves on, the region mask on"),
+				WorldSlopeMid.Relief3D.bEnabled && WorldSlopeMid.Relief3D.bRegionMask && WorldSlopeMid.Relief3D.bSlopeWeight
+				&& FMath::IsNearlyEqual(WorldSlopeMid.Relief3D.MinSlopeWeight, 0.5f));
 
 			constexpr int32 Lattice = 10;
 			constexpr int32 Step = 19;
@@ -2186,11 +2291,14 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			};
 			TimeAgainstFlag(TEXT("plane_world_masked_relief"), WorldRelief, TEXT("plane_world_slopedensity"), WorldFlag);
 			TimeCase(TEXT("plane_world_slope_relief"), WorldSlope, WorldChunks);
+			TimeCase(TEXT("plane_world_slopemid_relief"), WorldSlopeMid, WorldChunks);
 			TimeAgainstFlag(TEXT("plane_world_nocaves_masked_relief"), WithoutCaves(WorldRelief), TEXT("plane_world_nocaves_slopedensity"),
 				WorldFlagNoCaves);
 			TimeCase(TEXT("plane_world_nocaves_slope_relief"), WithoutCaves(WorldSlope), WorldChunks);
+			TimeCase(TEXT("plane_world_nocaves_slopemid_relief"), WithoutCaves(WorldSlopeMid), WorldChunks);
 			LogReliefStats(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
 			LogReliefStats(TEXT("plane_world_slope_relief"), WorldSlope, WorldChunks);
+			LogReliefStats(TEXT("plane_world_slopemid_relief"), WorldSlopeMid, WorldChunks);
 			if (bFlagFirst)
 			{
 				TimeCase(TEXT("plane_live_nocaves_slopedensity"), WithoutCaves(WithRelief(Live, false)), LiveChunks);
@@ -2264,11 +2372,16 @@ namespace VoxelRelief3DTest
 		return Config;
 	}
 
-	/** The relief settings of VoxelAtMatchesChunk's first world: amplitude 1800, wavelength 3300, 3 octaves, bias 0.5, the region mask at a wavelength of 6000 */
+	/**
+	 * The relief settings of VoxelAtMatchesChunk's first world: amplitude 1800, wavelength 3300, 3 octaves, bias 0.5, the
+	 * region mask at a wavelength of 6000, the slope weight off (its floor at 0.25 for the second world, which turns it on)
+	 */
 	FVoxelRelief3DSettings VoxelAtReliefSettings()
 	{
 		FVoxelRelief3DSettings S;
 		S.bEnabled = true;
+		S.bSlopeWeight = false;
+		S.MinSlopeWeight = 0.25f;
 		S.Amplitude = 1800.0f;
 		S.Wavelength = 3300.0f;
 		S.Octaves = 3;
@@ -2636,13 +2749,15 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DWindowTest,
 bool FVoxelRelief3DWindowTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelRelief3DTest;
-	// Reach 1800 under the height, 1200 over it
+	// Reach 1800 under the height, 1200 over it; the slope weight off
 	const auto Reach = [](FVoxelTerrainShapeSettings& S)
 	{
 		S.Relief3D.bEnabled = true;
 		S.Relief3D.Amplitude = 1800.0f;
 		S.Relief3D.Bias = 0.0f;
 		S.Relief3D.AboveHeightPull = 1.5f;
+		S.Relief3D.bSlopeWeight = false;
+		S.Relief3D.MinSlopeWeight = 0.25f;
 	};
 	const FVector2D MinXY(0.0, 0.0);
 	const FVector2D MaxXY(4800.0, 4800.0);

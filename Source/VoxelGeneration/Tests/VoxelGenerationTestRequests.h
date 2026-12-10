@@ -795,7 +795,8 @@ namespace VoxelGenerationTestRequests
 
 	/**
 	 * The relief plane: MakeSteepPlane() at height scale 600 with the 3D relief on (amplitude 1800, wavelength 3300, 3
-	 * octaves, the region mask off, the other settings' defaults), resolved as a world resolves them
+	 * octaves, the region mask off, the slope weight off with its floor at 0.25, the other settings' defaults), resolved
+	 * as a world resolves them
 	 * (FVoxelRelief3D::MakeParams), and the steep-face density's flag set, as the world factory sets it with the relief.
 	 * @return The request
 	 */
@@ -809,6 +810,10 @@ namespace VoxelGenerationTestRequests
 		Asset->Settings.Relief3D.Wavelength = 3300.0f;
 		Asset->Settings.Relief3D.Octaves = 3;
 		Asset->Settings.Relief3D.bRegionMask = false;
+		// The slope weight as the plane was recorded with (its digests and parity lines): off, its floor at 0.25 for the
+		// cases that turn it on
+		Asset->Settings.Relief3D.bSlopeWeight = false;
+		Asset->Settings.Relief3D.MinSlopeWeight = 0.25f;
 		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
 		Config->WorldMode = EWorldMode::InfinitePlane;
 		Config->MeshingMode = EMeshingMode::DualContouring;

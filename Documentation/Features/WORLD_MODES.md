@@ -807,10 +807,14 @@ writes them from a control file's `terrain_shape.relief3d`.
   factor on Z before the noise reads it; `Bias` 0 (over 0 adds rock above the height, under 0 carves; clamped to -1..1);
   `AboveHeightPull` 1.5 (clamped to 1..4); `SeedOffset` 7919, added to the world's noise seed (the mask's seed is one
   more). The region mask, on: `bRegionMask`, `MaskWavelength` 60000 uu, `MaskThreshold` 0.55, `MaskFade` 0.1. The slope
-  weight, off: `bSlopeWeight`, `SlopeWeightStart` 0.5, `SlopeWeightFull` 1.5, `MinSlopeWeight` 0.25. `WaterMargin` 800
+  weight, on: `bSlopeWeight`, `SlopeWeightStart` 0.5, `SlopeWeightFull` 1.5, `MinSlopeWeight` 0.5. `WaterMargin` 800
   uu. `bSuppressUnderSea`, off. The reach, Amplitude x (1 + |Bias|), is at most 64 voxels
   (`VOXELGEN_RELIEF_MAX_REACH_VOXELS`): a larger amplitude is cut to it, and `FVoxelWorldModeFactory::Create` logs a
-  warning once. Which default a world should keep, the region mask alone or with the slope weight, is open (D231).
+  warning once. The default is the region mask with the slope weight, its floor at 0.5 (D231, 2026-12-10): with the
+  mask alone gentle ground in an outcrop region takes the whole amplitude and leaves about 25 pieces of rock a square
+  kilometre hanging in the air. The floor, `MinSlopeWeight`, is the share of the amplitude gentle ground keeps, and it
+  trades the relief on meadows against floating rock (the survey's counts, below). An asset saved before the change
+  that left the slope weight at the old defaults (off, 0.25) holds no value for them and loads with the new ones.
 - **The field.** With H the column's height and Z the voxel's: Vertical = H - Z, multiplied by `AboveHeightPull` where
   it is under 0 (over the height); Field = Vertical + Amplitude x (Noise + Bias) (`FVoxelRelief3D::Field`). The noise
   (`FVoxelRelief3D::Noise`) is a simplex fBm on (x, y, z x `VerticalScale`), clamped to [-1, 1]. The field is
@@ -827,8 +831,8 @@ writes them from a control file's `terrain_shape.relief3d`.
     off. At the defaults the relief dies away over a few hundred metres at a region's edge; at the one edge looked at in
     a world (`T2_Relief18Masked`) it showed no line or step;
   - the slope weight (`FVoxelRelief3D::SlopeWeight`): from `MinSlopeWeight` on gentle ground to 1, a smoothstep of the
-    height's slope (its gradient's length) from `SlopeWeightStart` to `SlopeWeightFull`: crags on cliffs, little on
-    meadows; 1 with it off;
+    height's slope (its gradient's length) from `SlopeWeightStart` to `SlopeWeightFull`: crags on cliffs, less on
+    meadows (half the amplitude at the defaults); 1 with it off;
   - the sea term (`FVoxelRelief3D::SeaKeep`): with `bSuppressUnderSea` and a water level, (H - the level) over
     `WaterMargin`, clamped to 0..1; else 1;
   - the keep weight: what stands on the height keeps the relief away from it, so a road, a pad, a river or a lake is
@@ -874,8 +878,11 @@ writes them from a control file's `terrain_shape.relief3d`.
   relief's hollows; it takes no noise sample and is continuous across columns as the amplitude fades. Where the
   amplitude is 0 nothing changes. This departs from the design's wording, the lesser of the depth under the height and
   the field, which let a cave lie one or two voxels under a hollow at the band's edge (579 carved voxels in the test
-  that found it); it is open for the user's word as D232. Its size: a cave starts Amplitude x (1 - Bias) deeper under a
-  relief column, one amplitude at a bias of 0 (18 m at the defaults) and up to two at a bias of -1; a layer with a
+  that found it); under D232 (a) it stands as built, put to the user with the default on 2026-12-10 and not
+  objected to, the user's word asked again before the terrain variety line lands. Its size: a cave starts Amplitude x
+  (1 - Bias) deeper under a relief column, the column's amplitude at a bias of 0 (at most 18 m at the defaults, about
+  6 m on average over the columns with relief, 607 uu, against 11.4 m with the region mask alone) and up to two
+  amplitudes at a bias of -1; a layer with a
   `MaxDepth` keeps its thickness, its whole range moved down by the same distance. In the timing
   test's near-surface chunks with the region mask off the caves' work fell from about 6.1 ms a chunk to 0.7 ms, so
   relief ground has far fewer caves near the surface.
@@ -902,7 +909,13 @@ writes them from a control file's `terrain_shape.relief3d`.
   generates each site's chunks on the CPU with the world's own requests and counts the solid pieces joined to nothing,
   in the open by size and in caves (`Documentation/EDITOR_CONSOLE_GUIDE.md`). On the candidate worlds of the plan's T2a,
   per square kilometre in the open (under 8 voxels, 8 to 64, over 64): the relief everywhere at 18 m 42.6, 37.7, 8.1;
-  with the region mask 13.0, 11.4, 1.1; with the mask and the slope weight 0, 0.3, 0; the plain world 0, 0, 0.
+  with the region mask 13.0, 11.4, 1.1; with the mask and the slope weight at a floor of 0.25 0, 0.3, 0; at 0.5 (the
+  default) 0.8, 0.5, 0; at 0.75 3.8, 3.8, 0.3; the plain world 0, 0, 0.
+- **The cost.** CPU generation a chunk against the same world with the steep face's density alone, over the default
+  world's sample (`Generation.Relief3D.Timing`, `plane_world_*`), with the caves and without them: the region mask
+  with the slope weight at 0.5 (the default) +0.5 % and +12.1 %; at 0.25 +1.4 % and +7.0 %; the mask alone +0.0 % and
+  +18.7 %. With the caves the relief's noise is paid back by the caves it pushes deeper; without them the default is
+  within the plan's 15 % budget. The relief everywhere (no mask) costs +75.6 % without caves (G367).
 
 ---
 

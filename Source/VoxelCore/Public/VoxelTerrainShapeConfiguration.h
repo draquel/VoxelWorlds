@@ -64,9 +64,13 @@ struct VOXELCORE_API FVoxelRelief3DSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief", meta = (EditCondition = "bEnabled", ClampMin = "0.01", ClampMax = "0.5"))
 	float MaskFade = 0.1f;
 
-	/** Crags on cliffs, little on meadows: the amplitude follows the height's slope */
+	/**
+	 * Crags on cliffs, less on meadows: the amplitude follows the height's slope, from MinSlopeWeight on gentle ground to
+	 * the full amplitude on steep ground. On by default: with the region mask alone, gentle ground in an outcrop region
+	 * takes the full amplitude and leaves pieces of rock hanging in the air (D231)
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief", meta = (EditCondition = "bEnabled"))
-	bool bSlopeWeight = false;
+	bool bSlopeWeight = true;
 
 	/** The height's slope (rise over run) where the weight leaves MinSlopeWeight */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief", meta = (EditCondition = "bEnabled"))
@@ -76,9 +80,13 @@ struct VOXELCORE_API FVoxelRelief3DSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief", meta = (EditCondition = "bEnabled"))
 	float SlopeWeightFull = 1.5f;
 
-	/** The weight on the gentlest ground */
+	/**
+	 * The weight on the gentlest ground (slopes up to SlopeWeightStart): the share of the amplitude a meadow keeps. It
+	 * trades the relief on flat ground against floating rock: higher keeps more knolls and hollows on meadows and leaves
+	 * more pieces of rock hanging in the air, lower the reverse. The default, 0.5, keeps half the amplitude there (D231)
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief", meta = (EditCondition = "bEnabled", ClampMin = "0", ClampMax = "1"))
-	float MinSlopeWeight = 0.25f;
+	float MinSlopeWeight = 0.5f;
 
 	/** The distance outside a water body's footprint, in uu, over which the amplitude returns from 0 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief", meta = (EditCondition = "bEnabled", ClampMin = "0"))
