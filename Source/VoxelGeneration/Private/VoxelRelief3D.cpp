@@ -189,8 +189,8 @@ bool FVoxelRelief3D::InBand(const FVoxelRelief3DParams& Relief, float Height, fl
 	{
 		return false;
 	}
-	const float Reach = Amplitude * (1.0f + FMath::Abs(Relief.Bias));
-	return Height - Z <= Reach && (Z - Height) * Relief.AboveHeightPull <= Reach;
+	const float ColumnReach = Reach(Relief, Amplitude);
+	return Height - Z <= ColumnReach && (Z - Height) * Relief.AboveHeightPull <= ColumnReach;
 }
 
 float FVoxelRelief3D::Field(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude, float NoiseValue)
@@ -206,10 +206,12 @@ float FVoxelRelief3D::Field(const FVoxelRelief3DParams& Relief, float Height, fl
 FVector3f FVoxelRelief3D::FieldGradient(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude,
 	const FVector2f& HeightGradient, const FVector3f& NoiseGradient)
 {
+	// The factor on the vertical distance, as Field takes it: over the height it scales the height's slope too
+	const float Pull = Z > Height ? Relief.AboveHeightPull : 1.0f;
 	return FVector3f(
-		HeightGradient.X + Amplitude * NoiseGradient.X,
-		HeightGradient.Y + Amplitude * NoiseGradient.Y,
-		-(Z > Height ? Relief.AboveHeightPull : 1.0f) + Amplitude * NoiseGradient.Z);
+		Pull * HeightGradient.X + Amplitude * NoiseGradient.X,
+		Pull * HeightGradient.Y + Amplitude * NoiseGradient.Y,
+		-Pull + Amplitude * NoiseGradient.Z);
 }
 
 float FVoxelRelief3D::GradientDivisor(const FVector3f& Gradient)

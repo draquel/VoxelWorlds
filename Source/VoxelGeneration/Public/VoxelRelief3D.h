@@ -155,6 +155,15 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	static float WaterMaxDistance(const FVoxelRelief3DParams& Relief) { return FMath::Max(Relief.WaterMargin, 1.0f); }
 
 	/**
+	 * A column's reach: how far under its height the relief's band goes, and how far over it once the distance over the
+	 * height is multiplied by AboveHeightPull.
+	 * @param Relief The parameters (Bias)
+	 * @param Amplitude The column's amplitude
+	 * @return Amplitude * (1 + |Bias|)
+	 */
+	static float Reach(const FVoxelRelief3DParams& Relief, float Amplitude) { return Amplitude * (1.0f + FMath::Abs(Relief.Bias)); }
+
+	/**
 	 * Whether a voxel takes the relief: its column's amplitude is over 0 and the voxel lies within the column's reach,
 	 * Reach = Amplitude * (1 + |Bias|), under the height and within Reach over it once the distance over the height is
 	 * multiplied by AboveHeightPull.
@@ -179,8 +188,10 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	static float Field(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude, float NoiseValue);
 
 	/**
-	 * The field's gradient: (HeightGradient.X + Amplitude * NoiseGradient.X, HeightGradient.Y + Amplitude * NoiseGradient.Y,
-	 * -(Z > Height ? AboveHeightPull : 1) + Amplitude * NoiseGradient.Z). The amplitude's own gradient is left out.
+	 * The field's gradient. With P = (Z > Height ? AboveHeightPull : 1), the factor on the vertical distance (Field):
+	 * (P * HeightGradient.X + Amplitude * NoiseGradient.X, P * HeightGradient.Y + Amplitude * NoiseGradient.Y,
+	 * -P + Amplitude * NoiseGradient.Z). Over the height the pull scales the height's horizontal terms as it scales the
+	 * vertical one. The amplitude's own gradient is left out.
 	 * @param Relief The parameters (AboveHeightPull)
 	 * @param Height The column's height
 	 * @param Z The voxel's Z

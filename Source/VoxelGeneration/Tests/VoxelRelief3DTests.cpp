@@ -46,8 +46,14 @@
 //   both ends saturated.
 // - Generation.Relief3D.NearLakeWaterIdentical: a chunk beside a lake whose water columns are the sea's alone gives the
 //   voxels the request without the bodies gives.
-// - Generation.Relief3D.Timing: "[GenTiming] <case>_relief ms=<mean ms a chunk>" for plane_all, island_all and the relief
-//   plane (steep), measured as Generation.SlopeDensity.Timing measures; nothing is asserted about the times.
+// - Generation.Relief3D.Timing: "[GenTiming] <case> ms=<mean ms a chunk>", measured as Generation.SlopeDensity.Timing
+//   measures (each chunk generated once, then three more times timed); nothing is asserted about the times. The cases:
+//   steep_relief and steep_relief_base (the relief plane with the relief, and with the flag alone, on the digest's
+//   chunks); plane_all_relief and island_all_relief (the DigestExtra worlds' chunks); plane_live_relief and
+//   plane_live_slopedensity (the plane_all world with its valleys, line, zone and lake taken out, over every chunk layer
+//   the band reaches, with the relief and with the flag alone). "[ReliefStats] <case> ..." gives each relief case's
+//   live columns, columns of keep 0 (and with the valleys alone), voxels in the band and noise samples a chunk; and
+//   "[ReliefStats] mask_live_share=<share> mask_mean=<mean>" the default region mask over a 480,000 uu square.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRelief3DTest
@@ -889,11 +895,17 @@ bool FVoxelRelief3DFieldTest::RunTest(const FString& Parameters)
 		}
 	}
 
-	// The gradient: the height's, the noise's times the amplitude, and the vertical term's pull over the height
+	// The gradient: the height's and the vertical term, both times the pull over the height, and the noise's times the
+	// amplitude
 	const FVector3f Under = FVoxelRelief3D::FieldGradient(R, 500.f, 400.f, 1000.f, FVector2f(0.5f, -0.25f), FVector3f(0.001f, 0.002f, 0.003f));
 	const FVector3f Over = FVoxelRelief3D::FieldGradient(R, 500.f, 600.f, 1000.f, FVector2f(0.5f, -0.25f), FVector3f(0.001f, 0.002f, 0.003f));
 	TestTrue(TEXT("the gradient under the height"), Under.Equals(FVector3f(1.5f, 1.75f, 2.0f), 1e-5f));
-	TestTrue(TEXT("the gradient over the height, pulled"), Over.Equals(FVector3f(1.5f, 1.75f, 1.0f), 1e-5f));
+	TestTrue(TEXT("the gradient over the height, pulled"), Over.Equals(FVector3f(2.0f, 1.5f, 1.0f), 1e-5f));
+	// The height's slope alone: the pull scales its horizontal terms over the height, not under it
+	const FVector3f SlopeOver = FVoxelRelief3D::FieldGradient(R, 500.f, 600.f, 1000.f, FVector2f(0.5f, -0.25f), FVector3f::ZeroVector);
+	const FVector3f SlopeUnder = FVoxelRelief3D::FieldGradient(R, 500.f, 400.f, 1000.f, FVector2f(0.5f, -0.25f), FVector3f::ZeroVector);
+	TestTrue(TEXT("over the height the pull scales the height's slope"), SlopeOver.Equals(FVector3f(1.0f, -0.5f, -2.0f), 1e-6f));
+	TestTrue(TEXT("under the height the height's slope as it is"), SlopeUnder.Equals(FVector3f(0.5f, -0.25f, -1.0f), 1e-6f));
 	return true;
 }
 
@@ -912,6 +924,8 @@ bool FVoxelRelief3DOutsideBandTest::RunTest(const FString& Parameters)
 	// The relief against the steep-face density alone (T1's flag, the relief off)
 	{
 		int64 Outside = 0, OutsideDiffer = 0, Inside = 0, InsideDiffer = 0;
+		// A guard on the chunk skip: each chunk with at least 500 voxels in the band differs somewhere from the flag alone
+		int32 BandChunks = 0, BandChunksSame = 0;
 		bool bOffGenerated = true;
 		const bool bGenerated = ForEachFieldChunk(Generator, Relief,
 			[&](const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, const TArray<FVoxelData>& On)
@@ -925,15 +939,18 @@ bool FVoxelRelief3DOutsideBandTest::RunTest(const FString& Parameters)
 					bOffGenerated = false;
 					return;
 				}
+				int64 ChunkInBand = 0, ChunkDiffer = 0;
 				for (int32 Z = 0; Z < N; ++Z)
 				{
 					for (int32 Column = 0; Column < N * N; ++Column)
 					{
 						const int32 Index = Column + Z * N * N;
 						const bool bSame = SameVoxel(On[Index], Off[Index]);
+						ChunkDiffer += bSame ? 0 : 1;
 						if (VoxelInBand(Request, Columns, Column, Z))
 						{
 							++Inside;
+							++ChunkInBand;
 							InsideDiffer += bSame ? 0 : 1;
 						}
 						else
@@ -943,6 +960,11 @@ bool FVoxelRelief3DOutsideBandTest::RunTest(const FString& Parameters)
 						}
 					}
 				}
+				if (ChunkInBand >= 500)
+				{
+					++BandChunks;
+					BandChunksSame += ChunkDiffer == 0 ? 1 : 0;
+				}
 			});
 		AddInfo(FString::Printf(TEXT("outside the band %lld voxels, %lld differ; in it %lld, %lld differ (%.1f %%)"),
 			Outside, OutsideDiffer, Inside, InsideDiffer, Inside > 0 ? 100.0 * InsideDiffer / Inside : 0.0));
@@ -951,6 +973,9 @@ bool FVoxelRelief3DOutsideBandTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("every voxel outside the band is the steep-face density's"), OutsideDiffer, static_cast<int64>(0));
 		TestTrue(TEXT("voxels in the band compared"), Inside > 0);
 		TestTrue(TEXT("at least 5 % of the voxels in the band differ"), InsideDiffer * 100 >= Inside * 5);
+		AddInfo(FString::Printf(TEXT("%d chunks with 500 or more voxels in the band, %d of them the flag alone's"), BandChunks, BandChunksSame));
+		TestTrue(TEXT("chunks with 500 or more voxels in the band"), BandChunks > 0);
+		TestEqual(TEXT("no chunk with 500 or more voxels in the band is skipped"), BandChunksSame, 0);
 	}
 
 	// A zone on chunk (0, 0)'s centre takes its columns' amplitude to 0: their voxels are the steep-face density's
@@ -1246,11 +1271,12 @@ bool FVoxelRelief3DNearLakeWaterTest::RunTest(const FString& Parameters)
 	// One margin: generates each chunk beside the lake with the bodies and without them and compares the voxels of the
 	// columns whose keep weight is the same in both: in all of FVoxelData (OutDiffer), and in the density, the material
 	// and the biome alone (OutDensityDiffer)
-	auto Compare = [&](float WaterMargin, int32& OutColumns, int64& OutVoxels, int64& OutInBand, int64& OutDiffer, int64& OutDensityDiffer,
-		int32& OutBodyRows, bool& bOutTablesEmpty)
+	auto Compare = [&](float WaterMargin, int32& OutColumns, int32& OutExcluded, int64& OutVoxels, int64& OutInBand, int64& OutDiffer,
+		int64& OutDensityDiffer, int32& OutBodyRows, bool& bOutTablesEmpty)
 	{
 		bool bGenerated = true;
 		OutColumns = 0;
+		OutExcluded = 0;
 		OutVoxels = 0;
 		OutInBand = 0;
 		OutDiffer = 0;
@@ -1306,6 +1332,7 @@ bool FVoxelRelief3DNearLakeWaterTest::RunTest(const FString& Parameters)
 				{
 					if (KeepWith.Get(Column) != KeepScalar.Get(Column))
 					{
+						++OutExcluded;
 						continue;
 					}
 					++OutColumns;
@@ -1333,12 +1360,12 @@ bool FVoxelRelief3DNearLakeWaterTest::RunTest(const FString& Parameters)
 	// voxel of every column is compared in all of FVoxelData.
 	for (const float WaterMargin : { MakeParamsWith(false, false).WaterMargin, 0.0f })
 	{
-		int32 Columns = 0, BodyRows = 0;
+		int32 Columns = 0, Excluded = 0, BodyRows = 0;
 		int64 Voxels = 0, InBand = 0, Differ = 0, DensityDiffer = 0;
 		bool bTablesEmpty = false;
-		const bool bGenerated = Compare(WaterMargin, Columns, Voxels, InBand, Differ, DensityDiffer, BodyRows, bTablesEmpty);
-		AddInfo(FString::Printf(TEXT("margin %g: %d columns with the same keep weight (tables empty: %d), %lld voxels, %lld in the band; %lld differ in FVoxelData, %lld in the density, material or biome; %d rows from a body"),
-			WaterMargin, Columns, bTablesEmpty ? 1 : 0, Voxels, InBand, Differ, DensityDiffer, BodyRows));
+		const bool bGenerated = Compare(WaterMargin, Columns, Excluded, Voxels, InBand, Differ, DensityDiffer, BodyRows, bTablesEmpty);
+		AddInfo(FString::Printf(TEXT("margin %g: %d columns with the same keep weight, %d excluded as their keep differs (tables empty: %d), %lld voxels, %lld in the band; %lld differ in FVoxelData, %lld in the density, material or biome; %d rows from a body"),
+			WaterMargin, Columns, Excluded, bTablesEmpty ? 1 : 0, Voxels, InBand, Differ, DensityDiffer, BodyRows));
 		TestTrue(FString::Printf(TEXT("margin %g: generation succeeds"), WaterMargin), bGenerated);
 		TestEqual(FString::Printf(TEXT("margin %g: no water row from a body beside the lake"), WaterMargin), BodyRows, 0);
 		TestTrue(FString::Printf(TEXT("margin %g: voxels in the band compared"), WaterMargin), InBand > 0);
@@ -1347,11 +1374,13 @@ bool FVoxelRelief3DNearLakeWaterTest::RunTest(const FString& Parameters)
 		{
 			TestTrue(TEXT("margin 0: both keep tables are empty"), bTablesEmpty);
 			TestEqual(TEXT("margin 0: every column compared"), Columns, 4 * 3 * N * N);
+			TestEqual(TEXT("margin 0: no column excluded"), Excluded, 0);
 			TestEqual(TEXT("margin 0: the sea's rows give the scalar path's voxels, in all of FVoxelData"), Differ, static_cast<int64>(0));
 		}
 		else
 		{
 			TestFalse(TEXT("the margin reaches the chunks beside the lake (the bodies change the keep there)"), bTablesEmpty);
+			TestTrue(FString::Printf(TEXT("some columns are excluded as the bodies change their keep (%d)"), Excluded), Excluded > 0);
 		}
 	}
 	Generator.Shutdown();
@@ -1549,6 +1578,31 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 		Request.bSlopeCorrectedDensity = true;
 		return Request;
 	};
+
+	// The default region mask (on, wavelength 60,000, threshold 0.55, fade 0.1) with the timing world's seed: the share of
+	// columns it leaves any relief and its mean, over a 480,000 uu square sampled every 600 uu, for the budget's estimate
+	{
+		FVoxelRelief3DParams Mask = ReliefPlane.Relief3D;
+		Mask.bRegionMask = true;
+		Mask.MaskFrequency = 1.0f / 60000.0f;
+		Mask.MaskThreshold = 0.55f;
+		Mask.MaskFade = 0.1f;
+		constexpr int32 Samples = 800;
+		constexpr float Spacing = 600.0f;
+		int64 Live = 0;
+		double Sum = 0.0;
+		for (int32 Y = 0; Y < Samples; ++Y)
+		{
+			for (int32 X = 0; X < Samples; ++X)
+			{
+				const float Value = FVoxelRelief3D::RegionMask(Mask, FVector::ZeroVector, FVector3f(X * Spacing, Y * Spacing, 0.0f));
+				Live += Value > 0.0f ? 1 : 0;
+				Sum += Value;
+			}
+		}
+		const double Count = static_cast<double>(Samples) * Samples;
+		UE_LOG(LogTemp, Display, TEXT("[ReliefStats] mask_live_share=%.4f mask_mean=%.4f"), Live / Count, Sum / Count);
+	}
 
 	// The relief plane, and the same chunks with the flag alone
 	{

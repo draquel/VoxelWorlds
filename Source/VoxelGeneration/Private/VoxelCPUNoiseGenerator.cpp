@@ -49,7 +49,7 @@ namespace VoxelCPUNoiseGeneratorPrivate
 				continue;
 			}
 			const float Height = Columns.Heights[Column];
-			const float Reach = Amplitude * (1.0f + FMath::Abs(Relief.Bias));
+			const float Reach = FVoxelRelief3D::Reach(Relief, Amplitude);
 			if (Height - HighZ <= Reach && (LowZ - Height) * Relief.AboveHeightPull <= Reach)
 			{
 				return true;
@@ -68,6 +68,7 @@ namespace VoxelCPUNoiseGeneratorPrivate
 		static constexpr float Unsampled = 2.0f;
 
 		/**
+		 * A cache over one chunk, every position unsampled.
 		 * @param InRelief The relief (held by reference)
 		 * @param InOrigin The chunk's origin
 		 * @param InChunkSize The chunk's voxels along an axis
@@ -84,6 +85,7 @@ namespace VoxelCPUNoiseGeneratorPrivate
 		}
 
 		/**
+		 * The relief's noise at a voxel index, sampled on the first read and kept.
 		 * @param X The voxel's index along X, -1 to the chunk size
 		 * @param Y Along Y
 		 * @param Z Along Z
