@@ -357,6 +357,18 @@ static void AddVoxelPostPassDispatches(
 	}
 }
 
+/**
+ * Whether the density shader reads a request's 3D relief, as the CPU generator does: the relief on, the steep-face density
+ * on (the CPU builds the columns' amplitudes only with it, FVoxelColumnHeights::Build) and a heightmap world.
+ * @param Request The chunk's generation request
+ * @return Whether the relief applies to the chunk
+ */
+static bool UsesGpuRelief3D(const FVoxelNoiseGenerationRequest& Request)
+{
+	return Request.Relief3D.bEnabled && Request.bSlopeCorrectedDensity
+		&& (Request.WorldMode == EWorldMode::InfinitePlane || Request.WorldMode == EWorldMode::IslandBowl);
+}
+
 // ==================== Shared Shader Parameter Setup ====================
 
 /**
@@ -377,18 +389,6 @@ static void AddVoxelPostPassDispatches(
  * zero factor for a blob) then its 2 octaves at the anchor through the streak map. The voxels' offsets from the anchor are
  * the shader's (MakePlanetVoxelFrame).
  */
-/**
- * Whether the density shader reads a request's 3D relief, as the CPU generator does: the relief on, the steep-face density
- * on (the CPU builds the columns' amplitudes only with it, FVoxelColumnHeights::Build) and a heightmap world.
- * @param Request The chunk's generation request
- * @return Whether the relief applies to the chunk
- */
-static bool UsesGpuRelief3D(const FVoxelNoiseGenerationRequest& Request)
-{
-	return Request.Relief3D.bEnabled && Request.bSlopeCorrectedDensity
-		&& (Request.WorldMode == EWorldMode::InfinitePlane || Request.WorldMode == EWorldMode::IslandBowl);
-}
-
 struct FNoiseOrigins
 {
 	TArray<FVector4f> Data;

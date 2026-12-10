@@ -3095,6 +3095,10 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 
 	namespace Requests = VoxelGenerationTestRequests;
 	const FVoxelRelief3DParams Relief = Requests::MakeReliefPlane().Relief3D;
+	// caves_slope's slope weight: from 0.3 at a slope of 0.3 to 1 at a slope of 1
+	constexpr float CavesSlopeWeightStart = 0.3f;
+	constexpr float CavesSlopeWeightFull = 1.0f;
+	constexpr float CavesSlopeMinWeight = 0.3f;
 
 	struct FCase
 	{
@@ -3184,6 +3188,96 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 		if (bCavesWaterFound)
 		{
 			Cases.Add({ TEXT("caves_water"), CavesWater });
+
+			// caves_slope: the same chunk with the relief's slope weight, which varies over the chunk, so the caves read
+			// the slope-weighted amplitude (ReliefCaveDepthVoxels) outside the band too
+			FVoxelNoiseGenerationRequest CavesSlope = CavesWater;
+			CavesSlope.Relief3D = Relief;
+			CavesSlope.Relief3D.bSlopeWeight = true;
+			CavesSlope.Relief3D.SlopeWeightStart = CavesSlopeWeightStart;
+			CavesSlope.Relief3D.SlopeWeightFull = CavesSlopeWeightFull;
+			CavesSlope.Relief3D.MinSlopeWeight = CavesSlopeMinWeight;
+			CavesSlope.bSlopeCorrectedDensity = true;
+
+			// The weight over the chunk's columns (the CPU's own amplitudes' input)
+			FVoxelColumnHeights Columns;
+			VoxelRelief3DParity::BuildPlaneColumns(CavesSlope, Columns);
+			float MinSlope = TNumericLimits<float>::Max();
+			float MaxSlope = 0.0f;
+			float MinWeight = 1.0f;
+			float MaxWeight = 0.0f;
+			for (const FVector2f& Gradient : Columns.HeightGradients)
+			{
+				const float Slope = Gradient.Size();
+				const float Weight = FVoxelRelief3D::SlopeWeight(CavesSlope.Relief3D, Slope);
+				MinSlope = FMath::Min(MinSlope, Slope);
+				MaxSlope = FMath::Max(MaxSlope, Slope);
+				MinWeight = FMath::Min(MinWeight, Weight);
+				MaxWeight = FMath::Max(MaxWeight, Weight);
+			}
+			AddInfo(FString::Printf(TEXT("caves_slope: %d columns, slope %.3f to %.3f, weight %.3f to %.3f"), Columns.HeightGradients.Num(),
+				MinSlope, MaxSlope, MinWeight, MaxWeight));
+			TestTrue(TEXT("caves_slope: a column's slope weight is under 0.9 and another's over 0.99"), MinWeight < 0.9f && MaxWeight > 0.99f);
+
+			// The relief's cave depth changes the carve: the cave-carved voxels (solid without the caves, air with them)
+			// against the same chunk with the relief off, and against it with the slope weight off. The carve moves only
+			// where the cave depth crosses the caves' minimum depth, which the relief pushes down by up to 18 voxels (the
+			// slope weight by up to 12.6 of them), so the first chunk from caves_water's down, at most 4 under it, where at
+			// least 50 differ with the relief off and some with the slope weight off.
+			auto Carved = [&CPUGenerator](const FVoxelNoiseGenerationRequest& Request, TArray<bool>& OutCarved)
+			{
+				FVoxelNoiseGenerationRequest NoCaves = Request;
+				NoCaves.bEnableCaves = false;
+				NoCaves.CaveConfiguration = nullptr;
+				TArray<FVoxelData> With, Without;
+				CPUGenerator.GenerateChunkCPU(Request, With);
+				CPUGenerator.GenerateChunkCPU(NoCaves, Without);
+				OutCarved.SetNumZeroed(With.Num());
+				for (int32 Index = 0; Index < With.Num() && Index < Without.Num(); ++Index)
+				{
+					OutCarved[Index] = Without[Index].Density >= 127 && With[Index].Density < 127;
+				}
+			};
+			auto CountDiffer = [](const TArray<bool>& A, const TArray<bool>& B)
+			{
+				int32 Differ = 0;
+				for (int32 Index = 0; Index < A.Num() && Index < B.Num(); ++Index)
+				{
+					Differ += A[Index] != B[Index] ? 1 : 0;
+				}
+				return Differ;
+			};
+			int32 ReliefOffDiffer = 0;
+			int32 SlopeOffDiffer = 0;
+			const int32 CavesWaterZ = CavesWater.ChunkCoord.Z;
+			for (int32 Down = 0; Down <= 4; ++Down)
+			{
+				CavesSlope.ChunkCoord.Z = CavesWaterZ - Down;
+				FVoxelNoiseGenerationRequest Unweighted = CavesSlope;
+				Unweighted.Relief3D.bSlopeWeight = false;
+				FVoxelNoiseGenerationRequest NoRelief = CavesSlope;
+				NoRelief.Relief3D = FVoxelRelief3DParams();
+				TArray<bool> Weighted, Flat, Off;
+				Carved(CavesSlope, Weighted);
+				Carved(Unweighted, Flat);
+				Carved(NoRelief, Off);
+				int32 CarvedWeighted = 0;
+				for (const bool bCarved : Weighted)
+				{
+					CarvedWeighted += bCarved ? 1 : 0;
+				}
+				ReliefOffDiffer = CountDiffer(Weighted, Off);
+				SlopeOffDiffer = CountDiffer(Weighted, Flat);
+				AddInfo(FString::Printf(TEXT("caves_slope: chunk (%d, %d, %d), %d cave-carved voxels; carved differently with the relief off: %d, with the slope weight off: %d"),
+					CavesSlope.ChunkCoord.X, CavesSlope.ChunkCoord.Y, CavesSlope.ChunkCoord.Z, CarvedWeighted, ReliefOffDiffer, SlopeOffDiffer));
+				if (ReliefOffDiffer >= 50 && SlopeOffDiffer > 0)
+				{
+					break;
+				}
+			}
+			TestTrue(TEXT("caves_slope: the relief's cave depth changes at least 50 cave-carved voxels, and the slope weight some"),
+				ReliefOffDiffer >= 50 && SlopeOffDiffer > 0);
+			Cases.Add({ TEXT("caves_slope"), CavesSlope });
 		}
 	}
 
@@ -3204,11 +3298,12 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 		Cases.Add({ TEXT("shaped"), Shaped });
 	}
 
-	// Every case but plain's and shaped's takes the relief plane's relief (the mask off: the plane's own setting)
+	// Every case but plain's, masked's, shaped's and caves_slope's takes the relief plane's relief (the mask off: the
+	// plane's own setting)
 	for (FCase& Case : Cases)
 	{
 		if (FCString::Strcmp(Case.Label, TEXT("plain")) != 0 && FCString::Strcmp(Case.Label, TEXT("masked")) != 0
-			&& FCString::Strcmp(Case.Label, TEXT("shaped")) != 0)
+			&& FCString::Strcmp(Case.Label, TEXT("shaped")) != 0 && FCString::Strcmp(Case.Label, TEXT("caves_slope")) != 0)
 		{
 			Case.Request.Relief3D = Relief;
 		}

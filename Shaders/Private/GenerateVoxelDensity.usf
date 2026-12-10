@@ -632,9 +632,13 @@ void MainCS(
             }
             if (ReliefSlopeWeightEnabled != 0u)
             {
-                // The slope weight reads the four neighbours' heights: wherever the voxel may be in the band, and in every
-                // voxel when the caves read the column's amplitude (ReliefCaveDepthVoxels)
-                bNeedNeighbours = bNeedNeighbours || bReliefSampled || CaveEnabled != 0;
+                // The slope weight reads the four neighbours' heights: wherever the voxel may be in the band, and where the
+                // caves may read the column's amplitude (ReliefCaveDepthVoxels). Outside the band only the carve reads it, and
+                // only with a cave depth over 0; the cave depth is at most the vertical depth (the bias is at most 1,
+                // FVoxelRelief3D::MakeParams) and is the vertical depth in a column whose bound is 0, so a voxel at or above
+                // the height, or in such a column, carves the same without the slope weight's amplitude.
+                bNeedNeighbours = bNeedNeighbours || bReliefSampled
+                    || (CaveEnabled != 0 && AmplitudeBound > 0.0f && TerrainHeight - WorldPos.z > 0.0f);
             }
             else
             {
