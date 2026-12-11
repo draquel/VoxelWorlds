@@ -855,15 +855,16 @@ public:
 	 * The generated (analytic) surface point on the local up-line through a position, without loaded chunks (spherical
 	 * SP-A3): in heightmap modes (X, Y) at the generated column's height (the continentalness-modulated base terrain with the
 	 * conditioning zones there, as generation produces it; on a block world the top of the block column's topmost block,
-	 * WM-C5), the canonical far-band placement estimate for spawn, navigation and POI seeding (the near band's edits are
-	 * QueryEditMergedSurfacePoint's); on a planet the terrain along the direction from the centre with the planet zones
-	 * there applied (SP-B10), as the planet generator conditions it. GetSurfacePointAt is the world mode's natural surface,
-	 * without zones. The one generated rung (code review CR2, CM-21).
+	 * WM-C5), the far-band estimate for a caller that stands something on the ground, such as spawn and navigation (the
+	 * near band's edits are QueryEditMergedSurfacePoint's); on a planet the terrain along the direction from the centre
+	 * with the planet zones there applied (SP-B10), as the planet generator conditions it. GetSurfacePointAt is the world
+	 * mode's natural surface, without zones. The one generated rung (code review CR2, CM-21).
 	 *
 	 * On a world whose generated rung reads the 3D relief (HasGeneratedRelief) the point is (X, Y) at the relief's top,
 	 * GetGeneratedReliefTop's Z: the highest ground generation makes on the column, rock standing over the height
-	 * included (D223). Everywhere else it is GetGeneratedHeightPoint's, bit for bit. Game thread (the conditioning and
-	 * the water bodies are gathered on it).
+	 * included (D223). Everywhere else it is GetGeneratedHeightPoint's, bit for bit. A reader the design keeps on the
+	 * height (siting, hydrology, the map's altitude) calls GetGeneratedHeightPoint instead. Game thread (the conditioning
+	 * and the water bodies are gathered on it).
 	 *
 	 * @param WorldPos Any position on the up-line
 	 * @return World position of the surface point (WorldPos before Initialize)
@@ -882,7 +883,8 @@ public:
 
 	/**
 	 * The 3D relief's top on a heightmap column with its normal and the column's amplitude: FVoxelSurfaceQuery::GetReliefTop
-	 * with this world's conditioning at the column, the water gathered for it as a reader of a chunk's voxels gathers it
+	 * with this world's conditioning over the column and the columns one voxel either way (whose heights its slope weight
+	 * and normal read), the water gathered for it as a reader of a chunk's voxels gathers it
 	 * (GatherWaterLevelsForChunkReader: every body within the relief's water margin) and the voxel grid's Z origin. Where
 	 * the generated rung does not read the relief (HasGeneratedRelief false: no relief, a block world, a planet, the
 	 * development switch voxel.Relief.ReadersOnHeight at 1) it is the height's form: Z and Height are
@@ -899,7 +901,8 @@ public:
 	 * Whether this world's generated rung reads the 3D relief: the world mode has the relief (a plane or an island with a
 	 * terrain shape asset whose relief is on; never a block world or a planet, D220) and, outside Shipping, the
 	 * development switch voxel.Relief.ReadersOnHeight is 0. Every reader that chooses between the relief's top and the
-	 * height asks this, never the switch. Any thread.
+	 * height asks this, never the switch. Any thread while the manager is initialised: it reads the configuration and the
+	 * world mode without a lock, and the switch with GetValueOnAnyThread.
 	 *
 	 * @return True when GetGeneratedSurfacePoint answers with the relief's top
 	 */

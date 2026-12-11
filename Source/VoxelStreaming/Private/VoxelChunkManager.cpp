@@ -2774,12 +2774,15 @@ FVoxelReliefTop UVoxelChunkManager::GetGeneratedReliefTop(double WorldX, double 
 		return Top;
 	}
 
-	// The conditioning at the column, as the height reads it, and the water bodies within the relief's water margin of it,
-	// as a reader of a chunk's voxels gathers them: a narrower gather gives the column an amplitude its chunk does not have
+	// The conditioning over the column and the columns one voxel either way: the slope weight and the height's normal read
+	// the generated heights there, and a zone or a line that reaches a neighbour column but not this one shapes them in the
+	// chunk. The water bodies within the relief's water margin of the column, as a reader of a chunk's voxels gathers them:
+	// a narrower gather gives the column an amplitude its chunk does not have.
 	FVoxelConditioning Conditioning;
 	if (!ConditioningSources.IsEmpty())
 	{
-		GatherConditioningForPoint(WorldX, WorldY, Conditioning);
+		const FVector2D Reach(Configuration->VoxelSize, Configuration->VoxelSize);
+		GatherConditioningForRegion(FBox2D(FVector2D(WorldX, WorldY) - Reach, FVector2D(WorldX, WorldY) + Reach), EVoxelConditioningGather::Complete, Conditioning);
 	}
 	const FVector Point(WorldX, WorldY, 0.0);
 	const FVoxelWaterLevels Water = GatherWaterLevelsForChunkReader(FBox(Point, Point));
@@ -2804,7 +2807,7 @@ bool UVoxelChunkManager::IsUnderGeneratedGround(const FVector& WorldPos) const
 		At = FVector(FVoxelBlockSurface::ColumnCorner(WorldPos.X, Origin.X, VoxelSize), FVoxelBlockSurface::ColumnCorner(WorldPos.Y, Origin.Y, VoxelSize),
 			FVoxelBlockSurface::ColumnCorner(WorldPos.Z, Origin.Z, VoxelSize));
 	}
-	// The conditioning and the water there, as the generated rung and a reader of a chunk's voxels gather them
+	// The conditioning and the water there, as a reader of a chunk's voxels gathers them
 	FVoxelConditioning Conditioning;
 	if (!ConditioningSources.IsEmpty())
 	{
@@ -2816,7 +2819,10 @@ bool UVoxelChunkManager::IsUnderGeneratedGround(const FVector& WorldPos) const
 		}
 		else
 		{
-			GatherConditioningForPoint(At.X, At.Y, Conditioning);
+			// The column and the columns one voxel either way: the voxel's steep-face divisor and the relief's slope weight
+			// read the generated heights there, which a zone or a line reaching only a neighbour column shapes in the chunk
+			const FVector2D Reach(VoxelSize, VoxelSize);
+			GatherConditioningForRegion(FBox2D(FVector2D(At.X, At.Y) - Reach, FVector2D(At.X, At.Y) + Reach), EVoxelConditioningGather::Complete, Conditioning);
 		}
 	}
 	const FVoxelWaterLevels Water = GatherWaterLevelsForChunkReader(FBox(At, At));

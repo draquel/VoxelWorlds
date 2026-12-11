@@ -15,6 +15,8 @@
 #include "VoxelSurfaceQuery.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "IVoxelWorldMode.h"
+#include "VoxelTerrainConditioning.h"
+#include "VoxelConditioningLine.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -43,6 +45,15 @@
 //   world's ground, IsUnderGeneratedGround is "the generated chunk's voxel is solid" on every one; a point in a hollow
 //   under the height (false) and a point in a knoll over the height (true) are named. On a block world, at 512 block
 //   centres, it is the solidity of the block holding the point.
+// - Streaming.Relief3D.Readers.TopAtZoneEdge: the relief world with the slope weight on (floor 0.5), a flatten zone and a
+//   conditioning line added through the manager (their outer edges half a voxel off the grid); on strips from inside each
+//   one's core to 6 voxels past its outer edge, the manager's top against the topmost crossing of the chunks generated from the manager's requests: within one voxel
+//   on all, columns with amplitude 0 and over 0 both present; at amplitude 0 the top is the height point bit for bit and
+//   its normal is the same with voxel.Relief.ReadersOnHeight at 0 and at 1 (within 1e-4). Control: the top with the
+//   conditioning gathered at the column alone (a zone or a line whose bounds miss it left out) moves the normal past
+//   1e-4 on each strip.
+// OffIsFree also checks the height form's normal: central differences of the generated heights one voxel either way on a
+// smooth plane, up on a block world, the local up on a planet (within 1e-4).
 // ---------------------------------------------------------------------------
 
 namespace VoxelReliefReadersTest
@@ -55,8 +66,11 @@ namespace VoxelReliefReadersTest
 	constexpr double LakeWidth = 300.0;
 	constexpr float Margin = 800.0f;
 
-	/** A terrain shape asset with the relief on: amplitude 300, wavelength 1000, 2 octaves, bias 0, no mask, no slope weight */
-	UVoxelTerrainShapeConfiguration* MakeReliefAsset(UVoxelWorldConfiguration& Config)
+	/**
+	 * A terrain shape asset with the relief on: amplitude 300, wavelength 1000, 2 octaves, bias 0, no mask; the slope weight
+	 * off, or with bSlopeWeight on with its floor at 0.5 (the default's) and its default start and full slopes
+	 */
+	UVoxelTerrainShapeConfiguration* MakeReliefAsset(UVoxelWorldConfiguration& Config, bool bSlopeWeight = false)
 	{
 		UVoxelTerrainShapeConfiguration* Asset = NewObject<UVoxelTerrainShapeConfiguration>(&Config);
 		FVoxelRelief3DSettings& S = Asset->Settings.Relief3D;
@@ -66,20 +80,20 @@ namespace VoxelReliefReadersTest
 		S.Octaves = 2;
 		S.Bias = 0.0f;
 		S.bRegionMask = false;
-		S.bSlopeWeight = false;
-		S.MinSlopeWeight = 0.25f;
+		S.bSlopeWeight = bSlopeWeight;
+		S.MinSlopeWeight = bSlopeWeight ? 0.5f : 0.25f;
 		S.bSuppressUnderSea = false;
 		S.WaterMargin = Margin;
 		return Asset;
 	}
 
-	/** The relief world: the small plane with a sea far under its land and the relief */
-	void ConfigureReliefPlane(VoxelTesting::FTestChunkWorld& W)
+	/** The relief world: the small plane with a sea far under its land and the relief (MakeReliefAsset) */
+	void ConfigureReliefPlane(VoxelTesting::FTestChunkWorld& W, bool bSlopeWeight = false)
 	{
 		W.ConfigureSmallPlane();
 		W.Config->bEnableWaterLevel = true;
 		W.Config->WaterLevel = -3000.0f;
-		W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config);
+		W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config, bSlopeWeight);
 	}
 
 	/** A chunk's world box */
@@ -174,29 +188,51 @@ namespace VoxelReliefReadersTest
 		int32 Positions = 0;
 		int32 SurfaceNotHeight = 0;
 		int32 TopNotHeight = 0;
+		/** The worst component of the top's normal off the height's normal */
+		float WorstNormal = 0.0f;
 	};
 
-	/** Compares the readers at 1,000 positions: the surface with the height, bit for bit, and the top's height form */
-	FOffCounts CompareOff(UVoxelChunkManager& Manager, bool bPlanet, int32 Seed)
+	/** The kinds of world OffIsFree reads, for the height's normal each has */
+	enum class EOffWorld : uint8 { Smooth, Blocks, Planet };
+
+	/**
+	 * Compares the readers at 1,000 positions: the surface with the height, bit for bit, and the top's height form (Z and
+	 * Height the height point's Z, amplitude 0, the height's normal: central differences of the generated heights one
+	 * voxel either way on a smooth heightmap world, up on a block world, the local up on a planet).
+	 */
+	FOffCounts CompareOff(UVoxelChunkManager& Manager, EOffWorld Kind, int32 Seed)
 	{
 		FOffCounts Out;
 		FRandomStream Rng(Seed);
 		const UVoxelWorldConfiguration& Config = *Manager.GetConfiguration();
+		const double Step = Config.VoxelSize;
+		auto HeightAt = [&Manager](double X, double Y) { return static_cast<float>(Manager.GetGeneratedHeightPoint(FVector(X, Y, 0.0)).Z); };
 		for (int32 Index = 0; Index < 1000; ++Index)
 		{
-			const FVector P = bPlanet
+			const FVector P = Kind == EOffWorld::Planet
 				? Config.WorldOrigin + Rng.GetUnitVector() * (Config.WorldRadius + Rng.FRandRange(-500.0f, 500.0f))
 				: FVector(Rng.FRandRange(-5000.0f, 5000.0f), Rng.FRandRange(-5000.0f, 5000.0f), Rng.FRandRange(-1000.0f, 1000.0f));
 			const FVector Surface = Manager.GetGeneratedSurfacePoint(P);
 			const FVector Height = Manager.GetGeneratedHeightPoint(P);
 			++Out.Positions;
 			Out.SurfaceNotHeight += Surface == Height ? 0 : 1;
-			if (!bPlanet)
+
+			const FVoxelReliefTop Top = Manager.GetGeneratedReliefTop(P.X, P.Y);
+			const FVector HeightPoint = Manager.GetGeneratedHeightPoint(FVector(P.X, P.Y, 0.0));
+			const float HeightZ = static_cast<float>(HeightPoint.Z);
+			Out.TopNotHeight += (Top.Z == HeightZ && Top.Height == HeightZ && Top.Amplitude == 0.0f) ? 0 : 1;
+			FVector3f Expected = FVector3f::UpVector;
+			if (Kind == EOffWorld::Smooth)
 			{
-				const FVoxelReliefTop Top = Manager.GetGeneratedReliefTop(P.X, P.Y);
-				const float HeightZ = static_cast<float>(Manager.GetGeneratedHeightPoint(FVector(P.X, P.Y, 0.0)).Z);
-				Out.TopNotHeight += (Top.Z == HeightZ && Top.Height == HeightZ && Top.Amplitude == 0.0f) ? 0 : 1;
+				const float DHDX = (HeightAt(P.X + Step, P.Y) - HeightAt(P.X - Step, P.Y)) / static_cast<float>(2.0 * Step);
+				const float DHDY = (HeightAt(P.X, P.Y + Step) - HeightAt(P.X, P.Y - Step)) / static_cast<float>(2.0 * Step);
+				Expected = FVector3f(-DHDX, -DHDY, 1.0f).GetSafeNormal();
 			}
+			else if (Kind == EOffWorld::Planet)
+			{
+				Expected = FVector3f(Manager.GetUpVectorAt(HeightPoint));
+			}
+			Out.WorstNormal = FMath::Max(Out.WorstNormal, (Top.Normal - Expected).GetAbsMax());
 		}
 		return Out;
 	}
@@ -204,8 +240,9 @@ namespace VoxelReliefReadersTest
 	/** Reports and asserts one OffIsFree case */
 	void CheckOff(FAutomationTestBase& Test, const TCHAR* Case, const UVoxelChunkManager& Manager, const FOffCounts& C)
 	{
-		Test.AddInfo(FString::Printf(TEXT("%s: %d positions; the surface not the height at %d; the top not the height's form at %d"),
-			Case, C.Positions, C.SurfaceNotHeight, C.TopNotHeight));
+		Test.AddInfo(FString::Printf(TEXT("%s: %d positions; the surface not the height at %d; the top not the height's form at %d; worst normal component off the height's %g"),
+			Case, C.Positions, C.SurfaceNotHeight, C.TopNotHeight, C.WorstNormal));
+		Test.TestTrue(FString::Printf(TEXT("%s: the top's normal is the height's within 1e-4 (worst %g)"), Case, C.WorstNormal), C.WorstNormal <= 1e-4f);
 		Test.TestFalse(FString::Printf(TEXT("%s: the generated rung does not read the relief"), Case), Manager.HasGeneratedRelief());
 		Test.TestEqual(FString::Printf(TEXT("%s: 1,000 positions"), Case), C.Positions, 1000);
 		Test.TestEqual(FString::Printf(TEXT("%s: GetGeneratedSurfacePoint is GetGeneratedHeightPoint, bit for bit"), Case), C.SurfaceNotHeight, 0);
@@ -227,7 +264,7 @@ bool FVoxelReliefReadersOffIsFreeTest::RunTest(const FString& Parameters)
 		W.Create(TEXT("VoxelReliefReadersOffPlane"));
 		W.ConfigureSmallPlane();
 		W.StartManager();
-		CheckOff(*this, TEXT("plane, no relief"), *W.Manager, CompareOff(*W.Manager, false, 101));
+		CheckOff(*this, TEXT("plane, no relief"), *W.Manager, CompareOff(*W.Manager, EOffWorld::Smooth, 101));
 		W.Stop();
 	}
 	// ---- A block world naming the relief's asset (the relief is not read on a block world, D220)
@@ -239,7 +276,7 @@ bool FVoxelReliefReadersOffIsFreeTest::RunTest(const FString& Parameters)
 		W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config);
 		W.StartManager();
 		TestTrue(TEXT("block world: a block surface"), W.Manager->IsBlockSurface());
-		CheckOff(*this, TEXT("block world"), *W.Manager, CompareOff(*W.Manager, false, 202));
+		CheckOff(*this, TEXT("block world"), *W.Manager, CompareOff(*W.Manager, EOffWorld::Blocks, 202));
 		W.Stop();
 	}
 	// ---- A planet naming the relief's asset (a planet has no relief)
@@ -249,7 +286,7 @@ bool FVoxelReliefReadersOffIsFreeTest::RunTest(const FString& Parameters)
 		W.ConfigureSmallPlanet();
 		W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config);
 		W.StartManager();
-		CheckOff(*this, TEXT("planet"), *W.Manager, CompareOff(*W.Manager, true, 303));
+		CheckOff(*this, TEXT("planet"), *W.Manager, CompareOff(*W.Manager, EOffWorld::Planet, 303));
 		W.Stop();
 	}
 	// ---- The relief world: read at 0, the height at 1 (the scoped value is restored on every exit path)
@@ -268,7 +305,7 @@ bool FVoxelReliefReadersOffIsFreeTest::RunTest(const FString& Parameters)
 		}
 		{
 			VoxelTesting::FScopedCVar OnHeight(ReadersOnHeightCVar, 1);
-			CheckOff(*this, TEXT("relief world, the switch at 1"), *W.Manager, CompareOff(*W.Manager, false, 404));
+			CheckOff(*this, TEXT("relief world, the switch at 1"), *W.Manager, CompareOff(*W.Manager, EOffWorld::Smooth, 404));
 		}
 		W.Stop();
 	}
@@ -576,6 +613,227 @@ bool FVoxelReliefReadersUnderGroundTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("blocks: IsUnderGeneratedGround is the solidity of the block holding the point"), Agree, Points);
 		W.Stop();
 	}
+	return true;
+}
+
+namespace VoxelReliefReadersTest
+{
+	/** What TopAtZoneEdge counts over one strip */
+	struct FEdgeCounts
+	{
+		int32 Columns = 0;
+		int32 NoCrossing = 0;
+		int32 WithinOne = 0;
+		int32 Zero = 0;
+		int32 Live = 0;
+		/** Columns of amplitude 0 whose top is not the height point bit for bit */
+		int32 ZeroNotHeight = 0;
+		float Worst = 0.0f;
+		FString WorstWhere;
+		/** The worst normal component between the switch at 0 and at 1, at amplitude 0 */
+		float WorstNormal = 0.0f;
+		/** The control (the conditioning at the column alone): columns whose top differs from the manager's, the worst */
+		int32 PointDiffers = 0;
+		float PointWorstFromTop = 0.0f;
+		float PointWorstFromChunk = 0.0f;
+		float PointWorstNormal = 0.0f;
+	};
+
+	/**
+	 * Compares the manager's top on a strip of grid columns with the chunks the manager's requests generate, with
+	 * voxel.Relief.ReadersOnHeight at 0 (at 1 for the height form's normal at amplitude 0).
+	 * @param Manager The manager
+	 * @param Strip The columns, as grid indices in X and Y
+	 * @param PointConditioning The conditioning at a column alone, for the control
+	 * @return The counts; Columns 0 when the chunks did not generate
+	 */
+	FEdgeCounts CompareStrip(UVoxelChunkManager& Manager, const TArray<FIntPoint>& Strip,
+		TFunctionRef<FVoxelConditioning(double X, double Y)> PointConditioning)
+	{
+		FEdgeCounts Out;
+		const UVoxelWorldConfiguration& Config = *Manager.GetConfiguration();
+		const IVoxelWorldMode& Mode = *Manager.GetWorldMode();
+		const FVoxelRelief3DParams& Relief = *Mode.GetRelief3D();
+		const float V = Config.VoxelSize;
+		const int32 N = Config.ChunkSize;
+		double Low = TNumericLimits<double>::Max();
+		double High = TNumericLimits<double>::Lowest();
+		TSet<FIntPoint> ChunkColumns;
+		for (const FIntPoint& Column : Strip)
+		{
+			const double H = Manager.GetGeneratedHeightPoint(Config.WorldOrigin + FVector(Column.X * V, Column.Y * V, 0.0)).Z;
+			Low = FMath::Min(Low, H);
+			High = FMath::Max(High, H);
+			ChunkColumns.Add(FIntPoint(FMath::FloorToInt32(static_cast<float>(Column.X) / N), FMath::FloorToInt32(static_cast<float>(Column.Y) / N)));
+		}
+		const int32 MinLayer = LayerOf(Config, Low - Relief.ReachBelow() - 2.0 * V);
+		const int32 MaxLayer = LayerOf(Config, High + Relief.ReachAbove() + 2.0 * V);
+		TArray<FIntVector> Coords;
+		for (const FIntPoint& C : ChunkColumns)
+		{
+			for (int32 CZ = MinLayer; CZ <= MaxLayer; ++CZ)
+			{
+				Coords.Add(FIntVector(C.X, C.Y, CZ));
+			}
+		}
+		FGeneratedVoxels Generated;
+		if (!Generated.Generate(Manager, Coords))
+		{
+			return Out;
+		}
+		const int32 Layers = (MaxLayer - MinLayer + 1) * N;
+		VoxelTesting::FScopedCVar ReadRelief(ReadersOnHeightCVar, 0);
+		for (const FIntPoint& Column : Strip)
+		{
+			TArray<FVoxelData> Voxels;
+			Voxels.SetNumUninitialized(Layers);
+			for (int32 Z = 0; Z < Layers; ++Z)
+			{
+				const FVoxelData* Voxel = Generated.Find(FIntVector(Column.X, Column.Y, MinLayer * N + Z));
+				Voxels[Z] = Voxel ? *Voxel : FVoxelData();
+			}
+			const FVector Base = Generated.PositionOf(FIntVector(Column.X, Column.Y, MinLayer * N));
+			float ChunkTop = 0.0f;
+			uint8 Material = 0, Biome = 0;
+			++Out.Columns;
+			if (!FVoxelSurfaceQuery::ExtractSurfaceFromColumn(Voxels, static_cast<float>(Base.Z), V, ChunkTop, Material, Biome))
+			{
+				++Out.NoCrossing;
+				continue;
+			}
+			const FVoxelReliefTop Top = Manager.GetGeneratedReliefTop(Base.X, Base.Y);
+			const float Difference = FMath::Abs(Top.Z - ChunkTop);
+			Out.WithinOne += Difference <= V ? 1 : 0;
+			if (Difference > Out.Worst)
+			{
+				Out.Worst = Difference;
+				Out.WorstWhere = FString::Printf(TEXT("(%.1f, %.1f): chunk %.2f, top %.2f, height %.2f, amplitude %.1f"), Base.X, Base.Y, ChunkTop, Top.Z, Top.Height, Top.Amplitude);
+			}
+			if (Top.Amplitude == 0.0f)
+			{
+				++Out.Zero;
+				const float HeightZ = static_cast<float>(Manager.GetGeneratedHeightPoint(FVector(Base.X, Base.Y, 0.0)).Z);
+				Out.ZeroNotHeight += (Top.Z == HeightZ && Top.Height == HeightZ) ? 0 : 1;
+				// The height's normal, whichever branch answers
+				VoxelTesting::FScopedCVar OnHeight(ReadersOnHeightCVar, 1);
+				const FVoxelReliefTop HeightForm = Manager.GetGeneratedReliefTop(Base.X, Base.Y);
+				Out.WorstNormal = FMath::Max(Out.WorstNormal, (HeightForm.Normal - Top.Normal).GetAbsMax());
+			}
+			else
+			{
+				++Out.Live;
+			}
+			// Control: the conditioning at the column alone
+			const FVector P(Base.X, Base.Y, 0.0);
+			const FVoxelConditioning Point = PointConditioning(Base.X, Base.Y);
+			const FVoxelReliefTop PointTop = FVoxelSurfaceQuery::GetReliefTop(Mode, Base.X, Base.Y, V, Config.GetNoiseParams(),
+				Point.IsEmpty() ? nullptr : &Point, Manager.GatherWaterLevelsForChunkReader(FBox(P, P)), Config.WorldOrigin.Z);
+			Out.PointDiffers += PointTop.Z != Top.Z ? 1 : 0;
+			Out.PointWorstFromTop = FMath::Max(Out.PointWorstFromTop, FMath::Abs(PointTop.Z - Top.Z));
+			Out.PointWorstFromChunk = FMath::Max(Out.PointWorstFromChunk, FMath::Abs(PointTop.Z - ChunkTop));
+			Out.PointWorstNormal = FMath::Max(Out.PointWorstNormal, (PointTop.Normal - Top.Normal).GetAbsMax());
+		}
+		return Out;
+	}
+
+	/** Reports and asserts one strip of TopAtZoneEdge */
+	void CheckStrip(FAutomationTestBase& Test, const TCHAR* Case, const FEdgeCounts& C)
+	{
+		Test.AddInfo(FString::Printf(TEXT("%s: %d columns (%d at amplitude 0, %d over 0), no crossing %d; within one voxel %d; worst %.2f uu at %s; at amplitude 0 not the height %d, the normal's worst component between the switch at 0 and 1 %g"),
+			Case, C.Columns, C.Zero, C.Live, C.NoCrossing, C.WithinOne, C.Worst, *C.WorstWhere, C.ZeroNotHeight, C.WorstNormal));
+		Test.AddInfo(FString::Printf(TEXT("%s: control (the conditioning at the column alone): the top differs on %d columns, worst %g uu from the manager's top, %g uu from the chunk; normal worst component %g"),
+			Case, C.PointDiffers, C.PointWorstFromTop, C.PointWorstFromChunk, C.PointWorstNormal));
+		Test.TestTrue(FString::Printf(TEXT("%s: the chunks generate and the strip has columns (%d)"), Case, C.Columns), C.Columns >= 100);
+		Test.TestEqual(FString::Printf(TEXT("%s: every column has a crossing in the chunks"), Case), C.NoCrossing, 0);
+		Test.TestEqual(FString::Printf(TEXT("%s: the manager's top is within one voxel of the chunks' topmost crossing on every column"), Case), C.WithinOne, C.Columns);
+		Test.TestTrue(FString::Printf(TEXT("%s: columns at amplitude 0 (%d) and over 0 (%d)"), Case, C.Zero, C.Live), C.Zero > 0 && C.Live > 0);
+		Test.TestEqual(FString::Printf(TEXT("%s: at amplitude 0 the top is the height point, bit for bit"), Case), C.ZeroNotHeight, 0);
+		Test.TestTrue(FString::Printf(TEXT("%s: at amplitude 0 the normal is the height's with the switch at 0 and 1 (worst %g)"), Case, C.WorstNormal), C.WorstNormal <= 1e-4f);
+		// The control: a gather at the column alone leaves out a source that shapes a neighbour column, and the normal shows it
+		Test.TestTrue(FString::Printf(TEXT("%s: control: the conditioning at the column alone moves the normal (worst %g)"), Case, C.PointWorstNormal), C.PointWorstNormal > 1e-4f);
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersTopAtZoneEdgeTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.TopAtZoneEdge",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersTopAtZoneEdgeTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("VoxelReliefReadersZoneEdgeWorld"));
+	ConfigureReliefPlane(W, /*bSlopeWeight=*/true);
+	W.StartManager();
+	UVoxelChunkManager& Manager = *W.Manager;
+	const IVoxelWorldMode* Mode = Manager.GetWorldMode();
+	if (!TestNotNull(TEXT("the world mode has the relief"), Mode ? Mode->GetRelief3D() : nullptr)
+		|| !TestTrue(TEXT("the relief's slope weight is on"), Mode->GetRelief3D()->bSlopeWeight))
+	{
+		return false;
+	}
+	const float V = W.Config->VoxelSize;
+	const FVector& Origin = W.Config->WorldOrigin;
+
+	// A flatten zone at (800, 800): core 300, falloff 325 (outer edge 625, half a voxel off the grid, so a grid column
+	// just outside the zone's bounds has a neighbour column inside its falloff), 120 over the height at its centre
+	const FVector2D ZoneCentre(800.0, 800.0);
+	const FVoxelConditioningZone Zone(ZoneCentre, 300.0f, 325.0f,
+		static_cast<float>(Manager.GetGeneratedHeightPoint(FVector(ZoneCentre.X, ZoneCentre.Y, 0.0)).Z) + 120.0f, 1.0f);
+	// A straight line along Y at X -1500: half width 150, falloff 325 (outer edge 475 from its axis, off the grid as the
+	// zone's), 100 over the height there
+	const double LineX = -1500.0;
+	FVoxelConditioningLineParams Params;
+	Params.FalloffWidth = 325.0f;
+	Params.Id = 41;
+	const float LineTarget = static_cast<float>(Manager.GetGeneratedHeightPoint(FVector(LineX, 0.0, 0.0)).Z) + 100.0f;
+	for (int32 Index = -15; Index <= 15; ++Index)
+	{
+		Params.Vertices.Add(FVoxelConditioningLineVertex(FVector(LineX, Index * 100.0, 0.0), LineTarget, 150.0f));
+	}
+	const FVoxelConditioningLineRef Line = FVoxelConditioningLine::Make(Params);
+	Manager.AddConditioningZone(Zone);
+	Manager.AddConditioningLine(Line);
+
+	// The conditioning a gather at the column alone takes: each source whose bounds hold the column
+	auto PointConditioning = [&Zone, &Line](double X, double Y)
+	{
+		FVoxelConditioning Out;
+		const FBox2D Point(FVector2D(X, Y), FVector2D(X, Y));
+		if (Zone.GetBounds2D().Intersect(Point))
+		{
+			Out.Zones.Add(Zone);
+		}
+		if (Line->GetBounds2D().Intersect(Point))
+		{
+			Out.Lines.Add(Line);
+		}
+		return Out;
+	};
+
+	// The zone's strip: from its centre out to 6 voxels past its outer edge along +X, over 9 rows 200 either side of it
+	TArray<FIntPoint> ZoneStrip;
+	for (int32 GY = FMath::RoundToInt32((ZoneCentre.Y - 200.0 - Origin.Y) / V); GY <= FMath::RoundToInt32((ZoneCentre.Y + 200.0 - Origin.Y) / V); ++GY)
+	{
+		for (int32 GX = FMath::RoundToInt32((ZoneCentre.X - Origin.X) / V); GX <= FMath::RoundToInt32((ZoneCentre.X + 625.0 + 6.0 * V - Origin.X) / V); ++GX)
+		{
+			ZoneStrip.Add(FIntPoint(GX, GY));
+		}
+	}
+	// The line's strip: from its axis out to 6 voxels past its outer edge along +X, over 9 rows across Y 0
+	TArray<FIntPoint> LineStrip;
+	for (int32 GY = FMath::RoundToInt32((-200.0 - Origin.Y) / V); GY <= FMath::RoundToInt32((200.0 - Origin.Y) / V); ++GY)
+	{
+		for (int32 GX = FMath::RoundToInt32((LineX - Origin.X) / V); GX <= FMath::RoundToInt32((LineX + 475.0 + 6.0 * V - Origin.X) / V); ++GX)
+		{
+			LineStrip.Add(FIntPoint(GX, GY));
+		}
+	}
+
+	CheckStrip(*this, TEXT("zone"), CompareStrip(Manager, ZoneStrip, PointConditioning));
+	CheckStrip(*this, TEXT("line"), CompareStrip(Manager, LineStrip, PointConditioning));
+	W.Stop();
 	return true;
 }
 
