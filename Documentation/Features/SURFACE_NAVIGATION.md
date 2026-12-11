@@ -144,8 +144,8 @@ On a world with the 3D relief (`WORLD_MODES.md`, "The 3D relief") a cell beyond 
 top (`HeightForCell`'s analytic fallback reads `GetGeneratedSurfacePoint`, and `ProjectToSurface` the same), so a path
 over unloaded ground meets the ground the voxels will have (the terrain variety plan's T2b). It costs about 13 times the
 height a column (3.3 us against 0.26), but cold routes are dominated by the cells that are loaded: alternated in one
-editor on the default relief world, the cold route medians were 13.095 ms on the height and 13.195 on the top over 30
-routes, 14.00 and 13.92 on the 17 that hit the sampling cap.
+editor on the default relief world, the cold route medians were 13.195 ms on the height and 13.095 on the top over 30
+routes, 13.92 and 14.00 on the 17 that hit the sampling cap.
 
 ### Consumers
 

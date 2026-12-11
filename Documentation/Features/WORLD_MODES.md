@@ -959,7 +959,7 @@ writes them from a control file's `terrain_shape.relief3d`.
 
   `vox.World` prints the relief's top, the height and the column's amplitude on a relief world. The costs on the
   default world against the readers on the height, alternated in one editor: the chord bench 0.95, 0.92 and 0.92 of
-  the base (P50, P95, P99); the worst spawn search 1.76 times (37 us more); the respawn search 0.99 to 1.03; the start
+  the base (P50, P95, P99); the worst spawn search 1.76 times (37 us more); the respawn search 0.99 to 1.03 (G376 for a world with roads); the start
   to the pawn standing +28 ms (1 %, inside one arm's 44 ms spread); the navigation grid's cold routes within 1 % at the
   medians; CPU generation a chunk +0.5 %. A world without the relief, a planet and a block world answer every reader
   as before (`Streaming.Relief3D.Readers.OffIsFree`), and its voxels, meshes, map and scatter are unchanged; a relief
