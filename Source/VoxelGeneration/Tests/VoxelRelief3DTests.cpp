@@ -88,7 +88,10 @@
 //   first. "[ReliefStats] <case> ..." gives each relief case's live columns, columns of keep 0 (and with the valleys
 //   alone), voxels in the band and noise samples a chunk; "[ReliefStats] plane_world sample: ...
 //   sample_mask_live_share=<share>" the region mask's share over the plane_world sample's columns; and "[ReliefStats]
-//   mask_live_share=<share> mask_mean=<mean>" the default region mask over a 480,000 uu square.
+//   mask_live_share=<share> mask_mean=<mean>" the default region mask over a 480,000 uu square. "[ReliefTopTiming]
+//   get_relief_top us=<mean>" and "[ReliefTopTiming] get_generated_surface us=<mean>": the mean microseconds of a
+//   FVoxelSurfaceQuery::GetReliefTop call and of a GetGeneratedSurface call over 10,000 columns of the slopemid world
+//   (a 100 x 100 lattice one every 4,560 uu), with the share of those columns that have the relief.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRelief3DTest
@@ -2299,6 +2302,63 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			LogReliefStats(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
 			LogReliefStats(TEXT("plane_world_slope_relief"), WorldSlope, WorldChunks);
 			LogReliefStats(TEXT("plane_world_slopemid_relief"), WorldSlopeMid, WorldChunks);
+
+			// The relief's top on a column against the generated height, on the default relief world (slopemid: the
+			// slope weight on with its floor at 0.5, the region mask on): 10,000 columns on a 100 x 100 lattice one every
+			// 4,560 uu (the plane_world sample's square), each function over all of them once untimed, then timed.
+			// "[ReliefTopTiming] <function> us=<mean microseconds a call> columns=<n> live_share=<share with the relief>"
+			{
+				const TSharedRef<FInfinitePlaneWorldMode> TopMode = MakeShared<FInfinitePlaneWorldMode>(
+					FWorldModeTerrainParams(WorldSlopeMid.SeaLevel, WorldSlopeMid.HeightScale, WorldSlopeMid.BaseHeight));
+				TopMode->SetRelief3D(WorldSlopeMid.Relief3D);
+				const FVoxelWaterLevels TopWater = WorldSlopeMid.bEnableWaterLevel
+					? FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(WorldSlopeMid.WaterLevel)) : FVoxelWaterLevels();
+				constexpr int32 TopLattice = 100;
+				constexpr double TopSpacing = 4560.0;
+				TArray<FVector2D> TopColumns;
+				for (int32 Y = 0; Y < TopLattice; ++Y)
+				{
+					for (int32 X = 0; X < TopLattice; ++X)
+					{
+						TopColumns.Add(FVector2D(X * TopSpacing + 37.5, Y * TopSpacing + 12.5));
+					}
+				}
+				const float TopVoxelSize = WorldSlopeMid.VoxelSize;
+				// The sums keep the calls from being optimised away and are logged with the means
+				double TopSum = 0.0;
+				int32 TopLive = 0;
+				auto RunTops = [&]()
+				{
+					for (const FVector2D& Column : TopColumns)
+					{
+						const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefTop(*TopMode, Column.X, Column.Y, TopVoxelSize,
+							WorldSlopeMid.NoiseParams, nullptr, TopWater, WorldSlopeMid.WorldOrigin.Z);
+						TopSum += Top.Z;
+						TopLive += Top.Amplitude > 0.0f ? 1 : 0;
+					}
+				};
+				double HeightSum = 0.0;
+				auto RunHeights = [&]()
+				{
+					for (const FVector2D& Column : TopColumns)
+					{
+						HeightSum += FVoxelSurfaceQuery::GetGeneratedSurface(*TopMode, FVector(Column.X, Column.Y, 0.0), WorldSlopeMid.NoiseParams, nullptr).Position.Z;
+					}
+				};
+				RunTops();
+				RunHeights();
+				TopLive = 0;
+				double TopStart = FPlatformTime::Seconds();
+				RunTops();
+				const double TopUs = (FPlatformTime::Seconds() - TopStart) * 1.0e6 / TopColumns.Num();
+				TopStart = FPlatformTime::Seconds();
+				RunHeights();
+				const double HeightUs = (FPlatformTime::Seconds() - TopStart) * 1.0e6 / TopColumns.Num();
+				const double LiveShare = static_cast<double>(TopLive) / TopColumns.Num();
+				UE_LOG(LogTemp, Display, TEXT("[ReliefTopTiming] get_relief_top us=%.3f columns=%d live_share=%.4f sum=%.1f"), TopUs, TopColumns.Num(), LiveShare, TopSum);
+				UE_LOG(LogTemp, Display, TEXT("[ReliefTopTiming] get_generated_surface us=%.3f columns=%d live_share=%.4f sum=%.1f"), HeightUs, TopColumns.Num(), LiveShare, HeightSum);
+			}
+
 			if (bFlagFirst)
 			{
 				TimeCase(TEXT("plane_live_nocaves_slopedensity"), WithoutCaves(WithRelief(Live, false)), LiveChunks);

@@ -98,6 +98,22 @@ struct VOXELGENERATION_API FVoxelClimateSample
 };
 
 /**
+ * The 3D relief's top on a heightmap column (FVoxelSurfaceQuery::GetReliefTop): the highest crossing of the relief's
+ * field, or the generated height where the column has no relief. Computed from the generator alone, with no chunk.
+ */
+struct FVoxelReliefTop
+{
+	/** World Z of the top */
+	float Z = 0.0f;
+	/** The generated height of the column (the conditioning applied) */
+	float Height = 0.0f;
+	/** The column's amplitude, in uu; 0: Z is Height */
+	float Amplitude = 0.0f;
+	/** The ground's unit normal at the top: the field's gradient negated where Amplitude > 0, the height's normal elsewhere */
+	FVector3f Normal = FVector3f::UpVector;
+};
+
+/**
  * Stateless, thread-safe surface queries against the procedural generator.
  *
  * Answers "what is the terrain surface at world X,Y" (height, normal, slope, biome,
@@ -351,6 +367,68 @@ public:
 		int32 BiomeHint = -1,
 		const FVoxelTerrainSurfacePoint* Surface = nullptr,
 		float Continentalness = 0.0f);
+
+	/**
+	 * A heightmap column's 3D relief amplitude, as generation weighs it: FVoxelRelief3D::AmplitudeBoundAt times the sea
+	 * term (FVoxelRelief3D::SeaKeep of Water's sea at the generated height) and, with the slope weight on, times
+	 * FVoxelRelief3D::SlopeWeight of the height's gradient from the generated heights one voxel away in X and Y. The one
+	 * formula GenerateVoxelAt and GetReliefTop read. The neighbour heights are sampled only when the slope weight needs
+	 * them or OutHeightGradient is asked for.
+	 *
+	 * @param WorldMode World mode
+	 * @param WorldX World X of the column
+	 * @param WorldY World Y of the column
+	 * @param VoxelSize Voxel size (the gradient's step)
+	 * @param NoiseParams Terrain noise
+	 * @param Conditioning The conditioning there, or null: the generated height and the keep weight read it
+	 * @param Water The world's water levels: its sea weighs the sea term and its bodies the keep weight. It must hold every
+	 *        body within the relief's WaterMargin of the column (FVoxelRelief3D::GrowWaterGatherBox), as the chunk's
+	 *        generation request does
+	 * @param OutHeight Optional: the generated height (GetGeneratedSurface's Position.Z); on a planet the surface point's world Z
+	 * @param OutHeightGradient Optional: the generated height's central-difference gradient over one voxel on a heightmap
+	 *        world (sampled for it when the amplitude did not need it); zero on a planet
+	 * @return The amplitude in uu; 0 on a world with no relief (no relief setting, a planet, a block world) and on a column
+	 *         the relief is kept off (a pad, a road, a water body, a valley floor, outside the region mask)
+	 */
+	static float GetReliefColumnAmplitude(
+		const IVoxelWorldMode& WorldMode,
+		double WorldX, double WorldY, float VoxelSize,
+		const FVoxelNoiseParams& NoiseParams,
+		const struct FVoxelConditioning* Conditioning,
+		const FVoxelWaterLevels& Water,
+		float* OutHeight = nullptr,
+		FVector2f* OutHeightGradient = nullptr);
+
+	/**
+	 * The 3D relief's top on a heightmap column, without any chunk: the highest crossing of the relief's field, a floating
+	 * piece of rock or a roof over a hollow included. The column's amplitude is GetReliefColumnAmplitude's. Where it is 0,
+	 * the generated height, bit for bit, with the height's central-difference normal. Elsewhere the voxel grid's own Zs
+	 * (GridOriginZ + k x VoxelSize) are walked down from the reach over the height to the reach under it, each tested solid
+	 * as the chunk's voxel there is (its density against the surface threshold; the noise read at the column plus an offset
+	 * in Z, as a chunk reads it), so ground thinner than a voxel that the grid misses is not taken; the first grid cell from
+	 * air into the ground has the true field bisected in it 6 times and its last bracket interpolated. The normal is the
+	 * field's gradient negated at the top (the noise's by central differences a voxel either way), up where the gradient is
+	 * shorter than VOXELGEN_RELIEF_MIN_GRADIENT. A caller that needs the floor under a roof reads the voxels.
+	 *
+	 * @param WorldMode World mode
+	 * @param WorldX World X of the column
+	 * @param WorldY World Y of the column
+	 * @param VoxelSize Voxel size (the walk's step and the gradients' step)
+	 * @param NoiseParams Terrain noise
+	 * @param Conditioning The conditioning there, or null
+	 * @param Water The world's water levels, gathered as GetReliefColumnAmplitude asks
+	 * @param GridOriginZ The Z of the voxel grid's origin: the world configuration's WorldOrigin.Z (the chunks' voxels lie
+	 *        at GridOriginZ + k x VoxelSize). Not read where the amplitude is 0
+	 * @return The top. On a planet: the generated surface point's world Z as Z and Height, amplitude 0, the local up as the
+	 *         normal (a planet has no heightmap column and no relief)
+	 */
+	static FVoxelReliefTop GetReliefTop(
+		const IVoxelWorldMode& WorldMode,
+		double WorldX, double WorldY, float VoxelSize,
+		const FVoxelNoiseParams& NoiseParams,
+		const struct FVoxelConditioning* Conditioning,
+		const FVoxelWaterLevels& Water,
+		double GridOriginZ);
 
 	// ==================== Heightmap (Z-up) forms ====================
 
