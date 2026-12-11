@@ -57,11 +57,7 @@ float FInfinitePlaneWorldMode::SampleTerrainHeight(
 	const FVoxelNoiseParams& NoiseParams,
 	const FVoxelBiomeSnapshot* BiomeSnapshot)
 {
-	const float NoiseValue = SampleTerrainNoise2D(X, Y, NoiseParams);
-	float Continentalness = 0.0f;
-	const FWorldModeTerrainParams EffectiveParams =
-		ComputeEffectiveTerrainParams(X, Y, BaseParams, NoiseParams, BiomeSnapshot, Continentalness);
-	return NoiseToTerrainHeight(NoiseValue, EffectiveParams);
+	return SampleTerrainColumn(X, Y, BaseParams, NoiseParams, BiomeSnapshot).Height;
 }
 
 FIntVector FInfinitePlaneWorldMode::WorldToChunkCoord(

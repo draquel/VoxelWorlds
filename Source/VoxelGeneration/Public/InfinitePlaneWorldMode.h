@@ -8,6 +8,17 @@
 
 class UVoxelBiomeConfiguration;
 
+/** A heightmap column's natural terrain, before the island's falloff, the valleys and the conditioning */
+struct FVoxelTerrainColumnSample
+{
+	/** World Z of the natural height */
+	float Height = 0.0f;
+	/** The shaped continentalness the height read; 0 with continentalness off */
+	float Continentalness = 0.0f;
+	/** The shaped erosion the height read; 0 with the field off */
+	float Erosion = 0.0f;
+};
+
 /**
  * Infinite Plane World Mode implementation.
  *
@@ -227,6 +238,32 @@ public:
 		const FWorldModeTerrainParams& BaseParams,
 		const FVoxelNoiseParams& NoiseParams,
 		const FVoxelBiomeSnapshot* BiomeSnapshot);
+
+	/**
+	 * The one copy of a heightmap column's natural height: every CPU reader calls it (the plane, the island before
+	 * its falloff, a chunk's column pass, the valley network). The terrain noise, then the continentalness-modulated
+	 * params, then the height from the two; defined here so a column pass keeps it inlined.
+	 *
+	 * @param X,Y           World XY sample position
+	 * @param BaseParams    Un-modulated terrain params (SeaLevel, HeightScale, BaseHeight)
+	 * @param NoiseParams   Terrain noise params
+	 * @param BiomeSnapshot Value-captured biome data for continentalness, or null for the raw base height
+	 * @return The column's natural height and the shaped fields it read
+	 */
+	static FORCEINLINE FVoxelTerrainColumnSample SampleTerrainColumn(
+		float X,
+		float Y,
+		const FWorldModeTerrainParams& BaseParams,
+		const FVoxelNoiseParams& NoiseParams,
+		const FVoxelBiomeSnapshot* BiomeSnapshot)
+	{
+		FVoxelTerrainColumnSample Sample;
+		const float NoiseValue = SampleTerrainNoise2D(X, Y, NoiseParams);
+		const FWorldModeTerrainParams EffectiveParams =
+			ComputeEffectiveTerrainParams(X, Y, BaseParams, NoiseParams, BiomeSnapshot, Sample.Continentalness);
+		Sample.Height = NoiseToTerrainHeight(NoiseValue, EffectiveParams);
+		return Sample;
+	}
 
 	/**
 	 * Convert terrain noise to height.

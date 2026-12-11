@@ -231,9 +231,7 @@ FVoxelValleyGround FVoxelValleyGround::FromConfig(const UVoxelWorldConfiguration
 	Ground.Height = [Terrain, Noise, Biome, bIsland, Island](double X, double Y) -> double
 	{
 		const float FX = static_cast<float>(X), FY = static_cast<float>(Y);
-		float Continentalness = 0.0f;
-		const FWorldModeTerrainParams Effective = FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(FX, FY, Terrain, Noise, &Biome, Continentalness);
-		float Height = FInfinitePlaneWorldMode::NoiseToTerrainHeight(FInfinitePlaneWorldMode::SampleTerrainNoise2D(FX, FY, Noise), Effective);
+		float Height = FInfinitePlaneWorldMode::SampleTerrainColumn(FX, FY, Terrain, Noise, &Biome).Height;
 		if (bIsland)
 		{
 			Height = FIslandBowlWorldMode::ComposeTerrainHeight(FX, FY, Height, Island);
