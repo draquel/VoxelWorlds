@@ -67,6 +67,17 @@
 //   with the relief's asset and voxel trees configured, a manager never has both HasVoxelTrees and HasGeneratedRelief
 //   (voxel trees are block-world only and the relief applies off block worlds, D220: the tree injector roots its trees at
 //   the generated height and GatherTreeWater gathers without the relief's water margin); at least one has each.
+// - Streaming.Relief3D.Readers.SurfaceOrSea: on the relief world with its sea at the median of the height over a 8,000 uu
+//   square (the settings of the world above, no suppression under the sea), found by search over the columns of a 50 uu
+//   grid: the columns the relief carved under the sea's level where the height is over it answer GetSurfaceOrSeaLevel with
+//   the level and bOutSea true; the columns it raised over the level where the height is under it answer with the top and
+//   bOutSea false; the test names the sea's level and the two counts and fails if either kind is not found. Control: with
+//   voxel.Relief.ReadersOnHeight at 1 (restored on every exit path) a carved column answers with the height and no sea.
+// - Streaming.Relief3D.Readers.PadIsHeight: on the slope-weighted relief world with a flatten zone (core 500, falloff 325)
+//   added through the manager, at least 200 columns inside the zone's core have GetGeneratedSurfacePoint equal to
+//   GetGeneratedHeightPoint bit for bit (the relief's amplitude is 0 on a pad, so the entrance shaft's surface height,
+//   UDungeonEntranceStitcher::DetectSurfaceHeight, and the spawn's, FVCTerrainQueryHelper::FindSpawnablePosition, end where
+//   they did); columns 1,500 uu out, past the falloff, include some with the top off the height (the relief is live).
 // OffIsFree also checks the height form's normal: central differences of the generated heights one voxel either way on a
 // smooth plane, up on a block world, the local up on a planet (within 1e-4).
 // ---------------------------------------------------------------------------
@@ -1122,5 +1133,196 @@ bool FVoxelReliefReadersTreesAndReliefExclusiveTest::RunTest(const FString& Para
 	TestTrue(TEXT("at least one combination reads the 3D relief"), WithRelief > 0);
 	return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersSurfaceOrSeaTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.SurfaceOrSea",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersSurfaceOrSeaTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+
+	constexpr double Reach = 4000.0;
+	constexpr double Step = 50.0;
+	const int32 Count = FMath::RoundToInt32(2.0 * Reach / Step) + 1;
+
+	// A probe world on the fixture's far sea gives the heights; the test world's sea sits at their median, where the relief
+	// (amplitude 300, no suppression under the sea) both carves land under the level and raises sea floor over it.
+	float Level = 0.0f;
+	{
+		VoxelTesting::FTestChunkWorld Probe;
+		Probe.Create(TEXT("VoxelReliefReadersSeaProbe"));
+		ConfigureReliefPlane(Probe);
+		Probe.StartManager();
+		TArray<float> Heights;
+		for (int32 J = 0; J < Count; ++J)
+		{
+			for (int32 I = 0; I < Count; ++I)
+			{
+				Heights.Add(static_cast<float>(Probe.Manager->GetGeneratedHeightPoint(FVector(-Reach + I * Step, -Reach + J * Step, 0.0)).Z));
+			}
+		}
+		Heights.Sort();
+		Level = Heights[Heights.Num() / 2];
+		Probe.Stop();
+	}
+
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("VoxelReliefReadersSeaWorld"));
+	ConfigureReliefPlane(W);
+	W.Config->WaterLevel = Level;
+	W.StartManager();
+	UVoxelChunkManager& Manager = *W.Manager;
+	if (!TestTrue(TEXT("the generated rung reads the relief"), Manager.HasGeneratedRelief()))
+	{
+		return false;
+	}
+	const double SeaLevel = Manager.GetWaterLevels().GetSea().PlaneZ;
+
+	int32 Carved = 0, CarvedWrong = 0, Raised = 0, RaisedWrong = 0, CarvedHeightRung = 0;
+	FString FirstCarved, FirstRaised, FirstWrong;
+	for (int32 J = 0; J < Count; ++J)
+	{
+		for (int32 I = 0; I < Count; ++I)
+		{
+			const double X = -Reach + I * Step;
+			const double Y = -Reach + J * Step;
+			const FVoxelReliefTop Top = Manager.GetGeneratedReliefTop(X, Y);
+			const bool bCarved = static_cast<double>(Top.Height) > SeaLevel && static_cast<double>(Top.Z) < SeaLevel;
+			const bool bRaised = static_cast<double>(Top.Height) < SeaLevel && static_cast<double>(Top.Z) > SeaLevel;
+			if (!bCarved && !bRaised)
+			{
+				continue;
+			}
+			bool bSea = false;
+			const double Answer = Manager.GetSurfaceOrSeaLevel(FVector(X, Y, 777.0), bSea);
+			if (bCarved)
+			{
+				++Carved;
+				const bool bRight = bSea && Answer == SeaLevel;
+				CarvedWrong += bRight ? 0 : 1;
+				if (FirstCarved.IsEmpty())
+				{
+					FirstCarved = FString::Printf(TEXT("(%.0f, %.0f): height %.1f over the level, top %.1f under it"), X, Y, Top.Height, Top.Z);
+				}
+				if (!bRight && FirstWrong.IsEmpty())
+				{
+					FirstWrong = FString::Printf(TEXT("carved (%.0f, %.0f): sea %d, level %.2f (the sea's %.2f)"), X, Y, bSea ? 1 : 0, Answer, SeaLevel);
+				}
+				// The control: the readers on the height see land over the level there
+				VoxelTesting::FScopedCVar OnHeight(ReadersOnHeightCVar, 1);
+				bool bHeightSea = true;
+				const double HeightAnswer = Manager.GetSurfaceOrSeaLevel(FVector(X, Y, 777.0), bHeightSea);
+				CarvedHeightRung += (!bHeightSea && HeightAnswer == static_cast<double>(Top.Height)) ? 1 : 0;
+			}
+			else
+			{
+				++Raised;
+				const bool bRight = !bSea && Answer == static_cast<double>(Top.Z);
+				RaisedWrong += bRight ? 0 : 1;
+				if (FirstRaised.IsEmpty())
+				{
+					FirstRaised = FString::Printf(TEXT("(%.0f, %.0f): height %.1f under the level, top %.1f over it"), X, Y, Top.Height, Top.Z);
+				}
+				if (!bRight && FirstWrong.IsEmpty())
+				{
+					FirstWrong = FString::Printf(TEXT("raised (%.0f, %.0f): sea %d, level %.2f (the top %.2f)"), X, Y, bSea ? 1 : 0, Answer, static_cast<double>(Top.Z));
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("the sea at %.2f; relief amplitude 300, wavelength 1000, 2 octaves, no suppression under the sea; %d x %d columns of %.0f uu from %.0f: %d carved under the level (first %s), %d raised over it (first %s); wrong %d and %d; at the height %d of %d carved"),
+		SeaLevel, Count, Count, Step, -Reach, Carved, *FirstCarved, Raised, *FirstRaised, CarvedWrong, RaisedWrong, CarvedHeightRung, Carved));
+	if (!FirstWrong.IsEmpty())
+	{
+		AddError(FString::Printf(TEXT("first wrong answer: %s"), *FirstWrong));
+	}
+	if (!TestTrue(TEXT("found columns the relief carved under the sea's level"), Carved > 0)
+		| !TestTrue(TEXT("found columns the relief raised over the sea's level"), Raised > 0))
+	{
+		return false;
+	}
+	TestEqual(TEXT("a carved column answers with the sea's level and bOutSea"), CarvedWrong, 0);
+	TestEqual(TEXT("a raised column answers with the top and no sea"), RaisedWrong, 0);
+	TestEqual(TEXT("control: at the height rung a carved column answers with the height and no sea"), CarvedHeightRung, Carved);
+	W.Stop();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersPadIsHeightTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.PadIsHeight",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersPadIsHeightTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("VoxelReliefReadersPadWorld"));
+	ConfigureReliefPlane(W, /*bSlopeWeight=*/true);
+	W.StartManager();
+	UVoxelChunkManager& Manager = *W.Manager;
+	if (!TestTrue(TEXT("the generated rung reads the relief"), Manager.HasGeneratedRelief()))
+	{
+		return false;
+	}
+	const float V = W.Config->VoxelSize;
+	const FVector& Origin = W.Config->WorldOrigin;
+
+	// A pad's zone: core 500, falloff 325, 120 over the height at its centre
+	const FVector2D Centre(800.0, 800.0);
+	constexpr float Core = 500.0f;
+	Manager.AddConditioningZone(FVoxelConditioningZone(Centre, Core, 325.0f,
+		static_cast<float>(Manager.GetGeneratedHeightPoint(FVector(Centre.X, Centre.Y, 0.0)).Z) + 120.0f, 1.0f));
+
+	int32 Inside = 0, NotHeight = 0, AmplitudeOverZero = 0;
+	FString First;
+	const int32 Span = FMath::CeilToInt32(Core / V);
+	for (int32 DY = -Span; DY <= Span; ++DY)
+	{
+		for (int32 DX = -Span; DX <= Span; ++DX)
+		{
+			const double X = Origin.X + FMath::RoundToInt32((Centre.X - Origin.X) / V) * V + DX * V;
+			const double Y = Origin.Y + FMath::RoundToInt32((Centre.Y - Origin.Y) / V) * V + DY * V;
+			if (FVector2D::Distance(FVector2D(X, Y), Centre) > Core - V)
+			{
+				continue;
+			}
+			const FVector P(X, Y, 321.0);
+			const FVector Surface = Manager.GetGeneratedSurfacePoint(P);
+			const FVector Height = Manager.GetGeneratedHeightPoint(P);
+			++Inside;
+			AmplitudeOverZero += Manager.GetGeneratedReliefTop(X, Y).Amplitude > 0.0f ? 1 : 0;
+			if (Surface != Height)
+			{
+				++NotHeight;
+				if (First.IsEmpty())
+				{
+					First = FString::Printf(TEXT("(%.0f, %.0f): surface Z %.17g, height Z %.17g"), X, Y, Surface.Z, Height.Z);
+				}
+			}
+		}
+	}
+
+	// The relief is live past the pad: columns 1,500 uu out (past the falloff) with the top off the height
+	int32 Outside = 0, OutsideOffHeight = 0;
+	for (int32 Index = 0; Index < 400; ++Index)
+	{
+		const double Angle = Index * 0.7;
+		const double X = Centre.X + 1500.0 * FMath::Cos(Angle) + (Index % 7) * V;
+		const double Y = Centre.Y + 1500.0 * FMath::Sin(Angle) + (Index % 5) * V;
+		++Outside;
+		OutsideOffHeight += Manager.GetGeneratedSurfacePoint(FVector(X, Y, 0.0)) != Manager.GetGeneratedHeightPoint(FVector(X, Y, 0.0)) ? 1 : 0;
+	}
+	AddInfo(FString::Printf(TEXT("pad: flatten zone at (%.0f, %.0f), core %.0f, falloff 325; %d columns inside the core, surface not the height at %d, relief amplitude over 0 at %d; %d columns 1,500 uu out, %d of them off the height"),
+		Centre.X, Centre.Y, Core, Inside, NotHeight, AmplitudeOverZero, Outside, OutsideOffHeight));
+	TestTrue(FString::Printf(TEXT("at least 200 columns inside the pad's core (%d)"), Inside), Inside >= 200);
+	TestEqual(TEXT("the relief's amplitude is 0 inside the pad's core"), AmplitudeOverZero, 0);
+	TestEqual(FString::Printf(TEXT("GetGeneratedSurfacePoint is GetGeneratedHeightPoint bit for bit inside the pad (first: %s)"), *First), NotHeight, 0);
+	TestTrue(FString::Printf(TEXT("control: the relief is live past the pad (%d columns off the height)"), OutsideOffHeight), OutsideOffHeight > 20);
+	W.Stop();
+	return true;
+}
+
 
 #endif // WITH_DEV_AUTOMATION_TESTS

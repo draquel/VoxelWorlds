@@ -940,7 +940,10 @@ public:
 	 * The level of the surface under a position (the generated terrain on the up-line through it, or the water over it
 	 * where that lies higher: the sea, a lake or a river reach, SampleWater), as a flight level: a distance from the
 	 * centre on a planet, world Z on a heightmap world (what debug flight holds, UVCMovementComponent::GetFlightLevel;
-	 * code review CR2, FW-20).
+	 * code review CR2, FW-20). The generated terrain is GetGeneratedSurfacePoint's: on a world whose generated rung reads
+	 * the 3D relief (HasGeneratedRelief) the relief's top (a roof or a floating rock's top over a hollow, a hollow's carved
+	 * ground under the height), so a column the relief carved under the water's level answers with the water and a column
+	 * it raised over the level answers with its top (D233).
 	 * @param WorldPos Any position on the up-line
 	 * @param bOutSea Whether water is the surface there
 	 * @return The level
