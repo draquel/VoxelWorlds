@@ -909,6 +909,19 @@ public:
 	bool HasGeneratedRelief() const;
 
 	/**
+	 * The ground the descent prefetch stops over, at a camera's column (ApplyDescentPrefetch's ground function): on a
+	 * planet the distance from the centre of the terrain along the direction; on a heightmap world the generated height
+	 * at the camera's (X, Y), raised by the relief's reach above (IVoxelWorldMode::GetReliefReach) where the generated
+	 * rung reads the relief, so the prefetch never ends under the relief's top at that column and pays for no walk; then
+	 * the water's level over the camera where it lies higher (D233). Game thread.
+	 *
+	 * @param Up Local up at the camera
+	 * @param Camera The camera's position
+	 * @return The ground's height in the terms of the world (the distance from the centre on a planet, world Z otherwise)
+	 */
+	double GetDescentPrefetchGround(const FVector& Up, const FVector& Camera) const;
+
+	/**
 	 * Whether a position is inside the ground generation makes there: the single-voxel reader
 	 * (FVoxelSurfaceQuery::GenerateVoxelAt, with this world's conditioning, caves and water at the point) gives a density
 	 * at or over the surface threshold. Caves are air; edits and voxel trees are not read (the loaded voxels answer for
@@ -998,6 +1011,10 @@ public:
 	 * The analytic terrain surface on the local up-line through a position, with its outward normal (spherical SP-A1):
 	 * the point at (X, Y) in heightmap modes, along the direction from the centre on a planet. No caves, conditioning
 	 * zones or edits (GetGeneratedSurfacePoint and QueryEditMergedSurfacePoint add those in heightmap modes).
+	 *
+	 * This is the Natural rung: the world mode's height, which the 3D relief is not in. A caller that stands something on
+	 * the ground (a spawn, a placed thing) calls GetGeneratedSurfacePoint, which answers with the relief's top on a world
+	 * that has one (D233).
 	 *
 	 * @param WorldPos Any position on the up-line
 	 * @return The surface point, its normal and its altitude

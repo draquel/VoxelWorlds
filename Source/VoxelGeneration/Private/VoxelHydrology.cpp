@@ -82,6 +82,8 @@ FVoxelHydrologyGround FVoxelHydrologyGround::FromConfig(const UVoxelWorldConfigu
 {
 	FVoxelHydrologyGround Ground;
 	const FVoxelNoiseParams Noise = Config.GetNoiseParams();
+	// The hydrology reads the world mode's height, not the 3D relief's top: a river or a lake is placed on the terrain the
+	// relief is suppressed under (a water body's footprint has amplitude 0), and a trace must not move with a knoll (D233).
 	Ground.Height = [WorldMode, Noise](double X, double Y)
 	{
 		return WorldMode->GetSurfaceOnUpLine(FVector(X, Y, 0.0), Noise).Position.Z;

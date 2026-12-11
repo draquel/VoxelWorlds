@@ -198,6 +198,8 @@ float FVoxelMapTileFrame::Altitude(const IVoxelWorldMode& WorldMode, const FVoxe
 	{
 		return static_cast<const FSphericalPlanetWorldMode&>(WorldMode).GetConditionedTerrainAltitude(Sample.Direction, NoiseParams, Conditioning);
 	}
+	// The map draws the height, not the 3D relief's top: a tile is a map of the terrain's surface, and the relief's overhangs
+	// are not a height; reading the top would also walk the relief for every texel of every tile (D233).
 	// TRUE generated surface height: the standalone mode carries a value-captured biome snapshot, so this applies the same
 	// continentalness modulation (offset + height-scale) and per-mode composition (e.g. IslandBowl falloff) as chunk
 	// generation.

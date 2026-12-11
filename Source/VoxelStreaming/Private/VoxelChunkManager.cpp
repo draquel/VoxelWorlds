@@ -3318,27 +3318,44 @@ void UVoxelChunkManager::ApplyDescentPrefetch(FLODQueryContext& Context, float D
 	// Ahead of the camera along local down by what it covers in LeadSeconds, stopping two chunks over the surface under it
 	// (the generated terrain under the camera: along its direction on a planet, at its (X, Y) on a heightmap world; or the
 	// sea where that is higher): the near window's layers stay over the ground.
-	ViewerPolicy.ApplyDescentPrefetch(Context, DeltaTime, Input, [this, bPlanet = Input.bPlanet](const FVector& Up, const FVector& Camera)
+	ViewerPolicy.ApplyDescentPrefetch(Context, DeltaTime, Input, [this](const FVector& Up, const FVector& Camera)
 	{
-		double SurfaceHeight;
-		if (bPlanet)
-		{
-			const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(*WorldMode);
-			SurfaceHeight = Configuration->WorldRadius + static_cast<double>(Planet.GetTerrainAltitude(Up, Configuration->GetNoiseParams()));
-		}
-		else
-		{
-			SurfaceHeight = GetGeneratedSurfacePoint(FVector(Camera.X, Camera.Y, 0.0)).Z;
-		}
-		// The water over the camera's column where it lies higher (a level is a height in the same terms as SurfaceHeight:
-		// the distance from the centre on a planet, world Z otherwise).
-		FVoxelWaterSample Water;
-		if (SampleWater(Camera, Water))
-		{
-			SurfaceHeight = FMath::Max(SurfaceHeight, Water.SurfaceLevel);
-		}
-		return SurfaceHeight;
+		return GetDescentPrefetchGround(Up, Camera);
 	});
+}
+
+double UVoxelChunkManager::GetDescentPrefetchGround(const FVector& Up, const FVector& Camera) const
+{
+	if (!Configuration || !WorldMode)
+	{
+		return 0.0;
+	}
+	double SurfaceHeight;
+	if (Configuration->WorldMode == EWorldMode::SphericalPlanet)
+	{
+		const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(*WorldMode);
+		SurfaceHeight = Configuration->WorldRadius + static_cast<double>(Planet.GetTerrainAltitude(Up, Configuration->GetNoiseParams()));
+	}
+	else
+	{
+		// The height, raised by the relief's reach above where the generated rung reads the relief: the prefetch stops over the
+		// highest ground the column can hold with no walk of the relief per tick (D233).
+		SurfaceHeight = GetGeneratedHeightPoint(FVector(Camera.X, Camera.Y, 0.0)).Z;
+		if (HasGeneratedRelief())
+		{
+			float ReachBelow = 0.0f, ReachAbove = 0.0f;
+			WorldMode->GetReliefReach(ReachBelow, ReachAbove);
+			SurfaceHeight += ReachAbove;
+		}
+	}
+	// The water over the camera's column where it lies higher (a level is a height in the same terms as SurfaceHeight:
+	// the distance from the centre on a planet, world Z otherwise).
+	FVoxelWaterSample Water;
+	if (SampleWater(Camera, Water))
+	{
+		SurfaceHeight = FMath::Max(SurfaceHeight, Water.SurfaceLevel);
+	}
+	return SurfaceHeight;
 }
 
 bool UVoxelChunkManager::IsVoxelWindowSuspended() const
@@ -9804,7 +9821,9 @@ void UVoxelChunkManager::AuditWaterTiles(int32 MaxList, const FIntPoint& DetailC
 			{
 				const double WX = Configuration->WorldOrigin.X + (static_cast<double>(TileCoord.X) * CS + X + 0.5) * VS;
 				const double WY = Configuration->WorldOrigin.Y + (static_cast<double>(TileCoord.Y) * CS + Y + 0.5) * VS;
-				const double Ground = GetGeneratedSurfacePoint(FVector(WX, WY, 0.0)).Z;
+				// The height: a water body's footprint has no relief (amplitude 0 there), so the count is the same and the audit
+				// does not pay a walk of the relief for every column (D233)
+				const double Ground = GetGeneratedHeightPoint(FVector(WX, WY, 0.0)).Z;
 				const bool bShould = Ground < WaterZ - VS; // at least a voxel of water over the ground
 				const bool bWet = Wet[X + Y * CS];
 				A.Wet += bWet ? 1 : 0;
@@ -9915,7 +9934,8 @@ void UVoxelChunkManager::AuditWaterTiles(int32 MaxList, const FIntPoint& DetailC
 						{
 							const double WX = Configuration->WorldOrigin.X + (static_cast<double>(Coord.X) * CS + X + 0.5) * VS;
 							const double WY = Configuration->WorldOrigin.Y + (static_cast<double>(Coord.Y) * CS + Y + 0.5) * VS;
-							FreshMissing += GetGeneratedSurfacePoint(FVector(WX, WY, 0.0)).Z < WaterZ - VS ? 1 : 0;
+							// The height, as the audit's first walk reads it (a water footprint has no relief)
+							FreshMissing += GetGeneratedHeightPoint(FVector(WX, WY, 0.0)).Z < WaterZ - VS ? 1 : 0;
 						}
 					}
 				}

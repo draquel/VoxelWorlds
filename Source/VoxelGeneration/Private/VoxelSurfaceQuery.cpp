@@ -214,6 +214,8 @@ bool FVoxelSurfaceQuery::QueryClimateAt(
 {
 	OutSample = FVoxelClimateSample();
 	float Continentalness = 0.0f;
+	// The climate reads the generated height, not the 3D relief's top: the climate and the biome blend are one value over
+	// a column, and a knoll's top must not give a column another biome than the voxels under it have (D233).
 	const FVoxelTerrainSurfacePoint Surface = GetGeneratedSurface(WorldMode, WorldPos, NoiseParams, Conditioning, &Continentalness);
 	OutSample.SurfaceAltitude = Surface.Altitude;
 	OutSample.Up = WorldMode.GetUpVector(WorldPos);

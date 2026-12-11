@@ -52,6 +52,9 @@
 //   its normal is the same with voxel.Relief.ReadersOnHeight at 0 and at 1 (within 1e-4). Control: the top with the
 //   conditioning gathered at the column alone (a zone or a line whose bounds miss it left out) moves the normal past
 //   1e-4 on each strip.
+// - Streaming.Relief3D.Readers.DescentGround: the ground the descent prefetch stops over (GetDescentPrefetchGround) on the
+//   relief world is the generated height plus the relief's reach above (never under the relief's top, at 500 columns); on a
+//   world with no relief it is the height as before.
 // OffIsFree also checks the height form's normal: central differences of the generated heights one voxel either way on a
 // smooth plane, up on a block world, the local up on a planet (within 1e-4).
 // ---------------------------------------------------------------------------
@@ -834,6 +837,82 @@ bool FVoxelReliefReadersTopAtZoneEdgeTest::RunTest(const FString& Parameters)
 	CheckStrip(*this, TEXT("zone"), CompareStrip(Manager, ZoneStrip, PointConditioning));
 	CheckStrip(*this, TEXT("line"), CompareStrip(Manager, LineStrip, PointConditioning));
 	W.Stop();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersDescentGroundTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.DescentGround",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersDescentGroundTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+
+	// The descent prefetch's ground is the generated height plus the relief's reach above (D233, 1), the water over it
+	// where that lies higher, on a relief world; on a world with no relief the old answer (the height, or the water).
+	auto Expected = [](const UVoxelChunkManager& Manager, const FVector& Camera, double Raise)
+	{
+		double Ground = Manager.GetGeneratedHeightPoint(FVector(Camera.X, Camera.Y, 0.0)).Z + Raise;
+		FVoxelWaterSample Water;
+		if (Manager.SampleWater(Camera, Water))
+		{
+			Ground = FMath::Max(Ground, static_cast<double>(Water.SurfaceLevel));
+		}
+		return Ground;
+	};
+
+	// ---- The relief world: the height raised by the reach above, never under the relief's top
+	{
+		VoxelTesting::FTestChunkWorld W;
+		W.Create(TEXT("VoxelReliefReadersDescentRelief"));
+		ConfigureReliefPlane(W);
+		W.StartManager();
+		UVoxelChunkManager& Manager = *W.Manager;
+		const IVoxelWorldMode* Mode = Manager.GetWorldMode();
+		if (!TestNotNull(TEXT("the world mode has the relief"), Mode ? Mode->GetRelief3D() : nullptr))
+		{
+			return false;
+		}
+		float ReachBelow = 0.0f, ReachAbove = 0.0f;
+		Mode->GetReliefReach(ReachBelow, ReachAbove);
+		TestTrue(TEXT("the reach above is over 0"), ReachAbove > 0.0f);
+		FRandomStream Rng(606);
+		int32 NotHeightPlusReach = 0, UnderTop = 0, TopOverHeight = 0;
+		for (int32 Index = 0; Index < 500; ++Index)
+		{
+			const double X = Rng.FRandRange(-4000.0f, 4000.0f);
+			const double Y = Rng.FRandRange(-4000.0f, 4000.0f);
+			const FVector Camera(X, Y, 5000.0);
+			const double Ground = Manager.GetDescentPrefetchGround(FVector::UpVector, Camera);
+			NotHeightPlusReach += Ground == Expected(Manager, Camera, ReachAbove) ? 0 : 1;
+			UnderTop += Ground >= Manager.GetGeneratedReliefTop(X, Y).Z ? 0 : 1;
+			TopOverHeight += Manager.GetGeneratedReliefTop(X, Y).Z > Manager.GetGeneratedHeightPoint(FVector(X, Y, 0.0)).Z ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("relief world, 500 columns: reach above %g; ground not the height plus the reach %d; ground under the relief's top %d; columns with the top over the height %d"),
+			ReachAbove, NotHeightPlusReach, UnderTop, TopOverHeight));
+		TestEqual(TEXT("the ground is the height plus the reach above"), NotHeightPlusReach, 0);
+		TestEqual(TEXT("the ground is never under the relief's top"), UnderTop, 0);
+		TestTrue(TEXT("some columns have the top over the height"), TopOverHeight > 0);
+		W.Stop();
+	}
+	// ---- A world with no relief: the old value, the height
+	{
+		VoxelTesting::FTestChunkWorld W;
+		W.Create(TEXT("VoxelReliefReadersDescentPlain"));
+		W.ConfigureSmallPlane();
+		W.StartManager();
+		UVoxelChunkManager& Manager = *W.Manager;
+		FRandomStream Rng(707);
+		int32 NotOld = 0;
+		for (int32 Index = 0; Index < 500; ++Index)
+		{
+			const FVector Camera(Rng.FRandRange(-4000.0f, 4000.0f), Rng.FRandRange(-4000.0f, 4000.0f), 5000.0);
+			NotOld += Manager.GetDescentPrefetchGround(FVector::UpVector, Camera) == Expected(Manager, Camera, 0.0) ? 0 : 1;
+		}
+		AddInfo(FString::Printf(TEXT("plain world, 500 columns: ground not the old value %d"), NotOld));
+		TestEqual(TEXT("with no relief the ground is the height as before"), NotOld, 0);
+		W.Stop();
+	}
 	return true;
 }
 

@@ -828,7 +828,9 @@ double FDistanceBandLODStrategy::ComputeSurfaceAltitude(const FVector& Position)
 		const double SurfaceRadius = FMath::Max(GetPlanetGroundRadius(Position), bWater ? Over.SurfaceLevel : 0.0);
 		return FVector::Dist(Position, PlanetCenter) - SurfaceRadius;
 	}
-	// One terrain sample when the position moves (as the planet's ground point).
+	// One terrain sample when the position moves (as the planet's ground point). It reads the generated height, not the 3D
+	// relief's top: the viewer's altitude over the ground sets the far field's hand-over, and a knoll or an overhang over
+	// the height must not move that boundary with every step of the viewer (D233).
 	if (Position != HeightmapGroundViewer)
 	{
 		HeightmapGroundZ = static_cast<float>(TerrainWorldMode->GetSurfaceOnUpLine(Position, SlabNoiseParams).Position.Z);

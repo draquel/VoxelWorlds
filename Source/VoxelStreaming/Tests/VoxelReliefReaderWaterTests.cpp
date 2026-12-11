@@ -73,7 +73,7 @@ namespace VoxelReliefReaderWaterTest
 		const double Cell = 100.0;
 		const FIntPoint Cells(FMath::RoundToInt32(LakeWidth / Cell), FMath::RoundToInt32((Box.Max.Y - Box.Min.Y) / Cell));
 		const FVector Centre(Box.Max.X + LakeGap + 0.5 * LakeWidth, 0.5 * (Box.Min.Y + Box.Max.Y), 0.0);
-		const double Level = Manager.GetGeneratedSurfacePoint(Centre).Z + 100.0;
+		const double Level = Manager.GetGeneratedHeightPoint(Centre).Z + 100.0;
 		const TSharedRef<const FVoxelWaterLake> Lake = FVoxelWaterLake::Make(FVector2D(Box.Max.X + LakeGap, Box.Min.Y), Cell, Cells,
 			TBitArray<>(true, Cells.X * Cells.Y));
 		Manager.AddWaterBody(FVoxelWaterBody::MakeLake(21, Level, Lake, Manager.GetWaterLevels().GetFrame(), 400.0));
@@ -140,7 +140,7 @@ bool FVoxelReliefReaderWaterNearLakeTest::RunTest(const FString& Parameters)
 	const double ChunkWorldSize = W.Config->GetChunkWorldSize();
 
 	// The chunk C (0, 0, Zc), Zc the layer the ground crosses at C's +X face, and its +X neighbour; the lake past C's face
-	const double FaceHeight = Manager.GetGeneratedSurfacePoint(FVector(ChunkWorldSize, 0.5 * ChunkWorldSize, 0.0)).Z;
+	const double FaceHeight = Manager.GetGeneratedHeightPoint(FVector(ChunkWorldSize, 0.5 * ChunkWorldSize, 0.0)).Z;
 	const int32 LayerZ = FMath::FloorToInt32(FaceHeight / ChunkWorldSize);
 	AddLake(Manager, ChunkBox(*W.Config, FIntVector(0, 0, LayerZ)));
 
