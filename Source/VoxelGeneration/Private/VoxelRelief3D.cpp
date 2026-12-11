@@ -73,6 +73,7 @@ FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& 
 	Params.MinSlopeWeight = FMath::Clamp(S.MinSlopeWeight, 0.0f, 1.0f);
 	Params.WaterMargin = FMath::Max(S.WaterMargin, 0.0f);
 	Params.bSuppressUnderSea = S.bSuppressUnderSea;
+	Params.FarFieldRockShare = FMath::Clamp(S.FarFieldRockShare, 0.0f, 1.0f);
 	return Params;
 }
 

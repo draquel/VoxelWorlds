@@ -18,6 +18,13 @@
 #include "VoxelTerrainConditioning.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelTreeTypes.h"
+#include "VoxelFarField.h"
+#include "VoxelFarFieldTestRig.h"
+#include "VoxelBiomeConfiguration.h"
+#include "VoxelBiomeSnapshot.h"
+#include "VoxelBiomeBlendDither.h"
+#include "VoxelWorldModeFactory.h"
+#include "VoxelGenerationShared.ush"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -80,6 +87,42 @@
 //   they did); columns 1,500 uu out, past the falloff, include some with the top off the height (the relief is live).
 // OffIsFree also checks the height form's normal: central differences of the generated heights one voxel either way on a
 // smooth plane, up on a block world, the local up on a planet (within 1e-4).
+//
+// The far field's terrain patches where the relief is strong (D224 (a): FVoxelFarFieldSurface::SampleTerrainAltitude and
+// SampleTerrainMaterialMix, which FVoxelFarField::BuildPatch reads). Their world: a plane of 32 voxels of 50 uu, heights
+// +-800 (seed 9001), a sea at -3000 under the land, the default biomes, the relief at amplitude 300, wavelength 1000, 2
+// octaves, the region mask off and the slope weight off unless a test says otherwise, a water margin of 800; patches at
+// the edge level (one chunk across, a vertex every 2 voxels) and two and four levels coarser, about four sites.
+// - Streaming.Relief3D.FarField.Height: with a bias of 0.5 (the slope weight on, floor 0.5) every surface vertex of the
+//   patches lies at the generated height plus the column's amplitude (FVoxelSurfaceQuery::GetReliefColumnAmplitude) times
+//   the bias, less the sink (within the patches' float tolerance), with columns of amplitude over 0 present and the bias
+//   term past the tolerance; with the default bias of 0 every surface vertex is the height's, bit for bit.
+// - Streaming.Relief3D.FarField.RockWhereStrong: on the world above (every column at the full amplitude) each vertex's
+//   amplitude is GetReliefColumnAmplitude's, and its mix is the height's mix with the rock (the default biomes' material
+//   generation writes at VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS under the surface there, worked out here from the biome
+//   snapshot as the CPU generator picks it) in second place at FarFieldRockShare where the height's mix has one material,
+//   and by the rule (the rock replaces the second only when its share is the larger) where it has two; a built patch
+//   carries the rock as a quad's second material. On a world with the region mask on (wavelength 6,000) and the slope
+//   weight on (floor 0.5): at a column of amplitude 0 the mix is the height's bit for bit, and between 0 and the full
+//   amplitude the rock's weight is FarFieldRockShare x Amplitude / the relief's Amplitude.
+// - Streaming.Relief3D.FarField.OffIsFree: on a plane with no relief, a block world and a planet (both with the relief's
+//   asset named) the far field reads no relief: the terrain samples are SampleAltitude's and SampleMaterialMix's bit for
+//   bit at the test patches' vertices (200 directions on the planet) and a built patch computed no column amplitude
+//   (FVoxelFarFieldPatchMesh::ReliefColumnSamples 0). On the relief world with FarFieldRockShare 0 and Bias 0, the patches
+//   are bit for bit those of the same world with no relief asset (every array and figure a patch holds but its build
+//   time), with no column amplitude computed; control: with the share at 0.5 the same patches compute amplitudes and differ.
+// - Streaming.Relief3D.FarField.Gathers: a far field over the relief world (share 0.5) selecting about a viewer gathers
+//   each patch's water over its footprint grown by the relief's water margin (800) and its conditioning over its
+//   footprint grown by the lines' least half width and a voxel; with the share and the bias at 0, over the footprint and
+//   the least half width alone, as before.
+// - Streaming.Relief3D.FarField.Timing: the patch build's cost with the relief's far-field rock share at 0 and at 0.5 on a
+//   world with the relief at its settings' defaults (amplitude 1,800, the region mask on, the slope weight on with its
+//   floor at 0.5: the default relief world's relief) on a plane of 32 voxels of 100 uu, heights +-2,000 and a sea at -200,
+//   the default biomes: 16 patches a run (four levels from the edge level up, four sites), one untimed run each way, then
+//   ten runs each way interleaved (0, 0.5, 0, 0.5, ...), each run's mean FVoxelFarFieldPatchMesh::BuildMs a patch logged as
+//   "[FarFieldPatchTiming] share=<s> run=<n> ms_per_patch=<ms> relief_columns=<n>", the medians as "[FarFieldPatchTiming]
+//   median share=<s> ms_per_patch=<ms>" and "[FarFieldPatchTiming] ratio=<0.5's median / 0's>". Only the columns are
+//   asserted (none computed at 0, some at 0.5): the times are logged, not judged.
 // ---------------------------------------------------------------------------
 
 namespace VoxelReliefReadersTest
@@ -1324,5 +1367,756 @@ bool FVoxelReliefReadersPadIsHeightTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+namespace VoxelReliefFarFieldTest
+{
+	using VoxelFarFieldTestRig::FRig;
+
+	/** The far field's view distances (the rig's; no view is selected here) */
+	constexpr double ViewDistance = 12000.0;
+	constexpr double UnloadDistance = 14400.0;
+
+	/** The default biomes (rooted; the caller removes them from the root) */
+	UVoxelBiomeConfiguration* MakeBiomes()
+	{
+		UVoxelBiomeConfiguration* Biomes = NewObject<UVoxelBiomeConfiguration>();
+		Biomes->AddToRoot();
+		Biomes->InitializeDefaults();
+		return Biomes;
+	}
+
+	/**
+	 * The far field's plane: 32 voxels of 50 uu, heights +-800 (seed 9001), a sea at -3000 under the land, the biomes given.
+	 * With Edit set, a terrain shape asset with the relief on at amplitude 300, wavelength 1000, 2 octaves, bias 0, the
+	 * region mask and the slope weight off, a water margin of 800, then Edit's changes. Rooted (the rig releases it).
+	 */
+	UVoxelWorldConfiguration* MakePlaneConfig(UVoxelBiomeConfiguration* Biomes, TFunction<void(FVoxelRelief3DSettings&)> Edit,
+		EMeshingMode Meshing = EMeshingMode::DualContouring)
+	{
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->AddToRoot();
+		Config->WorldMode = EWorldMode::InfinitePlane;
+		Config->MeshingMode = Meshing;
+		Config->bUseGreedyMeshing = Meshing == EMeshingMode::Cubic;
+		Config->WorldOrigin = FVector::ZeroVector;
+		Config->ChunkSize = 32;
+		Config->VoxelSize = 50.0f;
+		Config->ViewDistance = 3000.0f;
+		Config->HeightScale = 800.0f;
+		Config->BaseHeight = 0.0f;
+		Config->bEnableBiomes = Biomes != nullptr;
+		Config->BiomeConfiguration = Biomes;
+		Config->bEnableWaterLevel = true;
+		Config->WaterLevel = -3000.0f;
+		Config->NoiseParams.Seed = 9001;
+		Config->NoiseParams.Frequency = 0.0004f;
+		Config->NoiseParams.Octaves = 3;
+		if (Edit)
+		{
+			UVoxelTerrainShapeConfiguration* Asset = NewObject<UVoxelTerrainShapeConfiguration>(Config);
+			FVoxelRelief3DSettings& S = Asset->Settings.Relief3D;
+			S.bEnabled = true;
+			S.Amplitude = 300.0f;
+			S.Wavelength = 1000.0f;
+			S.Octaves = 2;
+			S.Bias = 0.0f;
+			S.bRegionMask = false;
+			S.bSlopeWeight = false;
+			S.MinSlopeWeight = 0.5f;
+			S.bSuppressUnderSea = false;
+			S.WaterMargin = 800.0f;
+			Edit(S);
+			Config->TerrainShapeConfiguration = Asset;
+		}
+		return Config;
+	}
+
+	/** The chunk manager's far-field settings for a heightmap configuration (UVoxelChunkManager::RebuildFarField's form). */
+	FVoxelFarFieldSettings MakeSettings(const UVoxelWorldConfiguration& Config, const IVoxelWorldMode& Mode)
+	{
+		FVoxelFarFieldSettings Settings;
+		Settings.bHeightmap = true;
+		Settings.GridOrigin = Config.WorldOrigin;
+		Settings.ChunkWorldSize = Config.GetChunkWorldSize();
+		Settings.VoxelSize = Config.VoxelSize;
+		Settings.PatchQuads = 16;
+		Settings.Sink = Config.VoxelSize;
+		Settings.SeaMargin = 2.0 * Config.VoxelSize;
+		Settings.RootChunks = 64;
+		Settings.FarDistance = 150000.0;
+		Settings.Bounds = Mode.GetWorldBounds();
+		Settings.MinAltitude = Settings.Bounds.MinZ;
+		Settings.MaxAltitude = Settings.Bounds.MaxZ;
+		Settings.bSea = true;
+		Settings.SeaZ = Config.WaterLevel;
+		Settings.EdgeLevel = FVoxelFarFieldSettings::ComputeHeightmapEdgeLevel(Settings.RootChunks);
+		Settings.ZoneGatherMax = 64.0 * Settings.ChunkWorldSize + 1.0;
+		return Settings;
+	}
+
+	/** A rig (synchronous builds) over a heightmap configuration with MakeSettings */
+	TUniquePtr<FRig> MakeRig(UVoxelWorldConfiguration* Config)
+	{
+		return MakeUnique<FRig>(Config,
+			[](const UVoxelWorldConfiguration& InConfig, const IVoxelWorldMode& InMode, const FVoxelFarFieldSurface&) { return MakeSettings(InConfig, InMode); },
+			ViewDistance, UnloadDistance);
+	}
+
+	/** The heightmap patch at a level holding an XY */
+	FVoxelFarFieldPatchKey KeyAt(const FVoxelFarFieldSettings& Settings, int32 Level, const FVector2D& XY)
+	{
+		const double Cell = Settings.GetRootTileSize() / static_cast<double>(1ll << Level);
+		return FVoxelFarFieldPatchKey(FVoxelFarFieldPatchKey::HeightmapFace, Level,
+			FMath::FloorToInt32((XY.X - Settings.GridOrigin.X) / Cell), FMath::FloorToInt32((XY.Y - Settings.GridOrigin.Y) / Cell));
+	}
+
+	/** The patches the tests build: at the edge level and two and four levels coarser, about four sites */
+	TArray<FVoxelFarFieldPatchKey> TestKeys(const FVoxelFarFieldSettings& Settings)
+	{
+		const FVector2D Sites[] = { FVector2D(1234.0, -2345.0), FVector2D(-21000.0, 17000.0), FVector2D(48000.0, 9000.0), FVector2D(-9000.0, -61000.0) };
+		TArray<FVoxelFarFieldPatchKey> Keys;
+		for (const FVector2D& Site : Sites)
+		{
+			for (const int32 Level : { Settings.EdgeLevel, Settings.EdgeLevel - 2, Settings.EdgeLevel - 4 })
+			{
+				Keys.Add(KeyAt(Settings, Level, Site));
+			}
+		}
+		return Keys;
+	}
+
+	/** A surface vertex's grid indices on its patch (its XY rounded to the nearest grid point) */
+	FIntPoint GridOf(const FVoxelFarFieldSettings& Settings, const FVoxelFarFieldPatchKey& Key, const FVector& World)
+	{
+		const FBox2D Box = Key.GetBox2D(Settings.GridOrigin, Settings.GetRootTileSize());
+		const double Size = Box.GetSize().X;
+		const int32 Q = Settings.PatchQuads;
+		return FIntPoint(FMath::Clamp(FMath::RoundToInt32((World.X - Box.Min.X) / Size * Q), 0, Q),
+			FMath::Clamp(FMath::RoundToInt32((World.Y - Box.Min.Y) / Size * Q), 0, Q));
+	}
+
+	/** The float tolerance of a patch's vertex positions (offsets of the patch's size; VoxelHeightmapFarFieldTests' CheckPatch) */
+	double PatchTolerance(const FVoxelFarFieldSettings& Settings, const FVoxelFarFieldPatchKey& Key)
+	{
+		return 8.0 * FMath::Pow(2.0, -24.0) * Key.GetBox2D(Settings.GridOrigin, Settings.GetRootTileSize()).GetSize().X + 0.05;
+	}
+
+	/**
+	 * The material generation writes on the relief's underside at a column (the CPU generator's biome path at the material
+	 * depth VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS, the column's blend dithered at the surface voxel, the height rules at
+	 * the surface's Z), from the biome snapshot; no water over the column (the test worlds' sea lies under their land).
+	 */
+	uint8 UndersideMaterial(const FVoxelFarFieldSurface& Surface, double X, double Y, float Height)
+	{
+		const FVoxelBiomeSnapshot& Biomes = Surface.Biomes;
+		float Temperature = 0.0f, Moisture = 0.0f, Continentalness = 0.0f;
+		FVoxelSurfaceQuery::SampleHeightmapClimate(static_cast<float>(X), static_cast<float>(Y), Height, Surface.WorldSeed, Biomes,
+			Temperature, Moisture, Continentalness);
+		const FBiomeBlend Blend = Biomes.GetBiomeBlend(Temperature, Moisture, Continentalness);
+		const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(FVector(static_cast<float>(X), static_cast<float>(Y), Height), Surface.VoxelSize),
+			Surface.WorldSeed);
+		const uint8 Material = Biomes.GetBlendedMaterial(Blend, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS, Dither);
+		return Biomes.ApplyHeightMaterialRules(Material, Height, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS);
+	}
+
+	/** @return Whether two mixes are equal in all of FVoxelSurfaceMaterialMix */
+	bool SameMix(const FVoxelSurfaceMaterialMix& A, const FVoxelSurfaceMaterialMix& B)
+	{
+		return A.Materials[0] == B.Materials[0] && A.Materials[1] == B.Materials[1] && A.BiomeID == B.BiomeID
+			&& FMemory::Memcmp(&A.Weight, &B.Weight, sizeof(float)) == 0;
+	}
+
+	/** @return Whether two arrays hold the same bytes */
+	template<typename T>
+	bool SameBytes(const TArray<T>& A, const TArray<T>& B)
+	{
+		return A.Num() == B.Num() && (A.Num() == 0 || FMemory::Memcmp(A.GetData(), B.GetData(), A.Num() * sizeof(T)) == 0);
+	}
+
+	/** @return Whether two sections hold the same bytes in every array */
+	bool SameSection(const FVoxelFarFieldSection& A, const FVoxelFarFieldSection& B)
+	{
+		return SameBytes(A.Positions, B.Positions) && SameBytes(A.Normals, B.Normals) && SameBytes(A.Tangents, B.Tangents)
+			&& SameBytes(A.UV0, B.UV0) && SameBytes(A.UV1, B.UV1) && SameBytes(A.Colors, B.Colors) && SameBytes(A.Triangles, B.Triangles);
+	}
+
+	/**
+	 * Every array and figure a built patch holds but its build time, bit for bit.
+	 * @param A One patch
+	 * @param B The other
+	 * @param OutWhat The first thing that differs
+	 * @return Whether they are the same
+	 */
+	bool SamePatch(const FVoxelFarFieldPatchMesh& A, const FVoxelFarFieldPatchMesh& B, FString& OutWhat)
+	{
+		auto SameDouble = [](double X, double Y) { return FMemory::Memcmp(&X, &Y, sizeof(double)) == 0; };
+		auto SameFloat = [](float X, float Y) { return FMemory::Memcmp(&X, &Y, sizeof(float)) == 0; };
+		struct FCheck
+		{
+			const TCHAR* Name;
+			bool bSame;
+		};
+		const FCheck Checks[] = {
+			{ TEXT("key"), A.Key == B.Key },
+			{ TEXT("origin"), SameBytes(TArray<FVector>({ A.Origin }), TArray<FVector>({ B.Origin })) },
+			{ TEXT("terrain"), SameSection(A.Terrain, B.Terrain) },
+			{ TEXT("sea"), SameSection(A.Sea, B.Sea) },
+			{ TEXT("surface vertices"), A.TerrainSurfaceVertices == B.TerrainSurfaceVertices },
+			{ TEXT("error"), SameDouble(A.Error, B.Error) },
+			{ TEXT("sea sag"), SameDouble(A.SeaSag, B.SeaSag) },
+			{ TEXT("skirt depth"), SameDouble(A.SkirtDepth, B.SkirtDepth) },
+			{ TEXT("altitudes"), SameFloat(A.MinAltitude, B.MinAltitude) && SameFloat(A.MaxAltitude, B.MaxAltitude) },
+			{ TEXT("sea and land"), A.bHasSea == B.bHasSea && A.bHasLand == B.bHasLand },
+			{ TEXT("bounds"), A.BoundsCenter == B.BoundsCenter && SameDouble(A.BoundsRadius, B.BoundsRadius) },
+			{ TEXT("surface chunks"), A.SurfaceChunks == B.SurfaceChunks },
+			{ TEXT("zones and lines"), A.ZoneCount == B.ZoneCount && A.LineCount == B.LineCount },
+			{ TEXT("relief columns"), A.ReliefColumnSamples == B.ReliefColumnSamples },
+		};
+		for (const FCheck& Check : Checks)
+		{
+			if (!Check.bSame)
+			{
+				OutWhat = Check.Name;
+				return false;
+			}
+		}
+		return true;
+	}
+}
+
+/**
+ * D224 (a): a far-field vertex on a relief world stands at the generated height plus its column's amplitude times the
+ * bias; with the default bias of 0, at the height bit for bit.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldHeightTest,
+	"VoxelWorlds.Streaming.Relief3D.FarField.Height",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefFarFieldHeightTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefFarFieldTest;
+	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
+	constexpr float Bias = 0.5f;
+
+	// A bias of 0.5, the slope weight on (floor 0.5): the vertex at the height plus the amplitude times the bias
+	{
+		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.Bias = Bias; S.bSlopeWeight = true; }));
+		const FVoxelFarFieldSettings& Settings = Rig->Settings;
+		const UVoxelWorldConfiguration& Config = *Rig->Config;
+		TestNotNull(TEXT("bias 0.5: the far field reads the relief"), Rig->Surface->GetFarFieldRelief());
+		int32 Vertices = 0, Off = 0, WithRelief = 0;
+		double Worst = 0.0, WorstOverTolerance = 0.0, LargestBiasTerm = 0.0, Tolerance = 0.0;
+		for (const FVoxelFarFieldPatchKey& Key : TestKeys(Settings))
+		{
+			FVoxelFarFieldPatchMesh Mesh;
+			FVoxelFarField::BuildPatch(Settings, *Rig->Surface, Rig->NoZones, Key, Mesh);
+			const double PatchTol = PatchTolerance(Settings, Key);
+			Tolerance = FMath::Max(Tolerance, PatchTol);
+			for (int32 V = 0; V < Mesh.TerrainSurfaceVertices; ++V)
+			{
+				const FVector World = Mesh.Origin + FVector(Mesh.Terrain.Positions[V]);
+				const FIntPoint IJ = GridOf(Settings, Key, World);
+				const FVoxelFarFieldSample Sample = Rig->Frame().SampleOf(Key, static_cast<double>(IJ.X) / Settings.PatchQuads,
+					static_cast<double>(IJ.Y) / Settings.PatchQuads);
+				float Height = 0.0f;
+				const float Amplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(*Rig->Mode, Sample.XY.X, Sample.XY.Y, Config.VoxelSize,
+					Config.NoiseParams, &Rig->NoZones, Rig->Surface->Water, &Height);
+				const double Expected = static_cast<double>(Height) + static_cast<double>(Amplitude) * Bias - Settings.Sink;
+				const double Gap = FMath::Abs(World.Z - Expected);
+				++Vertices;
+				WithRelief += Amplitude > 0.0f ? 1 : 0;
+				LargestBiasTerm = FMath::Max(LargestBiasTerm, static_cast<double>(Amplitude) * Bias);
+				Worst = FMath::Max(Worst, Gap);
+				WorstOverTolerance = FMath::Max(WorstOverTolerance, Gap / PatchTol);
+				Off += Gap > PatchTol ? 1 : 0;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("bias 0.5: %d surface vertices, %d with the relief, largest bias term %.1f uu, worst gap %.4f uu (tolerance up to %.3f), %d off"),
+			Vertices, WithRelief, LargestBiasTerm, Worst, Tolerance, Off));
+		TestTrue(TEXT("bias 0.5: vertices checked"), Vertices > 1000);
+		TestTrue(TEXT("bias 0.5: columns with the relief among them"), WithRelief > Vertices / 4);
+		TestTrue(TEXT("bias 0.5: the bias term is past the tolerance (non-vacuous)"), LargestBiasTerm > 10.0 * Tolerance);
+		TestEqual(TEXT("bias 0.5: every surface vertex at the height plus the amplitude times the bias, less the sink"), Off, 0);
+	}
+
+	// The default bias of 0 (the share at 0.5, so the far field reads the relief): the height, bit for bit
+	{
+		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; }));
+		const FVoxelFarFieldSettings& Settings = Rig->Settings;
+		TestNotNull(TEXT("bias 0: the far field reads the relief (its rock share)"), Rig->Surface->GetFarFieldRelief());
+		int32 Vertices = 0, NotHeight = 0;
+		FString First;
+		for (const FVoxelFarFieldPatchKey& Key : TestKeys(Settings))
+		{
+			FVoxelFarFieldPatchMesh Mesh;
+			FVoxelFarField::BuildPatch(Settings, *Rig->Surface, Rig->NoZones, Key, Mesh);
+			for (int32 V = 0; V < Mesh.TerrainSurfaceVertices; ++V)
+			{
+				const FVector World = Mesh.Origin + FVector(Mesh.Terrain.Positions[V]);
+				const FIntPoint IJ = GridOf(Settings, Key, World);
+				const FVoxelFarFieldSample Sample = Rig->Frame().SampleOf(Key, static_cast<double>(IJ.X) / Settings.PatchQuads,
+					static_cast<double>(IJ.Y) / Settings.PatchQuads);
+				// The position BuildPatch stores for the height: the drawn point less the patch's origin, as a float vector
+				const FVector3f Expected(Rig->Frame().PointAt(Sample, Rig->Surface->SampleAltitude(Sample, Rig->NoZones), Settings.Sink) - Mesh.Origin);
+				++Vertices;
+				if (FMemory::Memcmp(&Expected.Z, &Mesh.Terrain.Positions[V].Z, sizeof(float)) != 0)
+				{
+					++NotHeight;
+					if (First.IsEmpty())
+					{
+						First = FString::Printf(TEXT("%s vertex %d: Z %.9g, the height's %.9g"), *Key.ToString(), V, Mesh.Terrain.Positions[V].Z, Expected.Z);
+					}
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("bias 0: %d surface vertices, %d off the height"), Vertices, NotHeight));
+		TestTrue(TEXT("bias 0: vertices checked"), Vertices > 1000);
+		TestEqual(FString::Printf(TEXT("bias 0: every surface vertex at the height, bit for bit (first: %s)"), *First), NotHeight, 0);
+	}
+	Biomes->RemoveFromRoot();
+	return true;
+}
+
+/**
+ * D224 (a): where the relief is strong the far field's material mix carries the rock generation writes on its underside,
+ * FarFieldRockShare at the full amplitude and in proportion below it; a column of amplitude 0 keeps the height's mix.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldRockTest,
+	"VoxelWorlds.Streaming.Relief3D.FarField.RockWhereStrong",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefFarFieldRockTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefFarFieldTest;
+	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
+
+	/** What one world's vertices showed */
+	struct FRockCounts
+	{
+		int32 Vertices = 0;
+		int32 AmplitudeNotColumn = 0;
+		int32 Full = 0;
+		int32 Zero = 0;
+		int32 Between = 0;
+		int32 SingleRock = 0;
+		int32 Wrong = 0;
+		FString First;
+	};
+	// Every vertex of the test patches: its amplitude against the column's (GetReliefColumnAmplitude), its mix against the
+	// height's mix with the rock placed by the rule
+	auto CheckWorld = [this](const FRig& Rig, FRockCounts& C)
+	{
+		const FVoxelFarFieldSettings& Settings = Rig.Settings;
+		const UVoxelWorldConfiguration& Config = *Rig.Config;
+		const FVoxelFarFieldSurface& Surface = *Rig.Surface;
+		const FVoxelRelief3DParams* Relief = Surface.GetFarFieldRelief();
+		if (!TestNotNull(TEXT("the far field reads the relief"), Relief))
+		{
+			return;
+		}
+		const int32 Q = Settings.PatchQuads;
+		for (const FVoxelFarFieldPatchKey& Key : TestKeys(Settings))
+		{
+			for (int32 J = 0; J <= Q; ++J)
+			{
+				for (int32 I = 0; I <= Q; ++I)
+				{
+					const FVoxelFarFieldSample Sample = Rig.Frame().SampleOf(Key, static_cast<double>(I) / Q, static_cast<double>(J) / Q);
+					float Continentalness = 0.0f, Amplitude = -1.0f;
+					const float Altitude = Surface.SampleTerrainAltitude(Sample, Rig.NoZones, nullptr, &Continentalness, &Amplitude);
+					float Height = 0.0f;
+					const float Column = FVoxelSurfaceQuery::GetReliefColumnAmplitude(*Rig.Mode, Sample.XY.X, Sample.XY.Y, Config.VoxelSize,
+						Config.NoiseParams, &Rig.NoZones, Surface.Water, &Height);
+					++C.Vertices;
+					C.AmplitudeNotColumn += FMemory::Memcmp(&Amplitude, &Column, sizeof(float)) != 0 ? 1 : 0;
+					const FVoxelSurfaceMaterialMix Mix = Surface.SampleTerrainMaterialMix(Sample, Altitude, Continentalness, Amplitude, &Rig.NoZones);
+					const FVoxelSurfaceMaterialMix Base = Surface.SampleMaterialMix(Sample, Height, 0.0f, &Rig.NoZones);
+					FVoxelSurfaceMaterialMix Expected = Base;
+					if (Column <= 0.0f)
+					{
+						++C.Zero;
+					}
+					else
+					{
+						C.Full += Column == Relief->Amplitude ? 1 : 0;
+						C.Between += Column < Relief->Amplitude ? 1 : 0;
+						const float RockWeight = Relief->FarFieldRockShare * FMath::Min(Column / Relief->Amplitude, 1.0f);
+						const uint8 Rock = UndersideMaterial(Surface, Sample.XY.X, Sample.XY.Y, Height);
+						if (Rock != Base.Materials[0] && (Base.Materials[1] == Base.Materials[0] || RockWeight > Base.Weight))
+						{
+							C.SingleRock += Base.Materials[1] == Base.Materials[0] && Column == Relief->Amplitude ? 1 : 0;
+							Expected.Materials[1] = Rock;
+							Expected.Weight = RockWeight;
+						}
+					}
+					if (!SameMix(Mix, Expected))
+					{
+						++C.Wrong;
+						if (C.First.IsEmpty())
+						{
+							C.First = FString::Printf(TEXT("(%.0f, %.0f) amplitude %.3f: mix %d/%d w %.4f, expected %d/%d w %.4f (height's %d/%d w %.4f)"),
+								Sample.XY.X, Sample.XY.Y, Column, Mix.Materials[0], Mix.Materials[1], Mix.Weight, Expected.Materials[0], Expected.Materials[1],
+								Expected.Weight, Base.Materials[0], Base.Materials[1], Base.Weight);
+						}
+					}
+				}
+			}
+		}
+	};
+
+	// Every column at the full amplitude (the region mask and the slope weight off, no water, no conditioning)
+	{
+		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings&) {}));
+		FRockCounts C;
+		CheckWorld(*Rig, C);
+		AddInfo(FString::Printf(TEXT("full amplitude: %d vertices, %d at the full amplitude, %d with one material and the rock in second place at the share, %d wrong (first: %s)"),
+			C.Vertices, C.Full, C.SingleRock, C.Wrong, *C.First));
+		TestEqual(TEXT("full amplitude: each vertex's amplitude is its column's (GetReliefColumnAmplitude)"), C.AmplitudeNotColumn, 0);
+		TestEqual(TEXT("full amplitude: every column at the relief's amplitude"), C.Full, C.Vertices);
+		TestTrue(TEXT("full amplitude: vertices of one material taking the rock (non-vacuous)"), C.SingleRock >= 100);
+		TestEqual(FString::Printf(TEXT("full amplitude: every mix carries the rock by the rule (first: %s)"), *C.First), C.Wrong, 0);
+
+		// A built patch carries the rock as a quad's second material, and computed the columns' amplitudes
+		const FVoxelFarFieldSettings& Settings = Rig->Settings;
+		int32 RockVertices = 0, ReliefColumns = 0;
+		TSet<uint8> Rocks;
+		for (const FVoxelFarFieldPatchKey& Key : TestKeys(Settings))
+		{
+			const FVoxelFarFieldSample Centre = Rig->Frame().SampleOf(Key, 0.5, 0.5);
+			Rocks.Add(UndersideMaterial(*Rig->Surface, Centre.XY.X, Centre.XY.Y, Rig->Surface->SampleAltitude(Centre, Rig->NoZones)));
+		}
+		for (const FVoxelFarFieldPatchKey& Key : TestKeys(Settings))
+		{
+			FVoxelFarFieldPatchMesh Mesh;
+			FVoxelFarField::BuildPatch(Settings, *Rig->Surface, Rig->NoZones, Key, Mesh);
+			ReliefColumns += Mesh.ReliefColumnSamples;
+			for (int32 V = 0; V < Mesh.TerrainSurfaceVertices; ++V)
+			{
+				const FColor& Colour = Mesh.Terrain.Colors[V];
+				RockVertices += Rocks.Contains(Colour.R) && Colour.A < 255 && static_cast<uint8>(Mesh.Terrain.UV1[V].X) != Colour.R ? 1 : 0;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("full amplitude: built patches hold %d vertices blending to the rock, %d column amplitudes computed"), RockVertices, ReliefColumns));
+		TestTrue(TEXT("full amplitude: the built patches blend to the rock"), RockVertices > 100);
+		TestTrue(TEXT("full amplitude: the built patches computed the columns' amplitudes"), ReliefColumns > 0);
+	}
+
+	// The region mask on (wavelength 6,000) and the slope weight on (floor 0.5): columns of amplitude 0 and between
+	{
+		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S)
+		{
+			S.bRegionMask = true;
+			S.MaskWavelength = 6000.0f;
+			S.bSlopeWeight = true;
+		}));
+		FRockCounts C;
+		CheckWorld(*Rig, C);
+		AddInfo(FString::Printf(TEXT("mask and slope weight: %d vertices, %d at amplitude 0, %d between 0 and the full amplitude, %d at it, %d wrong (first: %s)"),
+			C.Vertices, C.Zero, C.Between, C.Full, C.Wrong, *C.First));
+		TestEqual(TEXT("mask and slope weight: each vertex's amplitude is its column's (GetReliefColumnAmplitude)"), C.AmplitudeNotColumn, 0);
+		TestTrue(TEXT("mask and slope weight: columns of amplitude 0 (non-vacuous)"), C.Zero >= 50);
+		TestTrue(TEXT("mask and slope weight: columns between 0 and the full amplitude (non-vacuous)"), C.Between >= 50);
+		TestEqual(FString::Printf(TEXT("mask and slope weight: at amplitude 0 the height's mix bit for bit, between it the share in proportion (first: %s)"), *C.First),
+			C.Wrong, 0);
+	}
+	Biomes->RemoveFromRoot();
+	return true;
+}
+
+/**
+ * D224 (a), off is free: a world whose far field reads no relief (none, a block world, a planet, a relief with no share and
+ * no bias) builds its patches as before, computing no column amplitude.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldOffIsFreeTest,
+	"VoxelWorlds.Streaming.Relief3D.FarField.OffIsFree",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefFarFieldOffIsFreeTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefFarFieldTest;
+	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
+
+	// The terrain samples against SampleAltitude's and SampleMaterialMix's at a list of samples, bit for bit
+	auto CheckSamples = [this](const TCHAR* Case, const FVoxelFarFieldSurface& Surface, const TArray<FVoxelFarFieldSample>& Samples)
+	{
+		const FVoxelConditioning NoZones;
+		int32 AltitudeOff = 0, MixOff = 0, AmplitudeOff = 0;
+		for (const FVoxelFarFieldSample& Sample : Samples)
+		{
+			float ContA = 0.0f, ContB = 0.0f, Amplitude = -1.0f;
+			const float A = Surface.SampleAltitude(Sample, NoZones, &ContA);
+			const float B = Surface.SampleTerrainAltitude(Sample, NoZones, nullptr, &ContB, &Amplitude);
+			AltitudeOff += FMemory::Memcmp(&A, &B, sizeof(float)) != 0 || FMemory::Memcmp(&ContA, &ContB, sizeof(float)) != 0 ? 1 : 0;
+			AmplitudeOff += Amplitude != 0.0f ? 1 : 0;
+			MixOff += SameMix(Surface.SampleMaterialMix(Sample, A, ContA, &NoZones), Surface.SampleTerrainMaterialMix(Sample, B, ContB, Amplitude, &NoZones)) ? 0 : 1;
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d samples, %d altitudes off, %d mixes off, %d amplitudes not 0"), Case, Samples.Num(), AltitudeOff, MixOff, AmplitudeOff));
+		TestTrue(FString::Printf(TEXT("%s: samples checked"), Case), Samples.Num() >= 200);
+		TestNull(FString::Printf(TEXT("%s: the far field reads no relief"), Case), Surface.GetFarFieldRelief());
+		TestEqual(FString::Printf(TEXT("%s: the terrain's altitude is SampleAltitude's, bit for bit"), Case), AltitudeOff, 0);
+		TestEqual(FString::Printf(TEXT("%s: the terrain's mix is SampleMaterialMix's, bit for bit"), Case), MixOff, 0);
+		TestEqual(FString::Printf(TEXT("%s: no amplitude"), Case), AmplitudeOff, 0);
+	};
+	// The vertices of the test patches, and their builds' column amplitudes
+	auto PatchSamples = [](const FRig& Rig, int32* OutReliefColumns)
+	{
+		TArray<FVoxelFarFieldSample> Samples;
+		const int32 Q = Rig.Settings.PatchQuads;
+		*OutReliefColumns = 0;
+		for (const FVoxelFarFieldPatchKey& Key : TestKeys(Rig.Settings))
+		{
+			for (int32 J = 0; J <= Q; J += 2)
+			{
+				for (int32 I = 0; I <= Q; I += 2)
+				{
+					Samples.Add(Rig.Frame().SampleOf(Key, static_cast<double>(I) / Q, static_cast<double>(J) / Q));
+				}
+			}
+			FVoxelFarFieldPatchMesh Mesh;
+			FVoxelFarField::BuildPatch(Rig.Settings, *Rig.Surface, Rig.NoZones, Key, Mesh);
+			*OutReliefColumns += Mesh.ReliefColumnSamples;
+		}
+		return Samples;
+	};
+	const auto WithRelief = [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; S.Bias = 0.25f; };
+
+	// A plane with no relief; a block world with the relief's asset named (D220: none there)
+	for (const bool bBlocks : { false, true })
+	{
+		const TCHAR* Case = bBlocks ? TEXT("block world with the relief's asset") : TEXT("plane with no relief");
+		TUniquePtr<FRig> Rig = MakeRig(bBlocks ? MakePlaneConfig(Biomes, WithRelief, EMeshingMode::Cubic) : MakePlaneConfig(Biomes, nullptr));
+		int32 ReliefColumns = 0;
+		CheckSamples(Case, *Rig->Surface, PatchSamples(*Rig, &ReliefColumns));
+		TestEqual(FString::Printf(TEXT("%s: the patches computed no column amplitude"), Case), ReliefColumns, 0);
+	}
+
+	// A planet with the relief's asset named: 200 directions
+	{
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->AddToRoot();
+		Config->WorldMode = EWorldMode::SphericalPlanet;
+		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->VoxelSize = 75.0f;
+		Config->ChunkSize = 64;
+		Config->WorldRadius = 250000.0f;
+		Config->PlanetMaxTerrainHeight = 6500.0f;
+		Config->PlanetMaxTerrainDepth = 6500.0f;
+		Config->PlanetHeightScale = 6000.0f;
+		Config->NoiseParams.Frequency = 2.5e-5f;
+		Config->NoiseParams.Octaves = 3;
+		Config->bEnableBiomes = true;
+		Config->BiomeConfiguration = Biomes;
+		Config->bEnableWaterLevel = true;
+		Config->WaterRadius = 250000.0f - 500.0f;
+		UVoxelTerrainShapeConfiguration* Asset = NewObject<UVoxelTerrainShapeConfiguration>(Config);
+		Asset->Settings.Relief3D.bEnabled = true;
+		WithRelief(Asset->Settings.Relief3D);
+		Config->TerrainShapeConfiguration = Asset;
+		const TSharedPtr<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(*Config);
+		const TSharedPtr<const FVoxelFarFieldSurface> Surface = FVoxelFarFieldSurface::Make(*Config, Mode, FVoxelWaterLevels::FromConfig(*Config));
+		if (TestNotNull(TEXT("the planet's surface"), Surface.Get()))
+		{
+			TArray<FVoxelFarFieldSample> Samples;
+			FRandomStream Random(2240);
+			for (int32 Index = 0; Index < 200; ++Index)
+			{
+				Samples.Add(FVoxelFarFieldSample::OfDirection(Random.GetUnitVector()));
+			}
+			CheckSamples(TEXT("planet with the relief's asset"), *Surface, Samples);
+		}
+		Config->RemoveFromRoot();
+	}
+
+	// R18: the relief world with FarFieldRockShare 0 and Bias 0 builds the same patches as the world with no relief asset,
+	// computing no column amplitude; control: with the share at 0.5 the patches compute amplitudes and differ
+	{
+		TUniquePtr<FRig> Off = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; S.FarFieldRockShare = 0.0f; }));
+		TUniquePtr<FRig> Plain = MakeRig(MakePlaneConfig(Biomes, nullptr));
+		TUniquePtr<FRig> On = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; }));
+		TestNull(TEXT("share 0, bias 0: the far field reads no relief"), Off->Surface->GetFarFieldRelief());
+		TestNotNull(TEXT("share 0, bias 0: the world has the relief"), Off->Mode->GetRelief3D());
+		int32 Patches = 0, Differ = 0, OffColumns = 0, OnColumns = 0, OnDiffer = 0;
+		FString First;
+		for (const FVoxelFarFieldPatchKey& Key : TestKeys(Off->Settings))
+		{
+			FVoxelFarFieldPatchMesh MeshOff, MeshPlain, MeshOn;
+			FVoxelFarField::BuildPatch(Off->Settings, *Off->Surface, Off->NoZones, Key, MeshOff);
+			FVoxelFarField::BuildPatch(Plain->Settings, *Plain->Surface, Plain->NoZones, Key, MeshPlain);
+			FVoxelFarField::BuildPatch(On->Settings, *On->Surface, On->NoZones, Key, MeshOn);
+			++Patches;
+			OffColumns += MeshOff.ReliefColumnSamples;
+			OnColumns += MeshOn.ReliefColumnSamples;
+			FString What;
+			if (!SamePatch(MeshOff, MeshPlain, What))
+			{
+				++Differ;
+				if (First.IsEmpty())
+				{
+					First = FString::Printf(TEXT("%s: %s"), *Key.ToString(), *What);
+				}
+			}
+			FString OnWhat;
+			OnDiffer += SamePatch(MeshOn, MeshPlain, OnWhat) ? 0 : 1;
+		}
+		AddInfo(FString::Printf(TEXT("share 0, bias 0: %d patches, %d differ from the plain world's (first: %s), %d column amplitudes; share 0.5: %d amplitudes, %d patches differ"),
+			Patches, Differ, *First, OffColumns, OnColumns, OnDiffer));
+		TestEqual(FString::Printf(TEXT("share 0, bias 0: every patch is the plain world's, bit for bit (first: %s)"), *First), Differ, 0);
+		TestEqual(TEXT("share 0, bias 0: no column amplitude computed"), OffColumns, 0);
+		TestTrue(TEXT("control: share 0.5 computes the columns' amplitudes"), OnColumns > 0);
+		TestTrue(TEXT("control: share 0.5 changes the patches"), OnDiffer > 0);
+	}
+	Biomes->RemoveFromRoot();
+	return true;
+}
+
+/**
+ * D224 (a): where the far field reads the relief, a patch's build gathers the water over its footprint grown by the
+ * relief's water margin and the conditioning a voxel past the lines' least half width; elsewhere as before.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldGathersTest,
+	"VoxelWorlds.Streaming.Relief3D.FarField.Gathers",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefFarFieldGathersTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefFarFieldTest;
+	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
+	for (const bool bRelief : { false, true })
+	{
+		const TCHAR* Case = bRelief ? TEXT("relief (share 0.5)") : TEXT("relief with no share and no bias");
+		// The regions the builds gather over (declared before the rig: its far field holds the gatherers that fill them)
+		TArray<FBox2D> WaterBoxes, ConditioningBoxes;
+		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [bRelief](FVoxelRelief3DSettings& S) { S.FarFieldRockShare = bRelief ? 0.5f : 0.0f; }));
+		const FVoxelFarFieldSettings& Settings = Rig->Settings;
+		const double Margin = 800.0;
+		Rig->FarField.SetWaterGatherer([&WaterBoxes](const FVoxelFarFieldRegion& Region)
+		{
+			WaterBoxes.Add(Region.Box);
+			return FVoxelWaterLevels();
+		});
+		Rig->FarField.SetConditioningGatherer([&ConditioningBoxes](const FVoxelFarFieldRegion& Region, FVoxelConditioning&)
+		{
+			ConditioningBoxes.Add(Region.Box);
+		});
+		const FVector Viewer = Rig->SurfacePoint(FVoxelFarFieldSample::OfXY(FVector2D(1234.0, -2345.0))) + FVector(0.0, 0.0, 300.0);
+		TestTrue(FString::Printf(TEXT("%s: the selection settles"), Case), Rig->Converge(Rig->MakeView(Viewer), [](const FIntVector&) { return false; }) > 0);
+
+		// A patch's footprint is a root tile halved Level times; each region is one footprint grown by the expected distance
+		auto Matches = [&Settings](const FBox2D& Box, TFunctionRef<double(int32 Level)> Grow)
+		{
+			for (int32 Level = 0; Level <= Settings.EdgeLevel + 2; ++Level)
+			{
+				const double Size = Settings.GetRootTileSize() / static_cast<double>(1ll << Level);
+				if (FMath::IsNearlyEqual(Box.GetSize().X, Size + 2.0 * Grow(Level), 1.0e-6) && FMath::IsNearlyEqual(Box.GetSize().Y, Size + 2.0 * Grow(Level), 1.0e-6))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		int32 WaterOff = 0, ConditioningOff = 0;
+		for (const FBox2D& Box : WaterBoxes)
+		{
+			WaterOff += Matches(Box, [&](int32) { return bRelief ? Margin : 0.0; }) ? 0 : 1;
+		}
+		for (const FBox2D& Box : ConditioningBoxes)
+		{
+			ConditioningOff += Matches(Box, [&](int32 Level) { return Rig->Frame().LeastLineHalfWidth(Level) + (bRelief ? Settings.VoxelSize : 0.0); }) ? 0 : 1;
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d water gathers (%d not the footprint grown by %.0f), %d conditioning gathers (%d not grown by the least half width%s)"),
+			Case, WaterBoxes.Num(), WaterOff, bRelief ? Margin : 0.0, ConditioningBoxes.Num(), ConditioningOff, bRelief ? TEXT(" and a voxel") : TEXT("")));
+		TestTrue(FString::Printf(TEXT("%s: patches gathered"), Case), WaterBoxes.Num() > 10 && ConditioningBoxes.Num() == WaterBoxes.Num());
+		TestEqual(FString::Printf(TEXT("%s: the water over the footprint%s"), Case, bRelief ? TEXT(" grown by the water margin") : TEXT("")), WaterOff, 0);
+		TestEqual(FString::Printf(TEXT("%s: the conditioning over the footprint grown by the least half width%s"), Case, bRelief ? TEXT(" and a voxel") : TEXT("")),
+			ConditioningOff, 0);
+	}
+	Biomes->RemoveFromRoot();
+	return true;
+}
+
+/**
+ * D224 (a): the patch build's cost with the relief's far-field rock share at 0 and at 0.5, interleaved in one process
+ * ("[FarFieldPatchTiming]" lines). The times are logged, not judged; the columns computed are asserted.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldTimingTest,
+	"VoxelWorlds.Streaming.Relief3D.FarField.Timing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefFarFieldTimingTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefFarFieldTest;
+	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
+	// The relief at its settings' defaults (the default relief world's: amplitude 1,800, the region mask on, the slope
+	// weight on with its floor at 0.5) on a plane of 32 voxels of 100 uu, heights +-2,000, a sea at -200
+	auto MakeDefaultReliefWorld = [Biomes](float Share)
+	{
+		UVoxelWorldConfiguration* Config = MakePlaneConfig(Biomes, nullptr);
+		Config->VoxelSize = 100.0f;
+		Config->HeightScale = 2000.0f;
+		Config->WaterLevel = -200.0f;
+		Config->NoiseParams.Frequency = 0.0002f;
+		UVoxelTerrainShapeConfiguration* Asset = NewObject<UVoxelTerrainShapeConfiguration>(Config);
+		Asset->Settings.Relief3D.bEnabled = true;
+		Asset->Settings.Relief3D.FarFieldRockShare = Share;
+		Config->TerrainShapeConfiguration = Asset;
+		return MakeRig(Config);
+	};
+	TUniquePtr<FRig> Rigs[2] = { MakeDefaultReliefWorld(0.0f), MakeDefaultReliefWorld(0.5f) };
+	const float Shares[2] = { 0.0f, 0.5f };
+	const FVoxelFarFieldSettings& Settings = Rigs[0]->Settings;
+	const FVector2D Sites[] = { FVector2D(1234.0, -2345.0), FVector2D(-41000.0, 37000.0), FVector2D(98000.0, 19000.0), FVector2D(-19000.0, -121000.0) };
+	TArray<FVoxelFarFieldPatchKey> Keys;
+	for (const FVector2D& Site : Sites)
+	{
+		for (int32 Down = 0; Down < 4; ++Down)
+		{
+			Keys.Add(KeyAt(Settings, Settings.EdgeLevel - Down, Site));
+		}
+	}
+	// One run: every key built once on a world; the mean build time a patch (FVoxelFarFieldPatchMesh::BuildMs) and the
+	// columns computed
+	auto Run = [&Keys](const FRig& Rig, int32& OutColumns)
+	{
+		double Ms = 0.0;
+		OutColumns = 0;
+		for (const FVoxelFarFieldPatchKey& Key : Keys)
+		{
+			FVoxelFarFieldPatchMesh Mesh;
+			FVoxelFarField::BuildPatch(Rig.Settings, *Rig.Surface, Rig.NoZones, Key, Mesh);
+			Ms += Mesh.BuildMs;
+			OutColumns += Mesh.ReliefColumnSamples;
+		}
+		return Ms / Keys.Num();
+	};
+	constexpr int32 Runs = 10;
+	TArray<double> Times[2];
+	int32 Columns[2] = { 0, 0 };
+	for (int32 Arm = 0; Arm < 2; ++Arm)
+	{
+		int32 Unused = 0;
+		Run(*Rigs[Arm], Unused);
+	}
+	for (int32 RunIndex = 1; RunIndex <= Runs; ++RunIndex)
+	{
+		for (int32 Arm = 0; Arm < 2; ++Arm)
+		{
+			const double Ms = Run(*Rigs[Arm], Columns[Arm]);
+			Times[Arm].Add(Ms);
+			UE_LOG(LogTemp, Display, TEXT("[FarFieldPatchTiming] share=%.1f run=%d ms_per_patch=%.4f relief_columns=%d"), Shares[Arm], RunIndex, Ms, Columns[Arm]);
+		}
+	}
+	double Medians[2];
+	for (int32 Arm = 0; Arm < 2; ++Arm)
+	{
+		TArray<double> Sorted = Times[Arm];
+		Sorted.Sort();
+		Medians[Arm] = 0.5 * (Sorted[Runs / 2 - 1] + Sorted[Runs / 2]);
+		UE_LOG(LogTemp, Display, TEXT("[FarFieldPatchTiming] median share=%.1f ms_per_patch=%.4f patches=%d"), Shares[Arm], Medians[Arm], Keys.Num());
+	}
+	UE_LOG(LogTemp, Display, TEXT("[FarFieldPatchTiming] ratio=%.4f"), Medians[0] > 0.0 ? Medians[1] / Medians[0] : 0.0);
+	TestEqual(TEXT("share 0: no column amplitude computed"), Columns[0], 0);
+	TestTrue(TEXT("share 0.5: the columns' amplitudes computed"), Columns[1] > 0);
+	Biomes->RemoveFromRoot();
+	return true;
+}
 
 #endif // WITH_DEV_AUTOMATION_TESTS

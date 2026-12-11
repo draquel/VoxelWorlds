@@ -57,6 +57,12 @@ struct VOXELGENERATION_API FVoxelRelief3DParams
 	/** No relief on ground under the world's water level */
 	bool bSuppressUnderSea = false;
 
+	/**
+	 * The far field's share of rock at a column of the full Amplitude, in [0, 1] (FVoxelRelief3DSettings::FarFieldRockShare):
+	 * read by the far field's terrain patches alone, never by generation
+	 */
+	float FarFieldRockShare = 0.0f;
+
 	/** @return Amplitude * (1 + |Bias|): how far under the height the relief reaches */
 	float ReachBelow() const;
 	/** @return ReachBelow() / AboveHeightPull: how far over the height the relief reaches */

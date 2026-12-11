@@ -823,7 +823,8 @@ void FVoxelSurfaceQuery::QuerySurfaceConditions(
 	int32 WorldSeed,
 	bool bEnableWaterLevel, float WaterLevel,
 	uint8& OutSurfaceMaterial, uint8& OutBiomeID,
-	const FVoxelConditioning* Conditioning)
+	const FVoxelConditioning* Conditioning,
+	float MaterialDepthVoxels)
 {
 	OutSurfaceMaterial = 0;
 	OutBiomeID = 0;
@@ -847,20 +848,22 @@ void FVoxelSurfaceQuery::QuerySurfaceConditions(
 	FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
 	OutBiomeID = Blend.GetDominantBiome();
 
-	// Get surface material (depth = 0 for surface), blend zones dithered at the surface's voxel (G39)
+	// The surface voxel's material at its material depth (0: the surface's own), blend zones dithered at the surface's
+	// voxel (G39). Generation reads a relief voxel's material at the depth under the relief's surface, deep on an
+	// underside, with the voxel's own Z for the height rules: the caller's depth at the surface's Z is that voxel.
 	const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(FVector(WorldX, WorldY, TerrainHeight), VoxelSize), WorldSeed);
 	const bool bIsUnderwater = bEnableWaterLevel && TerrainHeight < WaterLevel;
 	if (bIsUnderwater)
 	{
-		OutSurfaceMaterial = BiomeSnapshot.GetBlendedMaterialWithWater(Blend, 0.0f, TerrainHeight, WaterLevel, Dither);
+		OutSurfaceMaterial = BiomeSnapshot.GetBlendedMaterialWithWater(Blend, MaterialDepthVoxels, TerrainHeight, WaterLevel, Dither);
 	}
 	else
 	{
-		OutSurfaceMaterial = BiomeSnapshot.GetBlendedMaterial(Blend, 0.0f, Dither);
+		OutSurfaceMaterial = BiomeSnapshot.GetBlendedMaterial(Blend, MaterialDepthVoxels, Dither);
 	}
 
 	// Apply height material rules (snow on peaks, etc.)
-	OutSurfaceMaterial = BiomeSnapshot.ApplyHeightMaterialRules(OutSurfaceMaterial, TerrainHeight, 0.0f);
+	OutSurfaceMaterial = BiomeSnapshot.ApplyHeightMaterialRules(OutSurfaceMaterial, TerrainHeight, MaterialDepthVoxels);
 
 	// A conditioning line's band, after the height rules, as generation writes it.
 	if (HasLines(Conditioning))

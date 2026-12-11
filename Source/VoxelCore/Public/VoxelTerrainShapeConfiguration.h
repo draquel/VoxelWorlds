@@ -9,7 +9,8 @@
 /**
  * The 3D relief (the terrain variety plan): a 3D noise displaces the ground's surface off the height, so rock stands
  * over the height (outcrops, overhangs) and is cut under it. Plain values, read on any thread. The relief is on when
- * bEnabled and Amplitude > 0; every member is part of the fingerprint's term (DescribeGeneration).
+ * bEnabled and Amplitude > 0; every member that changes a voxel is part of the fingerprint's term (DescribeGeneration):
+ * all of them but FarFieldRockShare, which changes the far field's look alone.
  */
 USTRUCT(BlueprintType)
 struct VOXELCORE_API FVoxelRelief3DSettings
@@ -96,11 +97,23 @@ struct VOXELCORE_API FVoxelRelief3DSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief", meta = (EditCondition = "bEnabled"))
 	bool bSuppressUnderSea = false;
 
+	/**
+	 * The share of rock in the far field's surface where the relief is at its full amplitude, in proportion to a column's
+	 * amplitude below it. The far field (the terrain drawn beyond the loaded chunks) draws the height, not the relief, so
+	 * from afar a region of cliffs and overhangs would read as its surface's grass and turn to rock as its chunks load; with
+	 * a share the far field carries the rock the relief exposes (the material of an overhang's underside) in its material
+	 * mix there. It changes the far field's look only: no voxel, and it is not part of the fingerprint's term. 0 turns it off
+	 * (D224 (a))
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief", meta = (EditCondition = "bEnabled", ClampMin = "0", ClampMax = "1"))
+	float FarFieldRockShare = 0.5f;
+
 	/** @return True when the relief changes a voxel: bEnabled and Amplitude > 0 */
 	bool IsActive() const { return bEnabled && Amplitude > 0.0f; }
 
 	/**
-	 * Every member as one line of text, in declaration order, floats as %.6g: the fingerprint's hash covers it.
+	 * Every member that changes a voxel as one line of text, in declaration order, floats as %.6g: the fingerprint's hash
+	 * covers it. FarFieldRockShare is left out: it changes no voxel, so two worlds differing in it alone share their saves.
 	 * @return "Relief3D=..." when IsActive, empty otherwise (a relief with no amplitude is the plain world)
 	 */
 	FString DescribeGeneration() const;

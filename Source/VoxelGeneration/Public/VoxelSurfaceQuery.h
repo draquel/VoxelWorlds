@@ -57,7 +57,10 @@ struct FVoxelSurfaceMaterialMix
 	/** The leading material, then the second (the leading one again when there is no second) */
 	uint8 Materials[2] = { 0, 0 };
 
-	/** The second material's share of the two, in [0, 0.5] */
+	/**
+	 * The second material's share of the two: in [0, 0.5] from the biomes' blend; up to the relief's FarFieldRockShare
+	 * where the far field's terrain carries the relief's rock (FVoxelFarFieldSurface::SampleTerrainMaterialMix)
+	 */
 	float Weight = 0.0f;
 
 	/** The dominant biome */
@@ -471,6 +474,10 @@ public:
 	 * @param OutBiomeID Dominant biome ID (0 when the snapshot is invalid)
 	 * @param Conditioning The conditioning there, or null: a conditioning line's band is the surface's material where one
 	 *        lies, after the height rules, as generation writes it (the biome is the column's own)
+	 * @param MaterialDepthVoxels The depth the material reads, in voxels (the biomes' layers and the height rules), for the
+	 *        voxel at the surface: 0, the surface's own material; the relief's underside depth
+	 *        (VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS) gives what generation writes on a relief's underside or a rock face
+	 *        there (FVoxelRelief3D::MaterialDepthVoxels). The line's band reads the vertical depth, 0, as generation's does
 	 */
 	static void QuerySurfaceConditions(
 		float WorldX, float WorldY, float TerrainHeight, float VoxelSize,
@@ -478,7 +485,8 @@ public:
 		int32 WorldSeed,
 		bool bEnableWaterLevel, float WaterLevel,
 		uint8& OutSurfaceMaterial, uint8& OutBiomeID,
-		const struct FVoxelConditioning* Conditioning = nullptr);
+		const struct FVoxelConditioning* Conditioning = nullptr,
+		float MaterialDepthVoxels = 0.0f);
 
 	/**
 	 * Convenience: sample everything (height, normal, slope, material, biome) at a world X,Y.

@@ -31,7 +31,8 @@
 //
 // - Generation.Relief3D.Fingerprint: a world with the relief on, on a smooth plane or island, has a term of its own,
 //   different from the steep-face flag's; the relief off, or with no amplitude, is the plain world; a planet and a block
-//   world have no term; the flag's term is unchanged.
+//   world have no term; the flag's term is unchanged; two worlds differing in FarFieldRockShare alone (the far field's
+//   look, no voxel) have the same generation hash and fingerprint.
 // - Generation.Relief3D.Params: the relief reaches the request and the world mode, with the flag, on the same worlds;
 //   the parameters resolved from the settings; an amplitude past the reach limit is clamped, with a warning.
 // - Generation.Relief3D.Keep.*: the keep weight (what stands on the height takes the relief's amplitude to 0): its four
@@ -324,6 +325,10 @@ bool FVoxelRelief3DFingerprintTest::RunTest(const FString& Parameters)
 	const UVoxelWorldConfiguration* ReliefOffConfig = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, ReliefOff);
 	const UVoxelWorldConfiguration* ReliefZero = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
 		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.Amplitude = 0.0f; });
+	const UVoxelWorldConfiguration* ReliefRockShare0 = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
+		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.FarFieldRockShare = 0.0f; });
+	const UVoxelWorldConfiguration* ReliefRockShare1 = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
+		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.FarFieldRockShare = 1.0f; });
 	const UVoxelWorldConfiguration* ReliefPlanet = MakeConfig(EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, ReliefOn);
 	const UVoxelWorldConfiguration* ReliefCubic = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::Cubic, ReliefOn);
 
@@ -343,6 +348,12 @@ bool FVoxelRelief3DFingerprintTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("another water margin is another world"), FRelief.Matches(FReliefMargin400));
 	TestTrue(TEXT("relief off in the asset: the plain world's fingerprint"), FReliefOff.Matches(FPlain));
 	TestTrue(TEXT("amplitude 0: the plain world's fingerprint"), FReliefZero.Matches(FPlain));
+	// The far field's rock share changes no voxel (D224 (a)): two worlds differing in it alone share their hash and saves
+	TestEqual(TEXT("the far field's rock share is not in the generation hash"),
+		ReliefRockShare0->TerrainShapeConfiguration->Settings.GetGenerationHash(), ReliefRockShare1->TerrainShapeConfiguration->Settings.GetGenerationHash());
+	TestTrue(TEXT("the far field's rock share is not in the fingerprint"),
+		FVoxelWorldModeFactory::MakeFingerprint(*ReliefRockShare0).Matches(FVoxelWorldModeFactory::MakeFingerprint(*ReliefRockShare1)));
+	TestTrue(TEXT("the default share's world is the same world"), FVoxelWorldModeFactory::MakeFingerprint(*ReliefRockShare0).Matches(FRelief));
 	TestEqual(TEXT("the generation version does not move"), FRelief.GenerationVersion, FVoxelWorldModeFactory::GenerationVersion);
 	TestTrue(TEXT("a planet has no term"), FVoxelTerrainShape::GetFingerprintTerm(*ReliefPlanet).IsEmpty());
 	TestTrue(TEXT("a block world has no term"), FVoxelTerrainShape::GetFingerprintTerm(*ReliefCubic).IsEmpty());
