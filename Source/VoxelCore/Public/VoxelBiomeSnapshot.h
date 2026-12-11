@@ -52,6 +52,29 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	/** Baked continentalness→HeightScale-multiplier curve samples (evenly spaced over [-1,1]). */
 	TArray<float> BakedHeightScaleCurve;
 
+	// ==================== Erosion (relief per region, D225) ====================
+
+	/** Mirrors UVoxelBiomeConfiguration::bEnableErosion. False (default) = no erosion field: the height is unchanged. */
+	bool bEnableErosion = false;
+
+	/** Mirrors UVoxelBiomeConfiguration::ErosionSeedOffset (added to the world seed). */
+	int32 ErosionSeedOffset = 3456;
+
+	/** Mirrors UVoxelBiomeConfiguration::ErosionNoiseFrequency. */
+	float ErosionNoiseFrequency = 0.00001f;
+
+	/** Mirrors UVoxelBiomeConfiguration::bEqualizeErosion. */
+	bool bEqualizeErosion = false;
+
+	/** Mirrors UVoxelBiomeConfiguration::BakedErosionHeightScale (copied only with bEnableErosion). */
+	TArray<float> BakedErosionHeightScale;
+
+	/** Mirrors UVoxelBiomeConfiguration::BakedErosionRidge (copied only with bEnableErosion). */
+	TArray<float> BakedErosionRidge;
+
+	/** Mirrors UVoxelBiomeConfiguration::BakedErosionShapeWeight (copied only with bEnableErosion). */
+	TArray<float> BakedErosionShapeWeight;
+
 	// ==================== Biome / material selection ====================
 
 	/** Biome definitions, in the config's array order (the blend visits them in the same order). */
@@ -147,6 +170,24 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	{
 		return bEqualizeContinentalness ? EqualizeField(RawContinentalness) : RawContinentalness;
 	}
+
+	/**
+	 * The erosion the curves and the biome gate read: the raw field, equalised when bEqualizeErosion.
+	 * @param RawErosion The erosion field's value at the column
+	 * @return The shaped erosion
+	 */
+	float ShapeErosion(float RawErosion) const
+	{
+		return bEqualizeErosion ? EqualizeField(RawErosion) : RawErosion;
+	}
+
+	/**
+	 * The largest factor the region terms multiply the hill noise's amplitude by: the height scale table's maximum (1
+	 * with erosion off or a table of fewer than 2 samples, which reads as the identity). The height bounds multiply
+	 * their amplitude by it (FInfinitePlaneWorldMode::GetTerrainHeightBounds).
+	 * @return The gain, at least 0
+	 */
+	float GetTerrainNoiseGain() const;
 
 	// ==================== Continentalness queries ====================
 

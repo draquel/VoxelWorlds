@@ -33,9 +33,10 @@ struct VOXELCORE_API FVoxelCurveBake
 	static float Eval(const TArray<float>& Samples, float Value, float MissingValue);
 
 	/**
-	 * A hash of a table's bits, for the fingerprint.
+	 * A hash of a table's bits, for the fingerprint; several tables chain by passing one's hash as the next one's Crc.
 	 * @param Samples The table
+	 * @param Crc The CRC to continue from (0 for a table on its own)
 	 * @return The CRC of its floats' bytes
 	 */
-	static uint32 Hash(const TArray<float>& Samples);
+	static uint32 Hash(const TArray<float>& Samples, uint32 Crc = 0);
 };

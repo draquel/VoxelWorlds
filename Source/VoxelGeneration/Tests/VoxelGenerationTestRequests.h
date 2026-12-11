@@ -1000,6 +1000,30 @@ namespace VoxelGenerationTestRequests
 		return Request;
 	}
 
+	// ---- The erosion field (Generation.TerrainRegions) ----
+
+	/**
+	 * The regions plane: MakeSteepPlane()'s terrain with a biome configuration whose erosion field is on at frequency
+	 * 0.0008, seed offset 3456, equalised, with the default erosion curves (continentalness off), its curves and GPU data
+	 * baked. The biome blend stays off, as on the steep plane.
+	 * @return The request, at chunk (0, 0, 0); its BiomeConfiguration is rooted and the caller removes it from the root
+	 */
+	inline FVoxelNoiseGenerationRequest MakeRegionsPlane()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
+		BiomeConfig->AddToRoot();
+		BiomeConfig->InitializeDefaults();
+		BiomeConfig->bEnableErosion = true;
+		BiomeConfig->ErosionNoiseFrequency = 0.0008f;
+		BiomeConfig->ErosionSeedOffset = 3456;
+		BiomeConfig->bEqualizeErosion = true;
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
+		FVoxelNoiseGenerationRequest Request = MakeSteepPlane();
+		Request.BiomeConfiguration = BiomeConfig;
+		return Request;
+	}
+
 	/**
 	 * GPUvsCPUSphericalParity's biomes: the defaults with continentalness (the default curves), distinct underwater
 	 * materials, a surface height rule above 2,500 uu of altitude, an iron and a gold ore; caches and GPU data built.

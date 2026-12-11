@@ -17,6 +17,18 @@ FVoxelBiomeSnapshot FVoxelBiomeSnapshot::FromConfig(const UVoxelBiomeConfigurati
 		Snapshot.BakedHeightCurve = Config->BakedHeightCurve;
 		Snapshot.BakedHeightScaleCurve = Config->BakedHeightScaleCurve;
 
+		// Erosion (relief per region): the tables only when the field is on, so a world without it copies nothing more
+		Snapshot.bEnableErosion = Config->bEnableErosion;
+		Snapshot.ErosionSeedOffset = Config->ErosionSeedOffset;
+		Snapshot.ErosionNoiseFrequency = Config->ErosionNoiseFrequency;
+		Snapshot.bEqualizeErosion = Config->bEqualizeErosion;
+		if (Config->bEnableErosion)
+		{
+			Snapshot.BakedErosionHeightScale = Config->BakedErosionHeightScale;
+			Snapshot.BakedErosionRidge = Config->BakedErosionRidge;
+			Snapshot.BakedErosionShapeWeight = Config->BakedErosionShapeWeight;
+		}
+
 		// Biome / material selection
 		Snapshot.Biomes = Config->Biomes;
 		Snapshot.BiomeBlendWidth = Config->BiomeBlendWidth;
@@ -100,6 +112,17 @@ void FVoxelBiomeSnapshot::EvalBakedCurves(
 
 	OutHeightOffset = FMath::Lerp(HeightCurve[Idx0], HeightCurve[Idx0 + 1], Frac);
 	OutHeightScaleMultiplier = FMath::Lerp(ScaleCurve[Idx0], ScaleCurve[Idx0 + 1], Frac);
+}
+
+float FVoxelBiomeSnapshot::GetTerrainNoiseGain() const
+{
+	// The lookup lerps between neighbouring samples, so no value it gives exceeds the table's largest sample; a table of
+	// fewer than 2 samples reads as the identity, 1 (FVoxelCurveBake::Eval's missing value)
+	if (!bEnableErosion || BakedErosionHeightScale.Num() < 2)
+	{
+		return 1.0f;
+	}
+	return FMath::Max(0.0f, FMath::Max(BakedErosionHeightScale));
 }
 
 void FVoxelBiomeSnapshot::GetContinentalnessExtremes(float& OutMinOffset, float& OutMaxOffset, float& OutMaxScaleMult) const

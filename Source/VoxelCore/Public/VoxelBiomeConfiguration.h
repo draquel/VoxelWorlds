@@ -225,8 +225,10 @@ public:
 	void GetContinentalnessTerrainParams(float Continentalness, float& OutHeightOffset, float& OutHeightScaleMultiplier) const;
 
 	/**
-	 * Rebuild baked curve arrays from the FRuntimeFloatCurve properties (FVoxelCurveBake::Bake): VOXELGEN_FINE_CURVE_SAMPLES
-	 * samples with bFineContinentalnessCurves, CONTINENTALNESS_CURVE_SAMPLE_COUNT without. Call after curves change.
+	 * Rebuild baked curve arrays from the FRuntimeFloatCurve properties (FVoxelCurveBake::Bake): the continentalness
+	 * curves to VOXELGEN_FINE_CURVE_SAMPLES samples with bFineContinentalnessCurves, CONTINENTALNESS_CURVE_SAMPLE_COUNT
+	 * without; the erosion curves always to VOXELGEN_FINE_CURVE_SAMPLES, a curve with no keys to its identity (scale 1,
+	 * ridge 0, shape weight 1), then clamped (scale at least 0, ridge and shape weight in [0, 1]). Call after curves change.
 	 */
 	void RebuildBakedCurves();
 
@@ -242,11 +244,64 @@ public:
 	 */
 	TArray<float> BakedHeightScaleCurve;
 
+	// ==================== Erosion ====================
+
 	/**
-	 * The settings of this configuration that reshape the terrain beyond the continentalness curves' 32-sample bake (the
-	 * fine bake), as one line in a fixed order and format; empty when none is on. The save fingerprint's TerrainRegions
-	 * term is its CRC (FVoxelWorldModeFactory::MakeFingerprint).
-	 * @return The line: "FineCont=1" with the continentalness and its fine bake on; empty otherwise
+	 * A second field beside continentalness that sets how rugged the ground is from region to region (D225). Off: the
+	 * terrain is today's. Heightmap worlds only: a planet ignores it.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion")
+	bool bEnableErosion = false;
+
+	/** The field's frequency (1 / wavelength in uu) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (ClampMin = "0.000000001", ClampMax = "0.001", EditCondition = "bEnableErosion"))
+	float ErosionNoiseFrequency = 0.00001f;
+
+	/** Added to the world's seed for the field */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	int32 ErosionSeedOffset = 3456;
+
+	/** The field through the fields' fixed CDF: uniform on [-1, 1], so a band of the curves' axis is that share of the world */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	bool bEqualizeErosion = true;
+
+	/**
+	 * Erosion to a multiplier of the height scale: gentle ground under 1, rugged over it. Baked samples under 0 are 0.
+	 * Default keys (-1, 0.35), (0, 1), (1, 1.6)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	FRuntimeFloatCurve ErosionHeightScaleCurve;
+
+	/**
+	 * Erosion to the hill noise's ridge weight: 0 the noise as the world sets it, 1 its ridged form, between them a blend.
+	 * Baked samples are clamped to [0, 1]. Default keys (-1, 0), (0.2, 0), (0.7, 1), (1, 1)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	FRuntimeFloatCurve ErosionRidgeCurve;
+
+	/**
+	 * Erosion to the shape curve's weight (D234): 0 leaves the hill noise as it is, 1 puts it through the shape curve.
+	 * Read only with the shape curve on. Baked samples are clamped to [0, 1]. Default keys (-1, 1), (1, 1)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	FRuntimeFloatCurve ErosionShapeWeightCurve;
+
+	/** ErosionHeightScaleCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], each at least 0 */
+	TArray<float> BakedErosionHeightScale;
+
+	/** ErosionRidgeCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], each in [0, 1] */
+	TArray<float> BakedErosionRidge;
+
+	/** ErosionShapeWeightCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], each in [0, 1] */
+	TArray<float> BakedErosionShapeWeight;
+
+	/**
+	 * The settings of this configuration that reshape the terrain beyond the continentalness curves' 32-sample bake, as
+	 * one line in a fixed order and format; empty when none is on. The save fingerprint's TerrainRegions term is its CRC
+	 * (FVoxelWorldModeFactory::MakeFingerprint).
+	 * @return The line's parts joined by ';' (none leading): "FineCont=1" with the continentalness and its fine bake on;
+	 *         "Erosion=1;EroFreq=...;EroSeed=...;EroEq=...;EroCurves=..." with the erosion field on (EroCurves the
+	 *         three erosion tables' hash, chained); empty when none is on
 	 */
 	FString DescribeTerrainRegions() const;
 

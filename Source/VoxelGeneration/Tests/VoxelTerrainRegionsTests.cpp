@@ -2,11 +2,18 @@
 
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "VoxelNoiseTypes.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelBiomeConfiguration.h"
 #include "InfinitePlaneWorldMode.h"
 #include "IVoxelWorldMode.h"
+#include "IslandBowlWorldMode.h"
+#include "VoxelColumnHeights.h"
+#include "VoxelValleyConfiguration.h"
+#include "VoxelValleyNetwork.h"
+#include "VoxelWorldConfiguration.h"
+#include "VoxelWorldModeFactory.h"
 #include "VoxelGenerationTestRequests.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -71,6 +78,459 @@ bool FVoxelTerrainRegionsOffIsFreeTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Columns with an erosion value"), ErosionMismatches, 0);
 
 	Biomes->RemoveFromRoot();
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// The erosion field on the CPU (D225): a height scale and a ridge weight per region.
+//
+// - Generation.TerrainRegions.Defaults: the settings' defaults (off), the default curves and their 256-sample bake, a
+//   snapshot's defaults and the gain of 1 with the field off.
+// - Generation.TerrainRegions.HeightScale: a scale curve constant 0.5 halves the height's distance from its centre; the
+//   column's Erosion is SampleErosion's.
+// - Generation.TerrainRegions.Ridge: a ridge curve constant 0 is the world with erosion off, constant 1 the world with
+//   the ridged terrain noise, both bit for bit; 0.5 their mean.
+// - Generation.TerrainRegions.Bounds: GetTerrainHeightBounds contains the heights with the default curves and widens by
+//   the scale table's maximum.
+// - Generation.TerrainRegions.CopiesAgree: the mode's height, the column pass's and the valley network's ground agree
+//   bit for bit on the plane and the island where no valley carves; the column pass's Erosion is SampleErosion's.
+// - Generation.TerrainRegions.PlanetIgnores: a planet with erosion on has the surface of its twin without, and the
+//   settings check warns once.
+// ---------------------------------------------------------------------------
+
+namespace VoxelTerrainRegionsTest
+{
+	/**
+	 * Sets a curve to a constant: one key.
+	 * @param Curve The curve
+	 * @param Value Its value everywhere
+	 */
+	static void SetConstant(FRuntimeFloatCurve& Curve, float Value)
+	{
+		if (FRichCurve* Rich = Curve.GetRichCurve())
+		{
+			Rich->Reset();
+			Rich->AddKey(0.0f, Value);
+		}
+	}
+
+	/**
+	 * Bakes a configuration's curves and GPU data, as a test that sets curves must.
+	 * @param Biomes The configuration
+	 */
+	static void Rebake(UVoxelBiomeConfiguration* Biomes)
+	{
+		Biomes->RebuildBakedCurves();
+		Biomes->BuildGpuData();
+	}
+
+	/**
+	 * @param Request A heightmap request
+	 * @return Its sea level, height scale and base height
+	 */
+	static FWorldModeTerrainParams TerrainOf(const FVoxelNoiseGenerationRequest& Request)
+	{
+		return FWorldModeTerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight);
+	}
+
+	/**
+	 * A column of a Side x Side grid 397 uu apart, off the origin (about a third of the erosion field's wavelength at
+	 * 0.0008, so the grid crosses gentle and rugged regions).
+	 * @param Index The column, 0 to Side x Side - 1
+	 * @param Side The grid's side
+	 * @return The column's world (X, Y)
+	 */
+	static FVector2f ColumnAt(int32 Index, int32 Side)
+	{
+		return FVector2f(-3170.5f + static_cast<float>(Index % Side) * 397.0f, 1250.25f + static_cast<float>(Index / Side) * 397.0f);
+	}
+
+	/**
+	 * @param A A float
+	 * @param B A float
+	 * @return Whether the two have the same bits
+	 */
+	static bool SameBits(float A, float B)
+	{
+		return FMemory::Memcmp(&A, &B, sizeof(float)) == 0;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsDefaultsTest,
+	"VoxelWorlds.Generation.TerrainRegions.Defaults",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsDefaultsTest::RunTest(const FString& Parameters)
+{
+	const UVoxelBiomeConfiguration* Config = NewObject<UVoxelBiomeConfiguration>();
+	TestFalse(TEXT("erosion is off by default"), Config->bEnableErosion);
+	TestTrue(TEXT("the field's frequency"), Config->ErosionNoiseFrequency == 0.00001f);
+	TestEqual(TEXT("the field's seed offset"), Config->ErosionSeedOffset, 3456);
+	TestTrue(TEXT("the field is equalised"), Config->bEqualizeErosion);
+
+	auto CheckKeys = [this](const TCHAR* Name, const FRuntimeFloatCurve& Curve, const TArray<FVector2f>& Expected)
+	{
+		const FRichCurve* Rich = Curve.GetRichCurveConst();
+		if (!Rich || Rich->GetNumKeys() != Expected.Num())
+		{
+			AddError(FString::Printf(TEXT("%s: %d keys, %d expected"), Name, Rich ? Rich->GetNumKeys() : -1, Expected.Num()));
+			return;
+		}
+		for (int32 Index = 0; Index < Expected.Num(); ++Index)
+		{
+			TestEqual(*FString::Printf(TEXT("%s key %d time"), Name, Index), Rich->Keys[Index].Time, Expected[Index].X);
+			TestEqual(*FString::Printf(TEXT("%s key %d value"), Name, Index), Rich->Keys[Index].Value, Expected[Index].Y);
+		}
+	};
+	CheckKeys(TEXT("height scale"), Config->ErosionHeightScaleCurve, { { -1.0f, 0.35f }, { 0.0f, 1.0f }, { 1.0f, 1.6f } });
+	CheckKeys(TEXT("ridge"), Config->ErosionRidgeCurve, { { -1.0f, 0.0f }, { 0.2f, 0.0f }, { 0.7f, 1.0f }, { 1.0f, 1.0f } });
+	CheckKeys(TEXT("shape weight"), Config->ErosionShapeWeightCurve, { { -1.0f, 1.0f }, { 1.0f, 1.0f } });
+
+	TestEqual(TEXT("256 height scale samples"), Config->BakedErosionHeightScale.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+	TestEqual(TEXT("256 ridge samples"), Config->BakedErosionRidge.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+	TestEqual(TEXT("256 shape weight samples"), Config->BakedErosionShapeWeight.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+	if (Config->BakedErosionHeightScale.Num() == VOXELGEN_FINE_CURVE_SAMPLES && Config->BakedErosionRidge.Num() == VOXELGEN_FINE_CURVE_SAMPLES)
+	{
+		TestEqual(TEXT("the height scale table at -1"), Config->BakedErosionHeightScale[0], 0.35f, 1e-6f);
+		TestEqual(TEXT("the height scale table at 1"), Config->BakedErosionHeightScale.Last(), 1.6f, 1e-6f);
+		TestEqual(TEXT("the ridge table at -1"), Config->BakedErosionRidge[0], 0.0f);
+		TestEqual(TEXT("the ridge table at 1"), Config->BakedErosionRidge.Last(), 1.0f);
+	}
+	TestTrue(TEXT("erosion off: nothing described"), Config->DescribeTerrainRegions().IsEmpty());
+
+	const FVoxelBiomeSnapshot Empty;
+	TestFalse(TEXT("a snapshot's erosion is off"), Empty.bEnableErosion);
+	TestEqual(TEXT("a snapshot's seed offset"), Empty.ErosionSeedOffset, 3456);
+	TestTrue(TEXT("a snapshot's frequency"), Empty.ErosionNoiseFrequency == 0.00001f);
+	TestFalse(TEXT("a snapshot is not equalised"), Empty.bEqualizeErosion);
+	TestEqual(TEXT("a snapshot's gain"), Empty.GetTerrainNoiseGain(), 1.0f);
+
+	const FVoxelBiomeSnapshot Off = FVoxelBiomeSnapshot::FromConfig(Config);
+	TestFalse(TEXT("the default configuration's snapshot: erosion off"), Off.bEnableErosion);
+	TestEqual(TEXT("the default configuration's snapshot: gain 1"), Off.GetTerrainNoiseGain(), 1.0f);
+	TestEqual(TEXT("erosion off: SampleErosion is 0"), FInfinitePlaneWorldMode::SampleErosion(1234.5f, -987.25f, 203652, Off), 0.0f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsHeightScaleTest,
+	"VoxelWorlds.Generation.TerrainRegions.HeightScale",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsHeightScaleTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelTerrainRegionsTest;
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeRegionsPlane();
+	UVoxelBiomeConfiguration* Biomes = Request.BiomeConfiguration;
+	ON_SCOPE_EXIT { Biomes->RemoveFromRoot(); };
+	SetConstant(Biomes->ErosionHeightScaleCurve, 0.5f);
+	SetConstant(Biomes->ErosionRidgeCurve, 0.0f);
+	Rebake(Biomes);
+
+	const FVoxelBiomeSnapshot On = FVoxelBiomeSnapshot::FromConfig(Biomes);
+	FVoxelBiomeSnapshot Off = On;
+	Off.bEnableErosion = false;
+	const FWorldModeTerrainParams Terrain = TerrainOf(Request);
+
+	int32 Columns = 0;
+	int32 Outside = 0;
+	int32 ErosionMismatches = 0;
+	float WorstError = 0.0f;
+	float MinErosion = 1.0f;
+	float MaxErosion = -1.0f;
+	for (int32 Index = 0; Index < 1024; ++Index)
+	{
+		const FVector2f P = ColumnAt(Index, 32);
+		const FVoxelTerrainColumnSample WithErosion = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &On);
+		const FVoxelTerrainColumnSample Without = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Off);
+		float Continentalness = 0.0f;
+		const FWorldModeTerrainParams Effective = FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(P.X, P.Y, Terrain, Request.NoiseParams, &On, Continentalness);
+		const float Centre = Effective.SeaLevel + Effective.BaseHeight;
+		const float Error = FMath::Abs((WithErosion.Height - Centre) - 0.5f * (Without.Height - Centre));
+		WorstError = FMath::Max(WorstError, Error);
+		Outside += Error > 1e-2f ? 1 : 0;
+		ErosionMismatches += SameBits(WithErosion.Erosion, FInfinitePlaneWorldMode::SampleErosion(P.X, P.Y, Request.NoiseParams.Seed, On)) ? 0 : 1;
+		MinErosion = FMath::Min(MinErosion, WithErosion.Erosion);
+		MaxErosion = FMath::Max(MaxErosion, WithErosion.Erosion);
+		++Columns;
+	}
+	AddInfo(FString::Printf(TEXT("worst error %.6f uu; erosion over the grid %.3f to %.3f"), WorstError, MinErosion, MaxErosion));
+	TestEqual(TEXT("columns checked"), Columns, 1024);
+	TestEqual(TEXT("columns whose distance from the centre is not half the erosion-off one's"), Outside, 0);
+	TestEqual(TEXT("columns whose Erosion is not SampleErosion's"), ErosionMismatches, 0);
+	TestTrue(TEXT("the field varies over the grid"), MaxErosion - MinErosion > 0.5f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsRidgeTest,
+	"VoxelWorlds.Generation.TerrainRegions.Ridge",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsRidgeTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelTerrainRegionsTest;
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeRegionsPlane();
+	UVoxelBiomeConfiguration* Biomes = Request.BiomeConfiguration;
+	ON_SCOPE_EXIT { Biomes->RemoveFromRoot(); };
+	SetConstant(Biomes->ErosionHeightScaleCurve, 1.0f);
+	const FWorldModeTerrainParams Terrain = TerrainOf(Request);
+
+	// The snapshot with the ridge curve a constant
+	auto SnapshotWithRidge = [Biomes](float Ridge)
+	{
+		SetConstant(Biomes->ErosionRidgeCurve, Ridge);
+		Rebake(Biomes);
+		return FVoxelBiomeSnapshot::FromConfig(Biomes);
+	};
+	const FVoxelBiomeSnapshot Ridge0 = SnapshotWithRidge(0.0f);
+	const FVoxelBiomeSnapshot Ridge1 = SnapshotWithRidge(1.0f);
+	const FVoxelBiomeSnapshot RidgeHalf = SnapshotWithRidge(0.5f);
+	FVoxelBiomeSnapshot Off = Ridge0;
+	Off.bEnableErosion = false;
+	FVoxelNoiseParams RidgedNoise = Request.NoiseParams;
+	RidgedNoise.bRidged = true;
+
+	int32 Ridge0Mismatches = 0;
+	int32 Ridge1Mismatches = 0;
+	int32 HalfOutside = 0;
+	int32 RidgedDiffers = 0;
+	float WorstHalfError = 0.0f;
+	for (int32 Index = 0; Index < 1024; ++Index)
+	{
+		const FVector2f P = ColumnAt(Index, 32);
+		const float Plain = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Off).Height;
+		const float Ridged = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, RidgedNoise, &Off).Height;
+		const float At0 = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Ridge0).Height;
+		const float At1 = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Ridge1).Height;
+		const float AtHalf = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &RidgeHalf).Height;
+		Ridge0Mismatches += SameBits(At0, Plain) ? 0 : 1;
+		Ridge1Mismatches += SameBits(At1, Ridged) ? 0 : 1;
+		const float HalfError = FMath::Abs(AtHalf - 0.5f * (Plain + Ridged));
+		WorstHalfError = FMath::Max(WorstHalfError, HalfError);
+		HalfOutside += HalfError > 1e-2f ? 1 : 0;
+		RidgedDiffers += FMath::Abs(Ridged - Plain) > 1.0f ? 1 : 0;
+	}
+	AddInfo(FString::Printf(TEXT("ridge 0.5: worst error %.6f uu; %d of 1024 columns where the ridged form is over 1 uu from the plain one"),
+		WorstHalfError, RidgedDiffers));
+	TestTrue(TEXT("the ridged form differs from the plain one"), RidgedDiffers > 512);
+	TestEqual(TEXT("ridge 0: columns that differ from erosion off"), Ridge0Mismatches, 0);
+	TestEqual(TEXT("ridge 1: columns that differ from the ridged world"), Ridge1Mismatches, 0);
+	TestEqual(TEXT("ridge 0.5: columns not at the mean of the two"), HalfOutside, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsBoundsTest,
+	"VoxelWorlds.Generation.TerrainRegions.Bounds",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsBoundsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelTerrainRegionsTest;
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeRegionsPlane();
+	UVoxelBiomeConfiguration* Biomes = Request.BiomeConfiguration;
+	ON_SCOPE_EXIT { Biomes->RemoveFromRoot(); };
+	const FWorldModeTerrainParams Terrain = TerrainOf(Request);
+
+	// The default curves: every height inside the bounds
+	const FVoxelBiomeSnapshot Defaults = FVoxelBiomeSnapshot::FromConfig(Biomes);
+	float Min = 0.0f;
+	float Max = 0.0f;
+	FInfinitePlaneWorldMode::GetTerrainHeightBounds(Terrain, &Defaults, Min, Max);
+	int32 Outside = 0;
+	float Lowest = MAX_FLT;
+	float Highest = -MAX_FLT;
+	for (int32 Index = 0; Index < 16384; ++Index)
+	{
+		const FVector2f P = ColumnAt(Index, 128);
+		const float Height = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Defaults).Height;
+		Outside += (Height < Min || Height > Max) ? 1 : 0;
+		Lowest = FMath::Min(Lowest, Height);
+		Highest = FMath::Max(Highest, Height);
+	}
+	AddInfo(FString::Printf(TEXT("default curves: heights %.1f to %.1f, bounds %.1f to %.1f"), Lowest, Highest, Min, Max));
+	TestEqual(TEXT("default curves: heights outside the bounds"), Outside, 0);
+
+	// The scale curve a constant 1.6: the bounds' amplitude 1.6 times the erosion-off one's
+	SetConstant(Biomes->ErosionHeightScaleCurve, 1.6f);
+	Rebake(Biomes);
+	const FVoxelBiomeSnapshot Scaled = FVoxelBiomeSnapshot::FromConfig(Biomes);
+	FVoxelBiomeSnapshot Off = Scaled;
+	Off.bEnableErosion = false;
+	float ScaledMin = 0.0f, ScaledMax = 0.0f, OffMin = 0.0f, OffMax = 0.0f;
+	FInfinitePlaneWorldMode::GetTerrainHeightBounds(Terrain, &Scaled, ScaledMin, ScaledMax);
+	FInfinitePlaneWorldMode::GetTerrainHeightBounds(Terrain, &Off, OffMin, OffMax);
+	const float ScaledAmplitude = 0.5f * (ScaledMax - ScaledMin);
+	const float OffAmplitude = 0.5f * (OffMax - OffMin);
+	AddInfo(FString::Printf(TEXT("amplitude %.3f with the scale 1.6, %.3f with erosion off"), ScaledAmplitude, OffAmplitude));
+	TestEqual(TEXT("the gain"), Scaled.GetTerrainNoiseGain(), 1.6f, 1e-6f);
+	TestEqual(TEXT("the amplitude with the scale 1.6"), ScaledAmplitude, 1.6f * OffAmplitude, 1e-2f);
+	TestEqual(TEXT("the same centre"), 0.5f * (ScaledMax + ScaledMin), 0.5f * (OffMax + OffMin), 1e-2f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsCopiesAgreeTest,
+	"VoxelWorlds.Generation.TerrainRegions.CopiesAgree",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsCopiesAgreeTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelTerrainRegionsTest;
+	const FVoxelNoiseGenerationRequest Plane = VoxelGenerationTestRequests::MakeRegionsPlane();
+	UVoxelBiomeConfiguration* Biomes = Plane.BiomeConfiguration;
+	ON_SCOPE_EXIT { Biomes->RemoveFromRoot(); };
+
+	// The fixture as a world configuration, with a valley configuration of the default settings
+	UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+	Config->WorldMode = EWorldMode::InfinitePlane;
+	Config->MeshingMode = EMeshingMode::DualContouring;
+	Config->NoiseParams = Plane.NoiseParams;
+	Config->SeaLevel = Plane.SeaLevel;
+	Config->HeightScale = Plane.HeightScale;
+	Config->BaseHeight = Plane.BaseHeight;
+	Config->ChunkSize = Plane.ChunkSize;
+	Config->VoxelSize = Plane.VoxelSize;
+	Config->BiomeConfiguration = Biomes;
+	Config->ValleyConfiguration = NewObject<UVoxelValleyConfiguration>();
+	const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(Biomes);
+
+	for (const EWorldMode Kind : { EWorldMode::InfinitePlane, EWorldMode::IslandBowl })
+	{
+		const TCHAR* Name = Kind == EWorldMode::InfinitePlane ? TEXT("plane") : TEXT("island");
+		Config->WorldMode = Kind;
+		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(*Config);
+		const TSharedPtr<const FVoxelValleyNetwork> Network = Mode->GetValleyNetwork();
+		if (!Network.IsValid())
+		{
+			AddError(FString::Printf(TEXT("%s: no valley network"), Name));
+			continue;
+		}
+		const FVoxelValleyGround& Ground = Network->GetGround();
+
+		// The first chunk off the origin, on a walk 5 chunks a step, where a valley carves at most half the sampled columns
+		// (every second voxel along X and Y, as the comparison below samples them)
+		FIntVector ChunkCoord(3, -2, 0);
+		for (int32 Step = 0; Step < 64; ++Step)
+		{
+			const FIntVector Candidate(3 + 5 * (Step % 8), -2 - 5 * (Step / 8), 0);
+			const FVoxelNoiseGenerationRequest Probe = VoxelGenerationTestRequests::MakeWorldRequest(*Config, Candidate);
+			const FVector Origin = Probe.GetChunkWorldPosition();
+			int32 Uncarved = 0;
+			for (int32 Y = 0; Y < Probe.ChunkSize; Y += 2)
+			{
+				for (int32 X = 0; X < Probe.ChunkSize; X += 2)
+				{
+					const FVector WorldPos = Origin + FVector(X * Probe.VoxelSize, Y * Probe.VoxelSize, 0.0f);
+					Uncarved += Network->GetCarveWeightAt(WorldPos.X, WorldPos.Y) > 0.0f ? 0 : 1;
+				}
+			}
+			if (Uncarved >= 128)
+			{
+				ChunkCoord = Candidate;
+				break;
+			}
+		}
+		FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeWorldRequest(*Config, ChunkCoord);
+		Request.Valleys = Network;
+		FVoxelColumnHeights Columns;
+		FVoxelColumnHeights::Build(Request, *Mode, Snapshot, Columns);
+		const int32 ChunkSize = Request.ChunkSize;
+		if (Columns.Heights.Num() != ChunkSize * ChunkSize || Columns.Erosion.Num() != ChunkSize * ChunkSize)
+		{
+			AddError(FString::Printf(TEXT("%s: the column pass built %d heights and %d erosion values"), Name, Columns.Heights.Num(), Columns.Erosion.Num()));
+			continue;
+		}
+
+		const FVector ChunkWorldPos = Request.GetChunkWorldPosition();
+		int32 Compared = 0;
+		int32 Carved = 0;
+		int32 ModeMismatches = 0;
+		int32 GroundMismatches = 0;
+		int32 ErosionMismatches = 0;
+		for (int32 Y = 0; Y < ChunkSize; Y += 2)
+		{
+			for (int32 X = 0; X < ChunkSize; X += 2)
+			{
+				// The column's world position as the column pass forms it
+				const FVector WorldPos = ChunkWorldPos + FVector(X * Request.VoxelSize, Y * Request.VoxelSize, 0.0f);
+				const float FX = static_cast<float>(WorldPos.X);
+				const float FY = static_cast<float>(WorldPos.Y);
+				const int32 Column = X + Y * ChunkSize;
+				ErosionMismatches += SameBits(Columns.Erosion[Column], FInfinitePlaneWorldMode::SampleErosion(FX, FY, Request.NoiseParams.Seed, Snapshot)) ? 0 : 1;
+				if (Network->GetCarveWeightAt(WorldPos.X, WorldPos.Y) > 0.0f)
+				{
+					++Carved;
+					continue;
+				}
+				const float ColumnHeight = Columns.Heights[Column];
+				const float ModeHeight = Kind == EWorldMode::InfinitePlane
+					? static_cast<const FInfinitePlaneWorldMode&>(*Mode).GetTerrainHeightAt(FX, FY, Request.NoiseParams)
+					: static_cast<const FIslandBowlWorldMode&>(*Mode).GetTerrainHeightAt(FX, FY, Request.NoiseParams);
+				const float GroundHeight = static_cast<float>(Ground.Height(WorldPos.X, WorldPos.Y));
+				ModeMismatches += SameBits(ModeHeight, ColumnHeight) ? 0 : 1;
+				GroundMismatches += SameBits(GroundHeight, ColumnHeight) ? 0 : 1;
+				++Compared;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("%s: chunk (%d, %d): %d columns compared, %d carved by a valley"), Name, ChunkCoord.X, ChunkCoord.Y, Compared, Carved));
+		TestTrue(*FString::Printf(TEXT("%s: at least 64 of the 256 columns uncarved"), Name), Compared >= 64);
+		TestEqual(*FString::Printf(TEXT("%s: the mode's height differs from the column pass's"), Name), ModeMismatches, 0);
+		TestEqual(*FString::Printf(TEXT("%s: the valley network's ground differs from the column pass's"), Name), GroundMismatches, 0);
+		TestEqual(*FString::Printf(TEXT("%s: the column pass's Erosion differs from SampleErosion's"), Name), ErosionMismatches, 0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsPlanetIgnoresTest,
+	"VoxelWorlds.Generation.TerrainRegions.PlanetIgnores",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsPlanetIgnoresTest::RunTest(const FString& Parameters)
+{
+	UVoxelBiomeConfiguration* BiomesOn = VoxelGenerationTestRequests::MakeSphericalParityBiomes();
+	UVoxelBiomeConfiguration* BiomesOff = VoxelGenerationTestRequests::MakeSphericalParityBiomes();
+	UVoxelWorldConfiguration* On = VoxelGenerationTestRequests::MakeSphericalParityWorld(BiomesOn);
+	UVoxelWorldConfiguration* Off = VoxelGenerationTestRequests::MakeSphericalParityWorld(BiomesOff);
+	ON_SCOPE_EXIT
+	{
+		BiomesOn->RemoveFromRoot();
+		BiomesOff->RemoveFromRoot();
+		On->RemoveFromRoot();
+		Off->RemoveFromRoot();
+	};
+	BiomesOn->bEnableErosion = true;
+	BiomesOn->ErosionNoiseFrequency = 0.0008f;
+	VoxelTerrainRegionsTest::SetConstant(BiomesOn->ErosionHeightScaleCurve, 1.6f);
+	VoxelTerrainRegionsTest::SetConstant(BiomesOn->ErosionRidgeCurve, 1.0f);
+	VoxelTerrainRegionsTest::Rebake(BiomesOn);
+
+	const TSharedRef<IVoxelWorldMode> ModeOn = FVoxelWorldModeFactory::Create(*On);
+	const TSharedRef<IVoxelWorldMode> ModeOff = FVoxelWorldModeFactory::Create(*Off);
+	int32 Mismatches = 0;
+	constexpr int32 Directions = 64;
+	for (int32 Index = 0; Index < Directions; ++Index)
+	{
+		// A Fibonacci sphere's directions
+		const double Z = 1.0 - (2.0 * Index + 1.0) / Directions;
+		const double Ring = FMath::Sqrt(FMath::Max(0.0, 1.0 - Z * Z));
+		const double Angle = Index * UE_DOUBLE_PI * (3.0 - FMath::Sqrt(5.0));
+		const FVector Direction(Ring * FMath::Cos(Angle), Ring * FMath::Sin(Angle), Z);
+		const FVector At = On->WorldOrigin + Direction * static_cast<double>(On->WorldRadius);
+		const FVoxelTerrainSurfacePoint SurfaceOn = ModeOn->GetSurfaceOnUpLine(At, On->GetNoiseParams());
+		const FVoxelTerrainSurfacePoint SurfaceOff = ModeOff->GetSurfaceOnUpLine(At, Off->GetNoiseParams());
+		Mismatches += SurfaceOn.Position == SurfaceOff.Position ? 0 : 1;
+	}
+	TestEqual(TEXT("directions whose surface differs from the twin's without erosion"), Mismatches, 0);
+
+	auto ErosionWarnings = [](const UVoxelWorldConfiguration& Config)
+	{
+		int32 Count = 0;
+		for (const FString& Warning : Config.GetSettingsWarnings())
+		{
+			Count += Warning.Contains(TEXT("erosion"), ESearchCase::IgnoreCase) ? 1 : 0;
+		}
+		return Count;
+	};
+	TestEqual(TEXT("the settings check: one warning that names erosion"), ErosionWarnings(*On), 1);
+	TestEqual(TEXT("the twin without erosion: none"), ErosionWarnings(*Off), 0);
 	return true;
 }
 

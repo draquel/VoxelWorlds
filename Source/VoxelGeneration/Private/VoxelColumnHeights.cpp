@@ -32,11 +32,12 @@ namespace VoxelColumnHeightsPrivate
 		/**
 		 * @param WorldPos The column's world position (its Z is not read)
 		 * @param OutContinentalness The continentalness the height sampled
+		 * @param OutErosion The erosion the height sampled
 		 * @param ValleysAndLines float(float Height): the valleys and the lines applied to the height after the island's falloff
 		 * @return The column's generated height
 		 */
 		template <typename FuncType>
-		FORCEINLINE float Height(const FVector& WorldPos, float& OutContinentalness, FuncType&& ValleysAndLines) const
+		FORCEINLINE float Height(const FVector& WorldPos, float& OutContinentalness, float& OutErosion, FuncType&& ValleysAndLines) const
 		{
 			// The column's natural height, shared with the analytic surface query (the modes' own height) so spawn,
 			// nav and POI placement match this generated surface. The sampled continentalness is kept for the biome
@@ -61,6 +62,7 @@ namespace VoxelColumnHeightsPrivate
 				TerrainHeight = Request.Conditioning.ApplyZonesToHeight(WorldPos.X, WorldPos.Y, TerrainHeight);
 			}
 			OutContinentalness = Continentalness;
+			OutErosion = Column.Erosion;
 			return TerrainHeight;
 		}
 	};
@@ -73,6 +75,7 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 	Out.ChunkSize = ChunkSize;
 	Out.Heights.Reset();
 	Out.Continentalness.Reset();
+	Out.Erosion.Reset();
 	// Filled at the end with the steep-face density's flag; empty without it, and on every early return.
 	Out.SlopeDivisors.Reset();
 	Out.HeightGradients.Reset();
@@ -127,6 +130,7 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 	const int32 NumColumns = ChunkSize * ChunkSize;
 	Out.Heights.SetNumUninitialized(NumColumns);
 	Out.Continentalness.SetNumUninitialized(NumColumns);
+	Out.Erosion.SetNumUninitialized(NumColumns);
 
 	for (int32 Y = 0; Y < ChunkSize; ++Y)
 	{
@@ -140,8 +144,9 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 			);
 			const int32 Column = X + Y * ChunkSize;
 			float Continentalness = 0.0f;
+			float Erosion = 0.0f;
 			// The valleys' and the lines' per-column tables
-			Out.Heights[Column] = Pipeline.Height(WorldPos, Continentalness, [&](float TerrainHeight)
+			Out.Heights[Column] = Pipeline.Height(WorldPos, Continentalness, Erosion, [&](float TerrainHeight)
 			{
 				if (bValleys)
 				{
@@ -154,6 +159,7 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 				return TerrainHeight;
 			});
 			Out.Continentalness[Column] = Continentalness;
+			Out.Erosion[Column] = Erosion;
 		}
 	}
 
@@ -181,7 +187,8 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 		// The segment lists are in this chunk's frame: the column's offset from its origin, as EvaluateColumns forms it.
 		const FVector3f Point(static_cast<float>(X) * VoxelSize, static_cast<float>(Y) * VoxelSize, 0.0f);
 		float Continentalness = 0.0f;
-		return Pipeline.Height(WorldPos, Continentalness, [&](float TerrainHeight)
+		float Erosion = 0.0f;
+		return Pipeline.Height(WorldPos, Continentalness, Erosion, [&](float TerrainHeight)
 		{
 			if (ValleySegments.Num() > 0)
 			{

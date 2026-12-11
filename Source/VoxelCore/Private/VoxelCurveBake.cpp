@@ -34,7 +34,7 @@ float FVoxelCurveBake::Eval(const TArray<float>& Samples, float Value, float Mis
 	return FMath::Lerp(Samples[Idx0], Samples[Idx0 + 1], Frac);
 }
 
-uint32 FVoxelCurveBake::Hash(const TArray<float>& Samples)
+uint32 FVoxelCurveBake::Hash(const TArray<float>& Samples, uint32 Crc)
 {
-	return FCrc::MemCrc32(Samples.GetData(), Samples.Num() * sizeof(float));
+	return FCrc::MemCrc32(Samples.GetData(), Samples.Num() * sizeof(float), Crc);
 }

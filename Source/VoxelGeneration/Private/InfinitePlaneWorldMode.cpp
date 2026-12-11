@@ -4,6 +4,7 @@
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelBiomeConfiguration.h"
 #include "VoxelValleyNetwork.h"
+#include "VoxelNoise.h"
 
 FInfinitePlaneWorldMode::FInfinitePlaneWorldMode()
 	: TerrainParams()
@@ -58,6 +59,18 @@ float FInfinitePlaneWorldMode::SampleTerrainHeight(
 	const FVoxelBiomeSnapshot* BiomeSnapshot)
 {
 	return SampleTerrainColumn(X, Y, BaseParams, NoiseParams, BiomeSnapshot).Height;
+}
+
+float FInfinitePlaneWorldMode::SampleErosion(float X, float Y, int32 WorldSeed, const FVoxelBiomeSnapshot& BiomeSnapshot)
+{
+	if (!BiomeSnapshot.bEnableErosion)
+	{
+		return 0.0f;
+	}
+	// Continentalness's sibling: the same kind of field at (X, Y, 0), with its own seed and frequency
+	const FVoxelNoiseParams ErosionNoiseParams =
+		FVoxelNoise::MakeFieldParams(WorldSeed + BiomeSnapshot.ErosionSeedOffset, BiomeSnapshot.ErosionNoiseFrequency);
+	return BiomeSnapshot.ShapeErosion(FVoxelCPUNoiseGenerator::FBM3D(FVector(X, Y, 0.0f), ErosionNoiseParams));
 }
 
 FIntVector FInfinitePlaneWorldMode::WorldToChunkCoord(
@@ -243,7 +256,17 @@ void FInfinitePlaneWorldMode::GetTerrainHeightBounds(
 	}
 
 	const float Center = BaseParams.SeaLevel + BaseParams.BaseHeight;
-	const float Amplitude = BaseParams.HeightScale * MaxScaleMult; // Noise = +/-1 reaches +/- this
+	float Amplitude = BaseParams.HeightScale * MaxScaleMult; // Noise = +/-1 reaches +/- this
+	// The erosion field multiplies the amplitude by at most its gain (D225); the gain is exactly 1 without the field, and
+	// the multiplication is skipped then so the bounds keep their bits
+	if (BiomeSnapshot)
+	{
+		const float Gain = BiomeSnapshot->GetTerrainNoiseGain();
+		if (Gain != 1.0f)
+		{
+			Amplitude *= Gain;
+		}
+	}
 
 	// Conservative decoupled bounds: the true extremes are within these (offset and multiplier are
 	// correlated via the same continentalness value, so decoupling only widens the range — never

@@ -20,8 +20,11 @@
 //   height curve stays a step (the 32-sample bake ramps it over a sample's width), and the GPU tables hold the two curves.
 // - Biome.CurveBake.Lookup: FVoxelCurveBake::Eval on a 256-sample table: the samples, a midpoint, the ends past [-1, 1],
 //   an empty table.
+// - Biome.CurveBake.Degenerate: the erosion tables' identities and clamps: a scale curve with no keys bakes to 1, one
+//   at -3 to 0; a ridge curve from -1 to 2 stays in [0, 1]; a shape weight curve with no keys bakes to 1.
 // - Generation.TerrainRegions.Fingerprint: the fine bake adds the save fingerprint's TerrainRegions term only when the
-//   continentalness is on; with the flag off the fingerprint is the one it was.
+//   continentalness is on; with the flag off the fingerprint is the one it was. The erosion field adds the term, and a
+//   key of one of its curves moved changes it.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCurveBakeTest
@@ -159,6 +162,67 @@ bool FVoxelCurveBakeLookupTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCurveBakeDegenerateTest, "VoxelWorlds.Biome.CurveBake.Degenerate",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCurveBakeDegenerateTest::RunTest(const FString& Parameters)
+{
+	UVoxelBiomeConfiguration* Config = NewObject<UVoxelBiomeConfiguration>();
+
+	// Every sample of a table equal to a value
+	auto AllEqual = [this](const TCHAR* Name, const TArray<float>& Samples, float Value)
+	{
+		TestEqual(*FString::Printf(TEXT("%s: 256 samples"), Name), Samples.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+		int32 Others = 0;
+		for (const float Sample : Samples)
+		{
+			Others += Sample == Value ? 0 : 1;
+		}
+		TestEqual(*FString::Printf(TEXT("%s: samples not %f"), Name, Value), Others, 0);
+	};
+
+	// The scale curve with no keys: its identity, 1
+	Config->ErosionHeightScaleCurve.GetRichCurve()->Reset();
+	Config->RebuildBakedCurves();
+	AllEqual(TEXT("scale, no keys"), Config->BakedErosionHeightScale, 1.0f);
+
+	// The scale curve at -3: clamped to 0
+	Config->ErosionHeightScaleCurve.GetRichCurve()->AddKey(0.0f, -3.0f);
+	Config->RebuildBakedCurves();
+	AllEqual(TEXT("scale, a key at -3"), Config->BakedErosionHeightScale, 0.0f);
+
+	// The ridge curve from -1 to 2: clamped to [0, 1]
+	{
+		FRichCurve* Ridge = Config->ErosionRidgeCurve.GetRichCurve();
+		Ridge->Reset();
+		Ridge->AddKey(-1.0f, -1.0f);
+		Ridge->AddKey(1.0f, 2.0f);
+		for (auto It = Ridge->GetKeyHandleIterator(); It; ++It)
+		{
+			Ridge->SetKeyInterpMode(*It, RCIM_Linear);
+		}
+	}
+	Config->RebuildBakedCurves();
+	TestEqual(TEXT("ridge: 256 samples"), Config->BakedErosionRidge.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+	int32 OutOfRange = 0;
+	for (const float Sample : Config->BakedErosionRidge)
+	{
+		OutOfRange += (Sample < 0.0f || Sample > 1.0f) ? 1 : 0;
+	}
+	TestEqual(TEXT("ridge: samples outside [0, 1]"), OutOfRange, 0);
+	if (Config->BakedErosionRidge.Num() == VOXELGEN_FINE_CURVE_SAMPLES)
+	{
+		TestEqual(TEXT("ridge: 0 at -1"), Config->BakedErosionRidge[0], 0.0f);
+		TestEqual(TEXT("ridge: 1 at 1"), Config->BakedErosionRidge.Last(), 1.0f);
+	}
+
+	// The shape weight curve with no keys: its identity, 1
+	Config->ErosionShapeWeightCurve.GetRichCurve()->Reset();
+	Config->RebuildBakedCurves();
+	AllEqual(TEXT("shape weight, no keys"), Config->BakedErosionShapeWeight, 1.0f);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsFingerprintTest, "VoxelWorlds.Generation.TerrainRegions.Fingerprint",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -188,6 +252,41 @@ bool FVoxelTerrainRegionsFingerprintTest::RunTest(const FString& Parameters)
 	Biomes->bEnableContinentalness = false;
 	const FString ContOff = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
 	TestFalse(TEXT("continentalness off: the flag adds no term"), ContOff.Contains(TEXT("TerrainRegions")));
+
+	// The erosion field: on, it adds the term, with the line's parts joined by ';' and none leading
+	Biomes->bFineContinentalnessCurves = false;
+	Biomes->bEnableErosion = true;
+	Biomes->RebuildBakedCurves();
+	Biomes->BuildGpuData();
+	const uint32 Curves = FVoxelCurveBake::Hash(Biomes->BakedErosionShapeWeight,
+		FVoxelCurveBake::Hash(Biomes->BakedErosionRidge, FVoxelCurveBake::Hash(Biomes->BakedErosionHeightScale)));
+	const FString ErosionLine = FString::Printf(TEXT("Erosion=1;EroFreq=%.9g;EroSeed=%d;EroEq=%d;EroCurves=%08X"),
+		Biomes->ErosionNoiseFrequency, Biomes->ErosionSeedOffset, Biomes->bEqualizeErosion ? 1 : 0, Curves);
+	TestEqual(TEXT("erosion on: the description"), Biomes->DescribeTerrainRegions(), ErosionLine);
+	const FString ErosionOn = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
+	TestTrue(TEXT("erosion on: the term"), ErosionOn.Contains(FString::Printf(TEXT("TerrainRegions=1:%08X"), FCrc::StrCrc32(*ErosionLine))));
+
+	// With the fine bake too, the fine bake's part first
+	Biomes->bEnableContinentalness = true;
+	Biomes->bFineContinentalnessCurves = true;
+	TestEqual(TEXT("fine bake and erosion: the description"), Biomes->DescribeTerrainRegions(), FString(TEXT("FineCont=1;")) + ErosionLine);
+	Biomes->bEnableContinentalness = false;
+	Biomes->bFineContinentalnessCurves = false;
+
+	// One key of the ridge curve moved: another term
+	if (FRichCurve* Ridge = Biomes->ErosionRidgeCurve.GetRichCurve(); Ridge && Ridge->Keys.Num() > 2)
+	{
+		Ridge->Keys[2].Value = 0.9f;
+	}
+	else
+	{
+		AddError(TEXT("the default ridge curve has under 3 keys"));
+	}
+	Biomes->RebuildBakedCurves();
+	Biomes->BuildGpuData();
+	const FString RidgeMoved = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
+	TestTrue(TEXT("a ridge key moved: still a term"), RidgeMoved.Contains(TEXT("TerrainRegions=1:")));
+	TestNotEqual(TEXT("a ridge key moved: another fingerprint"), RidgeMoved, ErosionOn);
 	return true;
 }
 
