@@ -732,11 +732,7 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 			PackedCurveTables.SetNumZeroed(VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable);
 			for (const FTableSource& Source : Sources)
 			{
-				const int32 NumSamples = FMath::Min(Source.Samples->Num(), VOXELGEN_FINE_CURVE_SAMPLES);
-				for (int32 i = 0; i < NumSamples; ++i)
-				{
-					PackedCurveTables[Source.Table * Float4sPerTable + i / 4][i % 4] = (*Source.Samples)[i];
-				}
+				UVoxelBiomeConfiguration::PackGpuCurveTable(PackedCurveTables, Source.Table, *Source.Samples);
 			}
 		}
 	}

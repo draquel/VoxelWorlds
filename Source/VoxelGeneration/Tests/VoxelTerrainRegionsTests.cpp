@@ -16,6 +16,8 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
 #include "VoxelGenerationTestRequests.h"
+#include "VoxelCPUNoiseGenerator.h"
+#include "VoxelSurfaceQuery.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -812,6 +814,75 @@ bool FVoxelTerrainRegionsPlanetIgnoresTest::RunTest(const FString& Parameters)
 	BiomesOn->bEnableErosion = false;
 	TestEqual(TEXT("the shape alone: one warning that names it"), ShapeWarnings(*On), 1);
 	TestEqual(TEXT("the shape alone: none that names erosion"), ErosionWarnings(*On), 0);
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// A biome's range of the erosion field.
+//
+// - Biome.ErosionRange.ClimateMatchesGeneration: on the regions plane with three biomes, one to a part of the erosion
+//   field, the dominant biome the CPU generator writes in each column of a chunk is the climate query's at that column,
+//   and the query's erosion is SampleErosion's.
+// ---------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelErosionRangeClimateMatchesGenerationTest,
+	"VoxelWorlds.Biome.ErosionRange.ClimateMatchesGeneration",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelErosionRangeClimateMatchesGenerationTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelTerrainRegionsTest;
+	FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeRegionsPlane();
+	UVoxelBiomeConfiguration* Biomes = Request.BiomeConfiguration;
+	ON_SCOPE_EXIT { Biomes->RemoveFromRoot(); };
+	VoxelGenerationTestRequests::SetErosionRangeBiomes(Biomes);
+	Request.bEnableBiomes = true;
+	const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(Biomes);
+	TestTrue(TEXT("the regions plane has the erosion field on"), Snapshot.bEnableErosion);
+
+	FVoxelCPUNoiseGenerator CPUGenerator;
+	CPUGenerator.Initialize();
+	TArray<FVoxelData> Voxels;
+	const bool bGenerated = CPUGenerator.GenerateChunkCPU(Request, Voxels);
+	CPUGenerator.Shutdown();
+	const int32 ChunkSize = Request.ChunkSize;
+	if (!TestTrue(TEXT("the chunk is generated"), bGenerated && Voxels.Num() == ChunkSize * ChunkSize * ChunkSize))
+	{
+		return false;
+	}
+
+	FInfinitePlaneWorldMode Mode(TerrainOf(Request));
+	Mode.SetBiomeSnapshot(Snapshot);
+	const FVector ChunkWorldPos = Request.GetChunkWorldPosition();
+	int32 Columns = 0;
+	int32 BiomeMismatches = 0;
+	int32 ErosionMismatches = 0;
+	TSet<uint8> Seen;
+	for (int32 Y = 0; Y < ChunkSize; ++Y)
+	{
+		for (int32 X = 0; X < ChunkSize; ++X)
+		{
+			// The column's position as the generator forms it; every voxel of a column carries its dominant biome
+			const FVector Column = ChunkWorldPos + FVector(X * Request.VoxelSize, Y * Request.VoxelSize, 0.0f);
+			const uint8 Generated = Voxels[X + Y * ChunkSize].BiomeID;
+			FVoxelClimateSample Climate;
+			if (!FVoxelSurfaceQuery::QueryClimateAt(Mode, Column, Request.NoiseParams, Snapshot, nullptr, Climate))
+			{
+				AddError(TEXT("QueryClimateAt failed"));
+				return false;
+			}
+			BiomeMismatches += Climate.BiomeID == Generated ? 0 : 1;
+			ErosionMismatches += SameBits(Climate.Erosion, FInfinitePlaneWorldMode::SampleErosion(static_cast<float>(Column.X),
+				static_cast<float>(Column.Y), Request.NoiseParams.Seed, Snapshot)) ? 0 : 1;
+			Seen.Add(Generated);
+			++Columns;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d columns, %d distinct biomes in the chunk"), Columns, Seen.Num()));
+	TestEqual(TEXT("columns checked"), Columns, ChunkSize * ChunkSize);
+	TestTrue(TEXT("the chunk crosses at least two of the erosion ranges (two biomes)"), Seen.Num() >= 2);
+	TestEqual(TEXT("columns whose generated biome is not the climate query's"), BiomeMismatches, 0);
+	TestEqual(TEXT("columns whose climate erosion is not SampleErosion's"), ErosionMismatches, 0);
 	return true;
 }
 

@@ -250,7 +250,8 @@ void GeneratePlanetVoxel(uint3 VoxelCoord, float3 WorldPos, float VoxelSize,
             TerrainAltitude, Frame.Dir.z, 1);
         const float Moisture = GpuShapeMoisture(
             NoiseFBM3D(MoistureNoiseOrigin, SurfaceOffset, VOXELGEN_NOISE_TYPE_SIMPLEX, MoistureSeed, 2, MoistureFrequency, 2.0f, 0.5f));
-        const BiomeBlendResult Blend = SampleGpuBiomeBlend(Temperature, Moisture, Continentalness);
+        // A planet has no erosion field (ErosionEnabled is 0 on a planet: the erosion passed is not read)
+        const BiomeBlendResult Blend = SampleGpuBiomeBlend(Temperature, Moisture, Continentalness, 0.0f);
         const GpuBiome Dominant = LoadGpuBiome(Blend.Indices[0]);
         OutBiomeID = Dominant.BiomeID;
 

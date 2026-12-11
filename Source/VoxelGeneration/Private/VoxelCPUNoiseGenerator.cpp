@@ -377,8 +377,9 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					const float Temperature = BiomeSnapshot.ShapeTemperature(FBM3D(BiomeSamplePos, TempNoiseParams), TerrainHeight, 0.0f, false);
 					const float Moisture = BiomeSnapshot.ShapeMoisture(FBM3D(BiomeSamplePos, MoistureNoiseParams));
 
-					// Get blended biome selection for smooth transitions
-					ColumnBlends[ColumnIndex] = BiomeConfig->GetBiomeBlend(Temperature, Moisture, Continentalness);
+					// Get blended biome selection for smooth transitions; the column's erosion gates the biomes' erosion
+					// ranges where the configuration has the field (0, and not read, without it)
+					ColumnBlends[ColumnIndex] = BiomeConfig->GetBiomeBlend(Temperature, Moisture, Continentalness, Columns.Erosion[ColumnIndex]);
 				}
 				else
 				{
@@ -822,7 +823,8 @@ void FVoxelCPUNoiseGenerator::GenerateChunkSphericalPlanet(
 					Temperature = BiomeSnapshot.ShapeTemperature(Temperature, TerrainAltitude, static_cast<float>(Direction.Z), true);
 					Moisture = BiomeSnapshot.ShapeMoisture(Moisture);
 
-					FBiomeBlend Blend = BiomeConfig->GetBiomeBlend(Temperature, Moisture, Continentalness);
+					// A planet has no erosion field, whatever the configuration says: no biome's erosion range is read
+					FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlendWithoutErosion(Temperature, Moisture, Continentalness);
 					BiomeID = Blend.GetDominantBiome();
 
 					// Cave carving: subtract density for underground cavities

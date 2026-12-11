@@ -3389,13 +3389,20 @@ namespace VoxelTerrainRegionsParity
 		bool bShape = false;
 	};
 
-	/** A case: its label, its request, the biome configuration whose settings the case turns on, and those settings */
+	/**
+	 * A case: its label, its request, the biome configuration whose settings the case turns on, those settings, whether
+	 * its chunk may be moved in Z to one its settings change more, and the distinct biomes its chunk must hold
+	 */
 	struct FCase
 	{
 		const TCHAR* Label;
 		FVoxelNoiseGenerationRequest Request;
 		UVoxelBiomeConfiguration* Biomes;
 		FSettings Settings;
+		/** The chunk was chosen for other settings: it may be moved up to two chunks in Z (else the case fails instead) */
+		bool bMayMoveInZ = false;
+		/** The distinct dominant biomes the CPU writes in the chunk at LOD 0, at least (0: not checked) */
+		int32 MinBiomes = 0;
 	};
 
 	/**
@@ -3551,6 +3558,60 @@ namespace VoxelTerrainRegionsParity
 		}
 		return false;
 	}
+
+	/**
+	 * GPUvsCPUSphericalParity's planet with its continentalness height curve a step 0.01 wide at the equator's
+	 * continentalness, 300 under and over the curve's value there, and the fine bake on; the request is the surface chunk
+	 * at the equator.
+	 * @param Test The test, for the information line
+	 * @param Label The case's label
+	 * @param PlanetBiomes The planet's biomes (MakeSphericalParityBiomes), given the step and the fine bake
+	 * @param Planet The planet (MakeSphericalParityWorld of PlanetBiomes)
+	 * @return The request
+	 */
+	static FVoxelNoiseGenerationRequest MakeFinePlanetRequest(FAutomationTestBase& Test, const TCHAR* Label, UVoxelBiomeConfiguration* PlanetBiomes,
+		const UVoxelWorldConfiguration* Planet)
+	{
+		const FVector Direction(1.0, 0.0, 0.0);
+		const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(PlanetBiomes);
+		float Continentalness = 0.0f;
+		FSphericalPlanetWorldMode::ComputeEffectiveTerrainParams(Direction, Planet->WorldRadius,
+			FVoxelWorldModeFactory::MakePlanetTerrainParams(*Planet), Planet->NoiseParams, &Snapshot, Continentalness);
+		float Offset = 0.0f;
+		float ScaleMult = 1.0f;
+		Snapshot.GetContinentalnessTerrainParams(Continentalness, Offset, ScaleMult);
+		VoxelGenerationTestRequests::SetContinentalnessStep(PlanetBiomes, Continentalness - 0.005f, Continentalness + 0.005f, Offset - 300.0f, Offset + 300.0f);
+		SetFine(PlanetBiomes, true);
+		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(*Planet);
+		const FVector Origin = Planet->WorldOrigin;
+		const FVector Surface = Mode->GetSurfacePoint(Origin + Direction * Planet->WorldRadius, Planet->NoiseParams).Position;
+		const FVector Local = (Surface - Origin) / (Planet->ChunkSize * Planet->VoxelSize);
+		const FIntVector Chunk(FMath::FloorToInt(Local.X), FMath::FloorToInt(Local.Y), FMath::FloorToInt(Local.Z));
+		Test.AddInfo(FString::Printf(TEXT("%s: continentalness %.4f at the equator, the step %.0f to %.0f, chunk (%d, %d, %d)"),
+			Label, Continentalness, Offset - 300.0f, Offset + 300.0f, Chunk.X, Chunk.Y, Chunk.Z));
+		return VoxelGenerationTestRequests::MakeWorldRequest(*Planet, Chunk);
+	}
+
+	/**
+	 * The distinct dominant biomes the CPU writes in a request's chunk.
+	 * @param CPUGenerator An initialized CPU generator
+	 * @param Request The request
+	 * @return The number of distinct BiomeIDs over the chunk's voxels (0 when the chunk could not be generated)
+	 */
+	static int32 CountBiomes(FVoxelCPUNoiseGenerator& CPUGenerator, const FVoxelNoiseGenerationRequest& Request)
+	{
+		TArray<FVoxelData> Voxels;
+		if (!CPUGenerator.GenerateChunkCPU(Request, Voxels))
+		{
+			return 0;
+		}
+		TSet<uint8> Seen;
+		for (const FVoxelData& Voxel : Voxels)
+		{
+			Seen.Add(Voxel.BiomeID);
+		}
+		return Seen.Num();
+	}
 }
 
 // The fine bake of the continentalness curves on the GPU (UVoxelBiomeConfiguration::bFineContinentalnessCurves): with it
@@ -3566,6 +3627,10 @@ namespace VoxelTerrainRegionsParity
 // field off), weight_band (the shape under the banded weight), all (every setting with the fine bake), island
 // (fine_island's request), valleys (the valley side chunk), relief (the relief plane: the neighbours'
 // heights) and far (all, 1,000 km and 2,000 km out); the plane cases at a chunk where the settings move the height.
+// A biome's range of the erosion field: biome_range (three biomes, one to a part of the field, each with its own surface
+// material: the blend's erosion gate; its chunk holds at least two of them) and planet_ignores (fine_planet's planet
+// with the erosion field, the noise shape and erosion ranges no planet column is in: the planet ignores all three, the
+// CPU's voxels equal those without the field and the shape).
 // A CPU run without each case's settings shows they change at least 100 voxels over its chunks (non-vacuous).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUTerrainRegionsParityTest, "VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -3602,26 +3667,7 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 	// fine_planet: the step at the equator's continentalness, then the surface chunk there with the step
 	UVoxelBiomeConfiguration* PlanetBiomes = Requests::MakeSphericalParityBiomes();
 	UVoxelWorldConfiguration* Planet = Requests::MakeSphericalParityWorld(PlanetBiomes);
-	{
-		const FVector Direction(1.0, 0.0, 0.0);
-		const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(PlanetBiomes);
-		float Continentalness = 0.0f;
-		FSphericalPlanetWorldMode::ComputeEffectiveTerrainParams(Direction, Planet->WorldRadius,
-			FVoxelWorldModeFactory::MakePlanetTerrainParams(*Planet), Planet->NoiseParams, &Snapshot, Continentalness);
-		float Offset = 0.0f;
-		float ScaleMult = 1.0f;
-		Snapshot.GetContinentalnessTerrainParams(Continentalness, Offset, ScaleMult);
-		Requests::SetContinentalnessStep(PlanetBiomes, Continentalness - 0.005f, Continentalness + 0.005f, Offset - 300.0f, Offset + 300.0f);
-		SetFine(PlanetBiomes, true);
-		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(*Planet);
-		const FVector Origin = Planet->WorldOrigin;
-		const FVector Surface = Mode->GetSurfacePoint(Origin + Direction * Planet->WorldRadius, Planet->NoiseParams).Position;
-		const FVector Local = (Surface - Origin) / (Planet->ChunkSize * Planet->VoxelSize);
-		const FIntVector Chunk(FMath::FloorToInt(Local.X), FMath::FloorToInt(Local.Y), FMath::FloorToInt(Local.Z));
-		AddInfo(FString::Printf(TEXT("fine_planet: continentalness %.4f at the equator, the step %.0f to %.0f, chunk (%d, %d, %d)"),
-			Continentalness, Offset - 300.0f, Offset + 300.0f, Chunk.X, Chunk.Y, Chunk.Z));
-		Cases.Add({ TEXT("fine_planet"), Requests::MakeWorldRequest(*Planet, Chunk), PlanetBiomes, Fine });
-	}
+	Cases.Add({ TEXT("fine_planet"), MakeFinePlanetRequest(*this, TEXT("fine_planet"), PlanetBiomes, Planet), PlanetBiomes, Fine });
 
 	// The erosion field and the noise shape (each case's biomes: Requests::ApplyRegionsSettings' field, banded shape
 	// weight and four terraces; the settings named are turned on, the others stay off)
@@ -3689,7 +3735,7 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 		Rooted.Add(Biomes);
 		Requests::ApplyRegionsSettings(Biomes);
 		SetSettings(Biomes, ErosionShape, true);
-		Cases.Add({ TEXT("island"), Requests::MakeIslandBowlParityRequest(Biomes), Biomes, ErosionShape });
+		Cases.Add({ TEXT("island"), Requests::MakeIslandBowlParityRequest(Biomes), Biomes, ErosionShape, /*bMayMoveInZ*/ true });
 	}
 	// valleys: GPUvsCPUSlopeDensityParity's valley side chunk, where the carve blends the natural height into the floor's
 	// (on the floor itself the floor's height replaces the natural one, so the settings change nothing there); the network
@@ -3705,12 +3751,14 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 		SetSettings(Biomes, ErosionShape, true);
 		if (bFound)
 		{
-			Cases.Add({ TEXT("valleys"), Request, Biomes, ErosionShape });
+			Cases.Add({ TEXT("valleys"), Request, Biomes, ErosionShape, /*bMayMoveInZ*/ true });
 		}
 	}
-	// relief: MakeReliefPlane()'s 3D relief (the steep-face density, the neighbours' heights), erosion and the shape on
+	// relief: MakeReliefPlane()'s 3D relief (the steep-face density, the neighbours' heights), erosion and the shape on,
+	// with the biome blend on as the other steep-plane cases (the legacy depth material differs between the two at 75 uu)
 	{
 		FVoxelNoiseGenerationRequest Base = Requests::MakeReliefPlane();
+		Base.bEnableBiomes = true;
 		Base.BiomeConfiguration = RegionsBiomes();
 		AddPlaneCase(*this, TEXT("relief"), Base, ErosionShape, Cases);
 	}
@@ -3726,10 +3774,42 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 			Cases.Add({ TEXT("far"), Request, Biomes, All });
 		}
 	}
+	// biome_range: three biomes, one to a part of the erosion field, each with its own surface material
+	// (Requests::SetErosionRangeBiomes), on the steep plane with the erosion field on: the biome blend's erosion gate
+	{
+		UVoxelBiomeConfiguration* Biomes = RegionsBiomes();
+		Requests::SetErosionRangeBiomes(Biomes);
+		AddPlaneCase(*this, TEXT("biome_range"), SteepPlaneWith(Biomes), Erosion, Cases);
+		if (Cases.Num() > 0 && FCString::Strcmp(Cases.Last().Label, TEXT("biome_range")) == 0)
+		{
+			Cases.Last().MinBiomes = 2;
+		}
+	}
+	// planet_ignores: fine_planet's planet with the erosion field and the noise shape on in its biome configuration and
+	// every biome's erosion range (0.5, 1), which the erosion at a planet's columns (none, so 0) is outside of: a planet
+	// ignores both, on the CPU and on the GPU. The fine bake is on as well, so the case's settings change voxels; the
+	// CPU's voxels with the erosion field and the shape are checked against the same planet's without them below.
+	FSettings PlanetAll = ErosionShape;
+	PlanetAll.bFine = true;
+	int32 PlanetIgnoresIndex = INDEX_NONE;
+	UVoxelBiomeConfiguration* IgnoringBiomes = Requests::MakeSphericalParityBiomes();
+	Rooted.Add(IgnoringBiomes);
+	{
+		for (FBiomeDefinition& Biome : IgnoringBiomes->Biomes)
+		{
+			Biome.ErosionRange = FVector2D(0.5, 1.0);
+		}
+		Requests::ApplyRegionsSettings(IgnoringBiomes);
+		UVoxelWorldConfiguration* IgnoringPlanet = Requests::MakeSphericalParityWorld(IgnoringBiomes);
+		Rooted.Add(IgnoringPlanet);
+		const FVoxelNoiseGenerationRequest Request = MakeFinePlanetRequest(*this, TEXT("planet_ignores"), IgnoringBiomes, IgnoringPlanet);
+		SetSettings(IgnoringBiomes, PlanetAll, true);
+		PlanetIgnoresIndex = Cases.Add({ TEXT("planet_ignores"), Request, IgnoringBiomes, PlanetAll });
+	}
 
-	// CPU with the case's settings against CPU without them: the case exercises its settings. A case whose chunk the
-	// settings change in fewer than 100 voxels is moved up to two chunks in Z (the island's and the valley's chunks were
-	// chosen for other settings), keeping the first that passes.
+	// CPU with the case's settings against CPU without them: the case exercises its settings. A case whose chunk was
+	// chosen for other settings (the island's and the valley's) and whose settings change fewer than 100 voxels there is
+	// moved up to two chunks in Z, keeping the first that passes; any other case stays at its chunk and fails instead.
 	FVoxelCPUNoiseGenerator CPUGenerator;
 	CPUGenerator.Initialize();
 	for (FCase& Case : Cases)
@@ -3738,7 +3818,7 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 		const FIntVector Start = Case.Request.ChunkCoord;
 		for (const int32 DZ : { -1, 1, -2, 2 })
 		{
-			if (Changed >= 100)
+			if (Changed >= 100 || !Case.bMayMoveInZ)
 			{
 				break;
 			}
@@ -3754,6 +3834,43 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 		AddInfo(FString::Printf(TEXT("%s: chunk (%d, %d, %d), the setting changes %d voxels over LOD 0/1/2"), Case.Label,
 			Case.Request.ChunkCoord.X, Case.Request.ChunkCoord.Y, Case.Request.ChunkCoord.Z, Changed));
 		TestTrue(*FString::Printf(TEXT("%s: the setting changes at least 100 voxels"), Case.Label), Changed >= 100);
+		if (Case.MinBiomes > 0)
+		{
+			const int32 DistinctBiomes = CountBiomes(CPUGenerator, Case.Request);
+			AddInfo(FString::Printf(TEXT("%s: %d distinct biomes in the chunk"), Case.Label, DistinctBiomes));
+			TestTrue(*FString::Printf(TEXT("%s: the chunk holds at least %d biomes"), Case.Label, Case.MinBiomes), DistinctBiomes >= Case.MinBiomes);
+		}
+	}
+
+	// planet_ignores: the CPU's voxels with the erosion field and the noise shape on equal, bit for bit, those of the same
+	// planet with them off (the fine bake on in both), at LOD 0, 1 and 2
+	if (PlanetIgnoresIndex != INDEX_NONE)
+	{
+		const FCase& Case = Cases[PlanetIgnoresIndex];
+		int32 Differing = 0;
+		for (const int32 LOD : { 0, 1, 2 })
+		{
+			FVoxelNoiseGenerationRequest Request = Case.Request;
+			Request.LODLevel = LOD;
+			TArray<FVoxelData> With, Without;
+			SetSettings(Case.Biomes, ErosionShape, true);
+			CPUGenerator.GenerateChunkCPU(Request, With);
+			SetSettings(Case.Biomes, ErosionShape, false);
+			CPUGenerator.GenerateChunkCPU(Request, Without);
+			SetSettings(Case.Biomes, ErosionShape, true);
+			if (With.Num() != Without.Num() || With.Num() == 0)
+			{
+				AddError(TEXT("planet_ignores: a chunk could not be generated"));
+				continue;
+			}
+			for (int32 Index = 0; Index < With.Num(); ++Index)
+			{
+				const FVoxelData& A = With[Index];
+				const FVoxelData& B = Without[Index];
+				Differing += (A.Density != B.Density || A.MaterialID != B.MaterialID || A.BiomeID != B.BiomeID || A.Metadata != B.Metadata) ? 1 : 0;
+			}
+		}
+		TestEqual(TEXT("planet_ignores: CPU voxels the erosion field and the noise shape change on the planet"), Differing, 0);
 	}
 	CPUGenerator.Shutdown();
 

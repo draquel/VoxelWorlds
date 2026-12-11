@@ -340,7 +340,7 @@ public:
 
 	/** float4s per baked record. Biome layout (5): [TempMin,TempMax,MoistMin,MoistMax][ContMin,ContMax,
 	 *  SurfaceDepth,SubsurfaceDepth][SurfMat,SubMat,DeepMat,UwSurfMat][UwSubMat,Priority,OreStart,OreCount]
-	 *  [BiomeID,0,0,0]. */
+	 *  [BiomeID,ErosionMin,ErosionMax,0]. */
 	static constexpr int32 GPU_BIOME_FLOAT4_STRIDE = VOXELGEN_BIOME_FLOAT4_STRIDE;
 	/** Height-rule layout (2): [MinHeight,MaxHeight,MaxDepthBelowSurface,MaterialID][bSurfaceOnly,0,0,0]. */
 	static constexpr int32 GPU_HEIGHTRULE_FLOAT4_STRIDE = VOXELGEN_HEIGHTRULE_FLOAT4_STRIDE;
@@ -372,6 +372,20 @@ public:
 	 * Call after the biome/ore/height caches are rebuilt (PostLoad / PostEditChangeProperty).
 	 */
 	void BuildGpuData();
+
+	/**
+	 * Writes a baked table into a curve tables array of BakedGpuCurveTables' layout (VOXELGEN_CURVE_TABLE_COUNT tables of
+	 * VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4): its samples, the first VOXELGEN_FINE_CURVE_SAMPLES of them.
+	 * A table of fewer samples is padded with that table's identity, the value the CPU's lookup (FVoxelCurveBake::Eval)
+	 * gives a missing table: 1 for the erosion's height scale and shape weight, 0 for its ridge, the input (-1 + 2 i /
+	 * (VOXELGEN_FINE_CURVE_SAMPLES - 1)) for the noise shape; the two continentalness tables are left as they are (zero
+	 * in a zeroed array). BuildGpuData and the GPU generator's per-chunk fallback both pack through it.
+	 * @param Tables The tables, already VOXELGEN_CURVE_TABLE_COUNT x VOXELGEN_FINE_CURVE_SAMPLES / 4 float4s
+	 * @param Table Which table (VOXELGEN_CURVE_TABLE_*)
+	 * @param Samples The baked samples
+	 * @return Whether the table was written (false when Tables is too small or Table is out of range)
+	 */
+	static bool PackGpuCurveTable(TArray<FVector4f>& Tables, int32 Table, const TArray<float>& Samples);
 
 	// ==================== API ====================
 
@@ -433,14 +447,16 @@ public:
 	uint8 SelectBiomeID(float Temperature, float Moisture, float Continentalness = 0.0f) const;
 
 	/**
-	 * Calculate blended biome selection for smooth transitions.
-	 * Uses distance-based weighting from biome boundaries.
+	 * Calculate blended biome selection for smooth transitions, on a heightmap column.
+	 * Uses distance-based weighting from biome boundaries (FVoxelBiomeSnapshot::ComputeBiomeBlend). With bEnableErosion
+	 * each biome's ErosionRange gates its weight at Erosion; without it Erosion is not read.
 	 * @param Temperature Normalized temperature (-1 to 1)
 	 * @param Moisture Normalized moisture (-1 to 1)
 	 * @param Continentalness Normalized continentalness (-1 to 1), default 0 for backward compat
+	 * @param Erosion The column's erosion (FInfinitePlaneWorldMode::SampleErosion; 0 with the field off)
 	 * @return Blend result with up to MAX_BIOME_BLEND biomes and their weights
 	 */
-	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness = 0.0f) const;
+	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness = 0.0f, float Erosion = 0.0f) const;
 
 	/**
 	 * Get material ID considering biome blending.

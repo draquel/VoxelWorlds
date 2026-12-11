@@ -843,7 +843,8 @@ void MainCS(
                 TerrainHeight, 0.0f, 0);
             const float Moisture = GpuShapeMoisture(
                 NoiseFBM3D(MoistureNoiseOrigin, Offset2D, VOXELGEN_NOISE_TYPE_SIMPLEX, MoistureSeed, 2, MoistureFrequency, 2.0f, 0.5f));
-            Blend = SampleGpuBiomeBlend(Temperature, Moisture, ContinentalnessValue);
+            // The column's erosion gates the biomes' erosion ranges where the field is on (0, and not read, without it)
+            Blend = SampleGpuBiomeBlend(Temperature, Moisture, ContinentalnessValue, ErosionValue);
             const GpuBiome Dominant = LoadGpuBiome(Blend.Indices[0]);
             BiomeID = Dominant.BiomeID;
             OreStart = Dominant.OreStart; // ore lookup uses the dominant biome (CPU: GetOreVeinsForBiome(BiomeID))

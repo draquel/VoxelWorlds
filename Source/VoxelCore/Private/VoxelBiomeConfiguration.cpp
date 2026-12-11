@@ -346,7 +346,7 @@ void UVoxelBiomeConfiguration::BuildGpuData()
 		BakedGpuBiomes.Add(FVector4f(Biome.ContinentalnessRange.X, Biome.ContinentalnessRange.Y, Biome.SurfaceDepth, Biome.SubsurfaceDepth));
 		BakedGpuBiomes.Add(FVector4f(static_cast<float>(Biome.SurfaceMaterial), static_cast<float>(Biome.SubsurfaceMaterial), static_cast<float>(Biome.DeepMaterial), static_cast<float>(Biome.UnderwaterSurfaceMaterial)));
 		BakedGpuBiomes.Add(FVector4f(static_cast<float>(Biome.UnderwaterSubsurfaceMaterial), static_cast<float>(Biome.SelectionPriority), static_cast<float>(OreStart), static_cast<float>(OreCount)));
-		BakedGpuBiomes.Add(FVector4f(static_cast<float>(Biome.BiomeID), 0.0f, 0.0f, 0.0f));
+		BakedGpuBiomes.Add(FVector4f(static_cast<float>(Biome.BiomeID), static_cast<float>(Biome.ErosionRange.X), static_cast<float>(Biome.ErosionRange.Y), 0.0f));
 	}
 
 	// Height rules — priority-sorted mirror of ApplyHeightMaterialRules (first applicable wins).
@@ -370,28 +370,60 @@ void UVoxelBiomeConfiguration::BuildGpuData()
 	{
 		constexpr int32 Float4sPerTable = VOXELGEN_FINE_CURVE_SAMPLES / 4;
 		BakedGpuCurveTables.SetNumZeroed(VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable);
-		auto PackTable = [this](int32 Table, const TArray<float>& Samples)
-		{
-			const int32 NumSamples = FMath::Min(Samples.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
-			for (int32 i = 0; i < NumSamples; ++i)
-			{
-				BakedGpuCurveTables[Table * Float4sPerTable + i / 4][i % 4] = Samples[i];
-			}
-		};
 		if (bFineTables)
 		{
-			PackTable(VOXELGEN_CURVE_TABLE_CONT_OFFSET, BakedHeightCurve);
-			PackTable(VOXELGEN_CURVE_TABLE_CONT_SCALE, BakedHeightScaleCurve);
+			PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_CONT_OFFSET, BakedHeightCurve);
+			PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_CONT_SCALE, BakedHeightScaleCurve);
 		}
-		PackTable(VOXELGEN_CURVE_TABLE_ERO_SCALE, BakedErosionHeightScale);
-		PackTable(VOXELGEN_CURVE_TABLE_ERO_RIDGE, BakedErosionRidge);
-		PackTable(VOXELGEN_CURVE_TABLE_ERO_SHAPE_WEIGHT, BakedErosionShapeWeight);
-		PackTable(VOXELGEN_CURVE_TABLE_NOISE_SHAPE, BakedNoiseShape);
+		PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_ERO_SCALE, BakedErosionHeightScale);
+		PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_ERO_RIDGE, BakedErosionRidge);
+		PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_ERO_SHAPE_WEIGHT, BakedErosionShapeWeight);
+		PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_NOISE_SHAPE, BakedNoiseShape);
 	}
 
 	BakedGpuBiomeCount = Biomes.Num();
 	BakedGpuHeightRuleCount = SortedHeightRules.Num();
 	BakedGpuOreVeinCount = BakedGpuOreVeins.Num() / GPU_OREVEIN_FLOAT4_STRIDE;
+}
+
+bool UVoxelBiomeConfiguration::PackGpuCurveTable(TArray<FVector4f>& Tables, int32 Table, const TArray<float>& Samples)
+{
+	constexpr int32 Float4sPerTable = VOXELGEN_FINE_CURVE_SAMPLES / 4;
+	if (Table < 0 || Table >= VOXELGEN_CURVE_TABLE_COUNT || Tables.Num() < VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable)
+	{
+		UE_LOG(LogVoxelCore, Warning, TEXT("PackGpuCurveTable: table %d does not fit the %d float4s given"), Table, Tables.Num());
+		return false;
+	}
+	const int32 NumSamples = FMath::Min(Samples.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+	for (int32 i = 0; i < NumSamples; ++i)
+	{
+		Tables[Table * Float4sPerTable + i / 4][i % 4] = Samples[i];
+	}
+	// The samples a short table lacks: its identity (FVoxelCurveBake::Eval's missing value), the continentalness tables
+	// excepted, which keep what the array holds
+	if (Table == VOXELGEN_CURVE_TABLE_CONT_OFFSET || Table == VOXELGEN_CURVE_TABLE_CONT_SCALE)
+	{
+		return true;
+	}
+	for (int32 i = NumSamples; i < VOXELGEN_FINE_CURVE_SAMPLES; ++i)
+	{
+		float Identity = 0.0f;
+		switch (Table)
+		{
+		case VOXELGEN_CURVE_TABLE_ERO_SCALE:
+		case VOXELGEN_CURVE_TABLE_ERO_SHAPE_WEIGHT:
+			Identity = 1.0f;
+			break;
+		case VOXELGEN_CURVE_TABLE_NOISE_SHAPE:
+			Identity = -1.0f + 2.0f * static_cast<float>(i) / static_cast<float>(VOXELGEN_FINE_CURVE_SAMPLES - 1);
+			break;
+		default: // VOXELGEN_CURVE_TABLE_ERO_RIDGE
+			Identity = 0.0f;
+			break;
+		}
+		Tables[Table * Float4sPerTable + i / 4][i % 4] = Identity;
+	}
+	return true;
 }
 
 void UVoxelBiomeConfiguration::GetContinentalnessTerrainParams(float Continentalness, float& OutHeightOffset, float& OutHeightScaleMultiplier) const
@@ -529,11 +561,11 @@ uint8 UVoxelBiomeConfiguration::SelectBiomeID(float Temperature, float Moisture,
 	return Biome ? Biome->BiomeID : 0;
 }
 
-FBiomeBlend UVoxelBiomeConfiguration::GetBiomeBlend(float Temperature, float Moisture, float Continentalness) const
+FBiomeBlend UVoxelBiomeConfiguration::GetBiomeBlend(float Temperature, float Moisture, float Continentalness, float Erosion) const
 {
 	// Shared algorithm core (FVoxelBiomeSnapshot uses the same one, so the UObject and snapshot
-	// paths cannot drift).
-	return FVoxelBiomeSnapshot::ComputeBiomeBlend(Biomes, BiomeBlendWidth, Temperature, Moisture, Continentalness);
+	// paths cannot drift). The erosion gate only where the configuration has the field.
+	return FVoxelBiomeSnapshot::ComputeBiomeBlend(Biomes, BiomeBlendWidth, Temperature, Moisture, Continentalness, Erosion, bEnableErosion);
 }
 
 uint8 UVoxelBiomeConfiguration::GetBlendedMaterial(const FBiomeBlend& Blend, float DepthBelowSurface, const FVoxelBlendDitherKey& Dither) const
@@ -626,10 +658,11 @@ void UVoxelBiomeConfiguration::LogConfiguration() const
 	UE_LOG(LogVoxelCore, Log, TEXT("--- Biomes (%d) ---"), Biomes.Num());
 	for (const FBiomeDefinition& B : Biomes)
 	{
-		UE_LOG(LogVoxelCore, Log, TEXT("  [%d] %s (Pri=%d): Temp(%.2f..%.2f) Moist(%.2f..%.2f) Cont(%.2f..%.2f)"),
+		UE_LOG(LogVoxelCore, Log, TEXT("  [%d] %s (Pri=%d): Temp(%.2f..%.2f) Moist(%.2f..%.2f) Cont(%.2f..%.2f) Erosion(%.2f..%.2f)"),
 			B.BiomeID, *B.Name, B.SelectionPriority, B.TemperatureRange.X, B.TemperatureRange.Y,
 			B.MoistureRange.X, B.MoistureRange.Y,
-			B.ContinentalnessRange.X, B.ContinentalnessRange.Y);
+			B.ContinentalnessRange.X, B.ContinentalnessRange.Y,
+			B.ErosionRange.X, B.ErosionRange.Y);
 		UE_LOG(LogVoxelCore, Log, TEXT("       Surface=%d Subsurface=%d Deep=%d  SurfDepth=%.1f SubDepth=%.1f"),
 			B.SurfaceMaterial, B.SubsurfaceMaterial, B.DeepMaterial,
 			B.SurfaceDepth, B.SubsurfaceDepth);
@@ -699,6 +732,18 @@ EDataValidationResult UVoxelBiomeConfiguration::IsDataValid(FDataValidationConte
 		{
 			Context.AddWarning(FText::FromString(FString::Printf(
 				TEXT("Biome '%s' has invalid continentalness range (min > max)."), *Biome.Name)));
+		}
+		if (Biome.ErosionRange.X > Biome.ErosionRange.Y)
+		{
+			Context.AddWarning(FText::FromString(FString::Printf(
+				TEXT("Biome '%s' has invalid erosion range (min > max)."), *Biome.Name)));
+		}
+		else if (Biome.ErosionRange.X > 1.0 || Biome.ErosionRange.Y < -1.0)
+		{
+			// The erosion field lies in [-1, 1]: a range wholly outside it holds no column
+			Context.AddWarning(FText::FromString(FString::Printf(
+				TEXT("Biome '%s' has an erosion range (%.2f..%.2f) outside the field's -1..1: no erosion value reaches it."),
+				*Biome.Name, Biome.ErosionRange.X, Biome.ErosionRange.Y)));
 		}
 	}
 

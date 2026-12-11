@@ -15,6 +15,7 @@
 #include "VoxelSeaSurface.h"
 #include "VoxelWaterLevels.h"
 #include "VoxelBiomeConfiguration.h"
+#include "VoxelMaterialRegistry.h"
 #include "VoxelCaveConfiguration.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelConditioningLine.h"
@@ -1189,6 +1190,45 @@ namespace VoxelGenerationTestRequests
 		FVoxelNoiseGenerationRequest Request = Base;
 		bOutFound = FindRegionsChunk(Base, On, Off, Request);
 		return Request;
+	}
+
+	// ---- A biome's range of the erosion field (Biome.ErosionRange, GPUvsCPUTerrainRegionsParity's "biome_range") ----
+
+	/**
+	 * The erosion range biomes: three biomes over the whole temperature, moisture and continentalness ranges, one to a
+	 * part of the erosion field, each with a surface material of its own: 0 "Gentle" on (-1, -0.2), grass; 1 "Rolling" on
+	 * (-0.2, 0.4), sandstone; 2 "Rugged" on (0.4, 1), stone. Dirt under each surface, stone deep down.
+	 * @param bWithRanges Whether the biomes name their erosion ranges (false: each keeps the default (-1, 1))
+	 * @return The biomes, in ID order
+	 */
+	inline TArray<FBiomeDefinition> MakeErosionRangeBiomeList(bool bWithRanges)
+	{
+		const FVector2D Full(-1.0, 1.0);
+		TArray<FBiomeDefinition> List;
+		List.Add(FBiomeDefinition(0, TEXT("Gentle"), Full, Full, EVoxelMaterial::Grass, EVoxelMaterial::Dirt, EVoxelMaterial::Stone));
+		List.Add(FBiomeDefinition(1, TEXT("Rolling"), Full, Full, EVoxelMaterial::Sandstone, EVoxelMaterial::Dirt, EVoxelMaterial::Stone));
+		List.Add(FBiomeDefinition(2, TEXT("Rugged"), Full, Full, EVoxelMaterial::Stone, EVoxelMaterial::Dirt, EVoxelMaterial::Stone));
+		if (bWithRanges)
+		{
+			List[0].ErosionRange = FVector2D(-1.0, -0.2);
+			List[1].ErosionRange = FVector2D(-0.2, 0.4);
+			List[2].ErosionRange = FVector2D(0.4, 1.0);
+		}
+		return List;
+	}
+
+	/**
+	 * Gives a configuration the erosion range biomes (MakeErosionRangeBiomeList) in place of its own and rebuilds its
+	 * caches, its baked curves and its GPU data. Its settings (the erosion field's flag among them) are left as they are.
+	 * @param BiomeConfig The configuration
+	 * @param bWithRanges Whether the biomes name their erosion ranges
+	 */
+	inline void SetErosionRangeBiomes(UVoxelBiomeConfiguration* BiomeConfig, bool bWithRanges = true)
+	{
+		BiomeConfig->Biomes = MakeErosionRangeBiomeList(bWithRanges);
+		BiomeConfig->RebuildCaches();
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
 	}
 
 	/**

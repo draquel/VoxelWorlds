@@ -247,8 +247,29 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 
 	// ==================== Biome / material queries (instance wrappers) ====================
 
-	/** Blended biome selection for smooth transitions. See UVoxelBiomeConfiguration::GetBiomeBlend. */
-	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness = 0.0f) const
+	/**
+	 * Blended biome selection for smooth transitions, on a heightmap column. See UVoxelBiomeConfiguration::GetBiomeBlend.
+	 * With bEnableErosion each biome's ErosionRange gates its weight at Erosion; without it Erosion is not read.
+	 * @param Temperature Normalized temperature (-1 to 1)
+	 * @param Moisture Normalized moisture (-1 to 1)
+	 * @param Continentalness Normalized continentalness (-1 to 1)
+	 * @param Erosion The column's erosion (FInfinitePlaneWorldMode::SampleErosion; 0 with the field off)
+	 * @return The blend
+	 */
+	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness = 0.0f, float Erosion = 0.0f) const
+	{
+		return ComputeBiomeBlend(Biomes, BiomeBlendWidth, Temperature, Moisture, Continentalness, Erosion, bEnableErosion);
+	}
+
+	/**
+	 * The blend on a world that has no erosion field whatever the configuration says (a planet): no biome's ErosionRange
+	 * is read, as with bEnableErosion off.
+	 * @param Temperature Normalized temperature (-1 to 1)
+	 * @param Moisture Normalized moisture (-1 to 1)
+	 * @param Continentalness Normalized continentalness (-1 to 1)
+	 * @return The blend
+	 */
+	FBiomeBlend GetBiomeBlendWithoutErosion(float Temperature, float Moisture, float Continentalness = 0.0f) const
 	{
 		return ComputeBiomeBlend(Biomes, BiomeBlendWidth, Temperature, Moisture, Continentalness);
 	}
@@ -300,10 +321,24 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	/** Find a biome definition by ID (linear scan — biome counts are single-digit in practice). */
 	static const FBiomeDefinition* FindBiome(const TArray<FBiomeDefinition>& InBiomes, uint8 BiomeID);
 
-	/** Tiered biome blend: continentalness soft gate × temperature/moisture smoothstep × priority boost. */
+	/**
+	 * Tiered biome blend: continentalness soft gate (× erosion soft gate with bUseErosion) × temperature/moisture
+	 * smoothstep × priority boost, the top MAX_BIOME_BLEND by weight, normalized. Each gate excludes a biome further than
+	 * the blend width outside its range and smoothsteps its factor from 0 to 1 across the width on each side of the range's
+	 * ends. Mirrored by SampleGpuBiomeBlend (BiomeMaterial.ush). Without bUseErosion the erosion is not read and the
+	 * blend is the one before biomes had an erosion range, bit for bit.
+	 * @param InBiomes The biomes, in order
+	 * @param InBiomeBlendWidth The blend width (at least 0.01 is used)
+	 * @param Temperature Normalized temperature (clamped to -1 to 1)
+	 * @param Moisture Normalized moisture (clamped to -1 to 1)
+	 * @param Continentalness Normalized continentalness (clamped to -1 to 1)
+	 * @param Erosion The column's erosion (clamped to -1 to 1); read only with bUseErosion
+	 * @param bUseErosion Whether the world has an erosion field: then each biome's ErosionRange gates its weight
+	 * @return The blend (the first biome alone when none has weight)
+	 */
 	static FBiomeBlend ComputeBiomeBlend(
 		const TArray<FBiomeDefinition>& InBiomes, float InBiomeBlendWidth,
-		float Temperature, float Moisture, float Continentalness);
+		float Temperature, float Moisture, float Continentalness, float Erosion = 0.0f, bool bUseErosion = false);
 
 	/**
 	 * Which of a blend's biomes a voxel takes: the dominant one when it holds over 0.9 of the weight, else a weighted pick by

@@ -179,7 +179,7 @@ const FBiomeDefinition* FVoxelBiomeSnapshot::FindBiome(const TArray<FBiomeDefini
 
 FBiomeBlend FVoxelBiomeSnapshot::ComputeBiomeBlend(
 	const TArray<FBiomeDefinition>& InBiomes, float InBiomeBlendWidth,
-	float Temperature, float Moisture, float Continentalness)
+	float Temperature, float Moisture, float Continentalness, float Erosion, bool bUseErosion)
 {
 	if (InBiomes.Num() == 0)
 	{
@@ -190,6 +190,10 @@ FBiomeBlend FVoxelBiomeSnapshot::ComputeBiomeBlend(
 	Temperature = FMath::Clamp(Temperature, -1.0f, 1.0f);
 	Moisture = FMath::Clamp(Moisture, -1.0f, 1.0f);
 	Continentalness = FMath::Clamp(Continentalness, -1.0f, 1.0f);
+	if (bUseErosion)
+	{
+		Erosion = FMath::Clamp(Erosion, -1.0f, 1.0f);
+	}
 
 	// Ensure minimum blend width
 	const float EffectiveBlendWidth = FMath::Max(InBiomeBlendWidth, 0.01f);
@@ -225,6 +229,24 @@ FBiomeBlend FVoxelBiomeSnapshot::ComputeBiomeBlend(
 			ContFactor = T * T * (3.0f - 2.0f * T); // smoothstep
 		}
 
+		// Step 2b: the erosion gate, on a world with an erosion field: the continentalness gate's arithmetic on the biome's
+		// erosion range, its factor multiplying the continentalness one. Without the field the gate factor is the
+		// continentalness factor alone (the weight's operations are then those of the blend before the erosion gate).
+		float GateFactor = ContFactor;
+		if (bUseErosion)
+		{
+			const float ErosionDist = Biome.GetErosionSignedDistance(Erosion);
+			if (ErosionDist < -EffectiveBlendWidth)
+			{
+				continue; // Excluded by the erosion gate
+			}
+			if (ErosionDist < EffectiveBlendWidth)
+			{
+				const float T = (ErosionDist + EffectiveBlendWidth) / (2.0f * EffectiveBlendWidth);
+				GateFactor = ContFactor * (T * T * (3.0f - 2.0f * T)); // smoothstep
+			}
+		}
+
 		// Step 3: Temperature/Moisture weight — 2D signed distance with smoothstep
 		const float TMDist = Biome.GetSignedDistanceToEdge2D(Temperature, Moisture);
 		float TMWeight;
@@ -242,12 +264,12 @@ FBiomeBlend FVoxelBiomeSnapshot::ComputeBiomeBlend(
 			TMWeight = 0.0f;
 		}
 
-		// Step 4: Combined weight = TM selection * continentalness gate * priority boost
+		// Step 4: Combined weight = TM selection * the gates (continentalness, erosion) * priority boost
 		// Priority boost ensures higher-priority biomes dominate in blend zones.
 		// Uses exponential scaling so high-priority biomes strongly outweigh low-priority
 		// in contested blend regions. Priority 0 → 1.0x, Priority 10 → 4.0x.
 		const float PriorityBoost = FMath::Pow(2.0f, Biome.SelectionPriority * 0.2f);
-		const float FinalWeight = TMWeight * ContFactor * PriorityBoost;
+		const float FinalWeight = TMWeight * GateFactor * PriorityBoost;
 
 		if (FinalWeight > 0.001f)
 		{

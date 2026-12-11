@@ -147,6 +147,13 @@ struct VOXELCORE_API FBiomeDefinition
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel Biome")
 	FVector2D ContinentalnessRange = FVector2D(-1.0, 1.0);
 
+	/** Erosion range (X=min, Y=max) in normalized -1 to 1 space: the part of the erosion field (gentle ground at -1,
+	 *  rugged at 1) the biome sits on. It gates the biome's weight as ContinentalnessRange does, and only on a world
+	 *  whose biome configuration has the erosion field on (bEnableErosion); elsewhere it is ignored.
+	 *  Default full range (-1,1): every erosion value is inside, so a biome that names none is unaffected. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel Biome")
+	FVector2D ErosionRange = FVector2D(-1.0, 1.0);
+
 	/** Material ID for surface voxels (depth 0-1) */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel Biome")
 	uint8 SurfaceMaterial = 0;
@@ -312,6 +319,19 @@ struct VOXELCORE_API FBiomeDefinition
 	{
 		const float DistMin = Continentalness - ContinentalnessRange.X;
 		const float DistMax = ContinentalnessRange.Y - Continentalness;
+		return FMath::Min(DistMin, DistMax);
+	}
+
+	/**
+	 * Calculate signed distance on the erosion axis only, as GetContinentalnessSignedDistance does on its axis.
+	 * Positive = inside, negative = outside. Used as a gate in tiered selection where the world has an erosion field.
+	 * @param Erosion Normalized erosion (-1 to 1)
+	 * @return The distance to the nearer end of ErosionRange: positive inside the range, negative outside
+	 */
+	float GetErosionSignedDistance(float Erosion) const
+	{
+		const float DistMin = Erosion - ErosionRange.X;
+		const float DistMax = ErosionRange.Y - Erosion;
 		return FMath::Min(DistMin, DistMax);
 	}
 
