@@ -608,17 +608,55 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 		Parameters->ContinentalnessFrequency = BiomeConfig->ContinentalnessNoiseFrequency;
 		Parameters->ContinentalnessEqualize = BiomeConfig->bEqualizeContinentalness ? 1 : 0;
 
-		// Upload baked curve arrays to shader — pack 4 floats per FVector4f
-		const int32 NumSamples = FMath::Min(BiomeConfig->BakedHeightCurve.Num(), 32);
-		Parameters->ContinentalnessCurveSamples = NumSamples;
-		for (int32 i = 0; i < NumSamples; ++i)
+		const int32 BakedSamples = BiomeConfig->BakedHeightCurve.Num();
+		if (BakedSamples <= 32)
 		{
-			const int32 VecIdx = i / 4;
-			const int32 CompIdx = i % 4;
-			reinterpret_cast<float*>(&Parameters->ContinentalnessHeightCurve[VecIdx])[CompIdx] = BiomeConfig->BakedHeightCurve[i];
-			reinterpret_cast<float*>(&Parameters->ContinentalnessHeightScaleCurve[VecIdx])[CompIdx] = BiomeConfig->BakedHeightScaleCurve[i];
+			// The 32-sample bake: upload the baked curve arrays to the shader, 4 floats per FVector4f
+			const int32 NumSamples = FMath::Min(BakedSamples, 32);
+			Parameters->ContinentalnessCurveSamples = NumSamples;
+			for (int32 i = 0; i < NumSamples; ++i)
+			{
+				const int32 VecIdx = i / 4;
+				const int32 CompIdx = i % 4;
+				reinterpret_cast<float*>(&Parameters->ContinentalnessHeightCurve[VecIdx])[CompIdx] = BiomeConfig->BakedHeightCurve[i];
+				reinterpret_cast<float*>(&Parameters->ContinentalnessHeightScaleCurve[VecIdx])[CompIdx] = BiomeConfig->BakedHeightScaleCurve[i];
+			}
+		}
+		else
+		{
+			// The fine bake: the shader reads the curves from the curve tables' first two
+			Parameters->ContinentalnessCurveSamples = BakedSamples;
 		}
 	}
+
+	// The curve tables: the configuration's when the shader reads them (the fine bake), else the empty array's stand-in. A
+	// configuration whose curves were baked fine without its GPU data rebuilt gets its two tables packed here.
+	TArray<FVector4f> PackedCurveTables;
+	const TArray<FVector4f>* CurveTables = &PackedCurveTables;
+	if (Parameters->ContinentalnessCurveSamples > 32)
+	{
+		const UVoxelBiomeConfiguration* BiomeConfig = Request.BiomeConfiguration;
+		constexpr int32 Float4sPerTable = VOXELGEN_FINE_CURVE_SAMPLES / 4;
+		if (BiomeConfig->BakedGpuCurveTables.Num() == VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable)
+		{
+			CurveTables = &BiomeConfig->BakedGpuCurveTables;
+		}
+		else
+		{
+			UE_LOG(LogVoxelGeneration, Warning,
+				TEXT("The biome configuration %s has fine continentalness curves without its GPU curve tables (BuildGpuData): packing them for this chunk"),
+				*BiomeConfig->GetName());
+			const int32 NumSamples = FMath::Min3(Parameters->ContinentalnessCurveSamples, BiomeConfig->BakedHeightScaleCurve.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+			Parameters->ContinentalnessCurveSamples = NumSamples;
+			PackedCurveTables.SetNumZeroed(VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable);
+			for (int32 i = 0; i < NumSamples; ++i)
+			{
+				PackedCurveTables[VOXELGEN_CURVE_TABLE_CONT_OFFSET * Float4sPerTable + i / 4][i % 4] = BiomeConfig->BakedHeightCurve[i];
+				PackedCurveTables[VOXELGEN_CURVE_TABLE_CONT_SCALE * Float4sPerTable + i / 4][i % 4] = BiomeConfig->BakedHeightScaleCurve[i];
+			}
+		}
+	}
+	Parameters->TerrainCurveTables = CreateFloat4StructuredSRV(GraphBuilder, *CurveTables, TEXT("VoxelTerrainCurveTables"));
 
 	// Water level parameters
 	Parameters->WaterLevelEnabled = Request.bEnableWaterLevel ? 1 : 0;

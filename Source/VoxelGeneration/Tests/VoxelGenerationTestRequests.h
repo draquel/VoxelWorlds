@@ -24,6 +24,7 @@
 #include "VoxelRelief3D.h"
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWorldConfiguration.h"
+#include "VoxelWorldModeFactory.h"
 
 /**
  * The generation requests that the GPU-vs-CPU parity tests (VoxelNoiseGeneratorTests.cpp) and the generation digest
@@ -938,6 +939,166 @@ namespace VoxelGenerationTestRequests
 			}
 		}
 		return false;
+	}
+
+	// ---- The fine bake of the continentalness curves (GPUvsCPUTerrainRegionsParity, Biome.CurveBake) ----
+
+	/**
+	 * Sets a configuration's continentalness height curve to a step, four linear keys (-1, Low), (From, Low), (To, High),
+	 * (1, High), then bakes its curves and its GPU data. The height scale curve is left as it is.
+	 * @param BiomeConfig The configuration
+	 * @param From Where the step starts
+	 * @param To Where the step ends
+	 * @param Low The height offset below the step
+	 * @param High The height offset above the step
+	 */
+	inline void SetContinentalnessStep(UVoxelBiomeConfiguration* BiomeConfig, float From, float To, float Low, float High)
+	{
+		if (FRichCurve* Curve = BiomeConfig->ContinentalnessHeightCurve.GetRichCurve())
+		{
+			Curve->Reset();
+			Curve->AddKey(-1.0f, Low);
+			Curve->AddKey(From, Low);
+			Curve->AddKey(To, High);
+			Curve->AddKey(1.0f, High);
+			for (auto It = Curve->GetKeyHandleIterator(); It; ++It)
+			{
+				Curve->SetKeyInterpMode(*It, RCIM_Linear);
+			}
+		}
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
+	}
+
+	/**
+	 * The fine plane's biomes: the defaults with continentalness on at frequency 0.0008, equalised, and a height curve
+	 * that steps from 0 to 8,000 between 0.30 and 0.31; the fine bake off (the caller turns it on).
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelBiomeConfiguration* MakeFinePlaneBiomes()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
+		BiomeConfig->AddToRoot();
+		BiomeConfig->InitializeDefaults();
+		BiomeConfig->bEnableContinentalness = true;
+		BiomeConfig->ContinentalnessNoiseFrequency = 0.0008f;
+		BiomeConfig->bEqualizeContinentalness = true;
+		SetContinentalnessStep(BiomeConfig, 0.30f, 0.31f, 0.0f, 8000.0f);
+		return BiomeConfig;
+	}
+
+	/**
+	 * The fine plane: MakeSteepPlane()'s terrain with a biome configuration (its continentalness reshapes the height; the
+	 * biome blend stays off, as on the steep plane).
+	 * @param BiomeConfig The biomes (MakeFinePlaneBiomes)
+	 * @return The request, at chunk (0, 0, 0)
+	 */
+	inline FVoxelNoiseGenerationRequest MakeFinePlaneRequest(UVoxelBiomeConfiguration* BiomeConfig)
+	{
+		FVoxelNoiseGenerationRequest Request = MakeSteepPlane();
+		Request.BiomeConfiguration = BiomeConfig;
+		return Request;
+	}
+
+	/**
+	 * GPUvsCPUSphericalParity's biomes: the defaults with continentalness (the default curves), distinct underwater
+	 * materials, a surface height rule above 2,500 uu of altitude, an iron and a gold ore; caches and GPU data built.
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelBiomeConfiguration* MakeSphericalParityBiomes()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
+		BiomeConfig->AddToRoot();
+		BiomeConfig->InitializeDefaults();
+		BiomeConfig->bEnableContinentalness = true;
+		BiomeConfig->bEnableUnderwaterMaterials = true;
+		for (FBiomeDefinition& Biome : BiomeConfig->Biomes)
+		{
+			Biome.UnderwaterSurfaceMaterial = 20;
+			Biome.UnderwaterSubsurfaceMaterial = 21;
+		}
+		BiomeConfig->bEnableHeightMaterials = true;
+		BiomeConfig->HeightMaterialRules.Empty();
+		{
+			FHeightMaterialRule Rule;
+			Rule.MinHeight = 2500.0f; Rule.MaxHeight = MAX_FLT; Rule.MaterialID = 6;
+			Rule.bSurfaceOnly = true; Rule.MaxDepthBelowSurface = 2.0f; Rule.Priority = 10;
+			BiomeConfig->HeightMaterialRules.Add(Rule);
+		}
+		BiomeConfig->bEnableOreVeins = true;
+		BiomeConfig->GlobalOreVeins.Empty();
+		{
+			FOreVeinConfig Ore;
+			Ore.Name = TEXT("Iron"); Ore.MaterialID = 8; Ore.MinDepth = 12.0f; Ore.MaxDepth = 0.0f;
+			Ore.Shape = EOreVeinShape::Blob; Ore.Frequency = 0.004f; Ore.Threshold = 0.6f;
+			Ore.SeedOffset = 111; Ore.Rarity = 1.0f; Ore.Priority = 0;
+			BiomeConfig->GlobalOreVeins.Add(Ore);
+			FOreVeinConfig Gold;
+			Gold.Name = TEXT("Gold"); Gold.MaterialID = 9; Gold.MinDepth = 12.0f; Gold.MaxDepth = 0.0f;
+			Gold.Shape = EOreVeinShape::Blob; Gold.Frequency = 0.004f; Gold.Threshold = 0.55f;
+			Gold.SeedOffset = 222; Gold.Rarity = 0.5f; Gold.Priority = 1;
+			BiomeConfig->GlobalOreVeins.Add(Gold);
+		}
+		BiomeConfig->RebuildCaches();
+		return BiomeConfig;
+	}
+
+	/**
+	 * GPUvsCPUSphericalParity's planet without its caves: radius 250,000 off the world origin, height scale 6,000, voxels
+	 * of 75 in chunks of 32, its noise, the sea 500 under the datum.
+	 * @param BiomeConfig The biomes (MakeSphericalParityBiomes)
+	 * @return The world configuration, rooted
+	 */
+	inline UVoxelWorldConfiguration* MakeSphericalParityWorld(UVoxelBiomeConfiguration* BiomeConfig)
+	{
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->AddToRoot();
+		Config->WorldMode = EWorldMode::SphericalPlanet;
+		Config->WorldOrigin = FVector(12345.0, 54321.0, 0.0);
+		Config->WorldRadius = 250000.0f;
+		Config->PlanetHeightScale = 6000.0f;
+		Config->BaseHeight = 0.0f;
+		Config->PlanetMaxTerrainHeight = 6500.0f;
+		Config->PlanetMaxTerrainDepth = 6500.0f;
+		Config->VoxelSize = 75.0f;
+		Config->ChunkSize = 32;
+		Config->NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
+		Config->NoiseParams.Seed = 248675;
+		Config->NoiseParams.Octaves = 3;
+		Config->NoiseParams.Frequency = 0.000025f;
+		Config->NoiseParams.Lacunarity = 1.681f;
+		Config->NoiseParams.Persistence = 0.5f;
+		Config->BiomeConfiguration = BiomeConfig;
+		Config->bEnableBiomes = true;
+		Config->bEnableCaves = false;
+		Config->bEnableWaterLevel = true;
+		Config->WaterRadius = 250000.0f - 500.0f;
+		return Config;
+	}
+
+	/**
+	 * A request for a chunk of a world as UVoxelChunkManager builds it: the world-mode fields from the factory, the rest
+	 * from the configuration.
+	 * @param Config The world
+	 * @param ChunkCoord The chunk
+	 * @return The request
+	 */
+	inline FVoxelNoiseGenerationRequest MakeWorldRequest(const UVoxelWorldConfiguration& Config, const FIntVector& ChunkCoord)
+	{
+		FVoxelNoiseGenerationRequest Request;
+		Request.ChunkCoord = ChunkCoord;
+		Request.ChunkSize = Config.ChunkSize;
+		Request.VoxelSize = Config.VoxelSize;
+		Request.NoiseParams = Config.NoiseParams;
+		FVoxelWorldModeFactory::FillGenerationRequest(Config, Request);
+		Request.bEnableBiomes = Config.bEnableBiomes;
+		Request.BiomeConfiguration = Config.BiomeConfiguration;
+		Request.bEnableCaves = Config.bEnableCaves;
+		Request.CaveConfiguration = Config.CaveConfiguration;
+		Request.bEnableWaterLevel = Config.bEnableWaterLevel;
+		Request.WaterLevel = Config.WaterLevel;
+		Request.WaterRadius = Config.WaterRadius;
+		return Request;
 	}
 
 	// ---- The digest's cases ----

@@ -49,9 +49,12 @@ int ContinentalnessEnabled;
 int ContinentalnessSeed;
 float ContinentalnessFrequency;
 int ContinentalnessEqualize;    // UVoxelBiomeConfiguration::bEqualizeContinentalness (ClimateShaping.ush)
-int ContinentalnessCurveSamples;
+int ContinentalnessCurveSamples;         // 32: the two arrays below; VOXELGEN_FINE_CURVE_SAMPLES: the curve tables' first two
 float4 ContinentalnessHeightCurve[8];    // 32 floats packed into 8 float4s
 float4 ContinentalnessHeightScaleCurve[8];
+// The curve tables (TerrainRegions.ush): VOXELGEN_CURVE_TABLE_COUNT tables of VOXELGEN_FINE_CURVE_SAMPLES floats, four to a
+// float4; a stand-in when no fine or region curve is on.
+StructuredBuffer<float4> TerrainCurveTables;
 
 // Cave parameters — packed as vectors (4 layers in .xyzw components)
 int CaveEnabled;
@@ -224,6 +227,8 @@ RWStructuredBuffer<uint> OutputVoxelData;
 #include "/Plugin/VoxelWorlds/Private/IslandFalloff.ush"
 // The climate the blend reads, shaped as on the CPU (references the climate-shaping globals declared above).
 #include "/Plugin/VoxelWorlds/Private/ClimateShaping.ush"
+// The curve tables (references TerrainCurveTables declared above).
+#include "/Plugin/VoxelWorlds/Private/TerrainRegions.ush"
 
 // ==================== Helpers shared by the world-mode branches ====================
 
@@ -266,16 +271,29 @@ float GpuContinentalnessCurves(float RawContinentalnessNoise, inout float InOutB
 {
     // Equalised first when the configuration asks (FVoxelBiomeSnapshot::ShapeContinentalness): the curves and the blend read it
     const float ContinentalnessNoise = GpuShapeContinentalness(RawContinentalnessNoise);
-    // Curve-based height offset lookup from baked samples (packed as float4[8])
+    // Curve-based height offset lookup from baked samples (the float4[8] arrays, or the curve tables with the fine bake)
     float FIdx = (ContinentalnessNoise + 1.0) * 0.5 * float(ContinentalnessCurveSamples - 1);
     int Idx0 = clamp(int(floor(FIdx)), 0, ContinentalnessCurveSamples - 2);
     int Idx1 = Idx0 + 1;
     float Frac = FIdx - float(Idx0);
-    // Unpack scalar from float4: vec[i/4][i%4]
-    float H0 = ContinentalnessHeightCurve[Idx0 / 4][Idx0 % 4];
-    float H1 = ContinentalnessHeightCurve[Idx1 / 4][Idx1 % 4];
-    float S0 = ContinentalnessHeightScaleCurve[Idx0 / 4][Idx0 % 4];
-    float S1 = ContinentalnessHeightScaleCurve[Idx1 / 4][Idx1 % 4];
+    float H0, H1, S0, S1;
+    [branch]
+    if (ContinentalnessCurveSamples <= 32)
+    {
+        // The 32-sample bake. Unpack scalar from float4: vec[i/4][i%4]
+        H0 = ContinentalnessHeightCurve[Idx0 / 4][Idx0 % 4];
+        H1 = ContinentalnessHeightCurve[Idx1 / 4][Idx1 % 4];
+        S0 = ContinentalnessHeightScaleCurve[Idx0 / 4][Idx0 % 4];
+        S1 = ContinentalnessHeightScaleCurve[Idx1 / 4][Idx1 % 4];
+    }
+    else
+    {
+        // The fine bake: the curve tables
+        H0 = GpuCurveTableSample(VOXELGEN_CURVE_TABLE_CONT_OFFSET, Idx0);
+        H1 = GpuCurveTableSample(VOXELGEN_CURVE_TABLE_CONT_OFFSET, Idx1);
+        S0 = GpuCurveTableSample(VOXELGEN_CURVE_TABLE_CONT_SCALE, Idx0);
+        S1 = GpuCurveTableSample(VOXELGEN_CURVE_TABLE_CONT_SCALE, Idx1);
+    }
     float HeightOffset = lerp(H0, H1, Frac);
     float ScaleMult = lerp(S0, S1, Frac);
 

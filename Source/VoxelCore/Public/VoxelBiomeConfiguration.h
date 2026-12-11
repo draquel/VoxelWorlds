@@ -205,7 +205,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Continentalness", meta = (EditCondition = "bEnableContinentalness"))
 	FRuntimeFloatCurve ContinentalnessHeightScaleCurve;
 
-	/** Number of samples in the baked continentalness curves */
+	/**
+	 * Bake the two continentalness curves to 256 samples in place of 32: a step in a curve can be an eighth as wide.
+	 * Changes the terrain a little everywhere, so the save fingerprint gains a term.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Continentalness", meta = (EditCondition = "bEnableContinentalness"))
+	bool bFineContinentalnessCurves = false;
+
+	/** Number of samples in the baked continentalness curves without the fine bake */
 	static constexpr int32 CONTINENTALNESS_CURVE_SAMPLE_COUNT = 32;
 
 	/**
@@ -217,14 +224,31 @@ public:
 	 */
 	void GetContinentalnessTerrainParams(float Continentalness, float& OutHeightOffset, float& OutHeightScaleMultiplier) const;
 
-	/** Rebuild baked curve arrays from the FRuntimeFloatCurve properties. Call after curves change. */
+	/**
+	 * Rebuild baked curve arrays from the FRuntimeFloatCurve properties (FVoxelCurveBake::Bake): VOXELGEN_FINE_CURVE_SAMPLES
+	 * samples with bFineContinentalnessCurves, CONTINENTALNESS_CURVE_SAMPLE_COUNT without. Call after curves change.
+	 */
 	void RebuildBakedCurves();
 
-	/** Baked height curve samples (CONTINENTALNESS_CURVE_SAMPLE_COUNT entries, evenly spaced over [-1,1]) */
+	/**
+	 * Baked height curve samples, evenly spaced over [-1,1]: CONTINENTALNESS_CURVE_SAMPLE_COUNT entries, or
+	 * VOXELGEN_FINE_CURVE_SAMPLES with the fine bake
+	 */
 	TArray<float> BakedHeightCurve;
 
-	/** Baked height scale curve samples (CONTINENTALNESS_CURVE_SAMPLE_COUNT entries, evenly spaced over [-1,1]) */
+	/**
+	 * Baked height scale curve samples, evenly spaced over [-1,1]: CONTINENTALNESS_CURVE_SAMPLE_COUNT entries, or
+	 * VOXELGEN_FINE_CURVE_SAMPLES with the fine bake
+	 */
 	TArray<float> BakedHeightScaleCurve;
+
+	/**
+	 * The settings of this configuration that reshape the terrain beyond the continentalness curves' 32-sample bake (the
+	 * fine bake), as one line in a fixed order and format; empty when none is on. The save fingerprint's TerrainRegions
+	 * term is its CRC (FVoxelWorldModeFactory::MakeFingerprint).
+	 * @return The line: "FineCont=1" with the continentalness and its fine bake on; empty otherwise
+	 */
+	FString DescribeTerrainRegions() const;
 
 	// ==================== GPU Generation Data (Phase B) ====================
 	// Baked, GPU-uploadable mirror of the biome/height-rule/ore-vein data for the density compute shader.
@@ -249,6 +273,12 @@ public:
 	TArray<FVector4f> BakedGpuHeightRules;
 	/** Baked ore veins, flattened per-biome (each biome's OreStart/OreCount indexes into here). */
 	TArray<FVector4f> BakedGpuOreVeins;
+	/**
+	 * The tables the density shader reads when a fine or a region curve is on: VOXELGEN_CURVE_TABLE_COUNT tables of
+	 * VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4, in the tables' order (VOXELGEN_CURVE_TABLE_*); empty when
+	 * none is on. Built by BuildGpuData.
+	 */
+	TArray<FVector4f> BakedGpuCurveTables;
 
 	/** Element counts (records, not float4s) for the baked GPU arrays above. */
 	int32 BakedGpuBiomeCount = 0;

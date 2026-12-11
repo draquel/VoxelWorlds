@@ -26,6 +26,7 @@
 #include "VoxelColumnHeights.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelRelief3D.h"
+#include "VoxelCurveBake.h"
 #include "VoxelGenerationTestRequests.h"
 #include "RenderingThread.h"
 #include "RHI.h"             // GUsingNullRHI: GPU tests skip under -nullrhi
@@ -3372,6 +3373,210 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 	Caves->RemoveFromRoot();
 	IslandBiomes->RemoveFromRoot();
 	TestTrue(TEXT("GPU==CPU parity with the 3D relief, across LOD 0/1/2"), bAllPass);
+	return true;
+}
+
+namespace VoxelTerrainRegionsParity
+{
+	/** A case: its label, its request, and the biome configuration whose settings the case turns on */
+	struct FCase
+	{
+		const TCHAR* Label;
+		FVoxelNoiseGenerationRequest Request;
+		UVoxelBiomeConfiguration* Biomes;
+	};
+
+	/**
+	 * Turns a configuration's fine bake on or off and bakes its curves and its GPU data again.
+	 * @param Biomes The configuration
+	 * @param bFine The flag
+	 */
+	static void SetFine(UVoxelBiomeConfiguration* Biomes, bool bFine)
+	{
+		Biomes->bFineContinentalnessCurves = bFine;
+		Biomes->RebuildBakedCurves();
+		Biomes->BuildGpuData();
+	}
+
+	/**
+	 * The voxels the fine bake changes on the CPU over a request's chunks at LOD 0, 1 and 2 (the chunks the parity runs
+	 * over): the request with the fine bake against the same with the 32-sample bake. Leaves the fine bake on.
+	 * @param CPUGenerator An initialized CPU generator
+	 * @param Case The case
+	 * @return The voxels that differ in density, material, biome or metadata
+	 */
+	static int32 CountFineChanged(FVoxelCPUNoiseGenerator& CPUGenerator, const FCase& Case)
+	{
+		int32 Changed = 0;
+		for (const int32 LOD : { 0, 1, 2 })
+		{
+			FVoxelNoiseGenerationRequest Request = Case.Request;
+			Request.LODLevel = LOD;
+			TArray<FVoxelData> Fine, Coarse;
+			SetFine(Case.Biomes, true);
+			CPUGenerator.GenerateChunkCPU(Request, Fine);
+			SetFine(Case.Biomes, false);
+			CPUGenerator.GenerateChunkCPU(Request, Coarse);
+			SetFine(Case.Biomes, true);
+			if (Fine.Num() != Coarse.Num())
+			{
+				return 0;
+			}
+			for (int32 Index = 0; Index < Fine.Num(); ++Index)
+			{
+				const FVoxelData& A = Fine[Index];
+				const FVoxelData& B = Coarse[Index];
+				Changed += (A.Density != B.Density || A.MaterialID != B.MaterialID || A.BiomeID != B.BiomeID || A.Metadata != B.Metadata) ? 1 : 0;
+			}
+		}
+		return Changed;
+	}
+
+	/**
+	 * The fine plane's chunk: the first chunk, in rings of X and Y out to 8 from (0, 0), with at least 8 columns whose
+	 * heights with the fine bake and with the 32-sample bake differ by more than a voxel, at the Z of the chunk that holds
+	 * the median of those columns' midpoints.
+	 * @param Base The fine plane's request, its configuration's fine bake on
+	 * @param OutRequest The request found
+	 * @return Whether a chunk was found
+	 */
+	static bool FindFinePlaneChunk(const FVoxelNoiseGenerationRequest& Base, FVoxelNoiseGenerationRequest& OutRequest)
+	{
+		const FVoxelBiomeSnapshot Fine = FVoxelBiomeSnapshot::FromConfig(Base.BiomeConfiguration);
+		FVoxelBiomeSnapshot Coarse = Fine;
+		FVoxelCurveBake::Bake(Base.BiomeConfiguration->ContinentalnessHeightCurve, UVoxelBiomeConfiguration::CONTINENTALNESS_CURVE_SAMPLE_COUNT, 0.0f, Coarse.BakedHeightCurve);
+		FVoxelCurveBake::Bake(Base.BiomeConfiguration->ContinentalnessHeightScaleCurve, UVoxelBiomeConfiguration::CONTINENTALNESS_CURVE_SAMPLE_COUNT, 1.0f, Coarse.BakedHeightScaleCurve);
+		const FWorldModeTerrainParams Terrain(Base.SeaLevel, Base.HeightScale, Base.BaseHeight);
+		const double ChunkWorldSize = Base.ChunkSize * Base.VoxelSize;
+		for (int32 Ring = 0; Ring <= 8; ++Ring)
+		{
+			for (int32 DY = -Ring; DY <= Ring; ++DY)
+			{
+				for (int32 DX = -Ring; DX <= Ring; ++DX)
+				{
+					if (FMath::Max(FMath::Abs(DX), FMath::Abs(DY)) != Ring)
+					{
+						continue;
+					}
+					TArray<float> Midpoints;
+					for (int32 VY = 0; VY < Base.ChunkSize; ++VY)
+					{
+						for (int32 VX = 0; VX < Base.ChunkSize; ++VX)
+						{
+							const float X = static_cast<float>(Base.WorldOrigin.X + (DX * Base.ChunkSize + VX) * Base.VoxelSize);
+							const float Y = static_cast<float>(Base.WorldOrigin.Y + (DY * Base.ChunkSize + VY) * Base.VoxelSize);
+							const float HeightFine = FInfinitePlaneWorldMode::SampleTerrainHeight(X, Y, Terrain, Base.NoiseParams, &Fine);
+							const float HeightCoarse = FInfinitePlaneWorldMode::SampleTerrainHeight(X, Y, Terrain, Base.NoiseParams, &Coarse);
+							if (FMath::Abs(HeightFine - HeightCoarse) > Base.VoxelSize)
+							{
+								Midpoints.Add(0.5f * (HeightFine + HeightCoarse));
+							}
+						}
+					}
+					if (Midpoints.Num() < 8)
+					{
+						continue;
+					}
+					Midpoints.Sort();
+					FVoxelNoiseGenerationRequest Request = Base;
+					Request.ChunkCoord = FIntVector(DX, DY,
+						FMath::FloorToInt32((Midpoints[Midpoints.Num() / 2] - Base.WorldOrigin.Z) / ChunkWorldSize));
+					OutRequest = Request;
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+}
+
+// The fine bake of the continentalness curves on the GPU (UVoxelBiomeConfiguration::bFineContinentalnessCurves): with it
+// the density shader reads the two curves from the curve tables (TerrainRegions.ush) at 256 samples, as the CPU reads its
+// 256-sample arrays, at LOD 0/1/2 with the harness's default thresholds. The cases: fine_plane, the steep plane with an
+// equalised continentalness at frequency 0.0008 and a height curve that steps from 0 to 8,000 between 0.30 and 0.31, at a
+// chunk where the two bakes give other heights; fine_island, GPUvsCPUIslandBowlParity's first request with the flag;
+// fine_planet, GPUvsCPUSphericalParity's planet (without its caves) at the equator's surface chunk, its height curve a
+// step 0.01 wide at the continentalness there, 300 under and over the curve's value. A CPU run with the 32-sample bake
+// shows each case's fine bake changes at least 100 voxels over its chunks (non-vacuous).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUTerrainRegionsParityTest, "VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
+{
+	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
+
+	namespace Requests = VoxelGenerationTestRequests;
+	using namespace VoxelTerrainRegionsParity;
+	TArray<FCase> Cases;
+
+	// fine_plane
+	UVoxelBiomeConfiguration* PlaneBiomes = Requests::MakeFinePlaneBiomes();
+	SetFine(PlaneBiomes, true);
+	{
+		FVoxelNoiseGenerationRequest Plane;
+		const bool bFound = FindFinePlaneChunk(Requests::MakeFinePlaneRequest(PlaneBiomes), Plane);
+		TestTrue(TEXT("fine_plane: a chunk where the two bakes give other heights"), bFound);
+		if (bFound)
+		{
+			Cases.Add({ TEXT("fine_plane"), Plane, PlaneBiomes });
+		}
+	}
+
+	// fine_island
+	UVoxelBiomeConfiguration* IslandBiomes = Requests::MakeIslandBowlParityBiomes();
+	SetFine(IslandBiomes, true);
+	Cases.Add({ TEXT("fine_island"), Requests::MakeIslandBowlParityRequest(IslandBiomes), IslandBiomes });
+
+	// fine_planet: the step at the equator's continentalness, then the surface chunk there with the step
+	UVoxelBiomeConfiguration* PlanetBiomes = Requests::MakeSphericalParityBiomes();
+	UVoxelWorldConfiguration* Planet = Requests::MakeSphericalParityWorld(PlanetBiomes);
+	{
+		const FVector Direction(1.0, 0.0, 0.0);
+		const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(PlanetBiomes);
+		float Continentalness = 0.0f;
+		FSphericalPlanetWorldMode::ComputeEffectiveTerrainParams(Direction, Planet->WorldRadius,
+			FVoxelWorldModeFactory::MakePlanetTerrainParams(*Planet), Planet->NoiseParams, &Snapshot, Continentalness);
+		float Offset = 0.0f;
+		float ScaleMult = 1.0f;
+		Snapshot.GetContinentalnessTerrainParams(Continentalness, Offset, ScaleMult);
+		Requests::SetContinentalnessStep(PlanetBiomes, Continentalness - 0.005f, Continentalness + 0.005f, Offset - 300.0f, Offset + 300.0f);
+		SetFine(PlanetBiomes, true);
+		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(*Planet);
+		const FVector Origin = Planet->WorldOrigin;
+		const FVector Surface = Mode->GetSurfacePoint(Origin + Direction * Planet->WorldRadius, Planet->NoiseParams).Position;
+		const FVector Local = (Surface - Origin) / (Planet->ChunkSize * Planet->VoxelSize);
+		const FIntVector Chunk(FMath::FloorToInt(Local.X), FMath::FloorToInt(Local.Y), FMath::FloorToInt(Local.Z));
+		AddInfo(FString::Printf(TEXT("fine_planet: continentalness %.4f at the equator, the step %.0f to %.0f, chunk (%d, %d, %d)"),
+			Continentalness, Offset - 300.0f, Offset + 300.0f, Chunk.X, Chunk.Y, Chunk.Z));
+		Cases.Add({ TEXT("fine_planet"), Requests::MakeWorldRequest(*Planet, Chunk), PlanetBiomes });
+	}
+
+	// CPU with the fine bake against CPU with the 32-sample bake: the case exercises the fine bake
+	FVoxelCPUNoiseGenerator CPUGenerator;
+	CPUGenerator.Initialize();
+	for (const FCase& Case : Cases)
+	{
+		const int32 Changed = CountFineChanged(CPUGenerator, Case);
+		AddInfo(FString::Printf(TEXT("%s: chunk (%d, %d, %d), the fine bake changes %d voxels over LOD 0/1/2"), Case.Label,
+			Case.Request.ChunkCoord.X, Case.Request.ChunkCoord.Y, Case.Request.ChunkCoord.Z, Changed));
+		TestTrue(*FString::Printf(TEXT("%s: the fine bake changes at least 100 voxels"), Case.Label), Changed >= 100);
+	}
+	CPUGenerator.Shutdown();
+
+	FVoxelGPUNoiseGenerator GPUGenerator;
+	GPUGenerator.Initialize();
+	bool bAllPass = true;
+	for (const FCase& Case : Cases)
+	{
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Case.Request, *FString::Printf(TEXT("TerrainRegions %s"), Case.Label),
+			VoxelParityHarness::FParityThresholds(), { 0, 1, 2 });
+	}
+	GPUGenerator.Shutdown();
+	PlaneBiomes->RemoveFromRoot();
+	IslandBiomes->RemoveFromRoot();
+	PlanetBiomes->RemoveFromRoot();
+	Planet->RemoveFromRoot();
+	TestTrue(TEXT("GPU==CPU parity with the fine bake of the continentalness curves, across LOD 0/1/2"), bAllPass);
 	return true;
 }
 

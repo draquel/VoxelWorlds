@@ -1,0 +1,22 @@
+// Copyright Daniel Raquel. All Rights Reserved.
+//
+// The curve tables the density shader reads (UVoxelBiomeConfiguration::BakedGpuCurveTables): VOXELGEN_CURVE_TABLE_COUNT
+// tables of VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], four to a float4, in the order of the
+// VOXELGEN_CURVE_TABLE_* constants (FVoxelCurveBake bakes them on the CPU). References the global TerrainCurveTables
+// (GenerateVoxelDensity.usf).
+
+#pragma once
+
+#include "/Plugin/VoxelWorlds/Shared/VoxelGenerationShared.ush"
+
+/**
+ * One sample of a curve table.
+ *
+ * @param Table The table (VOXELGEN_CURVE_TABLE_*)
+ * @param Index The sample, 0 to VOXELGEN_FINE_CURVE_SAMPLES - 1
+ * @return The sample's value
+ */
+float GpuCurveTableSample(int Table, int Index)
+{
+    return TerrainCurveTables[Table * (VOXELGEN_FINE_CURVE_SAMPLES / 4) + Index / 4][Index % 4];
+}

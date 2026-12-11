@@ -11,6 +11,7 @@
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelNoiseTypes.h"
 #include "VoxelWorldConfiguration.h"
+#include "VoxelBiomeConfiguration.h"
 
 FWorldModeTerrainParams FVoxelWorldModeFactory::MakeTerrainParams(const UVoxelWorldConfiguration& Config)
 {
@@ -178,6 +179,16 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 	if (const FString TerrainShape = FVoxelTerrainShape::GetFingerprintTerm(Config); !TerrainShape.IsEmpty())
 	{
 		Params.Add(TerrainShape);
+	}
+	// Terrain regions (the terrain variety plan's relief per region): a world whose biome configuration reshapes the
+	// terrain beyond the continentalness curves' 32-sample bake (UVoxelBiomeConfiguration::DescribeTerrainRegions) has
+	// other voxels, so a save made without it, or with other settings, is refused. A world that has none has no term.
+	if (Config.BiomeConfiguration)
+	{
+		if (const FString Regions = Config.BiomeConfiguration->DescribeTerrainRegions(); !Regions.IsEmpty())
+		{
+			Params.Add(FString::Printf(TEXT("TerrainRegions=1:%08X"), FCrc::StrCrc32(*Regions)));
+		}
 	}
 
 	FVoxelWorldFingerprint Fingerprint;

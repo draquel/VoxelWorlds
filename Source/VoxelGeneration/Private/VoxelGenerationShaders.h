@@ -75,9 +75,13 @@ public:
 		SHADER_PARAMETER(int32, ContinentalnessSeed)
 		SHADER_PARAMETER(float, ContinentalnessFrequency)
 		SHADER_PARAMETER(int32, ContinentalnessEqualize)
+		// The baked curves' sample count: 32 reads the two arrays below, VOXELGEN_FINE_CURVE_SAMPLES the curve tables' first two
 		SHADER_PARAMETER(int32, ContinentalnessCurveSamples)
 		SHADER_PARAMETER_SCALAR_ARRAY(float, ContinentalnessHeightCurve, [32])
 		SHADER_PARAMETER_SCALAR_ARRAY(float, ContinentalnessHeightScaleCurve, [32])
+		// The curve tables (UVoxelBiomeConfiguration::BakedGpuCurveTables; TerrainRegions.ush): VOXELGEN_CURVE_TABLE_COUNT tables
+		// of VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4; a stand-in when no fine or region curve is on
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, TerrainCurveTables)
 		// Water level parameters
 		SHADER_PARAMETER(int32, WaterLevelEnabled)
 		SHADER_PARAMETER(float, WaterLevelHeight)

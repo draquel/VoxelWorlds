@@ -5,6 +5,7 @@
 #include "VoxelCore.h"
 #include "VoxelMaterialRegistry.h"
 #include "VoxelBiomeDefinition.h"
+#include "VoxelCurveBake.h"
 
 #if WITH_EDITOR
 #include "Misc/DataValidation.h"
@@ -233,20 +234,22 @@ void UVoxelBiomeConfiguration::ScaleContinentalnessHeights(float Factor)
 
 void UVoxelBiomeConfiguration::RebuildBakedCurves()
 {
-	const int32 N = CONTINENTALNESS_CURVE_SAMPLE_COUNT;
-	BakedHeightCurve.SetNum(N);
-	BakedHeightScaleCurve.SetNum(N);
+	const int32 N = bFineContinentalnessCurves ? VOXELGEN_FINE_CURVE_SAMPLES : CONTINENTALNESS_CURVE_SAMPLE_COUNT;
 
-	const FRichCurve* HeightCurve = ContinentalnessHeightCurve.GetRichCurveConst();
-	const FRichCurve* ScaleCurve = ContinentalnessHeightScaleCurve.GetRichCurveConst();
-
-	for (int32 i = 0; i < N; ++i)
+	// A curve with no keys bakes to what its Eval gives at any time (its default value, else 0), as the bake has always
+	// done; a missing curve to 0 for the offset and 1 for the multiplier.
+	auto MissingValue = [](const FRuntimeFloatCurve& Curve, float NoCurveValue)
 	{
-		// Evenly space samples across [-1, 1]
-		const float T = -1.0f + 2.0f * static_cast<float>(i) / static_cast<float>(N - 1);
-		BakedHeightCurve[i] = HeightCurve ? HeightCurve->Eval(T) : 0.0f;
-		BakedHeightScaleCurve[i] = ScaleCurve ? ScaleCurve->Eval(T) : 1.0f;
-	}
+		const FRichCurve* Rich = Curve.GetRichCurveConst();
+		return Rich ? Rich->Eval(0.0f) : NoCurveValue;
+	};
+	FVoxelCurveBake::Bake(ContinentalnessHeightCurve, N, MissingValue(ContinentalnessHeightCurve, 0.0f), BakedHeightCurve);
+	FVoxelCurveBake::Bake(ContinentalnessHeightScaleCurve, N, MissingValue(ContinentalnessHeightScaleCurve, 1.0f), BakedHeightScaleCurve);
+}
+
+FString UVoxelBiomeConfiguration::DescribeTerrainRegions() const
+{
+	return (bEnableContinentalness && bFineContinentalnessCurves) ? FString(TEXT("FineCont=1")) : FString();
 }
 
 void UVoxelBiomeConfiguration::BuildGpuData()
@@ -288,6 +291,19 @@ void UVoxelBiomeConfiguration::BuildGpuData()
 	{
 		BakedGpuHeightRules.Add(FVector4f(Rule.MinHeight, Rule.MaxHeight, Rule.MaxDepthBelowSurface, static_cast<float>(Rule.MaterialID)));
 		BakedGpuHeightRules.Add(FVector4f(Rule.bSurfaceOnly ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f));
+	}
+
+	// The curve tables: with the fine bake, the two continentalness curves in their tables; the others zero
+	BakedGpuCurveTables.Reset();
+	if (bFineContinentalnessCurves && BakedHeightCurve.Num() == VOXELGEN_FINE_CURVE_SAMPLES && BakedHeightScaleCurve.Num() == VOXELGEN_FINE_CURVE_SAMPLES)
+	{
+		constexpr int32 Float4sPerTable = VOXELGEN_FINE_CURVE_SAMPLES / 4;
+		BakedGpuCurveTables.SetNumZeroed(VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable);
+		for (int32 i = 0; i < VOXELGEN_FINE_CURVE_SAMPLES; ++i)
+		{
+			BakedGpuCurveTables[VOXELGEN_CURVE_TABLE_CONT_OFFSET * Float4sPerTable + i / 4][i % 4] = BakedHeightCurve[i];
+			BakedGpuCurveTables[VOXELGEN_CURVE_TABLE_CONT_SCALE * Float4sPerTable + i / 4][i % 4] = BakedHeightScaleCurve[i];
+		}
 	}
 
 	BakedGpuBiomeCount = Biomes.Num();
