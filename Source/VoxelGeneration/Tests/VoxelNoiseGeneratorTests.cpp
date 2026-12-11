@@ -3082,10 +3082,11 @@ namespace VoxelRelief3DParity
 // relief's field over its gradient's length, the materials the depth under the relief's surface and the caves the depth
 // under the lowest ground the relief can make (Relief3D.ush), as the CPU generator does (FVoxelRelief3D), at LOD 0/1/2
 // with the harness's default thresholds. The cases: the material request's plane 1,000 km out at a voxel size of 75, the
-// region mask's edge, a zone and a line, a valley's floor, a lake, the steep plane with caves and water, the island's
-// edge, and the plane with a negative bias, a pull, a vertical scale and the slope weight at a voxel size of 100. A CPU
-// run without the relief shows each case's relief changes at least 2 % of its voxels (non-vacuous); the zone and line,
-// the valley and the lake cases' keep tables hold a column at 0 and one over 0.5.
+// region mask's edge, a zone and a line, a zone of strength 0 (a POI with no pad), a valley's floor, a lake, the steep
+// plane with caves and water, the island's edge, and the plane with a negative bias, a pull, a vertical scale and the
+// slope weight at a voxel size of 100. A CPU run without the relief shows each case's relief changes at least 2 % of its
+// voxels (non-vacuous); the zone and line, the strength-0 zone, the valley and the lake cases' keep tables hold a column
+// at 0 and one over 0.5.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPURelief3DParityTest, "VoxelWorlds.Generation.GPUvsCPURelief3DParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -3142,6 +3143,15 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 		const FVector Corner = ZoneLine.GetChunkWorldPosition();
 		ZoneLine.Conditioning.Zones.Add(FVoxelConditioningZone(FVector2D(Corner.X, Corner.Y), 800.0f, 1200.0f, 500.0f, 1.0f));
 		Cases.Add({ TEXT("zone_line"), ZoneLine, true });
+	}
+
+	// zone_no_pad: plain with a zone of strength 0 at its chunk's origin corner, as the POI plugin gives a POI with no pad on
+	// a relief world: no height moves, the relief is kept off by the zone's profile
+	{
+		FVoxelNoiseGenerationRequest NoPad = Plain;
+		const FVector Corner = NoPad.GetChunkWorldPosition();
+		NoPad.Conditioning.Zones.Add(FVoxelConditioningZone(FVector2D(Corner.X, Corner.Y), 800.0f, 1200.0f, 0.0f, 0.0f));
+		Cases.Add({ TEXT("zone_no_pad"), NoPad, true });
 	}
 
 	// valley: GPUvsCPUValleyParity's "Valley floor 1" segment; its chunk keeps nothing (the floor's keep is 0 on every

@@ -20,6 +20,7 @@
 #include "VoxelValleyNetwork.h"
 #include "VoxelSurfaceQuery.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveQuery.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelGenerationTestRequests.h"
@@ -31,13 +32,15 @@
 //
 // - Generation.Relief3D.Fingerprint: a world with the relief on, on a smooth plane or island, has a term of its own,
 //   different from the steep-face flag's; the relief off, or with no amplitude, is the plain world; a planet and a block
-//   world have no term; the flag's term is unchanged.
+//   world have no term; the flag's term is unchanged; two worlds differing in FarFieldRockShare alone (the far field's
+//   look, no voxel) have the same generation hash and fingerprint.
 // - Generation.Relief3D.Params: the relief reaches the request and the world mode, with the flag, on the same worlds;
 //   the parameters resolved from the settings; an amplitude past the reach limit is clamped, with a warning.
 // - Generation.Relief3D.Keep.*: the keep weight (what stands on the height takes the relief's amplitude to 0): its four
 //   terms, and per kind (a zone, a line, a valley, a water body) the chunk's table against the point form.
 // - Generation.Relief3D.ColumnAmplitudes.Product: a column's amplitude is the product of every weight and the keep.
-// - Generation.Relief3D.Defaults: the settings' defaults have the slope weight on with its floor at 0.5 (D231); a world
+// - Generation.Relief3D.Defaults: the settings' defaults have the slope weight on with its floor at 0.5 (D231) and the
+//   far field's rock share at 0 (D224); a world
 //   whose asset turns the relief on and names nothing else gets them, and on the steep plane where the region mask is 1
 //   a gentle column (a slope up to SlopeWeightStart) takes half the amplitude, a column at SlopeWeightFull or past it all.
 //   Every other test names the slope weight's values it generates with (off, or on with its floor at 0.25, the defaults
@@ -46,7 +49,9 @@
 // The field and the density on the CPU, on the relief plane (MakeReliefPlane: chunks X, Y 0..1, every layer the band
 // reaches):
 // - Generation.Relief3D.Field: the band, the field and the gradient's divisor on given values; the band's edges keep
-//   their solidity at the noise's extremes with a bias of 1 and of -1.
+//   their solidity at the noise's extremes with a bias of 1 and of -1; the field is 0 at MeanSurfaceZ with the noise at
+//   0 for positive and negative biases with a pull of 1.5, MeanSurfaceZ is the height with a bias of 0 and reads a pull
+//   of 0 as 1.
 // - Generation.Relief3D.OutsideBandIdentical: every voxel outside its column's band is the steep-face density's alone;
 //   at least 5 % of those in it differ; with a zone, every voxel of a column of amplitude 0 is the steep-face density's.
 // - Generation.Relief3D.SurfaceInsideBand: farther than the reach over the height is air, under it solid (bias 0, 1, -1).
@@ -88,7 +93,12 @@
 //   first. "[ReliefStats] <case> ..." gives each relief case's live columns, columns of keep 0 (and with the valleys
 //   alone), voxels in the band and noise samples a chunk; "[ReliefStats] plane_world sample: ...
 //   sample_mask_live_share=<share>" the region mask's share over the plane_world sample's columns; and "[ReliefStats]
-//   mask_live_share=<share> mask_mean=<mean>" the default region mask over a 480,000 uu square.
+//   mask_live_share=<share> mask_mean=<mean>" the default region mask over a 480,000 uu square. "[ReliefTopTiming]
+//   get_relief_top us=<mean>" and "[ReliefTopTiming] get_generated_surface us=<mean>": the mean microseconds of a
+//   FVoxelSurfaceQuery::GetReliefTop call and of a GetGeneratedSurface call over 10,000 columns of the slopemid world
+//   (a 100 x 100 lattice one every 4,560 uu), with the share of those columns that have the relief.
+//   "[SampleSurfaceTiming] <height|top> run=<n> us=<mean>": FVoxelSurfaceQuery::SampleSurfacePoint over the same columns
+//   with the relief-top argument unset (height) and set (top), five runs each, interleaved.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRelief3DTest
@@ -319,6 +329,10 @@ bool FVoxelRelief3DFingerprintTest::RunTest(const FString& Parameters)
 	const UVoxelWorldConfiguration* ReliefOffConfig = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, ReliefOff);
 	const UVoxelWorldConfiguration* ReliefZero = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
 		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.Amplitude = 0.0f; });
+	const UVoxelWorldConfiguration* ReliefRockShare0 = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
+		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.FarFieldRockShare = 0.0f; });
+	const UVoxelWorldConfiguration* ReliefRockShare1 = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring,
+		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.FarFieldRockShare = 1.0f; });
 	const UVoxelWorldConfiguration* ReliefPlanet = MakeConfig(EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, ReliefOn);
 	const UVoxelWorldConfiguration* ReliefCubic = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::Cubic, ReliefOn);
 
@@ -338,6 +352,12 @@ bool FVoxelRelief3DFingerprintTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("another water margin is another world"), FRelief.Matches(FReliefMargin400));
 	TestTrue(TEXT("relief off in the asset: the plain world's fingerprint"), FReliefOff.Matches(FPlain));
 	TestTrue(TEXT("amplitude 0: the plain world's fingerprint"), FReliefZero.Matches(FPlain));
+	// The far field's rock share changes no voxel (D224 (a)): two worlds differing in it alone share their hash and saves
+	TestEqual(TEXT("the far field's rock share is not in the generation hash"),
+		ReliefRockShare0->TerrainShapeConfiguration->Settings.GetGenerationHash(), ReliefRockShare1->TerrainShapeConfiguration->Settings.GetGenerationHash());
+	TestTrue(TEXT("the far field's rock share is not in the fingerprint"),
+		FVoxelWorldModeFactory::MakeFingerprint(*ReliefRockShare0).Matches(FVoxelWorldModeFactory::MakeFingerprint(*ReliefRockShare1)));
+	TestTrue(TEXT("the default share's world is the same world"), FVoxelWorldModeFactory::MakeFingerprint(*ReliefRockShare0).Matches(FRelief));
 	TestEqual(TEXT("the generation version does not move"), FRelief.GenerationVersion, FVoxelWorldModeFactory::GenerationVersion);
 	TestTrue(TEXT("a planet has no term"), FVoxelTerrainShape::GetFingerprintTerm(*ReliefPlanet).IsEmpty());
 	TestTrue(TEXT("a block world has no term"), FVoxelTerrainShape::GetFingerprintTerm(*ReliefCubic).IsEmpty());
@@ -584,6 +604,9 @@ bool FVoxelRelief3DDefaultsTest::RunTest(const FString& Parameters)
 	const FVoxelTerrainShapeSettings ShapeDefaults;
 	TestTrue(TEXT("a terrain shape's relief takes the same defaults"),
 		ShapeDefaults.Relief3D.bSlopeWeight && ShapeDefaults.Relief3D.MinSlopeWeight == 0.5f);
+	// The far field's rock share is 0 by default (D224 (a), decided with the default at 0)
+	TestEqual(TEXT("the far field's rock share is 0 by default"), Defaults.FarFieldRockShare, 0.0f);
+	TestEqual(TEXT("a terrain shape's relief takes the same rock share"), ShapeDefaults.Relief3D.FarFieldRockShare, 0.0f);
 
 	// The path a world takes: an asset that turns the relief on and names nothing else, resolved by MakeParams
 	const UVoxelWorldConfiguration* Config = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, ReliefOn);
@@ -591,6 +614,7 @@ bool FVoxelRelief3DDefaultsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the world's relief has the region mask"), Params.bEnabled && Params.bRegionMask);
 	TestTrue(TEXT("the world's relief has the slope weight"), Params.bSlopeWeight);
 	TestEqual(TEXT("the world's slope weight floor"), Params.MinSlopeWeight, 0.5f);
+	TestEqual(TEXT("the world's far-field rock share"), Params.FarFieldRockShare, 0.0f);
 
 	// A column's amplitude as a chunk builds it (FVoxelColumnHeights), on the steep plane's hills, where the region mask
 	// is 1: half the amplitude on gentle ground (a slope up to SlopeWeightStart), all of it at SlopeWeightFull or past it.
@@ -986,6 +1010,25 @@ bool FVoxelRelief3DFieldTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("no amplitude, no band"), FVoxelRelief3D::InBand(R, 500.f, 500.f, 0.f));
 	TestEqual(TEXT("under the height"), FVoxelRelief3D::Field(R, 500.f, 300.f, 1000.f, -0.5f), -300.f);
 	TestEqual(TEXT("over the height, pulled"), FVoxelRelief3D::Field(R, 500.f, 600.f, 1000.f, 0.5f), 300.f);
+	// The mean surface: Field's zero with the noise at 0, for a positive and a negative bias, with a pull other than 1
+	for (const float MeanBias : { 0.5f, -0.5f, 0.3f, -0.8f })
+	{
+		FVoxelRelief3DParams M = R;
+		M.Bias = MeanBias;
+		M.AboveHeightPull = 1.5f;
+		const float MeanZ = FVoxelRelief3D::MeanSurfaceZ(M, 500.f, 1800.f);
+		TestEqual(FString::Printf(TEXT("bias %g, pull 1.5: the field is 0 at the mean surface (Z %g)"), MeanBias, MeanZ),
+			FVoxelRelief3D::Field(M, 500.f, MeanZ, 1800.f, 0.0f), 0.0f, 1e-3f);
+		TestTrue(FString::Printf(TEXT("bias %g: the mean surface is on the bias's side of the height"), MeanBias), (MeanZ - 500.f) * MeanBias > 0.0f);
+	}
+	{
+		FVoxelRelief3DParams M = R;
+		M.Bias = 0.0f;
+		TestEqual(TEXT("bias 0: the mean surface is the height"), FVoxelRelief3D::MeanSurfaceZ(M, 123.456f, 1800.f), 123.456f);
+		M.Bias = 0.5f;
+		M.AboveHeightPull = 0.0f;
+		TestEqual(TEXT("a pull of 0 is read as 1, not divided by"), FVoxelRelief3D::MeanSurfaceZ(M, 500.f, 1000.f), 1000.f);
+	}
 	TestEqual(TEXT("flat ground, no noise slope"), FVoxelRelief3D::GradientDivisor(FVector3f(0.f, 0.f, -1.f)), 1.0f);
 	TestEqual(TEXT("a zero gradient is clamped"), FVoxelRelief3D::GradientDivisor(FVector3f::ZeroVector), 0.25f);
 	TestEqual(TEXT("a steep one is clamped"), FVoxelRelief3D::GradientDivisor(FVector3f(20.f, 0.f, -1.f)), 8.06226f, 1e-4f);
@@ -2299,6 +2342,96 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 			LogReliefStats(TEXT("plane_world_masked_relief"), WorldRelief, WorldChunks);
 			LogReliefStats(TEXT("plane_world_slope_relief"), WorldSlope, WorldChunks);
 			LogReliefStats(TEXT("plane_world_slopemid_relief"), WorldSlopeMid, WorldChunks);
+
+			// The relief's top on a column against the generated height, on the default relief world (slopemid: the
+			// slope weight on with its floor at 0.5, the region mask on): 10,000 columns on a 100 x 100 lattice one every
+			// 4,560 uu (the plane_world sample's square), each function over all of them once untimed, then timed.
+			// "[ReliefTopTiming] <function> us=<mean microseconds a call> columns=<n> live_share=<share with the relief>"
+			{
+				const TSharedRef<FInfinitePlaneWorldMode> TopMode = MakeShared<FInfinitePlaneWorldMode>(
+					FWorldModeTerrainParams(WorldSlopeMid.SeaLevel, WorldSlopeMid.HeightScale, WorldSlopeMid.BaseHeight));
+				TopMode->SetRelief3D(WorldSlopeMid.Relief3D);
+				const FVoxelWaterLevels TopWater = WorldSlopeMid.bEnableWaterLevel
+					? FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(WorldSlopeMid.WaterLevel)) : FVoxelWaterLevels();
+				constexpr int32 TopLattice = 100;
+				constexpr double TopSpacing = 4560.0;
+				TArray<FVector2D> TopColumns;
+				for (int32 Y = 0; Y < TopLattice; ++Y)
+				{
+					for (int32 X = 0; X < TopLattice; ++X)
+					{
+						TopColumns.Add(FVector2D(X * TopSpacing + 37.5, Y * TopSpacing + 12.5));
+					}
+				}
+				const float TopVoxelSize = WorldSlopeMid.VoxelSize;
+				// The sums keep the calls from being optimised away and are logged with the means
+				double TopSum = 0.0;
+				int32 TopLive = 0;
+				auto RunTops = [&]()
+				{
+					for (const FVector2D& Column : TopColumns)
+					{
+						const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefTop(*TopMode, Column.X, Column.Y, TopVoxelSize,
+							WorldSlopeMid.NoiseParams, nullptr, TopWater, WorldSlopeMid.WorldOrigin.Z);
+						TopSum += Top.Z;
+						TopLive += Top.Amplitude > 0.0f ? 1 : 0;
+					}
+				};
+				double HeightSum = 0.0;
+				auto RunHeights = [&]()
+				{
+					for (const FVector2D& Column : TopColumns)
+					{
+						HeightSum += FVoxelSurfaceQuery::GetGeneratedSurface(*TopMode, FVector(Column.X, Column.Y, 0.0), WorldSlopeMid.NoiseParams, nullptr).Position.Z;
+					}
+				};
+				RunTops();
+				RunHeights();
+				TopLive = 0;
+				double TopStart = FPlatformTime::Seconds();
+				RunTops();
+				const double TopUs = (FPlatformTime::Seconds() - TopStart) * 1.0e6 / TopColumns.Num();
+				TopStart = FPlatformTime::Seconds();
+				RunHeights();
+				const double HeightUs = (FPlatformTime::Seconds() - TopStart) * 1.0e6 / TopColumns.Num();
+				const double LiveShare = static_cast<double>(TopLive) / TopColumns.Num();
+				UE_LOG(LogTemp, Display, TEXT("[ReliefTopTiming] get_relief_top us=%.3f columns=%d live_share=%.4f sum=%.1f"), TopUs, TopColumns.Num(), LiveShare, TopSum);
+				UE_LOG(LogTemp, Display, TEXT("[ReliefTopTiming] get_generated_surface us=%.3f columns=%d live_share=%.4f sum=%.1f"), HeightUs, TopColumns.Num(), LiveShare, HeightSum);
+
+				// A whole surface sample (the PCG sampler's fallback beyond the loaded chunks, QuerySurfacePoint's Generated rung):
+				// FVoxelSurfaceQuery::SampleSurfacePoint at the height (the argument unset, the before) and at the relief's top
+				// (the grid origin Z set), over the same 10,000 columns; five runs each, interleaved (height, top, height, ...)
+				// after one untimed run of each, so the two arms share the machine's state.
+				// "[SampleSurfaceTiming] <arm> run=<n> us=<mean microseconds a sample> columns=<n>" (the relief's share of the columns is get_relief_top's live_share)
+				{
+					const FVoxelBiomeSnapshot TopBiomes = FVoxelBiomeSnapshot::FromConfig(WorldSlopeMid.BiomeConfiguration);
+					double SampleSum = 0.0;
+					auto RunSamples = [&](bool bTop)
+					{
+						for (const FVector2D& Column : TopColumns)
+						{
+							const FVoxelSurfaceSample Sample = FVoxelSurfaceQuery::SampleSurfacePoint(*TopMode, FVector(Column.X, Column.Y, 0.0), TopVoxelSize,
+								WorldSlopeMid.NoiseParams, TopBiomes, TopWater, nullptr,
+								bTop ? TOptional<double>(WorldSlopeMid.WorldOrigin.Z) : TOptional<double>());
+							SampleSum += Sample.Position.Z + Sample.SlopeDegrees + Sample.MaterialID;
+						}
+					};
+					RunSamples(false);
+					RunSamples(true);
+					for (int32 Run = 1; Run <= 5; ++Run)
+					{
+						for (const bool bTop : { false, true })
+						{
+							const double SampleStart = FPlatformTime::Seconds();
+							RunSamples(bTop);
+							const double SampleUs = (FPlatformTime::Seconds() - SampleStart) * 1.0e6 / TopColumns.Num();
+							UE_LOG(LogTemp, Display, TEXT("[SampleSurfaceTiming] %s run=%d us=%.3f columns=%d sum=%.1f"),
+								bTop ? TEXT("top") : TEXT("height"), Run, SampleUs, TopColumns.Num(), SampleSum);
+						}
+					}
+				}
+			}
+
 			if (bFlagFirst)
 			{
 				TimeCase(TEXT("plane_live_nocaves_slopedensity"), WithoutCaves(WithRelief(Live, false)), LiveChunks);
@@ -2965,6 +3098,150 @@ bool FVoxelRelief3DFloatingComponentsTest::RunTest(const FString& Parameters)
 	Anchored[Index(4, 4, 4)] = 0;
 	Anchored[Index(1, 1, 0)] = 1;
 	TestEqual(TEXT("an anchor in the ground holds nothing else"), FVoxelRelief3D::FindFloatingComponents(Solid, Size, Anchored, Components), 2);
+	return true;
+}
+
+namespace VoxelRelief3DTest
+{
+	/** What CaveViewMatchesGeneration counts over the voxels under the lowest relief ground */
+	struct FCaveViewCounts
+	{
+		/** Columns whose amplitude is over 0 that were compared */
+		int32 Columns = 0;
+		/** Voxels compared: under the lowest ground the relief can make in their column, less a margin */
+		int64 Compared = 0;
+		/** Compared voxels the generated chunk carved to air */
+		int64 GeneratedCave = 0;
+		/** Compared voxels the view says are air (its carve takes the full density under the threshold) */
+		int64 ViewCave = 0;
+		/** Compared voxels where the view and the chunk disagree */
+		int64 Disagree = 0;
+	};
+
+	/**
+	 * Compares the editor's cave view (FVoxelCaveQuery::SampleCaveDensityAt, as the Cave Presence field calls it: the column's
+	 * amplitude from GetReliefColumnAmplitude with no conditioning and no water) with the generated chunks' cave-carved voxels,
+	 * at the voxels under the lowest ground the relief can make in their column (above it the air may be the relief's own)
+	 * that the chunk without caves holds at the full density, so the carve alone decides whether each is air.
+	 * @param Generator An initialised CPU generator
+	 * @param Base The request (its relief and its caves on)
+	 * @param bPassRelief Whether the view is given the amplitude and the relief (false: today's call, the vertical depth)
+	 * @param Out The counts
+	 * @return Whether every chunk generated
+	 */
+	bool CountCaveViewAgreement(FVoxelCPUNoiseGenerator& Generator, const FVoxelNoiseGenerationRequest& Base, bool bPassRelief,
+		FCaveViewCounts& Out)
+	{
+		const int32 N = Base.ChunkSize;
+		const float VoxelSize = Base.VoxelSize;
+		FInfinitePlaneWorldMode Mode(FWorldModeTerrainParams(Base.SeaLevel, Base.HeightScale, Base.BaseHeight));
+		Mode.SetRelief3D(Base.Relief3D);
+		const FVoxelRelief3DParams* Relief = Mode.GetRelief3D();
+		const FVoxelWaterLevels NoWater;
+		TSet<FIntPoint> Seen;
+		return ForEachFieldChunk(Generator, Base,
+			[&](const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, const TArray<FVoxelData>& Voxels)
+			{
+				const FVector Origin = Request.GetChunkWorldPosition();
+				FVoxelNoiseGenerationRequest NoCavesRequest = Request;
+				NoCavesRequest.bEnableCaves = false;
+				TArray<FVoxelData> NoCaves;
+				if (!Generator.GenerateChunkCPU(NoCavesRequest, NoCaves) || NoCaves.Num() != N * N * N)
+				{
+					++Out.Disagree;
+					return;
+				}
+				for (int32 Y = 0; Y < N; ++Y)
+				{
+					for (int32 X = 0; X < N; ++X)
+					{
+						const double WorldX = Origin.X + X * VoxelSize;
+						const double WorldY = Origin.Y + Y * VoxelSize;
+						// The view's inputs, as the field forms them
+						const float Height = FVoxelSurfaceQuery::GetSurfaceHeight(Mode, static_cast<float>(WorldX), static_cast<float>(WorldY), Request.NoiseParams);
+						const float Amplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(Mode, WorldX, WorldY, VoxelSize, Request.NoiseParams, nullptr, NoWater);
+						if (Amplitude <= 0.0f)
+						{
+							continue;
+						}
+						const bool bFirst = !Seen.Contains(FIntPoint(Request.ChunkCoord.X * N + X, Request.ChunkCoord.Y * N + Y));
+						if (bFirst)
+						{
+							Seen.Add(FIntPoint(Request.ChunkCoord.X * N + X, Request.ChunkCoord.Y * N + Y));
+							++Out.Columns;
+						}
+						// The lowest ground the relief can make here, less two voxels so the density's ramp at that ground is not compared
+						const float LowestGround = Height - Amplitude * (1.0f - Request.Relief3D.Bias) - 2.0f * VoxelSize;
+						for (int32 Z = 0; Z < N; ++Z)
+						{
+							const float WorldZ = VoxelZ(Request, Z);
+							const int32 Index = X + Y * N + Z * N * N;
+							// Under the lowest ground, and solid to the full density with no caves (the same chunk without them), so the
+							// carve is the only thing that can open the voxel
+							if (WorldZ >= LowestGround || NoCaves[Index].Density < 255)
+							{
+								continue;
+							}
+							const float Carve = FVoxelCaveQuery::SampleCaveDensityAt(FVector(WorldX, WorldY, WorldZ), Height, VoxelSize, 0,
+								Request.CaveConfiguration, Request.NoiseParams.Seed, false, bPassRelief ? Amplitude : 0.0f, bPassRelief ? Relief : nullptr);
+							// The generator's rule: the carve takes Carve * 255 off the density, and a voxel under the threshold is air
+							const uint8 ViewDensity = static_cast<uint8>(FMath::Clamp(255.0f - Carve * 255.0f, 0.0f, 255.0f));
+							const bool bView = ViewDensity < VOXEL_SURFACE_THRESHOLD;
+							const bool bGenerated = Voxels[Index].Density < VOXEL_SURFACE_THRESHOLD;
+							++Out.Compared;
+							Out.GeneratedCave += bGenerated ? 1 : 0;
+							Out.ViewCave += bView ? 1 : 0;
+							Out.Disagree += bView != bGenerated ? 1 : 0;
+						}
+					}
+				}
+			}, 4);
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DCaveViewMatchesGenerationTest,
+	"VoxelWorlds.Generation.Relief3D.CaveViewMatchesGeneration",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DCaveViewMatchesGenerationTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	namespace Requests = VoxelGenerationTestRequests;
+	// The caves parity request (caves on, every layer opening at 16 voxels with no fade) over the relief plane's relief at the
+	// settings' defaults: amplitude 1800, wavelength 3300, the slope weight on with its floor at 0.5 (D231)
+	Requests::FHeldRequest Held = Requests::MakePlaneCaves();
+	if (!Held.Request.CaveConfiguration)
+	{
+		AddError(TEXT("the caves request carries no cave configuration"));
+		return false;
+	}
+	for (FCaveLayerConfig& Layer : Held.Request.CaveConfiguration->CaveLayers)
+	{
+		Layer.MinDepth = 16.0f;
+		Layer.DepthFadeWidth = 0.0f;
+	}
+	FVoxelRelief3DParams Relief = Requests::MakeReliefPlane().Relief3D;
+	Relief.bSlopeWeight = true;
+	Relief.MinSlopeWeight = 0.5f;
+	Held.Request.Relief3D = Relief;
+	Held.Request.bSlopeCorrectedDensity = true;
+
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	FCaveViewCounts View;
+	// The control: today's call (no amplitude, no relief) reads the vertical depth, so on a relief column it disagrees with the chunk
+	FCaveViewCounts Control;
+	const bool bViewGenerated = CountCaveViewAgreement(Generator, Held.Request, true, View);
+	const bool bControlGenerated = CountCaveViewAgreement(Generator, Held.Request, false, Control);
+	Generator.Shutdown();
+	AddInfo(FString::Printf(TEXT("%d relief columns, %lld voxels compared under the lowest ground: the chunks carved %lld, the view (relief passed) %lld, %lld disagreements; the view without the relief %lld, %lld disagreements"),
+		View.Columns, View.Compared, View.GeneratedCave, View.ViewCave, View.Disagree, Control.ViewCave, Control.Disagree));
+	TestTrue(TEXT("generation succeeds"), bViewGenerated && bControlGenerated);
+	TestTrue(FString::Printf(TEXT("at least 50 relief columns compared (%d)"), View.Columns), View.Columns >= 50);
+	TestTrue(FString::Printf(TEXT("voxels were compared (%lld)"), View.Compared), View.Compared > 0);
+	TestTrue(FString::Printf(TEXT("the chunks carved caves in the compared voxels (%lld): a comparison with no cave proves nothing"), View.GeneratedCave), View.GeneratedCave >= 200);
+	TestEqual(TEXT("the view agrees with the chunks at every compared voxel"), View.Disagree, static_cast<int64>(0));
+	TestTrue(FString::Printf(TEXT("the control: the view without the relief disagrees with the chunks (%lld), so the test sees the defect"), Control.Disagree), Control.Disagree > 0);
 	return true;
 }
 

@@ -808,8 +808,8 @@ writes them from a control file's `terrain_shape.relief3d`.
   `AboveHeightPull` 1.5 (clamped to 1..4); `SeedOffset` 7919, added to the world's noise seed (the mask's seed is one
   more). The region mask, on: `bRegionMask`, `MaskWavelength` 60000 uu, `MaskThreshold` 0.55, `MaskFade` 0.1. The slope
   weight, on: `bSlopeWeight`, `SlopeWeightStart` 0.5, `SlopeWeightFull` 1.5, `MinSlopeWeight` 0.5. `WaterMargin` 800
-  uu. `bSuppressUnderSea`, off. The reach, Amplitude x (1 + |Bias|), is at most 64 voxels
-  (`VOXELGEN_RELIEF_MAX_REACH_VOXELS`): a larger amplitude is cut to it, and `FVoxelWorldModeFactory::Create` logs a
+  uu. `bSuppressUnderSea`, off. `FarFieldRockShare` 0, the far field's rock (D224; "What reads the relief", below).
+  The reach, Amplitude x (1 + |Bias|), is at most 64 voxels (`VOXELGEN_RELIEF_MAX_REACH_VOXELS`): a larger amplitude is cut to it, and `FVoxelWorldModeFactory::Create` logs a
   warning once. The default is the region mask with the slope weight, its floor at 0.5 (D231, 2026-12-10): with the
   mask alone gentle ground in an outcrop region takes the whole amplitude and leaves about 25 pieces of rock a square
   kilometre hanging in the air. The floor, `MinSlopeWeight`, is the share of the amplitude gentle ground keeps, and it
@@ -894,17 +894,79 @@ writes them from a control file's `terrain_shape.relief3d`.
   the relief's ground.
 - **The CPU and the GPU** run the same arithmetic in the same order (`Relief3D.ush`, `GPU_PIPELINE.md`;
   `Generation.GPUvsCPURelief3DParity`).
-- **Saves.** Every member of the settings is part of the terrain shape's line (`FVoxelRelief3DSettings::DescribeGeneration`),
-  so the fingerprint's `TerrainShape` term changes with any of them and a save made with other settings is refused; an
+- **Saves.** Every member of the settings but `FarFieldRockShare` (the far field's look, no voxel) is part of the
+  terrain shape's line (`FVoxelRelief3DSettings::DescribeGeneration`), so the fingerprint's `TerrainShape` term changes with any of them and a save made with other settings is refused; an
   asset with the relief ticked and an amplitude of 0 is the plain world. `GenerationVersion` does not move.
 - **Scatter** reads the voxels; nothing grows under a roof the relief made (`SCATTER_SYSTEM.md`, "The 3D relief").
-- **What still reads the height.** The relief changes the voxels and none of the readers of the height: the far field
-  (drawn from the height and smooth where the near field has relief; D224 is open), the map's tiles, POI siting, roads
-  and their conditioning, the spawn searches, the tree injector, the navigation grid and the PCG sampler beyond the
-  loaded chunks, the dungeon entrance's shaft, and the editor's cave view (`FVoxelCaveQuery::SampleCaveDensityAt`, which
-  has no world mode and shows caves the generator no longer carves on relief columns, G368). Every call site of the
-  surface ladder and what each should get is listed in `Documentation/TerrainVariety/T2_LADDER_READERS.md` at the
-  project root: the list the readers' phase (T2b) is written from.
+- **What reads the relief** (the plan's T2b, D223 (a) and D233, 2026-12-11). The natural surface stays the height; the
+  generated rung answers with the relief, reader by reader, as it answers with the block top on a block world. Two
+  primitives sit beside the height:
+  - **The relief's top**, `FVoxelSurfaceQuery::GetReliefTop` (a `FVoxelReliefTop`: the top's Z, the height, the
+    column's amplitude and a normal): a walk down the voxel grid's own Zs (the world origin's Z plus a whole number of
+    voxels) from the column's reach above the height, then a bisection inside the cell where the voxels cross from air
+    to solid, so the top lies where a chunk's mesh has its ground; ground thinner than a voxel that the grid misses is
+    not ground. It is the highest crossing on the column, a floating rock's top included (as scatter's column scan takes
+    the topmost crossing), and under an overhang it is the roof's top, not the floor; a caller that needs the floor
+    reads the voxels. Where the column's amplitude is 0 (a pad, a road, a water body, a valley's floor, outside the
+    mask) it is the height bit for bit. Its normal is the field's gradient at the top where the amplitude is over 0, the
+    height's gradient elsewhere. A column's amplitude is computed one way everywhere,
+    `FVoxelSurfaceQuery::GetReliefColumnAmplitude` (the bound times the sea term times the slope weight from four
+    columns a voxel away, as `GenerateVoxelAt` computes it), and the water a reader passes holds every body within
+    `WaterMargin` of the point (`FVoxelRelief3D::GrowWaterGatherBox`). It costs about 3.3 us a column against 0.26 us
+    for the height (`[ReliefTopTiming]` in `Generation.Relief3D.Timing`, 10,000 columns of the default world, 59 % of
+    them with the relief). Tests `Generation.Relief3D.Top.*`: the topmost crossing of generated chunks within half a
+    voxel on 99.5 % of the columns and within one on all, roofed columns among them, far from the origin and at voxel
+    sizes 75 and 100.
+  - **The field at a point**, `UVoxelChunkManager::IsUnderGeneratedGround`: whether the voxel generation makes at a
+    point is solid (`GenerateVoxelAt`, the caves included, no edits, no voxel trees, no biome hint: G372).
+
+  On the chunk manager (game thread): `GetGeneratedSurfacePoint` is the relief's top where `HasGeneratedRelief` is
+  true (a plane or an island with smooth meshing whose world mode has the relief) and the height elsewhere, bit for
+  bit as before; `GetGeneratedHeightPoint` is always the height, for the readers that stay on it;
+  `GetGeneratedReliefTop` gives the top with its amplitude and normal, gathering the conditioning over the column and
+  its neighbours a voxel away and the water within the margin. `QuerySurfacePoint`'s generated rung samples at the top
+  (`SampleSurfacePoint` with the grid's origin Z), its normal, slope and material read there; the natural rung stays
+  at the height. The development switch `voxel.Relief.ReadersOnHeight 1` (not in Shipping) makes `HasGeneratedRelief`
+  false, so every reader answers with the height: the before of an alternated measurement in one editor. Every reader
+  asks `HasGeneratedRelief`, never the switch.
+
+  | Reader | Gets | Why |
+  |---|---|---|
+  | The spawn search (`FVCTerrainQueryHelper::FindSpawnablePosition`), the bench's and the `vox.*` commands' ground, a dungeon entrance's shaft | The relief's top, through `GetGeneratedSurfacePoint` | They stand something on the ground; a dungeon's entrance is on its pad, where the two agree |
+  | The navigation grid beyond the loaded chunks (`UVoxelSurfaceNavigationSubsystem::HeightForCell`, `ProjectToSurface`) | The relief's top | A path over unloaded ground meets the ground the voxels will have; measured within 1 % (`SURFACE_NAVIGATION.md`) |
+  | The PCG surface sampler beyond the loaded chunks | The height | Its bulk cost: a sample at the top is 4.39 us against 1.76 us, 2.49 times, on the game thread (`PCG_BIOME_DECORATION_SETUP.md`); its points there stand at the height on a relief world, G375 |
+  | `GetSurfaceOrSeaLevel` | The relief's top against the water's level (D233, 5) | Its callers use the answer as a level: a pool the relief carved under the sea answers with the sea |
+  | The arrow in a chunk with no cooked collision | The field at a point | An overhang has air under its roof and a cliff's face stands over the height (`CHARACTER_SYSTEM.md` in VoxelCharacterPlugin) |
+  | The normal and the slope of a surface sample (`SampleSurface`) | The field's gradient at the top (D233, 4) | The ground's own slope |
+  | Scatter's slope and face tests | The voxels (D233, 6) | They read the density; a few relief faces read gentler than they are (G373) |
+  | The descent prefetch's ground under the camera (`GetDescentPrefetchGround`) | The height raised by the relief's reach above (D233, 1) | No walk per frame; the window stops over the highest ground the relief can make |
+  | The viewer's altitude over the ground that sets the far field's hand-over | The height (D233, 2) | The user's decision with the five others; the hand-over itself reads as a change of detail (D224's evidence) |
+  | `GetSurfacePointAt` | The natural rung, the height (D233, 3) | It is the natural surface; a caller that stands something on the ground calls `GetGeneratedSurfacePoint` |
+  | The tree injector | The height | Voxel trees exist only on block worlds and the relief only off them, so they never share a world (`Streaming.Relief3D.Readers.TreesAndReliefExclusive` fails if that changes) |
+  | POI siting and the POI search, roads, the hand-placed line and water body, hydrology, the valley network, the climate and the biome blend, the map's tiles, the water tiles' audit | The height | Their conditioning or footprint suppresses the relief where they stand; a POI with no pad emits a zone of strength 0 that does (`POI_SYSTEM.md` in VoxelWorldPOI) |
+  | The editor's cave view (`FVoxelCaveQuery::SampleCaveDensityAt`) | The column's amplitude | It reads the cave depth the generator reads (G368, fixed; it takes no conditioning and no lakes, so beside a pad or a lake it can show deeper caves than the generator) |
+  | The far field's terrain patches | The height shifted to the relief's mean surface, and a share of rock where a world sets one | D224, below |
+
+  The far field (D224 (a), decided by the user on 2026-12-11). A terrain patch's altitude is the relief's mean
+  surface, the field's zero with the noise at its mean (`FVoxelRelief3D::MeanSurfaceZ`: the height plus the column's
+  amplitude times the bias, divided by the pull for a positive bias; the height itself at a bias of 0), and where the
+  column's amplitude is over 0 its material mix takes a share of rock, `FarFieldRockShare` x min(amplitude /
+  `Amplitude`, 1), the rock being the material generation writes on the relief's underside there; the rock takes the
+  mix's second place only when that place is empty or holds less (`LOD_SYSTEM.md`, "The Far Field"). The share's
+  default is 0 (a world that wants the rock sets it): at 0.5 the rock moved about a fifth of the land by about 4 levels
+  of 255 for a patch build 43 % slower. With the share and the bias both 0, the defaults, the far field computes no
+  column amplitude and builds bit for bit as before (`Streaming.Relief3D.FarField.OffIsFree`).
+
+  `vox.World` prints the relief's top, the height and the column's amplitude on a relief world. The costs on the
+  default world against the readers on the height, alternated in one editor: the chord bench 0.95, 0.92 and 0.92 of
+  the base (P50, P95, P99); the worst spawn search: the first measure, on the spawn search's first T2b build, 2.22
+  times at the sea start, over the budget of twice, accepted; the final code 1.76 times (37 us more); the respawn
+  search 0.99 to 1.03 (G376 for a world with roads); the start
+  to the pawn standing +28 ms (1 %, inside one arm's 44 ms spread); the navigation grid's cold routes within 1 % at the
+  medians; CPU generation a chunk +0.5 %. A world without the relief, a planet and a block world answer every reader
+  as before (`Streaming.Relief3D.Readers.OffIsFree`), and its voxels, meshes, map and scatter are unchanged; a relief
+  world's voxels change only under a POI with no pad. Every call site of the ladder and what it got:
+  `Documentation/TerrainVariety/T2_LADDER_READERS.md` at the project root.
 - **The survey.** `voxel.World.Relief.Survey` counts the rock that floats: on a lattice of sites over a window it
   generates each site's chunks on the CPU with the world's own requests and counts the solid pieces joined to nothing,
   in the open by size and in caves (`Documentation/EDITOR_CONSOLE_GUIDE.md`). On the candidate worlds of the plan's T2a,

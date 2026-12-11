@@ -24,7 +24,13 @@ Voxel Surface Sampler  →  Voxel Biome Dispatcher  →  (graph Output)
   and emits PCG points carrying `BiomeID`, `MaterialID`, `Slope`, `Normal`. Along a conditioning line (a road) it
   emits no point inside the line's clear width, and a point on the line's band carries the band's `MaterialID`
   (`FPCGVoxelSurfaceSamplerElement::IsInClearWidth`; `WORLD_MODES.md`, "The surface under a line"). Bounds wider than
-  64 chunks take only the lines already worked out (`GetConditioningNeed`).
+  64 chunks take only the lines already worked out (`GetConditioningNeed`). On a world with the 3D relief its
+  fallback beyond the loaded chunks stays on the height, not the relief's top: a sample at the top costs 4.39 us
+  against 1.76 on the game thread, and the sampler reads in bulk (the terrain variety plan's T2b; `WORLD_MODES.md`,
+  "What reads the relief"). A caller that wants the top at one point asks `QuerySurfacePoint` with the generated
+  layer. Not yet run in a relief world: a point there stands at the height, up to the relief's amplitude under or
+  over the ground its chunk will have, and nothing samples it again when the chunk loads (G375 in the project's
+  findings register).
 - **Voxel Biome Dispatcher** (`VoxelPCG`) routes those points to per-biome decoration subgraphs using a
   data-driven `UVoxelPCGBiomeDecorationMapping`. Adding a biome is a data edit on the mapping, not a graph
   edit. Biome *selection* stays voxel-authoritative; this only maps the result to decoration.

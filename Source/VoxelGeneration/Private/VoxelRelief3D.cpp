@@ -73,6 +73,7 @@ FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& 
 	Params.MinSlopeWeight = FMath::Clamp(S.MinSlopeWeight, 0.0f, 1.0f);
 	Params.WaterMargin = FMath::Max(S.WaterMargin, 0.0f);
 	Params.bSuppressUnderSea = S.bSuppressUnderSea;
+	Params.FarFieldRockShare = FMath::Clamp(S.FarFieldRockShare, 0.0f, 1.0f);
 	return Params;
 }
 
@@ -218,6 +219,22 @@ float FVoxelRelief3D::Field(const FVoxelRelief3DParams& Relief, float Height, fl
 		Vertical *= Relief.AboveHeightPull;
 	}
 	return Vertical + Amplitude * (NoiseValue + Relief.Bias);
+}
+
+float FVoxelRelief3D::MeanSurfaceZ(const FVoxelRelief3DParams& Relief, float Height, float Amplitude)
+{
+	if (Relief.Bias == 0.0f)
+	{
+		return Height;
+	}
+	if (Relief.Bias < 0.0f)
+	{
+		// Under the height, where Field takes no pull: Height - Z + Amplitude * Bias = 0
+		return Height + Amplitude * Relief.Bias;
+	}
+	// Over the height: (Height - Z) * Pull + Amplitude * Bias = 0
+	const float Pull = Relief.AboveHeightPull > 0.0f ? Relief.AboveHeightPull : 1.0f;
+	return Height + Amplitude * Relief.Bias / Pull;
 }
 
 FVector3f FVoxelRelief3D::FieldGradient(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude,

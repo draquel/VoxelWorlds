@@ -6,6 +6,8 @@
 #include "VoxelCubeSphere.h"
 #include "VoxelPlanetOcean.h"
 #include "VoxelSurfaceQuery.h"
+#include "VoxelRelief3D.h"
+#include "VoxelGenerationShared.ush"
 #include "VoxelBlockSurface.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelWorldConfiguration.h"
@@ -191,7 +193,7 @@ float FVoxelFarFieldSurface::SampleHeight(double WorldX, double WorldY, const FV
 }
 
 void FVoxelFarFieldSurface::SampleConditionsXY(double WorldX, double WorldY, float Height, uint8& OutMaterial, uint8& OutBiome,
-	const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Over) const
+	const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Over, float MaterialDepthVoxels) const
 {
 	if (Biomes.bIsValid)
 	{
@@ -199,11 +201,12 @@ void FVoxelFarFieldSurface::SampleConditionsXY(double WorldX, double WorldY, flo
 		FVoxelWaterSample Column;
 		const bool bWater = Over.Sample(FVector(WorldX, WorldY, Height), Column);
 		FVoxelSurfaceQuery::QuerySurfaceConditions(static_cast<float>(WorldX), static_cast<float>(WorldY), Height, VoxelSize, Biomes, WorldSeed,
-			bWater, static_cast<float>(Column.SurfaceLevel), OutMaterial, OutBiome, Conditioning);
+			bWater, static_cast<float>(Column.SurfaceLevel), OutMaterial, OutBiome, Conditioning, MaterialDepthVoxels);
 		return;
 	}
-	// No biomes: generation's material by depth (the surface's at depth 0), a conditioning line's band over it.
-	OutMaterial = WorldMode->GetMaterialAtDepth(FVector(WorldX, WorldY, Height), Height, 0.0f);
+	// No biomes: generation's material by depth (the surface's at depth 0; the world mode takes its depth in uu), a
+	// conditioning line's band over it.
+	OutMaterial = WorldMode->GetMaterialAtDepth(FVector(WorldX, WorldY, Height), Height, MaterialDepthVoxels * VoxelSize);
 	OutBiome = 0;
 	if (Conditioning && Conditioning->Lines.Num() > 0)
 	{
@@ -324,6 +327,92 @@ FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleMaterialMix(const FVoxelFa
 		return SampleMaterialMixXY(Sample.XY.X, Sample.XY.Y, Altitude, Conditioning, Over);
 	}
 	return SampleMaterialMix(Sample.Direction, Altitude, Continentalness, Conditioning, Over);
+}
+
+const FVoxelRelief3DParams* FVoxelFarFieldSurface::GetFarFieldRelief() const
+{
+	if (!bHeightmap || bBlockSurface || !WorldMode.IsValid())
+	{
+		return nullptr;
+	}
+	const FVoxelRelief3DParams* Relief = WorldMode->GetRelief3D();
+	return Relief && (Relief->FarFieldRockShare > 0.0f || Relief->Bias != 0.0f) ? Relief : nullptr;
+}
+
+float FVoxelFarFieldSurface::SampleTerrainAltitude(const FVoxelFarFieldSample& Sample, const FVoxelConditioning& Conditioning,
+	const FVoxelWaterLevels* WaterOver, float* OutContinentalness, float* OutReliefAmplitude) const
+{
+	if (OutReliefAmplitude)
+	{
+		*OutReliefAmplitude = 0.0f;
+	}
+	const FVoxelRelief3DParams* Relief = GetFarFieldRelief();
+	if (!Relief || (Relief->Bias == 0.0f && !OutReliefAmplitude))
+	{
+		// No relief read here: the height, as every other reader of the surface has it
+		return SampleAltitude(Sample, Conditioning, OutContinentalness);
+	}
+	// The column's amplitude as generation weighs it (the one formula, D233's readers'), with the generated height it
+	// samples: the height SampleHeight gives on a smooth heightmap world (GetGeneratedSurface with the conditioning), so
+	// the height is not sampled twice. The slope weight reads the heights a voxel either way of the column, as the chunk's.
+	const FVoxelWaterLevels& Over = WaterOver ? *WaterOver : Water;
+	float Height = 0.0f;
+	const float Amplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(*WorldMode, Sample.XY.X, Sample.XY.Y, VoxelSize, NoiseParams,
+		&Conditioning, Over, &Height);
+	if (OutContinentalness)
+	{
+		*OutContinentalness = 0.0f;
+	}
+	if (OutReliefAmplitude)
+	{
+		*OutReliefAmplitude = Amplitude;
+	}
+	// Where the relief's ground lies on average: its field's zero with the noise at its mean, 0 (the pull over the height
+	// in it); with a bias of 0 the height itself, bit for bit
+	return FVoxelRelief3D::MeanSurfaceZ(*Relief, Height, Amplitude);
+}
+
+FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleTerrainMaterialMix(const FVoxelFarFieldSample& Sample, float Altitude, float Continentalness,
+	float ReliefAmplitude, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels* WaterOver) const
+{
+	const FVoxelRelief3DParams* Relief = GetFarFieldRelief();
+	if (!Relief || Relief->FarFieldRockShare <= 0.0f || ReliefAmplitude <= 0.0f || Relief->Amplitude <= 0.0f)
+	{
+		return SampleMaterialMix(Sample, Altitude, Continentalness, Conditioning, WaterOver);
+	}
+	// The mix, and the rock the relief exposes: the material generation writes on its underside or a rock face here (the
+	// surface's material read at the underside depth, FVoxelRelief3D::MaterialDepthVoxels), never a fixed id. With biomes
+	// both come from one climate and blend (QuerySurfaceMaterialMix's material at a depth: QuerySurfaceConditions' bits);
+	// without, the mix and the material by depth are two cheap reads. GetFarFieldRelief holds on heightmap worlds alone.
+	const FVoxelWaterLevels& Over = WaterOver ? *WaterOver : Water;
+	FVoxelSurfaceMaterialMix Mix;
+	uint8 Rock = 0;
+	if (Biomes.bIsValid)
+	{
+		FVoxelWaterSample Column;
+		const bool bWater = Over.Sample(FVector(Sample.XY.X, Sample.XY.Y, Altitude), Column);
+		Mix = FVoxelSurfaceQuery::QuerySurfaceMaterialMix(static_cast<float>(Sample.XY.X), static_cast<float>(Sample.XY.Y), Altitude, Biomes, WorldSeed,
+			bWater, static_cast<float>(Column.SurfaceLevel), Conditioning, &Rock, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS, VoxelSize);
+	}
+	else
+	{
+		Mix = SampleMaterialMixXY(Sample.XY.X, Sample.XY.Y, Altitude, Conditioning, Over);
+		uint8 Biome = 0;
+		SampleConditionsXY(Sample.XY.X, Sample.XY.Y, Altitude, Rock, Biome, Conditioning, Over, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS);
+	}
+	if (Rock == Mix.Materials[0])
+	{
+		// The surface is that rock already
+		return Mix;
+	}
+	// Its share in proportion to the column's amplitude; it takes the second place when that is empty or holds less
+	const float RockWeight = Relief->FarFieldRockShare * FMath::Min(ReliefAmplitude / Relief->Amplitude, 1.0f);
+	if (Mix.Materials[1] == Mix.Materials[0] || RockWeight > Mix.Weight)
+	{
+		Mix.Materials[1] = Rock;
+		Mix.Weight = RockWeight;
+	}
+	return Mix;
 }
 
 // ==================== FVoxelFarField: statics ====================
@@ -907,6 +996,23 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 	Samples.SetNum(G * G);
 	Altitudes.SetNumUninitialized(G * G);
 	Continentalness.SetNumUninitialized(G * G);
+	// The 3D relief where the far field reads it (D224 (a)): every altitude the patch samples is the relief's mean surface,
+	// from the column's amplitude and the bias (with a bias of 0, the height), and each vertex keeps its column's amplitude for its
+	// material's share of rock. Without it (a planet, a block world, no relief, a relief with no rock share and no bias)
+	// no amplitude is computed and every sample is SampleAltitude's, as before.
+	const FVoxelRelief3DParams* Relief = Surface.GetFarFieldRelief();
+	const bool bReliefMoves = Relief && Relief->Bias != 0.0f;
+	TArray<float> Amplitudes;
+	if (Relief)
+	{
+		Amplitudes.SetNumZeroed(G * G);
+	}
+	// A terrain altitude, counting the column amplitudes it computes (SampleTerrainAltitude's rule: with the bias, or asked for)
+	auto TerrainAltitude = [&](const FVoxelFarFieldSample& Sample, float* OutContinentalness, float* OutAmplitude)
+	{
+		Out.ReliefColumnSamples += Relief && (bReliefMoves || OutAmplitude) ? 1 : 0;
+		return static_cast<double>(Surface.SampleTerrainAltitude(Sample, Conditioning, WaterOver, OutContinentalness, OutAmplitude));
+	};
 	for (int32 J = -1; J <= Q + 1; ++J)
 	{
 		for (int32 I = -1; I <= Q + 1; ++I)
@@ -915,7 +1021,9 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 			const FVoxelFarFieldSample Sample = Frame.SampleOf(Key, static_cast<double>(I) / Q, static_cast<double>(J) / Q);
 			float Cont = 0.0f;
 			Samples[Index] = Sample;
-			Altitudes[Index] = Surface.SampleAltitude(Sample, Conditioning, &Cont);
+			// The ring past the edges serves the normals alone: no material there, so no amplitude unless the bias needs one
+			const bool bVertex = I >= 0 && I <= Q && J >= 0 && J <= Q;
+			Altitudes[Index] = TerrainAltitude(Sample, &Cont, Relief && bVertex ? &Amplitudes[Index] : nullptr);
 			Continentalness[Index] = Cont;
 		}
 	}
@@ -934,7 +1042,7 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 	auto AltitudeAt = [&](double FU, double FV, FVector* OutDrawn)
 	{
 		const FVoxelFarFieldSample Sample = Frame.SampleOf(Key, FU, FV);
-		const double Altitude = Surface.SampleAltitude(Sample, Conditioning);
+		const double Altitude = TerrainAltitude(Sample, nullptr, nullptr);
 		if (OutDrawn)
 		{
 			*OutDrawn = Frame.PointAt(Sample, Altitude, Sink);
@@ -967,7 +1075,8 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 			}
 			Normals[I + J * Row] = FVector3f(Normal);
 			FVoxelSurfaceMaterialMix& Mix = Mixes[I + J * Row];
-			Mix = Surface.SampleMaterialMix(Samples[Index], static_cast<float>(Altitudes[Index]), Continentalness[Index], &Conditioning, WaterOver);
+			Mix = Surface.SampleTerrainMaterialMix(Samples[Index], static_cast<float>(Altitudes[Index]), Continentalness[Index],
+				Relief ? Amplitudes[Index] : 0.0f, &Conditioning, WaterOver);
 			Materials[I + J * Row] = Mix.Materials[0];
 			Biomes[I + J * Row] = Mix.BiomeID;
 			Out.MinAltitude = FMath::Min(Out.MinAltitude, static_cast<float>(Altitudes[Index]));
@@ -993,7 +1102,7 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 			const FVector D = DrawnPoint(I + 1, J + 1);
 			const FVector Middle = (A + D) * 0.5;
 			const FVoxelFarFieldSample MiddleSample = Frame.SampleAt(Middle);
-			const double Altitude = Surface.SampleAltitude(MiddleSample, Conditioning);
+			const double Altitude = TerrainAltitude(MiddleSample, nullptr, nullptr);
 			Out.Error = FMath::Max(Out.Error, Frame.ErrorAt(Middle, Altitude, Sink));
 			const FVector MiddleSurface = Frame.PointAt(MiddleSample, Altitude);
 			CentreAltitudes[I + J * Q] = Altitude;
@@ -2446,11 +2555,23 @@ void FVoxelFarField::LaunchBuilds()
 		// The water over the patch, where a lake or a river reach lies there: with what is at hand, as the conditioning
 		// (a patch's region is too wide to wait for a body; it is rebuilt when one arrives). The sea alone needs no
 		// snapshot of its own: the surface's serves.
+		// Where the far field reads the 3D relief (D224 (a)) a vertex's column amplitude weighs every water body within the
+		// relief's water margin of it, as the chunk's generation request does (FVoxelRelief3D::GrowWaterGatherBox): the
+		// water is gathered over the patch grown by that margin, and the conditioning a voxel further (the slope weight
+		// reads the heights a voxel either way of an edge vertex). Elsewhere the gathers are as before.
+		const FVoxelRelief3DParams* Relief = SharedSurface.IsValid() ? SharedSurface->GetFarFieldRelief() : nullptr;
 		TSharedPtr<const FVoxelWaterLevels> PatchWater;
 		if (WaterGatherer && Frame.TakesZones(*Patch))
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelFarField_GatherWater);
-			FVoxelWaterLevels Gathered = WaterGatherer(Frame.RegionOf(*Patch));
+			FVoxelFarFieldRegion WaterRegion = Frame.RegionOf(*Patch);
+			if (Relief && !WaterRegion.bCap && WaterRegion.Box.bIsValid)
+			{
+				const FBox Grown = FVoxelRelief3D::GrowWaterGatherBox(
+					FBox(FVector(WaterRegion.Box.Min, 0.0), FVector(WaterRegion.Box.Max, 0.0)), Relief);
+				WaterRegion.Box = FBox2D(FVector2D(Grown.Min), FVector2D(Grown.Max));
+			}
+			FVoxelWaterLevels Gathered = WaterGatherer(WaterRegion);
 			if (!Gathered.IsSeaAlone())
 			{
 				PatchWater = MakeShared<const FVoxelWaterLevels>(MoveTemp(Gathered));
@@ -2464,7 +2585,7 @@ void FVoxelFarField::LaunchBuilds()
 			// the height and for the band, and gathers over its footprint grown by as much, so a line just outside it
 			// whose widened band reaches in is not missed.
 			const double Least = Frame.LeastLineHalfWidth(Patch->Key.Level);
-			ConditioningGatherer(Frame.GrownBy(Frame.RegionOf(*Patch), Least), Conditioning);
+			ConditioningGatherer(Frame.GrownBy(Frame.RegionOf(*Patch), Relief ? Least + Settings.VoxelSize : Least), Conditioning);
 			Conditioning.LeastHalfWidth = static_cast<float>(Least);
 		}
 		Patch->bBuilding = true;

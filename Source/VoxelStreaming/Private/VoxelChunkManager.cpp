@@ -2715,7 +2715,124 @@ FVector UVoxelChunkManager::GetChunkLocalUp(const FIntVector& ChunkCoord) const
 	return WorldMode->GetUpVector(Configuration->WorldOrigin + (FVector(ChunkCoord) + FVector(0.5)) * ChunkWorldSize);
 }
 
+bool UVoxelChunkManager::HasGeneratedRelief() const
+{
+	const IVoxelWorldMode* WM = GetWorldMode();
+	// The world mode carries the relief only on a plane or an island that is not a block world (D220); the block-surface
+	// test stands in case a mode ever carries it on one
+	if (!bIsInitialized || !WM || !Configuration || !WM->GetRelief3D() || FVoxelBlockSurface::UsesBlockSurface(*Configuration))
+	{
+		return false;
+	}
+#if !UE_BUILD_SHIPPING
+	// The measurement switch: the readers answer with the height, for a before-and-after in one editor
+	if (CVarReliefReadersOnHeight.GetValueOnAnyThread() != 0)
+	{
+		return false;
+	}
+#endif
+	return true;
+}
+
 FVector UVoxelChunkManager::GetGeneratedSurfacePoint(const FVector& WorldPos) const
+{
+	// On a world with the relief the generated ground's surface is the relief's top (D223); elsewhere the height, bit for bit
+	if (HasGeneratedRelief())
+	{
+		return FVector(WorldPos.X, WorldPos.Y, GetGeneratedReliefTop(WorldPos.X, WorldPos.Y).Z);
+	}
+	return GetGeneratedHeightPoint(WorldPos);
+}
+
+FVoxelReliefTop UVoxelChunkManager::GetGeneratedReliefTop(double WorldX, double WorldY) const
+{
+	const IVoxelWorldMode* WM = GetWorldMode();
+	if (!HasGeneratedRelief())
+	{
+		// The height's form: the generated height, amplitude 0 and the height's normal
+		FVoxelReliefTop Top;
+		const FVector HeightPoint = GetGeneratedHeightPoint(FVector(WorldX, WorldY, 0.0));
+		Top.Z = static_cast<float>(HeightPoint.Z);
+		Top.Height = Top.Z;
+		if (!bIsInitialized || !WM || !Configuration)
+		{
+			return Top;
+		}
+		if (WM->GetWorldModeType() == EWorldMode::SphericalPlanet)
+		{
+			Top.Normal = FVector3f(WM->GetUpVector(HeightPoint));
+		}
+		else if (!FVoxelBlockSurface::UsesBlockSurface(*Configuration))
+		{
+			// Central differences of the generated heights one voxel either way, as the relief's top takes them where its
+			// amplitude is 0; a block world's top face is level and keeps the up
+			const double Step = Configuration->VoxelSize;
+			const float DHDX = (GetGeneratedColumnHeight(WorldX + Step, WorldY) - GetGeneratedColumnHeight(WorldX - Step, WorldY)) / static_cast<float>(2.0 * Step);
+			const float DHDY = (GetGeneratedColumnHeight(WorldX, WorldY + Step) - GetGeneratedColumnHeight(WorldX, WorldY - Step)) / static_cast<float>(2.0 * Step);
+			Top.Normal = FVector3f(-DHDX, -DHDY, 1.0f).GetSafeNormal();
+		}
+		return Top;
+	}
+
+	// The conditioning over the column and the columns one voxel either way: the slope weight and the height's normal read
+	// the generated heights there, and a zone or a line that reaches a neighbour column but not this one shapes them in the
+	// chunk. The water bodies within the relief's water margin of the column, as a reader of a chunk's voxels gathers them:
+	// a narrower gather gives the column an amplitude its chunk does not have.
+	FVoxelConditioning Conditioning;
+	if (!ConditioningSources.IsEmpty())
+	{
+		const FVector2D Reach(Configuration->VoxelSize, Configuration->VoxelSize);
+		GatherConditioningForRegion(FBox2D(FVector2D(WorldX, WorldY) - Reach, FVector2D(WorldX, WorldY) + Reach), EVoxelConditioningGather::Complete, Conditioning);
+	}
+	const FVector Point(WorldX, WorldY, 0.0);
+	const FVoxelWaterLevels Water = GatherWaterLevelsForChunkReader(FBox(Point, Point));
+	// The voxel grid's Z origin is the configuration's, the chunks' own: the top lies in the grid cell their voxels cross in
+	return FVoxelSurfaceQuery::GetReliefTop(*WM, WorldX, WorldY, Configuration->VoxelSize, Configuration->GetNoiseParams(),
+		!Conditioning.IsEmpty() ? &Conditioning : nullptr, Water, Configuration->WorldOrigin.Z);
+}
+
+bool UVoxelChunkManager::IsUnderGeneratedGround(const FVector& WorldPos) const
+{
+	const IVoxelWorldMode* WM = GetWorldMode();
+	if (!bIsInitialized || !WM || !Configuration)
+	{
+		return false;
+	}
+	const float VoxelSize = Configuration->VoxelSize;
+	FVector At = WorldPos;
+	if (FVoxelBlockSurface::UsesBlockSurface(*Configuration))
+	{
+		// A block world: a point anywhere in a block is in the voxel at the block's lower corner on the grid
+		const FVector& Origin = Configuration->WorldOrigin;
+		At = FVector(FVoxelBlockSurface::ColumnCorner(WorldPos.X, Origin.X, VoxelSize), FVoxelBlockSurface::ColumnCorner(WorldPos.Y, Origin.Y, VoxelSize),
+			FVoxelBlockSurface::ColumnCorner(WorldPos.Z, Origin.Z, VoxelSize));
+	}
+	// The conditioning and the water there, as a reader of a chunk's voxels gathers them
+	FVoxelConditioning Conditioning;
+	if (!ConditioningSources.IsEmpty())
+	{
+		if (WM->GetWorldModeType() == EWorldMode::SphericalPlanet)
+		{
+			const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(*WM);
+			GatherConditioningOnSphere(FSphericalPlanetWorldMode::GetDirectionFromCenter(At, Planet.GetPlanetParams().PlanetCenter), 0.0,
+				EVoxelConditioningGather::Complete, Conditioning);
+		}
+		else
+		{
+			// The column and the columns one voxel either way: the voxel's steep-face divisor and the relief's slope weight
+			// read the generated heights there, which a zone or a line reaching only a neighbour column shapes in the chunk
+			const FVector2D Reach(VoxelSize, VoxelSize);
+			GatherConditioningForRegion(FBox2D(FVector2D(At.X, At.Y) - Reach, FVector2D(At.X, At.Y) + Reach), EVoxelConditioningGather::Complete, Conditioning);
+		}
+	}
+	const FVoxelWaterLevels Water = GatherWaterLevelsForChunkReader(FBox(At, At));
+	const UVoxelCaveConfiguration* Caves = Configuration->bEnableCaves ? Configuration->CaveConfiguration.Get() : nullptr;
+	const FVoxelData Voxel = FVoxelSurfaceQuery::GenerateVoxelAt(*WM, At, VoxelSize, Configuration->GetNoiseParams(),
+		!Conditioning.IsEmpty() ? &Conditioning : nullptr, Caves, Water, Configuration->bEnableBiomes);
+	return Voxel.IsSolid();
+}
+
+FVector UVoxelChunkManager::GetGeneratedHeightPoint(const FVector& WorldPos) const
 {
 	const IVoxelWorldMode* WM = GetWorldMode();
 	if (!bIsInitialized || !WM || !Configuration)
@@ -3201,27 +3318,44 @@ void UVoxelChunkManager::ApplyDescentPrefetch(FLODQueryContext& Context, float D
 	// Ahead of the camera along local down by what it covers in LeadSeconds, stopping two chunks over the surface under it
 	// (the generated terrain under the camera: along its direction on a planet, at its (X, Y) on a heightmap world; or the
 	// sea where that is higher): the near window's layers stay over the ground.
-	ViewerPolicy.ApplyDescentPrefetch(Context, DeltaTime, Input, [this, bPlanet = Input.bPlanet](const FVector& Up, const FVector& Camera)
+	ViewerPolicy.ApplyDescentPrefetch(Context, DeltaTime, Input, [this](const FVector& Up, const FVector& Camera)
 	{
-		double SurfaceHeight;
-		if (bPlanet)
-		{
-			const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(*WorldMode);
-			SurfaceHeight = Configuration->WorldRadius + static_cast<double>(Planet.GetTerrainAltitude(Up, Configuration->GetNoiseParams()));
-		}
-		else
-		{
-			SurfaceHeight = GetGeneratedSurfacePoint(FVector(Camera.X, Camera.Y, 0.0)).Z;
-		}
-		// The water over the camera's column where it lies higher (a level is a height in the same terms as SurfaceHeight:
-		// the distance from the centre on a planet, world Z otherwise).
-		FVoxelWaterSample Water;
-		if (SampleWater(Camera, Water))
-		{
-			SurfaceHeight = FMath::Max(SurfaceHeight, Water.SurfaceLevel);
-		}
-		return SurfaceHeight;
+		return GetDescentPrefetchGround(Up, Camera);
 	});
+}
+
+double UVoxelChunkManager::GetDescentPrefetchGround(const FVector& Up, const FVector& Camera) const
+{
+	if (!Configuration || !WorldMode)
+	{
+		return 0.0;
+	}
+	double SurfaceHeight;
+	if (Configuration->WorldMode == EWorldMode::SphericalPlanet)
+	{
+		const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(*WorldMode);
+		SurfaceHeight = Configuration->WorldRadius + static_cast<double>(Planet.GetTerrainAltitude(Up, Configuration->GetNoiseParams()));
+	}
+	else
+	{
+		// The height, raised by the relief's reach above where the generated rung reads the relief: the prefetch stops over the
+		// highest ground the column can hold with no walk of the relief per tick (D233).
+		SurfaceHeight = GetGeneratedHeightPoint(FVector(Camera.X, Camera.Y, 0.0)).Z;
+		if (HasGeneratedRelief())
+		{
+			float ReachBelow = 0.0f, ReachAbove = 0.0f;
+			WorldMode->GetReliefReach(ReachBelow, ReachAbove);
+			SurfaceHeight += ReachAbove;
+		}
+	}
+	// The water over the camera's column where it lies higher (a level is a height in the same terms as SurfaceHeight:
+	// the distance from the centre on a planet, world Z otherwise).
+	FVoxelWaterSample Water;
+	if (SampleWater(Camera, Water))
+	{
+		SurfaceHeight = FMath::Max(SurfaceHeight, Water.SurfaceLevel);
+	}
+	return SurfaceHeight;
 }
 
 bool UVoxelChunkManager::IsVoxelWindowSuspended() const
@@ -3653,7 +3787,9 @@ TSharedPtr<const FVoxelWaterLevels> UVoxelChunkManager::GatherTreeWater(const FB
 		return nullptr;
 	}
 	// The chunks a tree may be planted in around the region, as GatherTreeConditioning: each tree is tested against the
-	// level over its own column, so the levels must hold over every source chunk.
+	// level over its own column, so the levels must hold over every source chunk. Not grown by the 3D relief's water
+	// margin: the trees root at the generated height, never at the relief's top, because voxel trees are injected only on
+	// a block world and the relief applies only off one (D220; Streaming.Relief3D.Readers.TreesAndReliefExclusive).
 	const double Grow = (FVoxelTreeInjector::GetSourceChunkRadius(Configuration->TreeTemplates, Configuration->ChunkSize) + 1)
 		* static_cast<double>(Configuration->GetChunkWorldSize());
 	const FBox2D Grown = Region.ExpandBy(Grow);
@@ -5512,9 +5648,25 @@ bool UVoxelChunkManager::QuerySurfacePoint(const FVector& WorldPos, EVoxelSurfac
 		return QueryEditMergedSurfacePoint(WorldPos, OutSample);
 	}
 
+	// The generated rung stands on the relief's top where the world has the relief (D233); the natural rung and a world with no
+	// relief keep the height. HasGeneratedRelief is false on a planet, a block world and with voxel.Relief.ReadersOnHeight at 1.
+	const bool bReliefTop = Layer == EVoxelSurfaceLayer::Generated && HasGeneratedRelief();
+
 	// The generated rung's conditioning, gathered for the place as GetGeneratedSurfacePoint gathers it.
 	FVoxelConditioning Conditioning;
-	if (Layer == EVoxelSurfaceLayer::Generated && !ConditioningSources.IsEmpty())
+	if (bReliefTop)
+	{
+		// The columns one voxel either way as well as the column (as GetGeneratedReliefTop gathers them): the slope weight and
+		// the normal read the generated heights there, and a zone or a line that reaches a neighbour but not this column
+		// shapes them in the chunk
+		if (!ConditioningSources.IsEmpty())
+		{
+			const FVector2D Reach(Configuration->VoxelSize, Configuration->VoxelSize);
+			GatherConditioningForRegion(FBox2D(FVector2D(WorldPos.X, WorldPos.Y) - Reach, FVector2D(WorldPos.X, WorldPos.Y) + Reach),
+				EVoxelConditioningGather::Complete, Conditioning);
+		}
+	}
+	else if (Layer == EVoxelSurfaceLayer::Generated && !ConditioningSources.IsEmpty())
 	{
 		if (WM->GetWorldModeType() == EWorldMode::SphericalPlanet)
 		{
@@ -5528,6 +5680,16 @@ bool UVoxelChunkManager::QuerySurfacePoint(const FVector& WorldPos, EVoxelSurfac
 		}
 	}
 	const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(Configuration->BiomeConfiguration);
+	if (bReliefTop)
+	{
+		// The water bodies within the relief's water margin of the column, as a reader of a chunk's voxels gathers them (a
+		// narrower gather gives the column an amplitude its chunk does not have); the grid's Z origin is the chunks' own
+		const FVector Point(WorldPos.X, WorldPos.Y, 0.0);
+		OutSample = FVoxelSurfaceQuery::SampleSurfacePoint(*WM, WorldPos, Configuration->VoxelSize, Configuration->GetNoiseParams(), Snapshot,
+			GatherWaterLevelsForChunkReader(FBox(Point, Point)), !Conditioning.IsEmpty() ? &Conditioning : nullptr,
+			TOptional<double>(Configuration->WorldOrigin.Z));
+		return true;
+	}
 	OutSample = FVoxelSurfaceQuery::SampleSurfacePoint(*WM, WorldPos, Configuration->VoxelSize, Configuration->GetNoiseParams(), Snapshot,
 		GatherWaterLevelsAt(WorldPos), !Conditioning.IsEmpty() ? &Conditioning : nullptr);
 	if (Layer == EVoxelSurfaceLayer::Generated && IsBlockSurface())
@@ -9687,7 +9849,9 @@ void UVoxelChunkManager::AuditWaterTiles(int32 MaxList, const FIntPoint& DetailC
 			{
 				const double WX = Configuration->WorldOrigin.X + (static_cast<double>(TileCoord.X) * CS + X + 0.5) * VS;
 				const double WY = Configuration->WorldOrigin.Y + (static_cast<double>(TileCoord.Y) * CS + Y + 0.5) * VS;
-				const double Ground = GetGeneratedSurfacePoint(FVector(WX, WY, 0.0)).Z;
+				// The height: a water body's footprint has no relief (amplitude 0 there), so the count is the same and the audit
+				// does not pay a walk of the relief for every column (D233).
+				const double Ground = GetGeneratedHeightPoint(FVector(WX, WY, 0.0)).Z;
 				const bool bShould = Ground < WaterZ - VS; // at least a voxel of water over the ground
 				const bool bWet = Wet[X + Y * CS];
 				A.Wet += bWet ? 1 : 0;
@@ -9798,7 +9962,8 @@ void UVoxelChunkManager::AuditWaterTiles(int32 MaxList, const FIntPoint& DetailC
 						{
 							const double WX = Configuration->WorldOrigin.X + (static_cast<double>(Coord.X) * CS + X + 0.5) * VS;
 							const double WY = Configuration->WorldOrigin.Y + (static_cast<double>(Coord.Y) * CS + Y + 0.5) * VS;
-							FreshMissing += GetGeneratedSurfacePoint(FVector(WX, WY, 0.0)).Z < WaterZ - VS ? 1 : 0;
+							// The height, as the audit's first walk reads it (a water footprint has no relief)
+							FreshMissing += GetGeneratedHeightPoint(FVector(WX, WY, 0.0)).Z < WaterZ - VS ? 1 : 0;
 						}
 					}
 				}

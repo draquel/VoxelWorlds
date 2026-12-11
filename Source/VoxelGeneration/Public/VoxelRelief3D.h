@@ -57,6 +57,12 @@ struct VOXELGENERATION_API FVoxelRelief3DParams
 	/** No relief on ground under the world's water level */
 	bool bSuppressUnderSea = false;
 
+	/**
+	 * The far field's share of rock at a column of the full Amplitude, in [0, 1] (FVoxelRelief3DSettings::FarFieldRockShare):
+	 * read by the far field's terrain patches alone, never by generation; 0 (the settings' default too) is no rock
+	 */
+	float FarFieldRockShare = 0.0f;
+
 	/** @return Amplitude * (1 + |Bias|): how far under the height the relief reaches */
 	float ReachBelow() const;
 	/** @return ReachBelow() / AboveHeightPull: how far over the height the relief reaches */
@@ -218,6 +224,20 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @return The field, in uu
 	 */
 	static float Field(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude, float NoiseValue);
+
+	/**
+	 * Where the relief's ground lies on average in a column: Field's zero with the noise at its mean, 0. Field multiplies
+	 * the vertical distance by AboveHeightPull over the height, so a positive bias raises the zero by
+	 * Amplitude * Bias / AboveHeightPull; a negative one lowers it by Amplitude * |Bias| (no pull under the height). With a
+	 * bias of 0 it is the height itself, with no arithmetic on it (a reader that stands on it stays bit for bit on the
+	 * height). A pull of 0 or less, which MakeParams never gives (it clamps the pull to [1, 4]), is read as the clamp's
+	 * floor, 1, rather than divided by.
+	 * @param Relief The parameters (Bias, AboveHeightPull)
+	 * @param Height The column's height
+	 * @param Amplitude The column's amplitude
+	 * @return The Z where Field(Relief, Height, Z, Amplitude, 0) is 0
+	 */
+	static float MeanSurfaceZ(const FVoxelRelief3DParams& Relief, float Height, float Amplitude);
 
 	/**
 	 * The field's gradient. With P = (Z > Height ? AboveHeightPull : 1), the factor on the vertical distance (Field):

@@ -13,6 +13,7 @@
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelSurfaceQuery.h"
 // The generation suite's requests (header only): the relief plane's relief and the parity requests
 #include "../../VoxelGeneration/Tests/VoxelGenerationTestRequests.h"
 
@@ -439,6 +440,256 @@ bool FVoxelScatterReliefNothingUnderARoofTest::RunTest(const FString& Parameters
 		AddInfo(FString::Printf(TEXT("caves: %d points; %d underground under the reach, %d of them flagged"), Points.Num(), Floors, FloorsFlagged));
 		TestTrue(FString::Printf(TEXT("caves: points underground under the reach (cave floors) exist (%d)"), Floors), Floors >= 20);
 		TestEqual(TEXT("caves: no cave floor is flagged under the relief"), FloorsFlagged, 0);
+	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Scatter.Relief3D.PlantsOnFaces (a pin from the diagnosis of D233 reader 6): the extraction keeps its slope and face tests on
+// the density, and the relief's faces are steep. For a 2 x 2 x 3 block of chunks on each of the four sites with the
+// strongest relief (mean amplitude; 8 chunks apart) of a plane, the extracted points whose face is Top and slope under 45
+// degrees are compared with the slope of the field's zero set there (central differences of the field itself a quarter
+// voxel either way, the column's amplitude and height included) and with the slope the field's gradient gives
+// (FVoxelRelief3D::FieldGradient, which leaves the amplitude's own gradient out, as GetReliefTop's normal does). The
+// settings are the candidate T2_Relief48's (amplitude 4800, wavelength 6700, region mask, no slope weight) and the default's
+// (1800, 3300, the slope weight with its floor at 0.5), each on the demo's height noise (scale 8000, 6e-6, 5 octaves) and on
+// the steep plane's (scale 600). Measured, summed over the four blocks (about 17,000 points each): the count the extraction
+// calls Top under 45 where the true slope is over 60 is 0, 1, 1, 16 (the field gradient's: 0, 1, 0, 44, which overstates
+// the steepness where the amplitude changes fast), and the points a plant of the demo's (Top, open, under 35 degrees)
+// takes where the true slope is over 60 are 0, 0, 0, 2 of about 6,000. The test asserts they stay at or under those.
+// ---------------------------------------------------------------------------
+namespace VoxelScatterReliefTestUtils
+{
+	/** A relief setting the plants-on-a-face count runs at */
+	struct FReliefSetting
+	{
+		float Amplitude = 4800.0f;
+		float Wavelength = 6700.0f;
+		bool bSlopeWeight = false;
+		float MinSlopeWeight = 0.25f;
+		bool bDemoTerrain = true;
+	};
+
+	/** The relief's field slope (degrees from up) at a point, from the field's gradient as GetReliefTop makes its normal */
+	float FieldSlopeDegrees(const FReliefWorld& World, const FVector& P, float& OutAmplitude)
+	{
+		const float VoxelSize = World.Request.VoxelSize;
+		float Height = 0.0f;
+		FVector2f HeightGradient = FVector2f::ZeroVector;
+		OutAmplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(*World.Mode, P.X, P.Y, VoxelSize, World.Request.NoiseParams,
+			&World.Request.Conditioning, World.Context.Water, &Height, &HeightGradient);
+		FVector3f Normal;
+		if (OutAmplitude <= 0.0f)
+		{
+			Normal = FVector3f(-HeightGradient.X, -HeightGradient.Y, 1.0f).GetSafeNormal();
+		}
+		else
+		{
+			const FVoxelRelief3DParams& Relief = World.Request.Relief3D;
+			const FVector Origin(P.X, P.Y, static_cast<double>(Height));
+			const float Offset = static_cast<float>(P.Z - Height);
+			auto NoiseAt = [&](float DX, float DY, float DZ) { return FVoxelRelief3D::Noise(Relief, Origin, FVector3f(DX, DY, Offset + DZ)); };
+			const float Step = 2.0f * VoxelSize;
+			const FVector3f NoiseGradient((NoiseAt(VoxelSize, 0, 0) - NoiseAt(-VoxelSize, 0, 0)) / Step,
+				(NoiseAt(0, VoxelSize, 0) - NoiseAt(0, -VoxelSize, 0)) / Step, (NoiseAt(0, 0, VoxelSize) - NoiseAt(0, 0, -VoxelSize)) / Step);
+			const FVector3f Gradient = FVoxelRelief3D::FieldGradient(Relief, Height, static_cast<float>(P.Z), OutAmplitude, HeightGradient, NoiseGradient);
+			const float Length = Gradient.Size();
+			Normal = Length >= VOXELGEN_RELIEF_MIN_GRADIENT ? -Gradient / Length : FVector3f::UpVector;
+		}
+		return FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Normal.Z, -1.0f, 1.0f)));
+	}
+
+	/** The slope of the field's zero set at a point: central differences of the field itself (its column's amplitude and height included) a quarter voxel either way */
+	float TrueSlopeDegrees(const FReliefWorld& World, const FVector& P)
+	{
+		const float VoxelSize = World.Request.VoxelSize;
+		auto FieldAt = [&](double X, double Y, double Z)
+		{
+			float Height = 0.0f;
+			const float Amplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(*World.Mode, X, Y, VoxelSize, World.Request.NoiseParams,
+				&World.Request.Conditioning, World.Context.Water, &Height, nullptr);
+			const FVector Origin(X, Y, static_cast<double>(Height));
+			return FVoxelRelief3D::Field(World.Request.Relief3D, Height, static_cast<float>(Z), Amplitude,
+				FVoxelRelief3D::Noise(World.Request.Relief3D, Origin, FVector3f(0.0f, 0.0f, static_cast<float>(Z - Height))));
+		};
+		const double H = 0.25 * VoxelSize;
+		const FVector3d G((FieldAt(P.X + H, P.Y, P.Z) - FieldAt(P.X - H, P.Y, P.Z)) / (2 * H), (FieldAt(P.X, P.Y + H, P.Z) - FieldAt(P.X, P.Y - H, P.Z)) / (2 * H),
+			(FieldAt(P.X, P.Y, P.Z + H) - FieldAt(P.X, P.Y, P.Z - H)) / (2 * H));
+		const double Length = G.Size();
+		return Length > 1e-6 ? FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(-G.Z / Length, -1.0, 1.0))) : 0.0f;
+	}
+
+	/** A relief world of a setting: the request, the mode and the context */
+	TSharedPtr<FReliefWorld> MakeSettingWorld(const Requests::FHeldRequest& Held, const FReliefSetting& Setting)
+	{
+		FVoxelNoiseGenerationRequest Base = Held.Request;
+		Base.bEnableBiomes = false;
+		Base.bEnableCaves = false;
+		Base.BiomeConfiguration = nullptr;
+		Base.CaveConfiguration = nullptr;
+		if (Setting.bDemoTerrain)
+		{
+			Base.HeightScale = 8000.0f;
+			Base.NoiseParams.Frequency = 6e-6f;
+			Base.NoiseParams.Octaves = 5;
+		}
+		else
+		{
+			Base.HeightScale = 600.0f;
+			Base.NoiseParams.Frequency = 0.0004f;
+			Base.NoiseParams.Octaves = 3;
+		}
+		Base.VoxelSize = 75.0f;
+		Base.ChunkSize = 32;
+		TSharedPtr<FReliefWorld> World = MakeShared<FReliefWorld>(Base, 0.0f);
+		UVoxelTerrainShapeConfiguration* Asset = NewObject<UVoxelTerrainShapeConfiguration>();
+		Asset->Settings.Relief3D.bEnabled = true;
+		Asset->Settings.Relief3D.Amplitude = Setting.Amplitude;
+		Asset->Settings.Relief3D.Wavelength = Setting.Wavelength;
+		Asset->Settings.Relief3D.Octaves = 3;
+		Asset->Settings.Relief3D.bRegionMask = true;
+		Asset->Settings.Relief3D.bSlopeWeight = Setting.bSlopeWeight;
+		Asset->Settings.Relief3D.MinSlopeWeight = Setting.MinSlopeWeight;
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->WorldMode = EWorldMode::InfinitePlane;
+		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->TerrainShapeConfiguration = Asset;
+		Config->NoiseParams = Base.NoiseParams;
+		Config->SeaLevel = Base.SeaLevel;
+		Config->HeightScale = Base.HeightScale;
+		Config->BaseHeight = Base.BaseHeight;
+		Config->ChunkSize = Base.ChunkSize;
+		Config->VoxelSize = Base.VoxelSize;
+		World->Request.Relief3D = FVoxelRelief3D::MakeParams(*Config);
+		World->Mode->SetRelief3D(World->Request.Relief3D);
+		return World;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterReliefPlantsOnFacesTest,
+	"VoxelWorlds.Scatter.Relief3D.PlantsOnFaces",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterReliefPlantsOnFacesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelScatterReliefTestUtils;
+	const Requests::FHeldRequest Held = Requests::MakePlaneBiomes();
+	struct FCase
+	{
+		const TCHAR* Name;
+		FReliefSetting Setting;
+		/** The bounds, the measured counts over the four blocks: Top under 45 with the field gradient's slope over 60, with the zero set's, and plant-accepted with the zero set's */
+		int32 MaxBriefField, MaxBriefTrue, MaxPlantTrue;
+	};
+	TArray<FCase> Cases;
+	{ FCase C; C.Name = TEXT("Relief48 demo height noise"); C.MaxBriefField = 0; C.MaxBriefTrue = 0; C.MaxPlantTrue = 0; Cases.Add(C); }
+	{ FCase C; C.Name = TEXT("Relief48 steep plane"); C.Setting.bDemoTerrain = false; C.MaxBriefField = 1; C.MaxBriefTrue = 1; C.MaxPlantTrue = 0; Cases.Add(C); }
+	{ FCase C; C.Name = TEXT("default demo height noise"); C.Setting.Amplitude = 1800.0f; C.Setting.Wavelength = 3300.0f; C.Setting.bSlopeWeight = true; C.Setting.MinSlopeWeight = 0.5f; C.MaxBriefField = 0; C.MaxBriefTrue = 1; C.MaxPlantTrue = 0; Cases.Add(C); }
+	{ FCase C; C.Name = TEXT("default steep plane"); C.Setting.Amplitude = 1800.0f; C.Setting.Wavelength = 3300.0f; C.Setting.bSlopeWeight = true; C.Setting.MinSlopeWeight = 0.5f; C.Setting.bDemoTerrain = false; C.MaxBriefField = 44; C.MaxBriefTrue = 16; C.MaxPlantTrue = 2; Cases.Add(C); }
+	for (const FCase& Case : Cases)
+	{
+		const TSharedPtr<FReliefWorld> WorldPtr = MakeSettingWorld(Held, Case.Setting);
+		const FReliefWorld& World = *WorldPtr;
+		const int32 N = World.Request.ChunkSize;
+		const float VS = World.Request.VoxelSize;
+		const double ChunkWorld = N * VS;
+		// The sites: blocks of 2 x 2 chunks scored by their mean amplitude, the best four at least 8 chunks apart
+		struct FBlock { FIntPoint At; double Mean; double Height; };
+		TArray<FBlock> Blocks;
+		for (int32 CY = -40; CY < 40; CY += 2)
+		{
+			for (int32 CX = -40; CX < 40; CX += 2)
+			{
+				double Sum = 0.0, HeightSum = 0.0;
+				int32 Count = 0;
+				for (int32 SY = 0; SY < 2 * N; SY += 4)
+				{
+					for (int32 SX = 0; SX < 2 * N; SX += 4)
+					{
+						float Height = 0.0f;
+						Sum += FVoxelSurfaceQuery::GetReliefColumnAmplitude(*World.Mode, (CX * N + SX) * VS, (CY * N + SY) * VS, VS, World.Request.NoiseParams,
+							&World.Request.Conditioning, World.Context.Water, &Height, nullptr);
+						HeightSum += Height;
+						++Count;
+					}
+				}
+				Blocks.Add({ FIntPoint(CX, CY), Sum / Count, HeightSum / Count });
+			}
+		}
+		Blocks.Sort([](const FBlock& A, const FBlock& B) { return A.Mean > B.Mean; });
+		TArray<FBlock> Chosen;
+		for (const FBlock& Candidate : Blocks)
+		{
+			bool bApart = true;
+			for (const FBlock& Taken : Chosen)
+			{
+				bApart &= FMath::Max(FMath::Abs(Candidate.At.X - Taken.At.X), FMath::Abs(Candidate.At.Y - Taken.At.Y)) >= 8;
+			}
+			if (bApart)
+			{
+				Chosen.Add(Candidate);
+			}
+			if (Chosen.Num() == 4)
+			{
+				break;
+			}
+		}
+		TestEqual(FString::Printf(TEXT("%s: four sites"), Case.Name), Chosen.Num(), 4);
+
+		int32 Points = 0, Tops = 0, BriefField = 0, BriefTrue = 0, Plants = 0, PlantTrue = 0;
+		FVoxelCPUNoiseGenerator Generator;
+		Generator.Initialize();
+		for (const FBlock& Block : Chosen)
+		{
+			// Three layers, the one holding the block's mean height in the middle; each chunk is extracted on its own voxels
+			const int32 MidLayer = FMath::FloorToInt32(Block.Height / ChunkWorld);
+			TMap<FIntVector, TArray<FVoxelData>> Voxels;
+			for (int32 DZ = -1; DZ <= 1; ++DZ) for (int32 DY = 0; DY < 2; ++DY) for (int32 DX = 0; DX < 2; ++DX)
+			{
+				FVoxelNoiseGenerationRequest Request = World.Request;
+				Request.ChunkCoord = FIntVector(Block.At.X + DX, Block.At.Y + DY, MidLayer + DZ);
+				TArray<FVoxelData>& Chunk = Voxels.Add(Request.ChunkCoord);
+				TestTrue(TEXT("generation succeeds"), Generator.GenerateChunkCPU(Request, Chunk));
+			}
+			for (int32 DZ = -1; DZ <= 1; ++DZ) for (int32 DY = 0; DY < 2; ++DY) for (int32 DX = 0; DX < 2; ++DX)
+			{
+				FVoxelNoiseGenerationRequest Request = World.Request;
+				Request.ChunkCoord = FIntVector(Block.At.X + DX, Block.At.Y + DY, MidLayer + DZ);
+				FChunkSurfaceData Surface;
+				UVoxelScatterManager::ExtractChunkSurfacePoints(false, Voxels[Request.ChunkCoord], Request.ChunkCoord, Request.GetChunkWorldPosition(), N, VS, VS, {},
+					World.Context, Surface);
+				for (const FVoxelSurfacePoint& Point : Surface.SurfacePoints)
+				{
+					++Points;
+					if (Point.FaceType != EVoxelFaceType::Top)
+					{
+						continue;
+					}
+					++Tops;
+					float Amplitude = 0.0f;
+					// 45 degrees: a scatter definition's default slope limit (FScatterDefinition::MaxSlopeDegrees)
+					const bool bGentle = Point.SlopeAngle < 45.0f;
+					const bool bFieldSteep = bGentle && FieldSlopeDegrees(World, Point.Position, Amplitude) > 60.0f;
+					const bool bTrueSteep = bGentle && TrueSlopeDegrees(World, Point.Position) > 60.0f;
+					BriefField += bFieldSteep;
+					BriefTrue += bTrueSteep;
+					// A plant of the demo's: open ground, under the steepest of its slope limits (grass 35: the max_slope of
+					// Tools/SmoothTerrain/smooth_terrain.json's flora_kinds, copied here)
+					if (!Point.bIsUnderground && !Point.bIsUnderwater && !Point.bIsUnderRelief && Point.SlopeAngle <= 35.0f)
+					{
+						++Plants;
+						PlantTrue += bTrueSteep;
+					}
+				}
+			}
+		}
+		Generator.Shutdown();
+		AddInfo(FString::Printf(TEXT("%s: %d points, %d top faces; Top under 45 degrees with a field-gradient slope over 60: %d, with the zero set's: %d; %d plant-accepted points (Top, open, under 35), %d of them on a zero-set slope over 60"),
+			Case.Name, Points, Tops, BriefField, BriefTrue, Plants, PlantTrue));
+		TestTrue(FString::Printf(TEXT("%s: points were extracted (%d)"), Case.Name, Points), Points > 10000);
+		TestTrue(FString::Printf(TEXT("%s: Top under 45 degrees on a field-gradient slope over 60: %d, at most %d"), Case.Name, BriefField, Case.MaxBriefField), BriefField <= Case.MaxBriefField);
+		TestTrue(FString::Printf(TEXT("%s: Top under 45 degrees on a zero-set slope over 60: %d, at most %d"), Case.Name, BriefTrue, Case.MaxBriefTrue), BriefTrue <= Case.MaxBriefTrue);
+		TestTrue(FString::Printf(TEXT("%s: plant-accepted points on a zero-set slope over 60: %d, at most %d"), Case.Name, PlantTrue, Case.MaxPlantTrue), PlantTrue <= Case.MaxPlantTrue);
 	}
 	return true;
 }

@@ -57,7 +57,10 @@ struct FVoxelSurfaceMaterialMix
 	/** The leading material, then the second (the leading one again when there is no second) */
 	uint8 Materials[2] = { 0, 0 };
 
-	/** The second material's share of the two, in [0, 0.5] */
+	/**
+	 * The second material's share of the two: in [0, 0.5] from the biomes' blend; up to the relief's FarFieldRockShare
+	 * where the far field's terrain carries the relief's rock (FVoxelFarFieldSurface::SampleTerrainMaterialMix)
+	 */
 	float Weight = 0.0f;
 
 	/** The dominant biome */
@@ -95,6 +98,22 @@ struct VOXELGENERATION_API FVoxelClimateSample
 
 	/** The biome snapshot was valid: the fields are generation's. */
 	bool bValid = false;
+};
+
+/**
+ * The 3D relief's top on a heightmap column (FVoxelSurfaceQuery::GetReliefTop): the highest crossing of the relief's
+ * field, or the generated height where the column has no relief. Computed from the generator alone, with no chunk.
+ */
+struct FVoxelReliefTop
+{
+	/** World Z of the top */
+	float Z = 0.0f;
+	/** The generated height of the column (the conditioning applied) */
+	float Height = 0.0f;
+	/** The column's amplitude, in uu; 0: Z is Height */
+	float Amplitude = 0.0f;
+	/** The ground's unit normal at the top: the field's gradient negated where Amplitude > 0, the height's normal elsewhere */
+	FVector3f Normal = FVector3f::UpVector;
 };
 
 /**
@@ -352,6 +371,68 @@ public:
 		const FVoxelTerrainSurfacePoint* Surface = nullptr,
 		float Continentalness = 0.0f);
 
+	/**
+	 * A heightmap column's 3D relief amplitude, as generation weighs it: FVoxelRelief3D::AmplitudeBoundAt times the sea
+	 * term (FVoxelRelief3D::SeaKeep of Water's sea at the generated height) and, with the slope weight on, times
+	 * FVoxelRelief3D::SlopeWeight of the height's gradient from the generated heights one voxel away in X and Y. The one
+	 * formula GenerateVoxelAt and GetReliefTop read. The neighbour heights are sampled only when the slope weight needs
+	 * them or OutHeightGradient is asked for.
+	 *
+	 * @param WorldMode World mode
+	 * @param WorldX World X of the column
+	 * @param WorldY World Y of the column
+	 * @param VoxelSize Voxel size (the gradient's step)
+	 * @param NoiseParams Terrain noise
+	 * @param Conditioning The conditioning there, or null: the generated height and the keep weight read it
+	 * @param Water The world's water levels: its sea weighs the sea term and its bodies the keep weight. It must hold every
+	 *        body within the relief's WaterMargin of the column (FVoxelRelief3D::GrowWaterGatherBox), as the chunk's
+	 *        generation request does
+	 * @param OutHeight Optional: the generated height (GetGeneratedSurface's Position.Z); on a planet the surface point's world Z
+	 * @param OutHeightGradient Optional: the generated height's central-difference gradient over one voxel on a heightmap
+	 *        world (sampled for it when the amplitude did not need it); zero on a planet
+	 * @return The amplitude in uu; 0 on a world with no relief (no relief setting, a planet, a block world) and on a column
+	 *         the relief is kept off (a pad, a road, a water body, a valley floor, outside the region mask)
+	 */
+	static float GetReliefColumnAmplitude(
+		const IVoxelWorldMode& WorldMode,
+		double WorldX, double WorldY, float VoxelSize,
+		const FVoxelNoiseParams& NoiseParams,
+		const struct FVoxelConditioning* Conditioning,
+		const FVoxelWaterLevels& Water,
+		float* OutHeight = nullptr,
+		FVector2f* OutHeightGradient = nullptr);
+
+	/**
+	 * The 3D relief's top on a heightmap column, without any chunk: the highest crossing of the relief's field, a floating
+	 * piece of rock or a roof over a hollow included. The column's amplitude is GetReliefColumnAmplitude's. Where it is 0,
+	 * the generated height, bit for bit, with the height's central-difference normal. Elsewhere the voxel grid's own Zs
+	 * (GridOriginZ + k x VoxelSize) are walked down from the reach over the height to the reach under it, each tested solid
+	 * as the chunk's voxel there is (its density against the surface threshold; the noise read at the column plus an offset
+	 * in Z, as a chunk reads it), so ground thinner than a voxel that the grid misses is not taken; the first grid cell from
+	 * air into the ground has the true field bisected in it 6 times and its last bracket interpolated. The normal is the
+	 * field's gradient negated at the top (the noise's by central differences a voxel either way), up where the gradient is
+	 * shorter than VOXELGEN_RELIEF_MIN_GRADIENT. A caller that needs the floor under a roof reads the voxels.
+	 *
+	 * @param WorldMode World mode
+	 * @param WorldX World X of the column
+	 * @param WorldY World Y of the column
+	 * @param VoxelSize Voxel size (the walk's step and the gradients' step)
+	 * @param NoiseParams Terrain noise
+	 * @param Conditioning The conditioning there, or null
+	 * @param Water The world's water levels, gathered as GetReliefColumnAmplitude asks
+	 * @param GridOriginZ The Z of the voxel grid's origin: the world configuration's WorldOrigin.Z (the chunks' voxels lie
+	 *        at GridOriginZ + k x VoxelSize). Not read where the amplitude is 0
+	 * @return The top. On a planet: the generated surface point's world Z as Z and Height, amplitude 0, the local up as the
+	 *         normal (a planet has no heightmap column and no relief)
+	 */
+	static FVoxelReliefTop GetReliefTop(
+		const IVoxelWorldMode& WorldMode,
+		double WorldX, double WorldY, float VoxelSize,
+		const FVoxelNoiseParams& NoiseParams,
+		const struct FVoxelConditioning* Conditioning,
+		const FVoxelWaterLevels& Water,
+		double GridOriginZ);
+
 	// ==================== Heightmap (Z-up) forms ====================
 
 	/** Terrain surface Z at a world X,Y: the natural surface (IVoxelWorldMode::GetSurfaceOnUpLine) in a heightmap mode. */
@@ -393,6 +474,10 @@ public:
 	 * @param OutBiomeID Dominant biome ID (0 when the snapshot is invalid)
 	 * @param Conditioning The conditioning there, or null: a conditioning line's band is the surface's material where one
 	 *        lies, after the height rules, as generation writes it (the biome is the column's own)
+	 * @param MaterialDepthVoxels The depth the material reads, in voxels (the biomes' layers and the height rules), for the
+	 *        voxel at the surface: 0, the surface's own material; the relief's underside depth
+	 *        (VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS) gives what generation writes on a relief's underside or a rock face
+	 *        there (FVoxelRelief3D::MaterialDepthVoxels). The line's band reads the vertical depth, 0, as generation's does
 	 */
 	static void QuerySurfaceConditions(
 		float WorldX, float WorldY, float TerrainHeight, float VoxelSize,
@@ -400,7 +485,8 @@ public:
 		int32 WorldSeed,
 		bool bEnableWaterLevel, float WaterLevel,
 		uint8& OutSurfaceMaterial, uint8& OutBiomeID,
-		const struct FVoxelConditioning* Conditioning = nullptr);
+		const struct FVoxelConditioning* Conditioning = nullptr,
+		float MaterialDepthVoxels = 0.0f);
 
 	/**
 	 * Convenience: sample everything (height, normal, slope, material, biome) at a world X,Y.
@@ -412,6 +498,15 @@ public:
 	 *              onto the natural height (FVoxelConditioning::ApplyToHeight), for the height, the gradient and the
 	 *              material's water and height rules (world modes review G23). Planet zones are ignored. Null or empty:
 	 *              the natural surface.
+	 * @param Water The water levels over the column, read only for the relief's top (ReliefTopGridOriginZ set): every body
+	 *              within the relief's water margin of the column, as FVoxelSurfaceQuery::GetReliefTop wants them. Null:
+	 *              the sea alone, from bEnableWaterLevel and WaterLevel.
+	 * @param ReliefTopGridOriginZ Unset: the sample is at the generated height (the sample of every caller that does not
+	 *              stand a thing on the ground). Set: where the column's relief amplitude is over 0 the sample is at the
+	 *              relief's top (GetReliefTop), its normal that top's, its slope that normal's angle to up, and its material
+	 *              read at the top's Z; elsewhere, and on a world with no relief, the sample is the height's, bit for bit.
+	 *              The value is the voxel grid's origin Z that GetReliefTop needs (the world configuration's WorldOrigin.Z).
+	 *              A caller sets it only where UVoxelChunkManager::HasGeneratedRelief is true (D233).
 	 */
 	static FVoxelSurfaceSample SampleSurface(
 		const IVoxelWorldMode& WorldMode,
@@ -420,7 +515,9 @@ public:
 		const FVoxelBiomeSnapshot& BiomeSnapshot,
 		int32 WorldSeed,
 		bool bEnableWaterLevel, float WaterLevel,
-		const struct FVoxelConditioning* Conditioning = nullptr);
+		const struct FVoxelConditioning* Conditioning = nullptr,
+		const FVoxelWaterLevels* Water = nullptr,
+		TOptional<double> ReliefTopGridOriginZ = TOptional<double>());
 
 	/**
 	 * Material and biome on a planet as GenerateChunkSphericalPlanet writes them for a voxel at a position, before caves
@@ -521,6 +618,11 @@ public:
 	 * @param bEnableWaterLevel Whether the world has a sea
 	 * @param WaterLevel The sea's level (world Z)
 	 * @param Conditioning The conditioning there, or null: on a conditioning line's band the mix is the band's material alone
+	 * @param OutMaterialAtDepth Optional: the material QuerySurfaceConditions gives at MaterialDepthVoxels with the same
+	 *        arguments, read from the same blend (the far field's relief rock reads its underside depth with the mix, the
+	 *        climate sampled once)
+	 * @param MaterialDepthVoxels The depth OutMaterialAtDepth reads, in voxels (QuerySurfaceConditions' MaterialDepthVoxels)
+	 * @param VoxelSize Voxel size, for OutMaterialAtDepth's dither key (QuerySurfaceConditions' VoxelSize)
 	 * @return The mix (material 0 and weight 0 when the snapshot is invalid)
 	 */
 	static FVoxelSurfaceMaterialMix QuerySurfaceMaterialMix(
@@ -528,7 +630,8 @@ public:
 		const FVoxelBiomeSnapshot& BiomeSnapshot,
 		int32 WorldSeed,
 		bool bEnableWaterLevel, float WaterLevel,
-		const struct FVoxelConditioning* Conditioning = nullptr);
+		const struct FVoxelConditioning* Conditioning = nullptr,
+		uint8* OutMaterialAtDepth = nullptr, float MaterialDepthVoxels = 0.0f, float VoxelSize = 0.0f);
 
 	/**
 	 * Everything at the analytic surface on the local up-line through a position, in any world mode (spherical SP-A3):
@@ -543,6 +646,9 @@ public:
 	 * @param Water The world's water levels (UVoxelChunkManager::GetWaterLevels): the sea's plane, or a planet's sphere
 	 * @param Conditioning Optional conditioning there: the generated surface and its conditions. On a planet its planet zones
 	 *              (spherical SP-B10, GetConditionedSurfacePoint); in heightmap modes its heightmap zones (SampleSurface's, G23)
+	 * @param ReliefTopGridOriginZ Heightmap modes: as SampleSurface's, the sample at the relief's top where the column's
+	 *              amplitude is over 0 (Water then holds every body within the relief's water margin of the point). Unset:
+	 *              the sample at the height, as before. A planet's sample ignores it.
 	 * @return The surface sample
 	 */
 	static FVoxelSurfaceSample SampleSurfacePoint(
@@ -551,7 +657,8 @@ public:
 		const FVoxelNoiseParams& NoiseParams,
 		const FVoxelBiomeSnapshot& BiomeSnapshot,
 		const FVoxelWaterLevels& Water,
-		const struct FVoxelConditioning* Conditioning = nullptr);
+		const struct FVoxelConditioning* Conditioning = nullptr,
+		TOptional<double> ReliefTopGridOriginZ = TOptional<double>());
 
 	/**
 	 * Find the topmost terrain surface in a vertical voxel column (index 0 = lowest Z, ascending).

@@ -2,8 +2,10 @@
 
 // voxel.World.Relief.Survey: floating rock over a window of a play world with the 3D relief (the terrain variety plan, T2a):
 // the relief's noise can leave a piece of rock in the air, and a count of them per square kilometre is how a setting is chosen.
+// voxel.Relief.ReadersOnHeight: the measurement switch that puts the generated rung's readers back on the height (T2b).
 
 #include "VoxelChunkManager.h"
+#include "VoxelChunkManagerPrivate.h"
 #include "VoxelStreaming.h"
 #include "Diagnostics/VoxelConsoleHelpers.h"
 #include "IVoxelWorldMode.h"
@@ -24,6 +26,20 @@
 #include "Misc/Paths.h"
 
 #if !UE_BUILD_SHIPPING
+
+// The generated rung's readers on a relief world (GetGeneratedSurfacePoint and the relief-top samples) answer with the
+// relief's top; at 1 they answer with the height, as before the relief was read, so a cost or a behaviour can be measured
+// before and after in one editor by alternating it. Read through UVoxelChunkManager::HasGeneratedRelief, on any thread.
+TAutoConsoleVariable<int32> CVarReliefReadersOnHeight(
+	TEXT("voxel.Relief.ReadersOnHeight"),
+	0,
+	TEXT("A measurement switch for worlds with the 3D relief (the terrain variety plan, T2b): 1 = the generated rung's readers ")
+	TEXT("(GetGeneratedSurfacePoint, the relief-top samples: spawn, standing things on the ground) answer with the generated height, ")
+	TEXT("as before the relief was read; 0 (default) = with the relief's top. For alternating before-and-after measurements in ")
+	TEXT("one editor: set it in every run (it persists across PIE). The voxels and the readers of the voxels do not change. ")
+	TEXT("A change rebuilds nothing already placed: spawned things, trees, navigation tiles and other caches keep what they read. ")
+	TEXT("Every process of a session (the server and each client) must hold the same value. Not in Shipping."),
+	ECVF_Default);
 
 namespace VoxelReliefConsole
 {
