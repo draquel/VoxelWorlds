@@ -198,7 +198,9 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 		// Per-tree seed (for height/radius variation in StampTree)
 		const uint32 TreeSeed = ChunkSeed ^ (TreeIdx * 2654435761u);
 
-		// Sample terrain height at this XY position using world mode
+		// Sample terrain height at this XY position using world mode. The tree roots at the generated height: the 3D relief
+		// is not in it because voxel trees are injected only on a block world and the relief applies only off one (D220).
+		// Streaming.Relief3D.Readers.TreesAndReliefExclusive fails if that stops being true.
 		const float WorldX = WorldOrigin.X + (ChunkVoxelOrigin.X + LocalX) * VoxelSize;
 		const float WorldY = WorldOrigin.Y + (ChunkVoxelOrigin.Y + LocalY) * VoxelSize;
 

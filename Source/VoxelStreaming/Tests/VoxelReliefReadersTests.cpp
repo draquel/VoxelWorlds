@@ -17,6 +17,7 @@
 #include "IVoxelWorldMode.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelConditioningLine.h"
+#include "VoxelTreeTypes.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -62,6 +63,10 @@
 //   the zone's falloff but whose own bounds miss it), QuerySurfacePoint(Generated) is GetGeneratedReliefTop's on every
 //   column; with voxel.Relief.ReadersOnHeight at 1 it is at the height (restored on every exit path); on a world with no
 //   relief the Generated and Natural samples are the same.
+// - Streaming.Relief3D.Readers.TreesAndReliefExclusive: on every world mode (plane, island, planet) and meshing mode, each
+//   with the relief's asset and voxel trees configured, a manager never has both HasVoxelTrees and HasGeneratedRelief
+//   (voxel trees are block-world only and the relief applies off block worlds, D220: the tree injector roots its trees at
+//   the generated height and GatherTreeWater gathers without the relief's water margin); at least one has each.
 // OffIsFree also checks the height form's normal: central differences of the generated heights one voxel either way on a
 // smooth plane, up on a block world, the local up on a planet (within 1e-4).
 // ---------------------------------------------------------------------------
@@ -1038,6 +1043,83 @@ bool FVoxelReliefReadersLayerGeneratedTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("with no relief the Generated and Natural samples are the same"), Differs, 0);
 		W.Stop();
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersTreesAndReliefExclusiveTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.TreesAndReliefExclusive",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersTreesAndReliefExclusiveTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+
+	// The tree injector roots a voxel tree at the generated height (FVoxelTreeInjector::ComputeTreePositionsForChunk) and
+	// the tree readers gather their water without the relief's margin (UVoxelChunkManager::GatherTreeWater). That is right
+	// only while no world has both voxel trees and the 3D relief: trees are injected on block worlds alone and the relief
+	// applies off them (D220). Every world mode and meshing mode, each with the relief's asset and voxel trees configured.
+	VoxelTesting::FScopedCVar ReliefRead(ReadersOnHeightCVar, 0);
+	const EWorldMode WorldModes[] = { EWorldMode::InfinitePlane, EWorldMode::IslandBowl, EWorldMode::SphericalPlanet };
+	const EMeshingMode MeshingModes[] = { EMeshingMode::Cubic, EMeshingMode::MarchingCubes, EMeshingMode::DualContouring };
+	int32 WithTrees = 0;
+	int32 WithRelief = 0;
+	int32 WithBoth = 0;
+	for (const EWorldMode Mode : WorldModes)
+	{
+		for (const EMeshingMode Meshing : MeshingModes)
+		{
+			const FString Case = FString::Printf(TEXT("world mode %d, meshing mode %d"), static_cast<int32>(Mode), static_cast<int32>(Meshing));
+			VoxelTesting::FTestChunkWorld W;
+			W.Create(*FString::Printf(TEXT("VoxelReliefTreesExclusive_%d_%d"), static_cast<int32>(Mode), static_cast<int32>(Meshing)));
+			if (Mode == EWorldMode::SphericalPlanet)
+			{
+				W.ConfigureSmallPlanet();
+			}
+			else
+			{
+				W.ConfigureSmallPlane();
+			}
+			if (Mode == EWorldMode::IslandBowl)
+			{
+				W.Config->WorldMode = EWorldMode::IslandBowl;
+				W.Config->IslandRadius = 20000.0f;
+				W.Config->IslandFalloffWidth = 5000.0f;
+				W.Config->IslandEdgeHeight = -1200.0f;
+				W.Config->IslandSeabedDepth = 1500.0f;
+				W.Config->IslandSeabedSlopeWidth = 4000.0f;
+				W.Config->IslandFarOceanDistance = 200000.0f;
+			}
+			W.Config->MeshingMode = Meshing;
+			W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config);
+			FVoxelTreeTemplate Oak;
+			Oak.TemplateID = 0;
+			Oak.TrunkHeight = 5;
+			Oak.CanopyRadius = 2;
+			W.Config->TreeTemplates = { Oak };
+			W.Config->TreeDensity = 1.5f;
+			W.Config->TreeMode = EVoxelTreeMode::VoxelData;
+			W.StartManager();
+
+			const bool bTrees = W.Manager->HasVoxelTrees();
+			const bool bRelief = W.Manager->HasGeneratedRelief();
+			AddInfo(FString::Printf(TEXT("%s: voxel trees %d, the relief %d"), *Case, bTrees ? 1 : 0, bRelief ? 1 : 0));
+			WithTrees += bTrees ? 1 : 0;
+			WithRelief += bRelief ? 1 : 0;
+			if (bTrees && bRelief)
+			{
+				++WithBoth;
+				AddError(FString::Printf(TEXT("%s has both voxel trees and the 3D relief. The tree injector roots trees at the generated height ")
+					TEXT("(FVoxelTreeInjector::ComputeTreePositionsForChunk): a world with both must root them at FVoxelSurfaceQuery::GetReliefTop ")
+					TEXT("(its slope from the top's normal, the same root from every caller: the injector and FVoxelTreeQuery) and grow ")
+					TEXT("UVoxelChunkManager::GatherTreeWater by the relief's water margin (FVoxelRelief3D::GrowWaterGatherBox)"), *Case));
+			}
+			W.Stop();
+		}
+	}
+	TestEqual(TEXT("no world has both voxel trees and the 3D relief"), WithBoth, 0);
+	// Not vacuous: the fixtures do turn each feature on somewhere
+	TestTrue(TEXT("at least one combination has voxel trees"), WithTrees > 0);
+	TestTrue(TEXT("at least one combination reads the 3D relief"), WithRelief > 0);
 	return true;
 }
 

@@ -3787,7 +3787,9 @@ TSharedPtr<const FVoxelWaterLevels> UVoxelChunkManager::GatherTreeWater(const FB
 		return nullptr;
 	}
 	// The chunks a tree may be planted in around the region, as GatherTreeConditioning: each tree is tested against the
-	// level over its own column, so the levels must hold over every source chunk.
+	// level over its own column, so the levels must hold over every source chunk. Not grown by the 3D relief's water
+	// margin: the trees root at the generated height, never at the relief's top, because voxel trees are injected only on
+	// a block world and the relief applies only off one (D220; Streaming.Relief3D.Readers.TreesAndReliefExclusive).
 	const double Grow = (FVoxelTreeInjector::GetSourceChunkRadius(Configuration->TreeTemplates, Configuration->ChunkSize) + 1)
 		* static_cast<double>(Configuration->GetChunkWorldSize());
 	const FBox2D Grown = Region.ExpandBy(Grow);
