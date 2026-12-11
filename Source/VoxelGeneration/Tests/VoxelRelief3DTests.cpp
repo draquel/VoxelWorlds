@@ -20,6 +20,7 @@
 #include "VoxelValleyNetwork.h"
 #include "VoxelSurfaceQuery.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveQuery.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelGenerationTestRequests.h"
@@ -3092,6 +3093,150 @@ bool FVoxelRelief3DFloatingComponentsTest::RunTest(const FString& Parameters)
 	Anchored[Index(4, 4, 4)] = 0;
 	Anchored[Index(1, 1, 0)] = 1;
 	TestEqual(TEXT("an anchor in the ground holds nothing else"), FVoxelRelief3D::FindFloatingComponents(Solid, Size, Anchored, Components), 2);
+	return true;
+}
+
+namespace VoxelRelief3DTest
+{
+	/** What CaveViewMatchesGeneration counts over the voxels under the lowest relief ground */
+	struct FCaveViewCounts
+	{
+		/** Columns whose amplitude is over 0 that were compared */
+		int32 Columns = 0;
+		/** Voxels compared: under the lowest ground the relief can make in their column, less a margin */
+		int64 Compared = 0;
+		/** Compared voxels the generated chunk carved to air */
+		int64 GeneratedCave = 0;
+		/** Compared voxels the view says are air (its carve takes the full density under the threshold) */
+		int64 ViewCave = 0;
+		/** Compared voxels where the view and the chunk disagree */
+		int64 Disagree = 0;
+	};
+
+	/**
+	 * Compares the editor's cave view (FVoxelCaveQuery::SampleCaveDensityAt, as the Cave Presence field calls it: the column's
+	 * amplitude from GetReliefColumnAmplitude with no conditioning and no water) with the generated chunks' cave-carved voxels,
+	 * at the voxels under the lowest ground the relief can make in their column (above it the air may be the relief's own)
+	 * that the chunk without caves holds at the full density, so the carve alone decides whether each is air.
+	 * @param Generator An initialised CPU generator
+	 * @param Base The request (its relief and its caves on)
+	 * @param bPassRelief Whether the view is given the amplitude and the relief (false: today's call, the vertical depth)
+	 * @param Out The counts
+	 * @return Whether every chunk generated
+	 */
+	bool CountCaveViewAgreement(FVoxelCPUNoiseGenerator& Generator, const FVoxelNoiseGenerationRequest& Base, bool bPassRelief,
+		FCaveViewCounts& Out)
+	{
+		const int32 N = Base.ChunkSize;
+		const float VoxelSize = Base.VoxelSize;
+		FInfinitePlaneWorldMode Mode(FWorldModeTerrainParams(Base.SeaLevel, Base.HeightScale, Base.BaseHeight));
+		Mode.SetRelief3D(Base.Relief3D);
+		const FVoxelRelief3DParams* Relief = Mode.GetRelief3D();
+		const FVoxelWaterLevels NoWater;
+		TSet<FIntPoint> Seen;
+		return ForEachFieldChunk(Generator, Base,
+			[&](const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns, const TArray<FVoxelData>& Voxels)
+			{
+				const FVector Origin = Request.GetChunkWorldPosition();
+				FVoxelNoiseGenerationRequest NoCavesRequest = Request;
+				NoCavesRequest.bEnableCaves = false;
+				TArray<FVoxelData> NoCaves;
+				if (!Generator.GenerateChunkCPU(NoCavesRequest, NoCaves) || NoCaves.Num() != N * N * N)
+				{
+					++Out.Disagree;
+					return;
+				}
+				for (int32 Y = 0; Y < N; ++Y)
+				{
+					for (int32 X = 0; X < N; ++X)
+					{
+						const double WorldX = Origin.X + X * VoxelSize;
+						const double WorldY = Origin.Y + Y * VoxelSize;
+						// The view's inputs, as the field forms them
+						const float Height = FVoxelSurfaceQuery::GetSurfaceHeight(Mode, static_cast<float>(WorldX), static_cast<float>(WorldY), Request.NoiseParams);
+						const float Amplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(Mode, WorldX, WorldY, VoxelSize, Request.NoiseParams, nullptr, NoWater);
+						if (Amplitude <= 0.0f)
+						{
+							continue;
+						}
+						const bool bFirst = !Seen.Contains(FIntPoint(Request.ChunkCoord.X * N + X, Request.ChunkCoord.Y * N + Y));
+						if (bFirst)
+						{
+							Seen.Add(FIntPoint(Request.ChunkCoord.X * N + X, Request.ChunkCoord.Y * N + Y));
+							++Out.Columns;
+						}
+						// The lowest ground the relief can make here, less two voxels so the density's ramp at that ground is not compared
+						const float LowestGround = Height - Amplitude * (1.0f - Request.Relief3D.Bias) - 2.0f * VoxelSize;
+						for (int32 Z = 0; Z < N; ++Z)
+						{
+							const float WorldZ = VoxelZ(Request, Z);
+							const int32 Index = X + Y * N + Z * N * N;
+							// Under the lowest ground, and solid to the full density with no caves (the same chunk without them), so the
+							// carve is the only thing that can open the voxel
+							if (WorldZ >= LowestGround || NoCaves[Index].Density < 255)
+							{
+								continue;
+							}
+							const float Carve = FVoxelCaveQuery::SampleCaveDensityAt(FVector(WorldX, WorldY, WorldZ), Height, VoxelSize, 0,
+								Request.CaveConfiguration, Request.NoiseParams.Seed, false, bPassRelief ? Amplitude : 0.0f, bPassRelief ? Relief : nullptr);
+							// The generator's rule: the carve takes Carve * 255 off the density, and a voxel under the threshold is air
+							const uint8 ViewDensity = static_cast<uint8>(FMath::Clamp(255.0f - Carve * 255.0f, 0.0f, 255.0f));
+							const bool bView = ViewDensity < VOXEL_SURFACE_THRESHOLD;
+							const bool bGenerated = Voxels[Index].Density < VOXEL_SURFACE_THRESHOLD;
+							++Out.Compared;
+							Out.GeneratedCave += bGenerated ? 1 : 0;
+							Out.ViewCave += bView ? 1 : 0;
+							Out.Disagree += bView != bGenerated ? 1 : 0;
+						}
+					}
+				}
+			}, 4);
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DCaveViewMatchesGenerationTest,
+	"VoxelWorlds.Generation.Relief3D.CaveViewMatchesGeneration",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DCaveViewMatchesGenerationTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+	namespace Requests = VoxelGenerationTestRequests;
+	// The caves parity request (caves on, every layer opening at 16 voxels with no fade) over the relief plane's relief at the
+	// settings' defaults: amplitude 1800, wavelength 3300, the slope weight on with its floor at 0.5 (D231)
+	Requests::FHeldRequest Held = Requests::MakePlaneCaves();
+	if (!Held.Request.CaveConfiguration)
+	{
+		AddError(TEXT("the caves request carries no cave configuration"));
+		return false;
+	}
+	for (FCaveLayerConfig& Layer : Held.Request.CaveConfiguration->CaveLayers)
+	{
+		Layer.MinDepth = 16.0f;
+		Layer.DepthFadeWidth = 0.0f;
+	}
+	FVoxelRelief3DParams Relief = Requests::MakeReliefPlane().Relief3D;
+	Relief.bSlopeWeight = true;
+	Relief.MinSlopeWeight = 0.5f;
+	Held.Request.Relief3D = Relief;
+	Held.Request.bSlopeCorrectedDensity = true;
+
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	FCaveViewCounts View;
+	// The control: today's call (no amplitude, no relief) reads the vertical depth, so on a relief column it disagrees with the chunk
+	FCaveViewCounts Control;
+	const bool bViewGenerated = CountCaveViewAgreement(Generator, Held.Request, true, View);
+	const bool bControlGenerated = CountCaveViewAgreement(Generator, Held.Request, false, Control);
+	Generator.Shutdown();
+	AddInfo(FString::Printf(TEXT("%d relief columns, %lld voxels compared under the lowest ground: the chunks carved %lld, the view (relief passed) %lld, %lld disagreements; the view without the relief %lld, %lld disagreements"),
+		View.Columns, View.Compared, View.GeneratedCave, View.ViewCave, View.Disagree, Control.ViewCave, Control.Disagree));
+	TestTrue(TEXT("generation succeeds"), bViewGenerated && bControlGenerated);
+	TestTrue(FString::Printf(TEXT("at least 50 relief columns compared (%d)"), View.Columns), View.Columns >= 50);
+	TestTrue(FString::Printf(TEXT("voxels were compared (%lld)"), View.Compared), View.Compared > 0);
+	TestTrue(FString::Printf(TEXT("the chunks carved caves in the compared voxels (%lld): a comparison with no cave proves nothing"), View.GeneratedCave), View.GeneratedCave >= 200);
+	TestEqual(TEXT("the view agrees with the chunks at every compared voxel"), View.Disagree, static_cast<int64>(0));
+	TestTrue(FString::Printf(TEXT("the control: the view without the relief disagrees with the chunks (%lld), so the test sees the defect"), Control.Disagree), Control.Disagree > 0);
 	return true;
 }
 
