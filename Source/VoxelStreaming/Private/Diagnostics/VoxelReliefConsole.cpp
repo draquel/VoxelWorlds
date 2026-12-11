@@ -36,7 +36,9 @@ TAutoConsoleVariable<int32> CVarReliefReadersOnHeight(
 	TEXT("A measurement switch for worlds with the 3D relief (the terrain variety plan, T2b): 1 = the generated rung's readers ")
 	TEXT("(GetGeneratedSurfacePoint, the relief-top samples: spawn, standing things on the ground) answer with the generated height, ")
 	TEXT("as before the relief was read; 0 (default) = with the relief's top. For alternating before-and-after measurements in ")
-	TEXT("one editor: set it in every run (it persists across PIE). The voxels and the readers of the voxels do not change. Not in Shipping."),
+	TEXT("one editor: set it in every run (it persists across PIE). The voxels and the readers of the voxels do not change. ")
+	TEXT("A change rebuilds nothing already placed: spawned things, trees, navigation tiles and other caches keep what they read. ")
+	TEXT("Every process of a session (the server and each client) must hold the same value. Not in Shipping."),
 	ECVF_Default);
 
 namespace VoxelReliefConsole

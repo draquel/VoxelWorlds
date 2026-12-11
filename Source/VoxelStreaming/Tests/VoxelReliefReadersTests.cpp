@@ -86,6 +86,11 @@
 //   GetGeneratedHeightPoint bit for bit (the relief's amplitude is 0 on a pad, so the entrance shaft's surface height,
 //   UDungeonEntranceStitcher::DetectSurfaceHeight, and the spawn's, FVCTerrainQueryHelper::FindSpawnablePosition, end where
 //   they did); columns 1,500 uu out, past the falloff, include some with the top off the height (the relief is live).
+// - Streaming.Relief3D.Readers.UnderGroundAtZone: on the relief world, a column found by search whose relief top is over
+//   the height by more than two voxels, with the point halfway between them under the ground; once a zone of strength 0
+//   (a POI with no pad: core 300, falloff 325) is added through the manager on the column, that point is not under the
+//   ground (IsUnderGeneratedGround gathers the zone and the relief's keep is 0 there) and the height is unchanged; a
+//   column 1,500 uu away answers the same at 17 points through its height with and without the zone.
 // OffIsFree also checks the height form's normal: central differences of the generated heights one voxel either way on a
 // smooth plane, up on a block world, the local up on a planet (within 1e-4).
 //
@@ -1379,6 +1384,84 @@ bool FVoxelReliefReadersPadIsHeightTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("the relief's amplitude is 0 inside the pad's core"), AmplitudeOverZero, 0);
 	TestEqual(FString::Printf(TEXT("GetGeneratedSurfacePoint is GetGeneratedHeightPoint bit for bit inside the pad (first: %s)"), *First), NotHeight, 0);
 	TestTrue(FString::Printf(TEXT("control: the relief is live past the pad (%d columns off the height)"), OutsideOffHeight), OutsideOffHeight > 20);
+	W.Stop();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersUnderGroundAtZoneTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.UnderGroundAtZone",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersUnderGroundAtZoneTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+
+	VoxelTesting::FScopedCVar ReadRelief(ReadersOnHeightCVar, 0);
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("VoxelReliefReadersUnderGroundAtZoneWorld"));
+	ConfigureReliefPlane(W);
+	W.StartManager();
+	UVoxelChunkManager& Manager = *W.Manager;
+	if (!TestTrue(TEXT("the generated rung reads the relief"), Manager.HasGeneratedRelief()))
+	{
+		return false;
+	}
+	const float V = W.Config->VoxelSize;
+	const FVector& Origin = W.Config->WorldOrigin;
+
+	// A grid column whose relief top stands over the height by more than two voxels and whose point halfway between the
+	// two is in the generated ground, found by search over the columns of a 100 uu grid, the world holding no conditioning
+	FVector Inside = FVector::ZeroVector;
+	bool bFound = false;
+	for (int32 J = -20; J <= 20 && !bFound; ++J)
+	{
+		for (int32 I = -20; I <= 20 && !bFound; ++I)
+		{
+			const double X = Origin.X + I * 2.0 * V;
+			const double Y = Origin.Y + J * 2.0 * V;
+			const FVoxelReliefTop Top = Manager.GetGeneratedReliefTop(X, Y);
+			const FVector Half(X, Y, 0.5 * (static_cast<double>(Top.Height) + Top.Z));
+			if (Top.Z > Top.Height + 2.0f * V && Manager.IsUnderGeneratedGround(Half))
+			{
+				Inside = Half;
+				bFound = true;
+			}
+		}
+	}
+	if (!TestTrue(TEXT("found a column with its top over the height by more than two voxels and ground halfway"), bFound))
+	{
+		return false;
+	}
+	// A column well outside the zone (1,500 uu away, past its core of 300 and falloff of 325): points from 8 voxels under
+	// its height to 8 over it, every voxel
+	const FVector2D Far(Inside.X + 1500.0, Inside.Y);
+	const double FarHeight = Manager.GetGeneratedHeightPoint(FVector(Far.X, Far.Y, 0.0)).Z;
+	TArray<FVector> FarPoints;
+	TArray<bool> FarBefore;
+	for (int32 K = -8; K <= 8; ++K)
+	{
+		FarPoints.Add(FVector(Far.X, Far.Y, FarHeight + K * V));
+		FarBefore.Add(Manager.IsUnderGeneratedGround(FarPoints.Last()));
+	}
+	const double HeightBefore = Manager.GetGeneratedHeightPoint(Inside).Z;
+
+	// A POI's zone with no pad (strength 0: the height unchanged, the relief's keep 0 over its footprint) on the column
+	Manager.AddConditioningZone(FVoxelConditioningZone(FVector2D(Inside.X, Inside.Y), 300.0f, 325.0f, 0.0f, 0.0f));
+	const bool bUnderWithZone = Manager.IsUnderGeneratedGround(Inside);
+	const double HeightWithZone = Manager.GetGeneratedHeightPoint(Inside).Z;
+	int32 FarSame = 0, FarSolid = 0;
+	for (int32 Index = 0; Index < FarPoints.Num(); ++Index)
+	{
+		const bool bAfter = Manager.IsUnderGeneratedGround(FarPoints[Index]);
+		FarSame += bAfter == FarBefore[Index] ? 1 : 0;
+		FarSolid += bAfter ? 1 : 0;
+	}
+	AddInfo(FString::Printf(TEXT("the column at (%.0f, %.0f): the point halfway at Z %.1f (the height %.1f, with the zone %.1f); under the ground with the zone %d; the far column at (%.0f, %.0f): %d of %d points the same (%d under the ground)"),
+		Inside.X, Inside.Y, Inside.Z, HeightBefore, HeightWithZone, bUnderWithZone ? 1 : 0, Far.X, Far.Y, FarSame, FarPoints.Num(), FarSolid));
+	TestEqual(TEXT("the zone of strength 0 leaves the height as it was"), HeightWithZone, HeightBefore);
+	TestFalse(TEXT("the point halfway between the height and the relief's top is not under the ground once the zone covers the column"), bUnderWithZone);
+	TestEqual(TEXT("a column well outside the zone answers the same with and without it"), FarSame, FarPoints.Num());
+	TestTrue(TEXT("the far column's points hold both ground and air"), FarSolid > 0 && FarSolid < FarPoints.Num());
 	W.Stop();
 	return true;
 }

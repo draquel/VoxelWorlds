@@ -634,8 +634,8 @@ struct VOXELSTREAMING_API FVoxelFarFieldSurface
 	const struct FVoxelRelief3DParams* GetFarFieldRelief() const;
 
 	/**
-	 * A terrain patch's altitude at a sample: SampleAltitude, and where GetFarFieldRelief is set, where the relief's ground
-	 * lies on average: its field's zero with the noise at its mean of 0 (FVoxelRelief3D::MeanSurfaceZ: the generated
+	 * A terrain patch's altitude at a sample: SampleAltitude, and, where GetFarFieldRelief is set, the altitude the relief's
+	 * ground lies at on average: its field's zero with the noise at its mean of 0 (FVoxelRelief3D::MeanSurfaceZ: the generated
 	 * height plus the column's relief amplitude times the relief's Bias, divided by AboveHeightPull for a positive bias).
 	 * The amplitude is FVoxelSurfaceQuery::GetReliefColumnAmplitude's, its slope weight read a voxel either way of the
 	 * column as generation reads it, so a vertex has the amplitude its column has in a chunk. It is computed where the

@@ -31,6 +31,9 @@
 //   solid-to-air crossing of each column's densities against GetReliefTop: within half a voxel on 99.5 % of the
 //   columns, within one voxel on all; the columns with more than one crossing (roofed: the slope weight off and the
 //   amplitude 1800 make them) must exist.
+// - Generation.Relief3D.Top.InsideItsCell: on MatchesChunk's chunks, no column's top lies under the grid Z of the chunk's
+//   topmost solid voxel by less than a fiftieth of a voxel (more than 0.01 uu): the interpolation in the last bracket is
+//   clamped to it, so a voxel solid by the density's rounding with its field a hair under 0 keeps the top at its Z.
 // - Generation.Relief3D.Top.FarOriginAndVoxelSize: the same comparison on one chunk column at the grid origin
 //   (1,000,037.5, -1,999,887.5) at voxel sizes 75 and 100, with the origin's Z at 0 and at 37.5 (not on either grid),
 //   passed to GetReliefTop as GridOriginZ.
@@ -541,6 +544,57 @@ bool FVoxelReliefTopMatchesChunkTest::RunTest(const FString& Parameters)
 	const FTopCounts Counts = CompareTops(Block);
 	CheckTops(*this, TEXT("relief plane"), Block, Counts);
 	TestTrue(FString::Printf(TEXT("roofed columns exist (%d)"), Counts.Roofed), Counts.Roofed > 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefTopInsideItsCellTest,
+	"VoxelWorlds.Generation.Relief3D.Top.InsideItsCell",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefTopInsideItsCellTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefTopTest;
+	// MatchesChunk's block. Where the chunk's topmost solid voxel is solid by the density's rounding with its field a hair
+	// under 0, no point of the cell over it has a field at or over 0, and an unclamped interpolation puts the top under
+	// that voxel's Z by up to a 255th of a voxel. The top must lie in its cell: never just under the solid voxel's Z.
+	FReliefBlock Block;
+	if (!TestTrue(TEXT("the chunks generate"), BuildBlock(VoxelGenerationTestRequests::MakeReliefPlane(), 2, 2, Block)))
+	{
+		return false;
+	}
+	const TSharedRef<FInfinitePlaneWorldMode> Mode = MakeMode(Block.Base);
+	const FVoxelWaterLevels Water;
+	const float V = Block.VoxelSize;
+	// The float error of Height + (GridZ - Height) at these heights is under a thousandth of a uu
+	constexpr double Tolerance = 0.01;
+	int32 Columns = 0, InCell = 0, JustUnder = 0;
+	double WorstUnder = 0.0;
+	for (int32 Y = 0; Y < Block.SizeY(); ++Y)
+	{
+		for (int32 X = 0; X < Block.SizeX(); ++X)
+		{
+			const FChunkTop Chunk = FindChunkTop(Block, X, Y);
+			if (!Chunk.bFound)
+			{
+				continue;
+			}
+			const FVector2D XY = Block.ColumnXY[X + Y * Block.SizeX()];
+			const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefTop(*Mode, XY.X, XY.Y, V, Block.Base.NoiseParams, &Block.Base.Conditioning, Water,
+				Block.Base.WorldOrigin.Z);
+			const double SolidZ = Block.BaseZ + static_cast<double>(Chunk.Voxel) * V;
+			++Columns;
+			InCell += (Top.Z >= SolidZ - Tolerance && Top.Z <= SolidZ + V + Tolerance) ? 1 : 0;
+			if (Top.Z < SolidZ - Tolerance && Top.Z >= SolidZ - 0.02 * V)
+			{
+				++JustUnder;
+				WorstUnder = FMath::Max(WorstUnder, SolidZ - Top.Z);
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d columns; the top in the cell over the chunk's topmost solid voxel on %d; just under that voxel's Z (within a fiftieth of a voxel) on %d, worst %.4f uu"),
+		Columns, InCell, JustUnder, WorstUnder));
+	TestTrue(FString::Printf(TEXT("the block has columns (%d)"), Columns), Columns >= 2000);
+	TestEqual(TEXT("no top lies just under the chunk's topmost solid voxel"), JustUnder, 0);
 	return true;
 }
 

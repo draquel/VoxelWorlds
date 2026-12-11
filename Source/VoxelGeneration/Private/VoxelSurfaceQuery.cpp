@@ -755,9 +755,11 @@ FVoxelReliefTop FVoxelSurfaceQuery::GetReliefTop(
 			}
 		}
 	}
-	// The zero within the last bracket, by linear interpolation of its two fields (the air one under 0)
+	// The zero within the last bracket, by linear interpolation of its two fields (the air one under 0). The ratio is
+	// clamped to the bracket: a solid end solid by the density's rounding, or the lowest grid Z forced solid, can carry a
+	// field under 0, and the line through two fields under 0 crosses outside the bracket
 	const float Span = SolidField - AirField;
-	const float CrossingOffset = Span > 0.0f ? AirOffset + (SolidOffset - AirOffset) * (-AirField / Span) : SolidOffset;
+	const float CrossingOffset = Span > 0.0f ? AirOffset + (SolidOffset - AirOffset) * FMath::Clamp(-AirField / Span, 0.0f, 1.0f) : SolidOffset;
 	Top.Z = Height + CrossingOffset;
 
 	// The normal: the field's gradient negated, from the noise's gradient a voxel either way and the height's

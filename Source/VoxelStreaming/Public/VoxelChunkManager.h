@@ -834,8 +834,9 @@ public:
 	 * chunk needed) and always succeed once the manager is initialized. On a world whose generated rung reads the 3D relief
 	 * (HasGeneratedRelief) the generated sample is at the relief's top (GetGeneratedReliefTop's Z), its normal and slope
 	 * the field's and its material read at that Z; the natural rung stays at the height (D233). The sample reads the
-	 * column at float X and Y (SampleSurfacePoint), GetGeneratedReliefTop at doubles: the two agree to float rounding,
-	 * about 1e-4 uu apart. Game thread only.
+	 * column at float X and Y (SampleSurfacePoint), GetGeneratedReliefTop at doubles: the two read the same column only
+	 * to a float's step in X and Y, about 1e-4 uu near the origin but about 0.06 uu at 10 km and 1 uu at 100 km (1e7 uu).
+	 * Game thread only.
 	 *
 	 * @param WorldPos Any position on the up-line
 	 * @param Layer Which rung
