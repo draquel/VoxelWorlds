@@ -11,6 +11,12 @@
 /** voxel.Stream.MeshStuckSeconds: the in-flight job watchdog's limit (the watchdog and AuditResidency read it) */
 extern TAutoConsoleVariable<float> CVarStreamMeshStuckSeconds;
 
+#if !UE_BUILD_SHIPPING
+/** voxel.Relief.ReadersOnHeight: the generated rung's readers answer with the height (UVoxelChunkManager::HasGeneratedRelief
+ *  reads it; defined in Diagnostics/VoxelReliefConsole.cpp) */
+extern TAutoConsoleVariable<int32> CVarReliefReadersOnHeight;
+#endif
+
 /** The tick's section timings (FVoxelTimingStats): the arithmetic on FPlatformTime::Seconds() stamps the tick takes. */
 namespace VoxelTickTiming
 {

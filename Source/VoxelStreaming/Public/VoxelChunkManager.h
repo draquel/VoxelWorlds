@@ -45,6 +45,7 @@ class FVoxelStreamingBenchmark;
 struct FVoxelBenchConfig;
 struct FVoxelSurfaceSample;
 struct FVoxelClimateSample;
+struct FVoxelReliefTop;
 enum class EVoxelSurfaceLayer : uint8;
 struct FVoxelTreeInstance;
 struct FVoxelTreeVoxel;
@@ -859,10 +860,63 @@ public:
 	 * there applied (SP-B10), as the planet generator conditions it. GetSurfacePointAt is the world mode's natural surface,
 	 * without zones. The one generated rung (code review CR2, CM-21).
 	 *
+	 * On a world whose generated rung reads the 3D relief (HasGeneratedRelief) the point is (X, Y) at the relief's top,
+	 * GetGeneratedReliefTop's Z: the highest ground generation makes on the column, rock standing over the height
+	 * included (D223). Everywhere else it is GetGeneratedHeightPoint's, bit for bit. Game thread (the conditioning and
+	 * the water bodies are gathered on it).
+	 *
 	 * @param WorldPos Any position on the up-line
 	 * @return World position of the surface point (WorldPos before Initialize)
 	 */
 	FVector GetGeneratedSurfacePoint(const FVector& WorldPos) const;
+
+	/**
+	 * The generated height on the position's up-line: GetGeneratedSurfacePoint without the 3D relief (the conditioning
+	 * applied, the block top on a block world, the planet's conditioned surface). For a reader the design keeps on the
+	 * height (the terrain variety plan: siting, roads, water, the map, the viewer's altitude). Game thread.
+	 *
+	 * @param WorldPos Any position on the up-line
+	 * @return World position of the height point (WorldPos before Initialize)
+	 */
+	FVector GetGeneratedHeightPoint(const FVector& WorldPos) const;
+
+	/**
+	 * The 3D relief's top on a heightmap column with its normal and the column's amplitude: FVoxelSurfaceQuery::GetReliefTop
+	 * with this world's conditioning at the column, the water gathered for it as a reader of a chunk's voxels gathers it
+	 * (GatherWaterLevelsForChunkReader: every body within the relief's water margin) and the voxel grid's Z origin. Where
+	 * the generated rung does not read the relief (HasGeneratedRelief false: no relief, a block world, a planet, the
+	 * development switch voxel.Relief.ReadersOnHeight at 1) it is the height's form: Z and Height are
+	 * GetGeneratedHeightPoint's Z, the amplitude 0, the normal the height's (its central differences one voxel either way;
+	 * up on a block world, the local up on a planet). Game thread.
+	 *
+	 * @param WorldX World X of the column
+	 * @param WorldY World Y of the column
+	 * @return The top (Z 0 and Height 0 before Initialize)
+	 */
+	FVoxelReliefTop GetGeneratedReliefTop(double WorldX, double WorldY) const;
+
+	/**
+	 * Whether this world's generated rung reads the 3D relief: the world mode has the relief (a plane or an island with a
+	 * terrain shape asset whose relief is on; never a block world or a planet, D220) and, outside Shipping, the
+	 * development switch voxel.Relief.ReadersOnHeight is 0. Every reader that chooses between the relief's top and the
+	 * height asks this, never the switch. Any thread.
+	 *
+	 * @return True when GetGeneratedSurfacePoint answers with the relief's top
+	 */
+	bool HasGeneratedRelief() const;
+
+	/**
+	 * Whether a position is inside the ground generation makes there: the single-voxel reader
+	 * (FVoxelSurfaceQuery::GenerateVoxelAt, with this world's conditioning, caves and water at the point) gives a density
+	 * at or over the surface threshold. Caves are air; edits and voxel trees are not read (the loaded voxels answer for
+	 * those). Any world mode; on a block world the position reads the block holding it (the voxel at its lower corner on
+	 * the grid). Reads the voxel generation makes whatever voxel.Relief.ReadersOnHeight says. On a heightmap world the
+	 * cave carve takes biome 0, as GenerateVoxelAt does there without a hint. Game thread.
+	 *
+	 * @param WorldPos The position
+	 * @return True when the generated voxel there is solid; false before Initialize
+	 */
+	bool IsUnderGeneratedGround(const FVector& WorldPos) const;
 
 	/**
 	 * The level of the surface under a position (the generated terrain on the up-line through it, or the water over it
@@ -3461,7 +3515,7 @@ private:
 
 	/**
 	 * The generated column height (GetTerrainHeightAt plus the conditioning zones there) at a sample point, as the heightmap
-	 * generators compute it for a voxel column. GetGeneratedSurfacePoint's Z in smooth worlds.
+	 * generators compute it for a voxel column. GetGeneratedHeightPoint's Z in smooth worlds.
 	 */
 	float GetGeneratedColumnHeight(double WorldX, double WorldY) const;
 
