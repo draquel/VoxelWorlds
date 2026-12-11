@@ -496,7 +496,10 @@ levels of 255 at 0.5 and about 11 at 1.0, because the mask regions' usual amplit
 weight's floor of 0.5), so the rock's weight is a quarter at 0.5 (`t2b_farfield_share_diff_top.png`). Nothing changes
 on a lake or the sea beyond a uniform exposure shift, nor inside a pad's core. Over 0 the share also paints a trail's
 band partly rock in the far field (6.8 % of the band's pixels over 6 levels at 0.5, 38 % at 1.0), where vertices a
-patch's spacing apart land outside the narrow band; the voxels do not. Its cost: a patch build +43 % at 0.5 (0.4147 to
+patch's spacing apart land outside the narrow band; the voxels do not. The relief's water and conditioning gathers
+exist only on the patches that take zones (`TakesZones`, a footprint no wider than `ZoneGatherMax`): a coarser patch
+works out its columns' amplitudes with the sea alone and no conditioning, so at a share over 0 it colours rock over
+lakes, pads and trails; nothing shows at the default share of 0. The share's cost: a patch build +43 % at 0.5 (0.4147 to
 0.5917 ms a patch, `Streaming.Relief3D.FarField.Timing`), on a background worker. Not looked at: the clouds were not
 pinned in the approach frames, and there is no video (the frames and side-by-side sheets instead).
 
