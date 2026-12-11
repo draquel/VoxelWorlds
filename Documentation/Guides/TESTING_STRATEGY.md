@@ -192,11 +192,13 @@ lines: the mean microseconds of the relief's top and of the height a column over
 field patch's build with the relief's rock share at 0 and over it (`[FarFieldPatchTiming]` lines), and asserts nothing about the time.
 
 The readers of the 3D relief (the terrain variety plan's T2b) are tested headless: `VoxelWorlds.Generation.Relief3D.Top.*`
-(the relief's top against generated chunks), `VoxelWorlds.Streaming.Relief3D.Readers.*` (each reader through the chunk
-manager, the switch `voxel.Relief.ReadersOnHeight` as the control, and `OffIsFree`: a world without the relief answers
+(the relief's top against generated chunks; `VoxelWorlds.Generation.Relief3D.Top.InsideItsCell`: the top never lies
+under the cell its chunk crosses in), `VoxelWorlds.Streaming.Relief3D.Readers.*` (each reader through the chunk
+manager, `VoxelWorlds.Streaming.Relief3D.Readers.UnderGroundAtZone` for the conditioning `IsUnderGeneratedGround`
+gathers, the switch `voxel.Relief.ReadersOnHeight` as the control, and `OffIsFree`: a world without the relief answers
 bit for bit as before), `VoxelWorlds.Streaming.Relief3D.FarField.*`, `VoxelWorlds.Scatter.Relief3D.PlantsOnFaces`,
 `VoxelWorlds.POI.Conditioning.NoPadSuppressesRelief`, `VoxelWorlds.POI.Search.PadOnHeight` and the arrow's
-`VoxelCharacter.Combat.Arrow.UncookedRelief`. A test that changes the switch sets it with `VoxelTesting::FScopedCVar`
+`VoxelCharacter.Combat.Arrow.UncookedRelief` and `VoxelCharacter.Combat.Arrow.ThinRoof`. A test that changes the switch sets it with `VoxelTesting::FScopedCVar`
 and restores it when it ends.
 
 ## Test worlds and the garbage collector
