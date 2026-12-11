@@ -55,6 +55,13 @@
 // - Streaming.Relief3D.Readers.DescentGround: the ground the descent prefetch stops over (GetDescentPrefetchGround) on the
 //   relief world is the generated height plus the relief's reach above (never under the relief's top, at 500 columns); on a
 //   world with no relief it is the height as before.
+// - Streaming.Relief3D.Readers.LayerGenerated: on the relief world with a lake, at 500 columns, QuerySurfacePoint(Generated)
+//   is at GetGeneratedReliefTop's Z with its normal (within 1e-6) and a slope of acos(Normal.Z) (within 0.01 degrees) and
+//   QuerySurfacePoint(Natural) at the height (GetGeneratedHeightPoint's Z within 0.01); on the slope-weighted world with a
+//   flatten zone, along a strip from the zone's core to 6 voxels past its outer edge (the columns whose neighbours lie in
+//   the zone's falloff but whose own bounds miss it), QuerySurfacePoint(Generated) is GetGeneratedReliefTop's on every
+//   column; with voxel.Relief.ReadersOnHeight at 1 it is at the height (restored on every exit path); on a world with no
+//   relief the Generated and Natural samples are the same.
 // OffIsFree also checks the height form's normal: central differences of the generated heights one voxel either way on a
 // smooth plane, up on a block world, the local up on a planet (within 1e-4).
 // ---------------------------------------------------------------------------
@@ -911,6 +918,124 @@ bool FVoxelReliefReadersDescentGroundTest::RunTest(const FString& Parameters)
 		}
 		AddInfo(FString::Printf(TEXT("plain world, 500 columns: ground not the old value %d"), NotOld));
 		TestEqual(TEXT("with no relief the ground is the height as before"), NotOld, 0);
+		W.Stop();
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersLayerGeneratedTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.LayerGenerated",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersLayerGeneratedTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+
+	// Whether a Generated sample is the top's: its position's Z, its normal and its slope
+	auto SampleIsTop = [](const FVoxelSurfaceSample& Sample, const FVoxelReliefTop& Top)
+	{
+		const float ExpectedSlope = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Top.Normal.Z, -1.0f, 1.0f)));
+		return Sample.Position.Z == static_cast<double>(Top.Z)
+			&& (FVector3f(Sample.Normal) - Top.Normal).GetAbsMax() <= 1e-6f
+			&& FMath::Abs(Sample.SlopeDegrees - ExpectedSlope) <= 0.01f;
+	};
+
+	// ---- The relief world with a lake: the Generated layer is the top, the Natural layer the height
+	{
+		VoxelTesting::FTestChunkWorld W;
+		W.Create(TEXT("VoxelReliefReadersLayerWorld"));
+		ConfigureReliefPlane(W);
+		W.StartManager();
+		UVoxelChunkManager& Manager = *W.Manager;
+		if (!TestTrue(TEXT("the generated rung reads the relief"), Manager.HasGeneratedRelief()))
+		{
+			return false;
+		}
+		AddLake(Manager, ChunkBox(*W.Config, FIntVector(0, 0, 0)));
+		FRandomStream Rng(808);
+		int32 Columns = 0, NotTop = 0, NaturalNotHeight = 0, OffHeight = 0, HeightWhenSwitched = 0;
+		for (int32 Index = 0; Index < 500; ++Index)
+		{
+			// Columns a float holds: SampleSurface takes its X and Y as floats, as every column of a chunk's grid is
+			const double X = Rng.FRandRange(-2000.0f, 4000.0f);
+			const double Y = Rng.FRandRange(-2000.0f, 4000.0f);
+			const FVector At(static_cast<float>(X), static_cast<float>(Y), 123.0);
+			FVoxelSurfaceSample Generated, Natural;
+			TestTrue(TEXT("QuerySurfacePoint(Generated) answers"), Manager.QuerySurfacePoint(At, EVoxelSurfaceLayer::Generated, Generated));
+			TestTrue(TEXT("QuerySurfacePoint(Natural) answers"), Manager.QuerySurfacePoint(At, EVoxelSurfaceLayer::Natural, Natural));
+			const FVoxelReliefTop Top = Manager.GetGeneratedReliefTop(At.X, At.Y);
+			++Columns;
+			NotTop += SampleIsTop(Generated, Top) ? 0 : 1;
+			NaturalNotHeight += FMath::Abs(Natural.Position.Z - Manager.GetGeneratedHeightPoint(At).Z) <= 0.01 ? 0 : 1;
+			OffHeight += FMath::Abs(Generated.Position.Z - Natural.Position.Z) > 1.0 ? 1 : 0;
+			{
+				VoxelTesting::FScopedCVar OnHeight(ReadersOnHeightCVar, 1);
+				FVoxelSurfaceSample Switched;
+				Manager.QuerySurfacePoint(At, EVoxelSurfaceLayer::Generated, Switched);
+				HeightWhenSwitched += FMath::Abs(Switched.Position.Z - Natural.Position.Z) <= 0.01 ? 0 : 1;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("relief world with a lake, %d columns: the Generated sample not the top %d; the Natural sample not the height %d; the Generated sample off the Natural one %d; with the switch at 1 not at the height %d"),
+			Columns, NotTop, NaturalNotHeight, OffHeight, HeightWhenSwitched));
+		TestEqual(TEXT("QuerySurfacePoint(Generated) is the relief's top"), NotTop, 0);
+		TestEqual(TEXT("QuerySurfacePoint(Natural) is the height"), NaturalNotHeight, 0);
+		TestTrue(FString::Printf(TEXT("the top lies off the height on some columns (%d)"), OffHeight), OffHeight >= 100);
+		TestEqual(TEXT("with voxel.Relief.ReadersOnHeight at 1 QuerySurfacePoint(Generated) is at the height"), HeightWhenSwitched, 0);
+		W.Stop();
+	}
+
+	// ---- The slope-weighted relief world with a flatten zone: the conditioning one voxel either way of the column
+	{
+		VoxelTesting::FTestChunkWorld W;
+		W.Create(TEXT("VoxelReliefReadersLayerZoneWorld"));
+		ConfigureReliefPlane(W, /*bSlopeWeight=*/true);
+		W.StartManager();
+		UVoxelChunkManager& Manager = *W.Manager;
+		const float V = W.Config->VoxelSize;
+		const FVector& Origin = W.Config->WorldOrigin;
+		// The zone of TopAtZoneEdge: core 300, falloff 325 (its outer edge half a voxel off the grid)
+		const FVector2D ZoneCentre(800.0, 800.0);
+		Manager.AddConditioningZone(FVoxelConditioningZone(ZoneCentre, 300.0f, 325.0f,
+			static_cast<float>(Manager.GetGeneratedHeightPoint(FVector(ZoneCentre.X, ZoneCentre.Y, 0.0)).Z) + 120.0f, 1.0f));
+		int32 Columns = 0, NotTop = 0, Live = 0, Dead = 0;
+		for (int32 GY = FMath::RoundToInt32((ZoneCentre.Y - 200.0 - Origin.Y) / V); GY <= FMath::RoundToInt32((ZoneCentre.Y + 200.0 - Origin.Y) / V); ++GY)
+		{
+			for (int32 GX = FMath::RoundToInt32((ZoneCentre.X - Origin.X) / V); GX <= FMath::RoundToInt32((ZoneCentre.X + 625.0 + 6.0 * V - Origin.X) / V); ++GX)
+			{
+				const double X = Origin.X + GX * V;
+				const double Y = Origin.Y + GY * V;
+				FVoxelSurfaceSample Generated;
+				Manager.QuerySurfacePoint(FVector(X, Y, 0.0), EVoxelSurfaceLayer::Generated, Generated);
+				const FVoxelReliefTop Top = Manager.GetGeneratedReliefTop(X, Y);
+				++Columns;
+				NotTop += SampleIsTop(Generated, Top) ? 0 : 1;
+				Live += Top.Amplitude > 0.0f ? 1 : 0;
+				Dead += Top.Amplitude <= 0.0f ? 1 : 0;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("zone strip, %d columns (%d with the relief, %d without): the Generated sample not the top %d"), Columns, Live, Dead, NotTop));
+		TestTrue(TEXT("the strip has columns with and without the relief"), Live > 0 && Dead > 0);
+		TestEqual(TEXT("QuerySurfacePoint(Generated) is the relief's top along the zone's edge"), NotTop, 0);
+		W.Stop();
+	}
+
+	// ---- A world with no relief: the layers agree
+	{
+		VoxelTesting::FTestChunkWorld W;
+		W.Create(TEXT("VoxelReliefReadersLayerPlain"));
+		W.ConfigureSmallPlane();
+		W.StartManager();
+		FRandomStream Rng(909);
+		int32 Differs = 0;
+		for (int32 Index = 0; Index < 200; ++Index)
+		{
+			const FVector At(Rng.FRandRange(-2000.0f, 4000.0f), Rng.FRandRange(-2000.0f, 4000.0f), 123.0);
+			FVoxelSurfaceSample Generated, Natural;
+			W.Manager->QuerySurfacePoint(At, EVoxelSurfaceLayer::Generated, Generated);
+			W.Manager->QuerySurfacePoint(At, EVoxelSurfaceLayer::Natural, Natural);
+			Differs += (Generated.Position == Natural.Position && Generated.Normal == Natural.Normal && Generated.MaterialID == Natural.MaterialID) ? 0 : 1;
+		}
+		TestEqual(TEXT("with no relief the Generated and Natural samples are the same"), Differs, 0);
 		W.Stop();
 	}
 	return true;

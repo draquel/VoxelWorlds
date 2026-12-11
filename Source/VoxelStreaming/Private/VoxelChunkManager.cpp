@@ -5646,9 +5646,25 @@ bool UVoxelChunkManager::QuerySurfacePoint(const FVector& WorldPos, EVoxelSurfac
 		return QueryEditMergedSurfacePoint(WorldPos, OutSample);
 	}
 
+	// The generated rung stands on the relief's top where the world has the relief (D233); the natural rung and a world with no
+	// relief keep the height. HasGeneratedRelief is false on a planet, a block world and with voxel.Relief.ReadersOnHeight at 1.
+	const bool bReliefTop = Layer == EVoxelSurfaceLayer::Generated && HasGeneratedRelief();
+
 	// The generated rung's conditioning, gathered for the place as GetGeneratedSurfacePoint gathers it.
 	FVoxelConditioning Conditioning;
-	if (Layer == EVoxelSurfaceLayer::Generated && !ConditioningSources.IsEmpty())
+	if (bReliefTop)
+	{
+		// The columns one voxel either way as well as the column (as GetGeneratedReliefTop gathers them): the slope weight and
+		// the normal read the generated heights there, and a zone or a line that reaches a neighbour but not this column
+		// shapes them in the chunk
+		if (!ConditioningSources.IsEmpty())
+		{
+			const FVector2D Reach(Configuration->VoxelSize, Configuration->VoxelSize);
+			GatherConditioningForRegion(FBox2D(FVector2D(WorldPos.X, WorldPos.Y) - Reach, FVector2D(WorldPos.X, WorldPos.Y) + Reach),
+				EVoxelConditioningGather::Complete, Conditioning);
+		}
+	}
+	else if (Layer == EVoxelSurfaceLayer::Generated && !ConditioningSources.IsEmpty())
 	{
 		if (WM->GetWorldModeType() == EWorldMode::SphericalPlanet)
 		{
@@ -5662,6 +5678,16 @@ bool UVoxelChunkManager::QuerySurfacePoint(const FVector& WorldPos, EVoxelSurfac
 		}
 	}
 	const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(Configuration->BiomeConfiguration);
+	if (bReliefTop)
+	{
+		// The water bodies within the relief's water margin of the column, as a reader of a chunk's voxels gathers them (a
+		// narrower gather gives the column an amplitude its chunk does not have); the grid's Z origin is the chunks' own
+		const FVector Point(WorldPos.X, WorldPos.Y, 0.0);
+		OutSample = FVoxelSurfaceQuery::SampleSurfacePoint(*WM, WorldPos, Configuration->VoxelSize, Configuration->GetNoiseParams(), Snapshot,
+			GatherWaterLevelsForChunkReader(FBox(Point, Point)), !Conditioning.IsEmpty() ? &Conditioning : nullptr,
+			TOptional<double>(Configuration->WorldOrigin.Z));
+		return true;
+	}
 	OutSample = FVoxelSurfaceQuery::SampleSurfacePoint(*WM, WorldPos, Configuration->VoxelSize, Configuration->GetNoiseParams(), Snapshot,
 		GatherWaterLevelsAt(WorldPos), !Conditioning.IsEmpty() ? &Conditioning : nullptr);
 	if (Layer == EVoxelSurfaceLayer::Generated && IsBlockSurface())

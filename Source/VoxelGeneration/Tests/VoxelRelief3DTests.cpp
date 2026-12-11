@@ -92,6 +92,8 @@
 //   get_relief_top us=<mean>" and "[ReliefTopTiming] get_generated_surface us=<mean>": the mean microseconds of a
 //   FVoxelSurfaceQuery::GetReliefTop call and of a GetGeneratedSurface call over 10,000 columns of the slopemid world
 //   (a 100 x 100 lattice one every 4,560 uu), with the share of those columns that have the relief.
+//   "[SampleSurfaceTiming] <height|top> run=<n> us=<mean>": FVoxelSurfaceQuery::SampleSurfacePoint over the same columns
+//   with the relief-top argument unset (height) and set (top), five runs each, interleaved.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRelief3DTest
@@ -2357,6 +2359,39 @@ bool FVoxelRelief3DTimingTest::RunTest(const FString& Parameters)
 				const double LiveShare = static_cast<double>(TopLive) / TopColumns.Num();
 				UE_LOG(LogTemp, Display, TEXT("[ReliefTopTiming] get_relief_top us=%.3f columns=%d live_share=%.4f sum=%.1f"), TopUs, TopColumns.Num(), LiveShare, TopSum);
 				UE_LOG(LogTemp, Display, TEXT("[ReliefTopTiming] get_generated_surface us=%.3f columns=%d live_share=%.4f sum=%.1f"), HeightUs, TopColumns.Num(), LiveShare, HeightSum);
+
+				// A whole surface sample (the PCG sampler's fallback beyond the loaded chunks, QuerySurfacePoint's Generated rung):
+				// FVoxelSurfaceQuery::SampleSurfacePoint at the height (the argument unset, the before) and at the relief's top
+				// (the grid origin Z set), over the same 10,000 columns; five runs each, interleaved (height, top, height, ...)
+				// after one untimed run of each, so the two arms share the machine's state.
+				// "[SampleSurfaceTiming] <arm> run=<n> us=<mean microseconds a sample> columns=<n>" (the relief's share of the columns is get_relief_top's live_share)
+				{
+					const FVoxelBiomeSnapshot TopBiomes = FVoxelBiomeSnapshot::FromConfig(WorldSlopeMid.BiomeConfiguration);
+					double SampleSum = 0.0;
+					auto RunSamples = [&](bool bTop)
+					{
+						for (const FVector2D& Column : TopColumns)
+						{
+							const FVoxelSurfaceSample Sample = FVoxelSurfaceQuery::SampleSurfacePoint(*TopMode, FVector(Column.X, Column.Y, 0.0), TopVoxelSize,
+								WorldSlopeMid.NoiseParams, TopBiomes, TopWater, nullptr,
+								bTop ? TOptional<double>(WorldSlopeMid.WorldOrigin.Z) : TOptional<double>());
+							SampleSum += Sample.Position.Z + Sample.SlopeDegrees + Sample.MaterialID;
+						}
+					};
+					RunSamples(false);
+					RunSamples(true);
+					for (int32 Run = 1; Run <= 5; ++Run)
+					{
+						for (const bool bTop : { false, true })
+						{
+							const double SampleStart = FPlatformTime::Seconds();
+							RunSamples(bTop);
+							const double SampleUs = (FPlatformTime::Seconds() - SampleStart) * 1.0e6 / TopColumns.Num();
+							UE_LOG(LogTemp, Display, TEXT("[SampleSurfaceTiming] %s run=%d us=%.3f columns=%d sum=%.1f"),
+								bTop ? TEXT("top") : TEXT("height"), Run, SampleUs, TopColumns.Num(), SampleSum);
+						}
+					}
+				}
 			}
 
 			if (bFlagFirst)

@@ -876,9 +876,34 @@ FVoxelSurfaceSample FVoxelSurfaceQuery::SampleSurface(
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
 	int32 WorldSeed,
 	bool bEnableWaterLevel, float WaterLevel,
-	const FVoxelConditioning* Conditioning)
+	const FVoxelConditioning* Conditioning,
+	const FVoxelWaterLevels* Water,
+	TOptional<double> ReliefTopGridOriginZ)
 {
 	FVoxelSurfaceSample Sample;
+
+	// The relief's top (D233): where the column has the relief the sample stands on the highest ground generation makes there.
+	// The material and the slope come from that top (the height rules and the water test read its Z; the normal is the
+	// field's); the biome is the column's own, as everywhere (the climate reads X and Y). A column with no relief falls to
+	// the height's sample below, bit for bit.
+	if (ReliefTopGridOriginZ.IsSet() && WorldMode.GetRelief3D())
+	{
+		const FVoxelWaterLevels SeaOnly = bEnableWaterLevel
+			? FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(WaterLevel))
+			: FVoxelWaterLevels();
+		const FVoxelReliefTop Top = GetReliefTop(WorldMode, WorldX, WorldY, VoxelSize, NoiseParams, Conditioning, Water ? *Water : SeaOnly,
+			ReliefTopGridOriginZ.GetValue());
+		if (Top.Amplitude > 0.0f)
+		{
+			Sample.Position = FVector(WorldX, WorldY, Top.Z);
+			Sample.Normal = FVector(Top.Normal).GetSafeNormal();
+			Sample.SlopeDegrees = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Top.Normal.Z, -1.0f, 1.0f)));
+			QuerySurfaceConditions(WorldX, WorldY, Top.Z, VoxelSize, BiomeSnapshot, WorldSeed, bEnableWaterLevel, WaterLevel,
+				Sample.MaterialID, Sample.BiomeID, Conditioning);
+			Sample.Altitude = WorldMode.GetAltitude(Sample.Position);
+			return Sample;
+		}
+	}
 
 	// The generated height: the natural height with the conditioning zones layered on as the generator does (G23).
 	const bool bConditioned = Conditioning && !Conditioning->IsEmpty();
@@ -1200,14 +1225,15 @@ FVoxelSurfaceSample FVoxelSurfaceQuery::SampleSurfacePoint(
 	const FVoxelNoiseParams& NoiseParams,
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
 	const FVoxelWaterLevels& Water,
-	const FVoxelConditioning* Conditioning)
+	const FVoxelConditioning* Conditioning,
+	TOptional<double> ReliefTopGridOriginZ)
 {
 	if (WorldMode.GetWorldModeType() != EWorldMode::SphericalPlanet)
 	{
 		// Heightmap modes: the (X, Y) sample with the zones there, and the water over that column (a level is a world Z).
 		const FColumnWater Over = WaterOver(Water, WorldPos);
 		return SampleSurface(WorldMode, static_cast<float>(WorldPos.X), static_cast<float>(WorldPos.Y), VoxelSize, NoiseParams,
-			BiomeSnapshot, NoiseParams.Seed, Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level), Conditioning);
+			BiomeSnapshot, NoiseParams.Seed, Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level), Conditioning, &Water, ReliefTopGridOriginZ);
 	}
 
 	const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(WorldMode);

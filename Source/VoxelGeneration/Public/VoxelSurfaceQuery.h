@@ -490,6 +490,15 @@ public:
 	 *              onto the natural height (FVoxelConditioning::ApplyToHeight), for the height, the gradient and the
 	 *              material's water and height rules (world modes review G23). Planet zones are ignored. Null or empty:
 	 *              the natural surface.
+	 * @param Water The water levels over the column, read only for the relief's top (ReliefTopGridOriginZ set): every body
+	 *              within the relief's water margin of the column, as FVoxelSurfaceQuery::GetReliefTop wants them. Null:
+	 *              the sea alone, from bEnableWaterLevel and WaterLevel.
+	 * @param ReliefTopGridOriginZ Unset: the sample is at the generated height (the sample of every caller that does not
+	 *              stand a thing on the ground). Set: where the column's relief amplitude is over 0 the sample is at the
+	 *              relief's top (GetReliefTop), its normal that top's, its slope that normal's angle to up, and its material
+	 *              read at the top's Z; elsewhere, and on a world with no relief, the sample is the height's, bit for bit.
+	 *              The value is the voxel grid's origin Z that GetReliefTop needs (the world configuration's WorldOrigin.Z).
+	 *              A caller sets it only where UVoxelChunkManager::HasGeneratedRelief is true (D233).
 	 */
 	static FVoxelSurfaceSample SampleSurface(
 		const IVoxelWorldMode& WorldMode,
@@ -498,7 +507,9 @@ public:
 		const FVoxelBiomeSnapshot& BiomeSnapshot,
 		int32 WorldSeed,
 		bool bEnableWaterLevel, float WaterLevel,
-		const struct FVoxelConditioning* Conditioning = nullptr);
+		const struct FVoxelConditioning* Conditioning = nullptr,
+		const FVoxelWaterLevels* Water = nullptr,
+		TOptional<double> ReliefTopGridOriginZ = TOptional<double>());
 
 	/**
 	 * Material and biome on a planet as GenerateChunkSphericalPlanet writes them for a voxel at a position, before caves
@@ -621,6 +632,9 @@ public:
 	 * @param Water The world's water levels (UVoxelChunkManager::GetWaterLevels): the sea's plane, or a planet's sphere
 	 * @param Conditioning Optional conditioning there: the generated surface and its conditions. On a planet its planet zones
 	 *              (spherical SP-B10, GetConditionedSurfacePoint); in heightmap modes its heightmap zones (SampleSurface's, G23)
+	 * @param ReliefTopGridOriginZ Heightmap modes: as SampleSurface's, the sample at the relief's top where the column's
+	 *              amplitude is over 0 (Water then holds every body within the relief's water margin of the point). Unset:
+	 *              the sample at the height, as before. A planet's sample ignores it.
 	 * @return The surface sample
 	 */
 	static FVoxelSurfaceSample SampleSurfacePoint(
@@ -629,7 +643,8 @@ public:
 		const FVoxelNoiseParams& NoiseParams,
 		const FVoxelBiomeSnapshot& BiomeSnapshot,
 		const FVoxelWaterLevels& Water,
-		const struct FVoxelConditioning* Conditioning = nullptr);
+		const struct FVoxelConditioning* Conditioning = nullptr,
+		TOptional<double> ReliefTopGridOriginZ = TOptional<double>());
 
 	/**
 	 * Find the topmost terrain surface in a vertical voxel column (index 0 = lowest Z, ascending).

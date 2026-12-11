@@ -38,6 +38,11 @@
 //   relief) the normal is unit length within 1e-3; where the chunk's density gradient at the crossing (central
 //   differences over two voxels, density / 255 per voxel) is longer than 0.1 (at half the columns or more), the two
 //   normals agree within 25 degrees on 95 % of them.
+// - Generation.Relief3D.Top.SampleAtTop: at 1,000 live columns of the relief plane, SampleSurface with the argument set
+//   (ReliefTopGridOriginZ, the chunks' grid origin Z) is at GetReliefTop's Z with its normal and a slope of acos(Normal.Z)
+//   in degrees (within 0.01), its material the one read at that Z; unset, the sample is the sample of the same terrain
+//   with no relief, bit for bit; a column inside a flatten zone (amplitude 0) is the unset sample with the argument set;
+//   SampleSurfacePoint forwards the argument; and the same at voxel size 75 with a grid origin Z of 37.5.
 // The cost of GetReliefTop is logged by Generation.Relief3D.Timing ("[ReliefTopTiming]").
 // ---------------------------------------------------------------------------
 
@@ -631,6 +636,108 @@ bool FVoxelReliefTopNormalTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("the normal is unit length within 1e-3"), NotUnit, 0);
 	TestTrue(FString::Printf(TEXT("the density's gradient is long enough at half the columns or more (%d of %d)"), Compared, Columns), Compared * 2 >= Columns);
 	TestTrue(FString::Printf(TEXT("the normals agree within 25 degrees on 95 %% of the columns (%d of %d)"), Agree, Compared), Agree * 100 >= Compared * 95);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefTopSampleAtTopTest,
+	"VoxelWorlds.Generation.Relief3D.Top.SampleAtTop",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefTopSampleAtTopTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefTopTest;
+	const FVoxelBiomeSnapshot Biomes = FVoxelBiomeSnapshot::FromConfig(nullptr);
+	const FVoxelWaterLevels NoWater;
+	// The chunks' grid (voxel size 100 at the origin Z of the request) and a grid that is on neither voxel size's multiples
+	for (const bool bOffGrid : { false, true })
+	{
+		FVoxelNoiseGenerationRequest Plane = VoxelGenerationTestRequests::MakeReliefPlane();
+		if (bOffGrid)
+		{
+			Plane.VoxelSize = 75.0f;
+			Plane.WorldOrigin.Z = 37.5;
+		}
+		const FString Case = bOffGrid ? TEXT("voxel size 75, grid origin Z 37.5") : TEXT("the plane's grid");
+		const float V = Plane.VoxelSize;
+		const double OriginZ = Plane.WorldOrigin.Z;
+		const TSharedRef<FInfinitePlaneWorldMode> Mode = MakeMode(Plane);
+		FVoxelNoiseGenerationRequest NoReliefRequest = Plane;
+		NoReliefRequest.Relief3D.bEnabled = false;
+		const TSharedRef<FInfinitePlaneWorldMode> NoReliefMode = MakeMode(NoReliefRequest);
+
+		int32 Columns = 0, NotTopZ = 0, NotNormal = 0, NotSlope = 0, NotMaterial = 0, UnsetDiffers = 0, PointDiffers = 0, Raised = 0;
+		float WorstSlope = 0.0f;
+		for (int32 I = 0; I < 1000; ++I)
+		{
+			const float X = 37.5f * (I % 40) + 1013.0f * (I / 40);
+			const float Y = 51.25f * (I / 40) - 777.0f * (I % 40);
+			const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefTop(*Mode, X, Y, V, Plane.NoiseParams, nullptr, NoWater, OriginZ);
+			if (Top.Amplitude <= 0.0f)
+			{
+				continue;
+			}
+			++Columns;
+			const FVoxelSurfaceSample Sample = FVoxelSurfaceQuery::SampleSurface(*Mode, X, Y, V, Plane.NoiseParams, Biomes, Plane.NoiseParams.Seed,
+				false, 0.0f, nullptr, &NoWater, TOptional<double>(OriginZ));
+			NotTopZ += Sample.Position.Z == static_cast<double>(Top.Z) ? 0 : 1;
+			NotNormal += (FVector3f(Sample.Normal) - Top.Normal).GetAbsMax() <= 1e-6f ? 0 : 1;
+			const float ExpectedSlope = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Top.Normal.Z, -1.0f, 1.0f)));
+			WorstSlope = FMath::Max(WorstSlope, FMath::Abs(Sample.SlopeDegrees - ExpectedSlope));
+			NotSlope += FMath::Abs(Sample.SlopeDegrees - ExpectedSlope) <= 0.01f ? 0 : 1;
+			Raised += FMath::Abs(Top.Z - Top.Height) > 1.0f ? 1 : 0;
+			// The material read at the top's Z, the biome at the column
+			uint8 Material = 0, Biome = 0;
+			FVoxelSurfaceQuery::QuerySurfaceConditions(X, Y, Top.Z, V, Biomes, Plane.NoiseParams.Seed, false, 0.0f, Material, Biome, nullptr);
+			NotMaterial += (Sample.MaterialID == Material && Sample.BiomeID == Biome) ? 0 : 1;
+
+			// Unset: the sample of the same terrain with no relief at all, bit for bit
+			const FVoxelSurfaceSample Unset = FVoxelSurfaceQuery::SampleSurface(*Mode, X, Y, V, Plane.NoiseParams, Biomes, Plane.NoiseParams.Seed, false, 0.0f);
+			const FVoxelSurfaceSample Reference = FVoxelSurfaceQuery::SampleSurface(*NoReliefMode, X, Y, V, Plane.NoiseParams, Biomes, Plane.NoiseParams.Seed, false, 0.0f);
+			UnsetDiffers += (Unset.Position == Reference.Position && Unset.Normal == Reference.Normal && Unset.SlopeDegrees == Reference.SlopeDegrees
+				&& Unset.MaterialID == Reference.MaterialID && Unset.BiomeID == Reference.BiomeID && Unset.Altitude == Reference.Altitude) ? 0 : 1;
+
+			// SampleSurfacePoint forwards the argument
+			const FVoxelSurfaceSample Point = FVoxelSurfaceQuery::SampleSurfacePoint(*Mode, FVector(X, Y, 0.0), V, Plane.NoiseParams, Biomes, NoWater, nullptr,
+				TOptional<double>(OriginZ));
+			PointDiffers += (Point.Position == Sample.Position && Point.Normal == Sample.Normal && Point.SlopeDegrees == Sample.SlopeDegrees
+				&& Point.MaterialID == Sample.MaterialID) ? 0 : 1;
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d live columns (%d with the top over a voxel off the height); top Z differs %d; normal %d; slope %d (worst %g degrees); material or biome %d; unset differs from a world with no relief %d; SampleSurfacePoint differs %d"),
+			*Case, Columns, Raised, NotTopZ, NotNormal, NotSlope, WorstSlope, NotMaterial, UnsetDiffers, PointDiffers));
+		TestTrue(FString::Printf(TEXT("%s: 1,000 live columns (%d)"), *Case, Columns), Columns >= 1000 - 5);
+		TestTrue(FString::Printf(TEXT("%s: some tops lie off the height (%d)"), *Case, Raised), Raised > 0);
+		TestEqual(FString::Printf(TEXT("%s: the sample's Z is the top's"), *Case), NotTopZ, 0);
+		TestEqual(FString::Printf(TEXT("%s: the sample's normal is the top's"), *Case), NotNormal, 0);
+		TestEqual(FString::Printf(TEXT("%s: the slope is the normal's angle to up (within 0.01)"), *Case), NotSlope, 0);
+		TestEqual(FString::Printf(TEXT("%s: the material and biome are read at the top's Z"), *Case), NotMaterial, 0);
+		TestEqual(FString::Printf(TEXT("%s: unset, the sample is today's bit for bit"), *Case), UnsetDiffers, 0);
+		TestEqual(FString::Printf(TEXT("%s: SampleSurfacePoint is SampleSurface's"), *Case), PointDiffers, 0);
+
+		// Inside a flatten zone (inner radius 300) the amplitude is 0: the argument changes nothing
+		const FVector2D Centre(1200.0, 1200.0);
+		const FVoxelConditioning Zone = FVoxelConditioning::OfZones({ FVoxelConditioningZone(Centre, 300.0f, 200.0f, 400.0f) });
+		int32 ZoneColumns = 0, ZoneDiffers = 0;
+		for (double DY = -262.5; DY <= 262.5; DY += 37.5)
+		{
+			for (double DX = -262.5; DX <= 262.5; DX += 37.5)
+			{
+				if (DX * DX + DY * DY >= 280.0 * 280.0)
+				{
+					continue;
+				}
+				const float X = static_cast<float>(Centre.X + DX);
+				const float Y = static_cast<float>(Centre.Y + DY);
+				const FVoxelSurfaceSample With = FVoxelSurfaceQuery::SampleSurface(*Mode, X, Y, V, Plane.NoiseParams, Biomes, Plane.NoiseParams.Seed, false, 0.0f,
+					&Zone, &NoWater, TOptional<double>(OriginZ));
+				const FVoxelSurfaceSample Without = FVoxelSurfaceQuery::SampleSurface(*Mode, X, Y, V, Plane.NoiseParams, Biomes, Plane.NoiseParams.Seed, false, 0.0f, &Zone);
+				++ZoneColumns;
+				ZoneDiffers += (With.Position == Without.Position && With.Normal == Without.Normal && With.SlopeDegrees == Without.SlopeDegrees
+					&& With.MaterialID == Without.MaterialID && With.BiomeID == Without.BiomeID) ? 0 : 1;
+			}
+		}
+		TestTrue(FString::Printf(TEXT("%s: columns in the zone (%d)"), *Case, ZoneColumns), ZoneColumns >= 100);
+		TestEqual(FString::Printf(TEXT("%s: with no relief on the column the argument changes nothing"), *Case), ZoneDiffers, 0);
+	}
 	return true;
 }
 
