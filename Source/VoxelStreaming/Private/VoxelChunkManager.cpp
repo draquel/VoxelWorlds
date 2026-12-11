@@ -9850,7 +9850,7 @@ void UVoxelChunkManager::AuditWaterTiles(int32 MaxList, const FIntPoint& DetailC
 				const double WX = Configuration->WorldOrigin.X + (static_cast<double>(TileCoord.X) * CS + X + 0.5) * VS;
 				const double WY = Configuration->WorldOrigin.Y + (static_cast<double>(TileCoord.Y) * CS + Y + 0.5) * VS;
 				// The height: a water body's footprint has no relief (amplitude 0 there), so the count is the same and the audit
-				// does not pay a walk of the relief for every column (D233)
+				// does not pay a walk of the relief for every column (D233).
 				const double Ground = GetGeneratedHeightPoint(FVector(WX, WY, 0.0)).Z;
 				const bool bShould = Ground < WaterZ - VS; // at least a voxel of water over the ground
 				const bool bWet = Wet[X + Y * CS];

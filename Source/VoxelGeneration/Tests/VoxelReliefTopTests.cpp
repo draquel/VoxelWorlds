@@ -325,7 +325,8 @@ namespace VoxelReliefTopTest
 				{
 					Out.Worst = Difference;
 					Out.WorstWhere = FString::Printf(TEXT("column (%d, %d) at (%.1f, %.1f): chunk %.2f, top %.2f, height %.2f, amplitude %.1f, crossings %d"),
-						X, Y, XY.X, XY.Y, Chunk.Z, Top.Z, Top.Height, Top.Amplitude, Chunk.Crossings);				}
+						X, Y, XY.X, XY.Y, Chunk.Z, Top.Z, Top.Height, Top.Amplitude, Chunk.Crossings);
+				}
 			}
 		}
 		return Out;
@@ -553,18 +554,20 @@ bool FVoxelReliefTopFarOriginTest::RunTest(const FString& Parameters)
 	// The grid's origin Z at 0 and at 37.5 (not a multiple of either voxel size): the chunks generated with that origin
 	// against GetReliefTop given it as GridOriginZ
 	for (const double OriginZ : { 0.0, 37.5 })
-	for (const float VoxelSize : { 75.0f, 100.0f })
 	{
-		FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeReliefPlane();
-		Request.WorldOrigin = FVector(1000037.5, -1999887.5, OriginZ);
-		Request.VoxelSize = VoxelSize;
-		FReliefBlock Block;
-		const FString Case = FString::Printf(TEXT("far origin, grid origin Z %.1f, voxel size %.0f"), OriginZ, VoxelSize);
-		if (!TestTrue(FString::Printf(TEXT("%s: the chunks generate"), *Case), BuildBlock(Request, 1, 1, Block)))
+		for (const float VoxelSize : { 75.0f, 100.0f })
 		{
-			continue;
+			FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeReliefPlane();
+			Request.WorldOrigin = FVector(1000037.5, -1999887.5, OriginZ);
+			Request.VoxelSize = VoxelSize;
+			FReliefBlock Block;
+			const FString Case = FString::Printf(TEXT("far origin, grid origin Z %.1f, voxel size %.0f"), OriginZ, VoxelSize);
+			if (!TestTrue(FString::Printf(TEXT("%s: the chunks generate"), *Case), BuildBlock(Request, 1, 1, Block)))
+			{
+				continue;
+			}
+			CheckTops(*this, *Case, Block, CompareTops(Block));
 		}
-		CheckTops(*this, *Case, Block, CompareTops(Block));
 	}
 	return true;
 }

@@ -55,9 +55,10 @@
 //   centres, it is the solidity of the block holding the point.
 // - Streaming.Relief3D.Readers.TopAtZoneEdge: the relief world with the slope weight on (floor 0.5), a flatten zone and a
 //   conditioning line added through the manager (their outer edges half a voxel off the grid); on strips from inside each
-//   one's core to 6 voxels past its outer edge, the manager's top against the topmost crossing of the chunks generated from the manager's requests: within one voxel
-//   on all, columns with amplitude 0 and over 0 both present; at amplitude 0 the top is the height point bit for bit and
-//   its normal is the same with voxel.Relief.ReadersOnHeight at 0 and at 1 (within 1e-4). Control: the top with the
+//   one's core to 6 voxels past its outer edge, the manager's top against the topmost crossing of the chunks generated
+//   from the manager's requests: within one voxel on all, columns with amplitude 0 and over 0 both present; at
+//   amplitude 0 the top is the height point bit for bit and its normal is the same with voxel.Relief.ReadersOnHeight at
+//   0 and at 1 (within 1e-4). Control: the top with the
 //   conditioning gathered at the column alone (a zone or a line whose bounds miss it left out) moves the normal past
 //   1e-4 on each strip.
 // - Streaming.Relief3D.Readers.DescentGround: the ground the descent prefetch stops over (GetDescentPrefetchGround) on the
@@ -102,7 +103,8 @@
 // - Streaming.Relief3D.FarField.RockWhereStrong: on the world above (every column at the full amplitude) each vertex's
 //   amplitude is GetReliefColumnAmplitude's, and its mix is the height's mix with the rock (the default biomes' material
 //   generation writes at VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS under the surface there, worked out here from the biome
-//   snapshot as the CPU generator picks it) in second place at FarFieldRockShare where the height's mix has one material,
+//   snapshot as the CPU generator picks it) in second place at FarFieldRockShare (set to 0.5 here and in LakeAndPad; the
+//   default is 0, D224) where the height's mix has one material,
 //   and by the rule (the rock replaces the second only when its share is the larger) where it has two; a built patch
 //   carries the rock as a quad's second material. On a world with the region mask on (wavelength 6,000) and the slope
 //   weight on (floor 0.5): at a column of amplitude 0 the mix is the height's bit for bit, and between 0 and the full
@@ -1231,6 +1233,7 @@ bool FVoxelReliefReadersSurfaceOrSeaTest::RunTest(const FString& Parameters)
 
 	int32 Carved = 0, CarvedWrong = 0, Raised = 0, RaisedWrong = 0, CarvedHeightRung = 0;
 	FString FirstCarved, FirstRaised, FirstWrong;
+	TArray<FVector3d> CarvedColumns; // X, Y and the height of each carved column, for the control below
 	for (int32 J = 0; J < Count; ++J)
 	{
 		for (int32 I = 0; I < Count; ++I)
@@ -1259,11 +1262,7 @@ bool FVoxelReliefReadersSurfaceOrSeaTest::RunTest(const FString& Parameters)
 				{
 					FirstWrong = FString::Printf(TEXT("carved (%.0f, %.0f): sea %d, level %.2f (the sea's %.2f)"), X, Y, bSea ? 1 : 0, Answer, SeaLevel);
 				}
-				// The control: the readers on the height see land over the level there
-				VoxelTesting::FScopedCVar OnHeight(ReadersOnHeightCVar, 1);
-				bool bHeightSea = true;
-				const double HeightAnswer = Manager.GetSurfaceOrSeaLevel(FVector(X, Y, 777.0), bHeightSea);
-				CarvedHeightRung += (!bHeightSea && HeightAnswer == static_cast<double>(Top.Height)) ? 1 : 0;
+				CarvedColumns.Add(FVector3d(X, Y, static_cast<double>(Top.Height)));
 			}
 			else
 			{
@@ -1279,6 +1278,16 @@ bool FVoxelReliefReadersSurfaceOrSeaTest::RunTest(const FString& Parameters)
 					FirstWrong = FString::Printf(TEXT("raised (%.0f, %.0f): sea %d, level %.2f (the top %.2f)"), X, Y, bSea ? 1 : 0, Answer, static_cast<double>(Top.Z));
 				}
 			}
+		}
+	}
+	{
+		// The control: the readers on the height see land over the level at every carved column
+		VoxelTesting::FScopedCVar OnHeight(ReadersOnHeightCVar, 1);
+		for (const FVector3d& Column : CarvedColumns)
+		{
+			bool bHeightSea = true;
+			const double HeightAnswer = Manager.GetSurfaceOrSeaLevel(FVector(Column.X, Column.Y, 777.0), bHeightSea);
+			CarvedHeightRung += (!bHeightSea && HeightAnswer == Column.Z) ? 1 : 0;
 		}
 	}
 	AddInfo(FString::Printf(TEXT("the sea at %.2f; relief amplitude 300, wavelength 1000, 2 octaves, no suppression under the sea; %d x %d columns of %.0f uu from %.0f: %d carved under the level (first %s), %d raised over it (first %s); wrong %d and %d; at the height %d of %d carved"),
@@ -1717,9 +1726,9 @@ bool FVoxelReliefFarFieldHeightTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("%s: every surface vertex at the relief's mean surface (the field's zero at noise 0), less the sink"), *Case), Off, 0);
 	}
 
-	// The default bias of 0 (the share at 0.5, so the far field reads the relief): the height, bit for bit
+	// The default bias of 0 (the share set to 0.5, so the far field reads the relief): the height, bit for bit
 	{
-		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; }));
+		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; S.FarFieldRockShare = 0.5f; }));
 		const FVoxelFarFieldSettings& Settings = Rig->Settings;
 		TestNotNull(TEXT("bias 0: the far field reads the relief (its rock share)"), Rig->Surface->GetFarFieldRelief());
 		int32 Vertices = 0, NotHeight = 0;
@@ -1844,7 +1853,7 @@ bool FVoxelReliefFarFieldRockTest::RunTest(const FString& Parameters)
 
 	// Every column at the full amplitude (the region mask and the slope weight off, no water, no conditioning)
 	{
-		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings&) {}));
+		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.FarFieldRockShare = 0.5f; }));
 		FRockCounts C;
 		CheckWorld(*Rig, C);
 		AddInfo(FString::Printf(TEXT("full amplitude: %d vertices, %d at the full amplitude, %d with one material and the rock in second place at the share, %d wrong (first: %s)"),
@@ -1886,6 +1895,7 @@ bool FVoxelReliefFarFieldRockTest::RunTest(const FString& Parameters)
 			S.bRegionMask = true;
 			S.MaskWavelength = 6000.0f;
 			S.bSlopeWeight = true;
+			S.FarFieldRockShare = 0.5f;
 		}));
 		FRockCounts C;
 		CheckWorld(*Rig, C);
@@ -2010,7 +2020,7 @@ bool FVoxelReliefFarFieldOffIsFreeTest::RunTest(const FString& Parameters)
 	{
 		TUniquePtr<FRig> Off = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; S.FarFieldRockShare = 0.0f; }));
 		TUniquePtr<FRig> Plain = MakeRig(MakePlaneConfig(Biomes, nullptr));
-		TUniquePtr<FRig> On = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; }));
+		TUniquePtr<FRig> On = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; S.FarFieldRockShare = 0.5f; }));
 		TestNull(TEXT("share 0, bias 0: the far field reads no relief"), Off->Surface->GetFarFieldRelief());
 		TestNotNull(TEXT("share 0, bias 0: the world has the relief"), Off->Mode->GetRelief3D());
 		int32 Patches = 0, Differ = 0, OffColumns = 0, OnColumns = 0, OnDiffer = 0;
@@ -2062,7 +2072,7 @@ bool FVoxelReliefFarFieldLakeAndPadTest::RunTest(const FString& Parameters)
 	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
 	// A bias of -0.5, so a vertex's position shows the amplitude its build used (with no pull under the height); every
 	// column at the full amplitude but where the pad or the lake lowers it (the region mask and the slope weight off)
-	TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.Bias = -0.5f; }));
+	TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, [](FVoxelRelief3DSettings& S) { S.Bias = -0.5f; S.FarFieldRockShare = 0.5f; }));
 	const FVoxelFarFieldSettings& Settings = Rig->Settings;
 	const UVoxelWorldConfiguration& Config = *Rig->Config;
 	const FVoxelFarFieldSurface& Surface = *Rig->Surface;

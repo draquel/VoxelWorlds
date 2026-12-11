@@ -39,7 +39,8 @@
 // - Generation.Relief3D.Keep.*: the keep weight (what stands on the height takes the relief's amplitude to 0): its four
 //   terms, and per kind (a zone, a line, a valley, a water body) the chunk's table against the point form.
 // - Generation.Relief3D.ColumnAmplitudes.Product: a column's amplitude is the product of every weight and the keep.
-// - Generation.Relief3D.Defaults: the settings' defaults have the slope weight on with its floor at 0.5 (D231); a world
+// - Generation.Relief3D.Defaults: the settings' defaults have the slope weight on with its floor at 0.5 (D231) and the
+//   far field's rock share at 0 (D224); a world
 //   whose asset turns the relief on and names nothing else gets them, and on the steep plane where the region mask is 1
 //   a gentle column (a slope up to SlopeWeightStart) takes half the amplitude, a column at SlopeWeightFull or past it all.
 //   Every other test names the slope weight's values it generates with (off, or on with its floor at 0.25, the defaults
@@ -603,6 +604,9 @@ bool FVoxelRelief3DDefaultsTest::RunTest(const FString& Parameters)
 	const FVoxelTerrainShapeSettings ShapeDefaults;
 	TestTrue(TEXT("a terrain shape's relief takes the same defaults"),
 		ShapeDefaults.Relief3D.bSlopeWeight && ShapeDefaults.Relief3D.MinSlopeWeight == 0.5f);
+	// The far field's rock share is 0 by default (D224 (a), decided with the default at 0)
+	TestEqual(TEXT("the far field's rock share is 0 by default"), Defaults.FarFieldRockShare, 0.0f);
+	TestEqual(TEXT("a terrain shape's relief takes the same rock share"), ShapeDefaults.Relief3D.FarFieldRockShare, 0.0f);
 
 	// The path a world takes: an asset that turns the relief on and names nothing else, resolved by MakeParams
 	const UVoxelWorldConfiguration* Config = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, ReliefOn);
@@ -610,6 +614,7 @@ bool FVoxelRelief3DDefaultsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the world's relief has the region mask"), Params.bEnabled && Params.bRegionMask);
 	TestTrue(TEXT("the world's relief has the slope weight"), Params.bSlopeWeight);
 	TestEqual(TEXT("the world's slope weight floor"), Params.MinSlopeWeight, 0.5f);
+	TestEqual(TEXT("the world's far-field rock share"), Params.FarFieldRockShare, 0.0f);
 
 	// A column's amplitude as a chunk builds it (FVoxelColumnHeights), on the steep plane's hills, where the region mask
 	// is 1: half the amplitude on gentle ground (a slope up to SlopeWeightStart), all of it at SlopeWeightFull or past it.

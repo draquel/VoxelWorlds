@@ -634,12 +634,12 @@ struct VOXELSTREAMING_API FVoxelFarFieldSurface
 	const struct FVoxelRelief3DParams* GetFarFieldRelief() const;
 
 	/**
-	 * A terrain patch's altitude at a sample: SampleAltitude, and where GetFarFieldRelief is set where the relief's ground
-	 * lies on average, its field's zero with the noise at its mean of 0 (FVoxelRelief3D::MeanSurfaceZ: the generated height
-	 * plus the column's relief amplitude times the relief's Bias, divided by AboveHeightPull for a positive bias). The amplitude is FVoxelSurfaceQuery::GetReliefColumnAmplitude's, its slope weight
-	 * read a voxel either way of the column as generation reads it, so a vertex has the amplitude its column has in a chunk.
-	 * It is computed where the bias is not 0 or OutReliefAmplitude is asked for; with a bias of 0 the altitude is the
-	 * height, bit for bit.
+	 * A terrain patch's altitude at a sample: SampleAltitude, and where GetFarFieldRelief is set, where the relief's ground
+	 * lies on average: its field's zero with the noise at its mean of 0 (FVoxelRelief3D::MeanSurfaceZ: the generated
+	 * height plus the column's relief amplitude times the relief's Bias, divided by AboveHeightPull for a positive bias).
+	 * The amplitude is FVoxelSurfaceQuery::GetReliefColumnAmplitude's, its slope weight read a voxel either way of the
+	 * column as generation reads it, so a vertex has the amplitude its column has in a chunk. It is computed where the
+	 * bias is not 0 or OutReliefAmplitude is asked for; with a bias of 0 the altitude is the height, bit for bit.
 	 *
 	 * @param Sample The sample
 	 * @param Conditioning The patch's conditioning (may be empty); it must reach a voxel past the sample (the slope weight)
@@ -674,7 +674,8 @@ struct VOXELSTREAMING_API FVoxelFarFieldSurface
 private:
 	// The two kinds' halves of the triple above.
 	float SampleHeight(double WorldX, double WorldY, const FVoxelConditioning& Conditioning) const;
-	// MaterialDepthVoxels: the depth the material reads (0: the surface's material), as FVoxelSurfaceQuery::QuerySurfaceConditions'
+	// MaterialDepthVoxels: the depth the material reads (0: the surface's material), as
+	// FVoxelSurfaceQuery::QuerySurfaceConditions' takes it
 	void SampleConditionsXY(double WorldX, double WorldY, float Height, uint8& OutMaterial, uint8& OutBiome, const FVoxelConditioning* Conditioning,
 		const FVoxelWaterLevels& Over, float MaterialDepthVoxels = 0.0f) const;
 	FVoxelSurfaceMaterialMix SampleMaterialMixXY(double WorldX, double WorldY, float Height, const FVoxelConditioning* Conditioning,

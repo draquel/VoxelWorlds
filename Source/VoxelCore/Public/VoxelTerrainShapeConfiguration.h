@@ -102,11 +102,13 @@ struct VOXELCORE_API FVoxelRelief3DSettings
 	 * amplitude below it. The far field (the terrain drawn beyond the loaded chunks) draws the height, not the relief, so
 	 * from afar a region of cliffs and overhangs would read as its surface's grass and turn to rock as its chunks load; with
 	 * a share the far field carries the rock the relief exposes (the material of an overhang's underside) in its material
-	 * mix there. It changes the far field's look only: no voxel, and it is not part of the fingerprint's term. 0 turns it off
-	 * (D224 (a))
+	 * mix there. It changes the far field's look only: no voxel, and it is not part of the fingerprint's term. 0, the
+	 * default, turns it off: with a Bias of 0 too the far field then computes no column amplitude and builds bit for bit
+	 * as it does with no relief (D224 (a), decided with the default at 0: at 0.5 the rock moved about a fifth of the land
+	 * by a few levels of colour, for a patch build 43 % slower). A world that wants the rock sets it.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief", meta = (EditCondition = "bEnabled", ClampMin = "0", ClampMax = "1"))
-	float FarFieldRockShare = 0.5f;
+	float FarFieldRockShare = 0.0f;
 
 	/** @return True when the relief changes a voxel: bEnabled and Amplitude > 0 */
 	bool IsActive() const { return bEnabled && Amplitude > 0.0f; }

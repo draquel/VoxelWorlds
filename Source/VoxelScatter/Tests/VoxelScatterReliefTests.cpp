@@ -641,10 +641,10 @@ bool FVoxelScatterReliefPlantsOnFacesTest::RunTest(const FString& Parameters)
 		Generator.Initialize();
 		for (const FBlock& Block : Chosen)
 		{
-			// Three layers, the one holding the block's mean height in the middle (the layer over it is generated for the top layer's extraction)
+			// Three layers, the one holding the block's mean height in the middle; each chunk is extracted on its own voxels
 			const int32 MidLayer = FMath::FloorToInt32(Block.Height / ChunkWorld);
 			TMap<FIntVector, TArray<FVoxelData>> Voxels;
-			for (int32 DZ = -1; DZ <= 2; ++DZ) for (int32 DY = 0; DY < 2; ++DY) for (int32 DX = 0; DX < 2; ++DX)
+			for (int32 DZ = -1; DZ <= 1; ++DZ) for (int32 DY = 0; DY < 2; ++DY) for (int32 DX = 0; DX < 2; ++DX)
 			{
 				FVoxelNoiseGenerationRequest Request = World.Request;
 				Request.ChunkCoord = FIntVector(Block.At.X + DX, Block.At.Y + DY, MidLayer + DZ);
@@ -667,12 +667,14 @@ bool FVoxelScatterReliefPlantsOnFacesTest::RunTest(const FString& Parameters)
 					}
 					++Tops;
 					float Amplitude = 0.0f;
+					// 45 degrees: a scatter definition's default slope limit (FScatterDefinition::MaxSlopeDegrees)
 					const bool bGentle = Point.SlopeAngle < 45.0f;
 					const bool bFieldSteep = bGentle && FieldSlopeDegrees(World, Point.Position, Amplitude) > 60.0f;
 					const bool bTrueSteep = bGentle && TrueSlopeDegrees(World, Point.Position) > 60.0f;
 					BriefField += bFieldSteep;
 					BriefTrue += bTrueSteep;
-					// A plant of the demo's: open ground, under the steepest of its slope limits (grass 35)
+					// A plant of the demo's: open ground, under the steepest of its slope limits (grass 35: the max_slope of
+					// Tools/SmoothTerrain/smooth_terrain.json's flora_kinds, copied here)
 					if (!Point.bIsUnderground && !Point.bIsUnderwater && !Point.bIsUnderRelief && Point.SlopeAngle <= 35.0f)
 					{
 						++Plants;

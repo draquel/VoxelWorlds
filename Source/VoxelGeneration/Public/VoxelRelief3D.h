@@ -59,7 +59,7 @@ struct VOXELGENERATION_API FVoxelRelief3DParams
 
 	/**
 	 * The far field's share of rock at a column of the full Amplitude, in [0, 1] (FVoxelRelief3DSettings::FarFieldRockShare):
-	 * read by the far field's terrain patches alone, never by generation
+	 * read by the far field's terrain patches alone, never by generation; 0 (the settings' default too) is no rock
 	 */
 	float FarFieldRockShare = 0.0f;
 
