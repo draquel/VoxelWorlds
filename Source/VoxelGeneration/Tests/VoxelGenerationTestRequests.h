@@ -1024,6 +1024,173 @@ namespace VoxelGenerationTestRequests
 		return Request;
 	}
 
+	// ---- Relief per region on the GPU (GPUvsCPUTerrainRegionsParity, DigestExtra's "regions") ----
+
+	/**
+	 * Sets a curve to linear keys.
+	 * @param Curve The curve
+	 * @param Keys The keys (time, value), in time order
+	 */
+	inline void SetLinearCurveKeys(FRuntimeFloatCurve& Curve, std::initializer_list<FVector2f> Keys)
+	{
+		FRichCurve* Rich = Curve.GetRichCurve();
+		Rich->Reset();
+		for (const FVector2f& Key : Keys)
+		{
+			Rich->AddKey(Key.X, Key.Y);
+		}
+		for (auto It = Rich->GetKeyHandleIterator(); It; ++It)
+		{
+			Rich->SetKeyInterpMode(*It, RCIM_Linear);
+		}
+	}
+
+	/**
+	 * Sets the noise shape curve to four terraces: -1 up to -0.52, -0.33 from -0.48 to -0.02, 0.33 from 0.02 to 0.48, 1
+	 * from 0.52 (Generation.TerrainRegions.Terraces' curve).
+	 * @param Curve The noise shape curve
+	 */
+	inline void SetTerraceShape(FRuntimeFloatCurve& Curve)
+	{
+		SetLinearCurveKeys(Curve, { { -1.0f, -1.0f }, { -0.52f, -1.0f }, { -0.48f, -0.33f }, { -0.02f, -0.33f },
+			{ 0.02f, 0.33f }, { 0.48f, 0.33f }, { 0.52f, 1.0f }, { 1.0f, 1.0f } });
+	}
+
+	/**
+	 * Gives a configuration the relief-per-region settings the GPU parity cases share, without turning any of them on:
+	 * the erosion field at frequency 0.0008 (about 1,250 uu a wave, so a chunk crosses gentle and rugged regions), seed
+	 * offset 3456, equalised, with its default height scale and ridge curves; the banded shape weight (0 up to erosion
+	 * 0.2, 1 from 0.3); the noise shape's four terraces. Bakes its curves and its GPU data.
+	 * @param BiomeConfig The configuration
+	 */
+	inline void ApplyRegionsSettings(UVoxelBiomeConfiguration* BiomeConfig)
+	{
+		BiomeConfig->ErosionNoiseFrequency = 0.0008f;
+		BiomeConfig->ErosionSeedOffset = 3456;
+		BiomeConfig->bEqualizeErosion = true;
+		SetLinearCurveKeys(BiomeConfig->ErosionShapeWeightCurve, { { -1.0f, 0.0f }, { 0.2f, 0.0f }, { 0.3f, 1.0f }, { 1.0f, 1.0f } });
+		SetTerraceShape(BiomeConfig->NoiseShapeCurve);
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
+	}
+
+	/**
+	 * The regions biomes: the defaults (continentalness off) with ApplyRegionsSettings' settings, erosion and the noise
+	 * shape still off (each case turns on what it tests).
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelBiomeConfiguration* MakeRegionsBiomes()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
+		BiomeConfig->AddToRoot();
+		BiomeConfig->InitializeDefaults();
+		ApplyRegionsSettings(BiomeConfig);
+		return BiomeConfig;
+	}
+
+	/**
+	 * The "all" biomes: MakeRegionsBiomes() with every setting of the terrain regions on: continentalness at frequency
+	 * 0.0008, equalised, its default curves baked fine; the erosion field; the noise shape.
+	 * @return The configuration, rooted, baked
+	 */
+	inline UVoxelBiomeConfiguration* MakeAllRegionsBiomes()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = MakeRegionsBiomes();
+		BiomeConfig->bEnableContinentalness = true;
+		BiomeConfig->ContinentalnessNoiseFrequency = 0.0008f;
+		BiomeConfig->bEqualizeContinentalness = true;
+		BiomeConfig->bFineContinentalnessCurves = true;
+		BiomeConfig->bEnableErosion = true;
+		BiomeConfig->bEnableNoiseShape = true;
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
+		return BiomeConfig;
+	}
+
+	/**
+	 * A plane chunk where a setting of the terrain regions moves the height: the first chunk, in rings of X and Y out to 8
+	 * from the request's, with at least 64 columns whose heights with and without the setting differ by more than a voxel,
+	 * at the Z of the chunk that holds the median of those columns' heights with the setting.
+	 * @param Base A heightmap request on a plane (its terrain and noise; its WorldOrigin and ChunkCoord's X and Y)
+	 * @param On The snapshot with the setting
+	 * @param Off The snapshot without it
+	 * @param OutRequest Base at the chunk found
+	 * @return Whether a chunk was found
+	 */
+	inline bool FindRegionsChunk(const FVoxelNoiseGenerationRequest& Base, const FVoxelBiomeSnapshot& On, const FVoxelBiomeSnapshot& Off,
+		FVoxelNoiseGenerationRequest& OutRequest)
+	{
+		const FWorldModeTerrainParams Terrain(Base.SeaLevel, Base.HeightScale, Base.BaseHeight);
+		const double ChunkWorldSize = Base.ChunkSize * Base.VoxelSize;
+		for (int32 Ring = 0; Ring <= 8; ++Ring)
+		{
+			for (int32 DY = -Ring; DY <= Ring; ++DY)
+			{
+				for (int32 DX = -Ring; DX <= Ring; ++DX)
+				{
+					if (FMath::Max(FMath::Abs(DX), FMath::Abs(DY)) != Ring)
+					{
+						continue;
+					}
+					const int32 CX = Base.ChunkCoord.X + DX;
+					const int32 CY = Base.ChunkCoord.Y + DY;
+					TArray<float> Heights;
+					for (int32 VY = 0; VY < Base.ChunkSize; ++VY)
+					{
+						for (int32 VX = 0; VX < Base.ChunkSize; ++VX)
+						{
+							const float X = static_cast<float>(Base.WorldOrigin.X + (CX * Base.ChunkSize + VX) * Base.VoxelSize);
+							const float Y = static_cast<float>(Base.WorldOrigin.Y + (CY * Base.ChunkSize + VY) * Base.VoxelSize);
+							const float HeightOn = FInfinitePlaneWorldMode::SampleTerrainColumn(X, Y, Terrain, Base.NoiseParams, &On).Height;
+							const float HeightOff = FInfinitePlaneWorldMode::SampleTerrainColumn(X, Y, Terrain, Base.NoiseParams, &Off).Height;
+							if (FMath::Abs(HeightOn - HeightOff) > Base.VoxelSize)
+							{
+								Heights.Add(HeightOn);
+							}
+						}
+					}
+					if (Heights.Num() < 64)
+					{
+						continue;
+					}
+					Heights.Sort();
+					OutRequest = Base;
+					OutRequest.ChunkCoord = FIntVector(CX, CY,
+						FMath::FloorToInt32((Heights[Heights.Num() / 2] - Base.WorldOrigin.Z) / ChunkWorldSize));
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * The "all" request: MakeSteepPlane()'s terrain on a grid origin with the "all" biomes and the biome blend on, at the
+	 * chunk FindRegionsChunk finds for every setting against none. The blend is on because the legacy depth material
+	 * (biomes off) puts its bands at 100 and 400 uu on the CPU and at one and four voxels on the GPU, which differ at the
+	 * steep plane's 75 uu voxels: a material comparison of the settings needs the biome pipeline, which both share.
+	 * @param BiomeConfig The biomes (MakeAllRegionsBiomes)
+	 * @param WorldOrigin The plane's grid origin
+	 * @param bOutFound Whether a chunk was found
+	 * @return The request
+	 */
+	inline FVoxelNoiseGenerationRequest MakeAllRegionsRequest(UVoxelBiomeConfiguration* BiomeConfig, const FVector& WorldOrigin, bool& bOutFound)
+	{
+		FVoxelNoiseGenerationRequest Base = MakeSteepPlane();
+		Base.WorldOrigin = WorldOrigin;
+		Base.bEnableBiomes = true;
+		Base.BiomeConfiguration = BiomeConfig;
+		const FVoxelBiomeSnapshot On = FVoxelBiomeSnapshot::FromConfig(BiomeConfig);
+		FVoxelBiomeSnapshot Off = On;
+		Off.bEnableErosion = false;
+		Off.bEnableNoiseShape = false;
+		Off.bEnableContinentalness = false;
+		Off.RefreshTerrainNoiseGain();
+		FVoxelNoiseGenerationRequest Request = Base;
+		bOutFound = FindRegionsChunk(Base, On, Off, Request);
+		return Request;
+	}
+
 	/**
 	 * GPUvsCPUSphericalParity's biomes: the defaults with continentalness (the default curves), distinct underwater
 	 * materials, a surface height rule above 2,500 uu of altitude, an iron and a gold ore; caches and GPU data built.
@@ -1366,6 +1533,19 @@ namespace VoxelGenerationTestRequests
 		const TSharedRef<const FVoxelWaterLake> Footprint = FVoxelWaterLake::Make(FVector2D(Chunk.X + 0.1 * Size, Chunk.Y + 0.4 * Size),
 			150.0, FIntPoint(10, 10), TBitArray<>(true, 100));
 		CarryWaterLevels(Request, FVoxelSeaSurface::MakePlane(SeaLevel), FVoxelWaterFrame(), { MakeWaterBodiesParityLake(Middle, Footprint, 4.0f) });
+		return Held;
+	}
+
+	/**
+	 * "regions": GPUvsCPUTerrainRegionsParity's "all" request (MakeAllRegionsRequest on the world's origin): the fine
+	 * continentalness bake, the erosion field and the noise shape together.
+	 * @param bOutFound Whether the chunk was found
+	 * @return The request and its biomes, rooted
+	 */
+	inline FHeldRequest MakeRegions(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		Held.Request = MakeAllRegionsRequest(Held.Hold(MakeAllRegionsBiomes()), FVector::ZeroVector, bOutFound);
 		return Held;
 	}
 }

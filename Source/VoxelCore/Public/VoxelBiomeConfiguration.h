@@ -356,7 +356,8 @@ public:
 	/**
 	 * The tables the density shader reads when a fine or a region curve is on: VOXELGEN_CURVE_TABLE_COUNT tables of
 	 * VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4, in the tables' order (VOXELGEN_CURVE_TABLE_*); empty when
-	 * none is on. Built by BuildGpuData.
+	 * none is on (the fine bake, the erosion field, the noise shape). The two continentalness tables are zero without
+	 * the fine bake (the shader then reads the 32-sample curves). Built by BuildGpuData.
 	 */
 	TArray<FVector4f> BakedGpuCurveTables;
 

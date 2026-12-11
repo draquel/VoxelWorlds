@@ -2,8 +2,9 @@
 //
 // The curve tables the density shader reads (UVoxelBiomeConfiguration::BakedGpuCurveTables): VOXELGEN_CURVE_TABLE_COUNT
 // tables of VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], four to a float4, in the order of the
-// VOXELGEN_CURVE_TABLE_* constants (FVoxelCurveBake bakes them on the CPU). References the global TerrainCurveTables
-// (GenerateVoxelDensity.usf).
+// VOXELGEN_CURVE_TABLE_* constants (FVoxelCurveBake bakes them on the CPU); their lookup, and the erosion field. References
+// the globals TerrainCurveTables and Erosion* (GenerateVoxelDensity.usf), the noise (VoxelNoise.ush) and the
+// equalisation (ClimateShaping.ush), included before it.
 
 #pragma once
 
@@ -19,4 +20,39 @@
 float GpuCurveTableSample(int Table, int Index)
 {
     return TerrainCurveTables[Table * (VOXELGEN_FINE_CURVE_SAMPLES / 4) + Index / 4][Index % 4];
+}
+
+/**
+ * A curve table at a value: the value clamped to [-1, 1], then lerped between its two neighbouring samples, in the
+ * arithmetic of FVoxelCurveBake::Eval (the index of FVoxelBiomeSnapshot::EvalBakedCurves; the lerp as A + T (B - A)).
+ *
+ * @param Table The table (VOXELGEN_CURVE_TABLE_*)
+ * @param Value The curve's input
+ * @return The curve's value
+ */
+float GpuCurveTableEval(int Table, float Value)
+{
+    const float Clamped = clamp(Value, -1.0f, 1.0f);
+    const float FIdx = (Clamped + 1.0f) * 0.5f * (float)(VOXELGEN_FINE_CURVE_SAMPLES - 1);
+    const int Idx0 = clamp((int)floor(FIdx), 0, VOXELGEN_FINE_CURVE_SAMPLES - 2);
+    const float Frac = FIdx - (float)Idx0;
+    const float S0 = GpuCurveTableSample(Table, Idx0);
+    const float S1 = GpuCurveTableSample(Table, Idx0 + 1);
+    return S0 + Frac * (S1 - S0);
+}
+
+/**
+ * The erosion field at a heightmap column (D225), mirroring FInfinitePlaneWorldMode::SampleErosion: the 2-octave Simplex
+ * field (FVoxelNoise::MakeFieldParams) at the chunk's erosion origin (the corner's (X, Y, 0), split on the CPU) + the
+ * column's offset in the plane, equalised through the climate fields' CDF when the configuration asks
+ * (FVoxelBiomeSnapshot::ShapeErosion). Reads the globals ErosionNoiseOrigin, ErosionSeed, ErosionFrequency and
+ * ErosionEqualize; called only with ErosionEnabled.
+ *
+ * @param Offset2D The column's offset from the chunk's origin corner, (dx, dy, 0)
+ * @return The shaped erosion
+ */
+float GpuErosionAt(float3 Offset2D)
+{
+    const float RawErosion = NoiseFBM3D(ErosionNoiseOrigin, Offset2D, VOXELGEN_NOISE_TYPE_SIMPLEX, ErosionSeed, 2, ErosionFrequency, 2.0f, 0.5f);
+    return (ErosionEqualize != 0) ? GpuEqualizeField(RawErosion) : RawErosion;
 }

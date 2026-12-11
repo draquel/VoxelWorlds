@@ -82,6 +82,17 @@ public:
 		// The curve tables (UVoxelBiomeConfiguration::BakedGpuCurveTables; TerrainRegions.ush): VOXELGEN_CURVE_TABLE_COUNT tables
 		// of VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4; a stand-in when no fine or region curve is on
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, TerrainCurveTables)
+		// The erosion field (UVoxelBiomeConfiguration's Erosion category; TerrainRegions.ush): 1 on a heightmap world whose
+		// configuration turns it on, 0 on a planet and otherwise; its seed (the world's plus the offset), frequency, whether
+		// it is equalised, and its slot in NoiseOrigins (BuildNoiseOrigins: the last, present only with the field on)
+		SHADER_PARAMETER(int32, ErosionEnabled)
+		SHADER_PARAMETER(int32, ErosionSeed)
+		SHADER_PARAMETER(float, ErosionFrequency)
+		SHADER_PARAMETER(int32, ErosionEqualize)
+		SHADER_PARAMETER(int32, ErosionNoiseOrigin)
+		// The shape curve on the hill noise (D234): 1 on a heightmap world whose configuration turns it on, 0 on a planet and
+		// otherwise
+		SHADER_PARAMETER(int32, NoiseShapeEnabled)
 		// Water level parameters
 		SHADER_PARAMETER(int32, WaterLevelEnabled)
 		SHADER_PARAMETER(float, WaterLevelHeight)

@@ -360,17 +360,33 @@ void UVoxelBiomeConfiguration::BuildGpuData()
 		BakedGpuHeightRules.Add(FVector4f(Rule.bSurfaceOnly ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f));
 	}
 
-	// The curve tables: with the fine bake, the two continentalness curves in their tables; the others zero
+	// The curve tables, built when the shader reads any of them: with the fine bake, the two continentalness curves in
+	// their tables (without it those two stay zero: the shader reads the 32-sample curves from its constant arrays); with
+	// the erosion field or the noise shape, the erosion's three tables and the shape's (always baked at the fine size)
 	BakedGpuCurveTables.Reset();
-	if (bFineContinentalnessCurves && BakedHeightCurve.Num() == VOXELGEN_FINE_CURVE_SAMPLES && BakedHeightScaleCurve.Num() == VOXELGEN_FINE_CURVE_SAMPLES)
+	const bool bFineTables = bFineContinentalnessCurves && BakedHeightCurve.Num() == VOXELGEN_FINE_CURVE_SAMPLES
+		&& BakedHeightScaleCurve.Num() == VOXELGEN_FINE_CURVE_SAMPLES;
+	if (bFineTables || bEnableErosion || bEnableNoiseShape)
 	{
 		constexpr int32 Float4sPerTable = VOXELGEN_FINE_CURVE_SAMPLES / 4;
 		BakedGpuCurveTables.SetNumZeroed(VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable);
-		for (int32 i = 0; i < VOXELGEN_FINE_CURVE_SAMPLES; ++i)
+		auto PackTable = [this](int32 Table, const TArray<float>& Samples)
 		{
-			BakedGpuCurveTables[VOXELGEN_CURVE_TABLE_CONT_OFFSET * Float4sPerTable + i / 4][i % 4] = BakedHeightCurve[i];
-			BakedGpuCurveTables[VOXELGEN_CURVE_TABLE_CONT_SCALE * Float4sPerTable + i / 4][i % 4] = BakedHeightScaleCurve[i];
+			const int32 NumSamples = FMath::Min(Samples.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+			for (int32 i = 0; i < NumSamples; ++i)
+			{
+				BakedGpuCurveTables[Table * Float4sPerTable + i / 4][i % 4] = Samples[i];
+			}
+		};
+		if (bFineTables)
+		{
+			PackTable(VOXELGEN_CURVE_TABLE_CONT_OFFSET, BakedHeightCurve);
+			PackTable(VOXELGEN_CURVE_TABLE_CONT_SCALE, BakedHeightScaleCurve);
 		}
+		PackTable(VOXELGEN_CURVE_TABLE_ERO_SCALE, BakedErosionHeightScale);
+		PackTable(VOXELGEN_CURVE_TABLE_ERO_RIDGE, BakedErosionRidge);
+		PackTable(VOXELGEN_CURVE_TABLE_ERO_SHAPE_WEIGHT, BakedErosionShapeWeight);
+		PackTable(VOXELGEN_CURVE_TABLE_NOISE_SHAPE, BakedNoiseShape);
 	}
 
 	BakedGpuBiomeCount = Biomes.Num();

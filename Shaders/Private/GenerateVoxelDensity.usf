@@ -55,6 +55,15 @@ float4 ContinentalnessHeightScaleCurve[8];
 // The curve tables (TerrainRegions.ush): VOXELGEN_CURVE_TABLE_COUNT tables of VOXELGEN_FINE_CURVE_SAMPLES floats, four to a
 // float4; a stand-in when no fine or region curve is on.
 StructuredBuffer<float4> TerrainCurveTables;
+// The erosion field (D225; TerrainRegions.ush): ErosionEnabled 1 on a heightmap world whose biome configuration turns it
+// on (0 on a planet), its seed, frequency, equalisation and slot in NoiseOrigins. NoiseShapeEnabled: the shape curve on
+// the hill noise (D234), 1 on such a world.
+int ErosionEnabled;
+int ErosionSeed;
+float ErosionFrequency;
+int ErosionEqualize;
+int ErosionNoiseOrigin;
+int NoiseShapeEnabled;
 
 // Cave parameters — packed as vectors (4 layers in .xyzw components)
 int CaveEnabled;
@@ -498,18 +507,21 @@ static const int3 ReliefNoiseNeighbourOffsets[6] = { int3(1, 0, 0), int3(-1, 0, 
 
 /**
  * The generated height of the chunk's column Column on a heightmap world (InfinitePlane, IslandBowl), in the CPU's order
- * (FVoxelColumnHeights): the continentalness on the terrain params, the terrain noise, NoiseToTerrainHeight, the island's
- * edge falloff, the valleys, the conditioning lines, the zones. The column may lie one voxel outside the chunk (-1 or
- * ChunkSize): its position is formed as a voxel's, the chunk's origin plus its index times the voxel size, and its offset
- * from the origin is what the noise fields and the segment lists (in the chunk's frame) read.
+ * (FVoxelColumnHeights, FInfinitePlaneWorldMode::SampleTerrainColumn): the continentalness on the terrain params, the
+ * erosion field's tables, the terrain noise (its ridged form blended by the erosion), the shape curve,
+ * NoiseToTerrainHeight, the island's edge falloff, the valleys, the conditioning lines, the zones. The column may lie one
+ * voxel outside the chunk (-1 or ChunkSize): its position is formed as a voxel's, the chunk's origin plus its index times
+ * the voxel size, and its offset from the origin is what the noise fields and the segment lists (in the chunk's frame)
+ * read.
  *
  * @param Column The column's index in the chunk, X and Y (-1 to ChunkSize)
  * @param OutContinentalness The continentalness the height sampled, 0 with it off (the biome blend reads it)
+ * @param OutErosion The shaped erosion the height sampled, 0 with the field off
  * @param OutLineSurface The surface the conditioning lines leave at the column: the band's material and depth, the caves'
  *        minimum depth
  * @return The column's generated height (world Z)
  */
-float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out ConditioningLineSurface OutLineSurface)
+float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float OutErosion, out ConditioningLineSurface OutLineSurface)
 {
     // The column's world position (X and Y) and its offset from the chunk's origin corner, as MainCS forms a voxel's
     // (VoxelSize here is MainCS's EffectiveVoxelSize: MainCS sets that to VoxelSize on every path, generating at the base
@@ -528,9 +540,71 @@ float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out Condit
         OutContinentalness = GpuApplyContinentalness(Offset2D, EffectiveBaseHeight, EffectiveHeightScale);
     }
 
-    // The terrain noise at the chunk's terrain origin + the column's offset in the plane, then the height from it.
-    const float TerrainNoise = NoiseFBM3DRidged(TerrainNoiseOrigin, Offset2D,
-        NoiseType, NoiseSeed, NoiseOctaves, NoiseFrequency, NoiseLacunarity, NoisePersistence, NoiseRidged);
+    // The erosion field (D225; FInfinitePlaneWorldMode::SampleTerrainColumn): its tables at the column's erosion give the
+    // height scale's multiplier and the ridge weight. With the field off: 0, and the identities 1 and 0.
+    OutErosion = 0.0f;
+    float ErosionScale = 1.0f;
+    float Ridge = 0.0f;
+    [branch]
+    if (ErosionEnabled != 0)
+    {
+        OutErosion = GpuErosionAt(Offset2D);
+        ErosionScale = GpuCurveTableEval(VOXELGEN_CURVE_TABLE_ERO_SCALE, OutErosion);
+        Ridge = GpuCurveTableEval(VOXELGEN_CURVE_TABLE_ERO_RIDGE, OutErosion);
+    }
+
+    // The terrain noise at the chunk's terrain origin + the column's offset in the plane: the form the world configures
+    // (N0, form 0) where the ridge weight is under 1, the ridged form (N1, form 1) where it is over 0; only the forms
+    // needed are evaluated, in one loop, so the noise has one inlined copy here (FXC inlines every call). With the field
+    // off the loop runs form 0 alone: the one call the height has always made.
+    const int FirstForm = (Ridge >= 1.0f) ? 1 : 0;
+    const int LastForm = (Ridge > 0.0f) ? 1 : 0;
+    float PlainNoise = 0.0f;
+    float RidgedNoise = 0.0f;
+    [loop]
+    for (int Form = FirstForm; Form <= LastForm; ++Form)
+    {
+        const float FormNoise = NoiseFBM3DRidged(TerrainNoiseOrigin, Offset2D,
+            NoiseType, NoiseSeed, NoiseOctaves, NoiseFrequency, NoiseLacunarity, NoisePersistence, (Form == 0) ? NoiseRidged : 1);
+        if (Form == 0)
+        {
+            PlainNoise = FormNoise;
+        }
+        else
+        {
+            RidgedNoise = FormNoise;
+        }
+    }
+    // N0 where the ridge weight is 0 or less, N1 where it is 1 or more, else N0 + Ridge (N1 - N0)
+    float TerrainNoise = PlainNoise;
+    if (Ridge >= 1.0f)
+    {
+        TerrainNoise = RidgedNoise;
+    }
+    else if (Ridge > 0.0f)
+    {
+        TerrainNoise = PlainNoise + Ridge * (RidgedNoise - PlainNoise);
+    }
+
+    // The shape curve (D234; FInfinitePlaneWorldMode::ApplyNoiseShape): N + Weight (Shape(N) - N), the weight the
+    // erosion's third table (1 with the field off); a weight of 0 or less leaves N.
+    [branch]
+    if (NoiseShapeEnabled != 0)
+    {
+        const float ShapeWeight = (ErosionEnabled != 0) ? GpuCurveTableEval(VOXELGEN_CURVE_TABLE_ERO_SHAPE_WEIGHT, OutErosion) : 1.0f;
+        if (ShapeWeight > 0.0f)
+        {
+            const float Shaped = GpuCurveTableEval(VOXELGEN_CURVE_TABLE_NOISE_SHAPE, TerrainNoise);
+            TerrainNoise = TerrainNoise + ShapeWeight * (Shaped - TerrainNoise);
+        }
+    }
+
+    // The height: SeaLevel + (BaseHeight + Offset) + N ((HeightScale x ContScale) x ErosionScale); with the field off the
+    // last multiplication is not made.
+    if (ErosionEnabled != 0)
+    {
+        EffectiveHeightScale *= ErosionScale;
+    }
     float TerrainHeight = NoiseToTerrainHeight(TerrainNoise, SeaLevel, EffectiveHeightScale, EffectiveBaseHeight);
     // IslandBowl: fade the (continentalness-modulated) height toward EdgeHeight at the world edge.
     if (WorldMode == VOXELGEN_WORLD_MODE_ISLAND_BOWL)
@@ -611,8 +685,9 @@ void MainCS(
         // minimum depth).
         const int2 Column = int2(VoxelCoord.xy);
         float ContinentalnessValue;
+        float ErosionValue;
         ConditioningLineSurface LineSurface;
-        const float TerrainHeight = GpuHeightmapHeightAt(Column, ContinentalnessValue, LineSurface);
+        const float TerrainHeight = GpuHeightmapHeightAt(Column, ContinentalnessValue, ErosionValue, LineSurface);
 
         // The density from the signed distance. With the steep-face density, near the surface, the distance over the
         // slope divisor of the column's four neighbours' heights (FVoxelColumnHeights' divisors), so across a steep face
@@ -680,9 +755,10 @@ void MainCS(
             for (int Neighbour = 0; Neighbour < 4; ++Neighbour)
             {
                 float NeighbourContinentalness;
+                float NeighbourErosion;
                 ConditioningLineSurface NeighbourLineSurface;
                 NeighbourHeights[Neighbour] = GpuHeightmapHeightAt(Column + SlopeNeighbourOffsets[Neighbour], NeighbourContinentalness,
-                    NeighbourLineSurface);
+                    NeighbourErosion, NeighbourLineSurface);
             }
         }
         // The height's gradient, the unclamped central difference (FVoxelColumnHeights::HeightGradients)

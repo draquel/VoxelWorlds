@@ -53,6 +53,8 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	TArray<float> BakedHeightScaleCurve;
 
 	// ==================== Erosion (relief per region, D225) ====================
+	// Code that changes this section's or the noise shape's flags or tables on a snapshot by hand (FromConfig does it
+	// itself) calls RefreshTerrainNoiseGain() afterwards: the height bounds read the cached TerrainNoiseGain.
 
 	/** Mirrors UVoxelBiomeConfiguration::bEnableErosion. False (default) = no erosion field: the height is unchanged. */
 	bool bEnableErosion = false;
