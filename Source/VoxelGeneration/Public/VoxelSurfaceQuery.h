@@ -618,6 +618,11 @@ public:
 	 * @param bEnableWaterLevel Whether the world has a sea
 	 * @param WaterLevel The sea's level (world Z)
 	 * @param Conditioning The conditioning there, or null: on a conditioning line's band the mix is the band's material alone
+	 * @param OutMaterialAtDepth Optional: the material QuerySurfaceConditions gives at MaterialDepthVoxels with the same
+	 *        arguments, read from the same blend (the far field's relief rock reads its underside depth with the mix, the
+	 *        climate sampled once)
+	 * @param MaterialDepthVoxels The depth OutMaterialAtDepth reads, in voxels (QuerySurfaceConditions' MaterialDepthVoxels)
+	 * @param VoxelSize Voxel size, for OutMaterialAtDepth's dither key (QuerySurfaceConditions' VoxelSize)
 	 * @return The mix (material 0 and weight 0 when the snapshot is invalid)
 	 */
 	static FVoxelSurfaceMaterialMix QuerySurfaceMaterialMix(
@@ -625,7 +630,8 @@ public:
 		const FVoxelBiomeSnapshot& BiomeSnapshot,
 		int32 WorldSeed,
 		bool bEnableWaterLevel, float WaterLevel,
-		const struct FVoxelConditioning* Conditioning = nullptr);
+		const struct FVoxelConditioning* Conditioning = nullptr,
+		uint8* OutMaterialAtDepth = nullptr, float MaterialDepthVoxels = 0.0f, float VoxelSize = 0.0f);
 
 	/**
 	 * Everything at the analytic surface on the local up-line through a position, in any world mode (spherical SP-A3):

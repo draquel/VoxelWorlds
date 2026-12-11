@@ -226,6 +226,20 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	static float Field(const FVoxelRelief3DParams& Relief, float Height, float Z, float Amplitude, float NoiseValue);
 
 	/**
+	 * Where the relief's ground lies on average in a column: Field's zero with the noise at its mean, 0. Field multiplies
+	 * the vertical distance by AboveHeightPull over the height, so a positive bias raises the zero by
+	 * Amplitude * Bias / AboveHeightPull; a negative one lowers it by Amplitude * |Bias| (no pull under the height). With a
+	 * bias of 0 it is the height itself, with no arithmetic on it (a reader that stands on it stays bit for bit on the
+	 * height). A pull of 0 or less, which MakeParams never gives (it clamps the pull to [1, 4]), is read as the clamp's
+	 * floor, 1, rather than divided by.
+	 * @param Relief The parameters (Bias, AboveHeightPull)
+	 * @param Height The column's height
+	 * @param Amplitude The column's amplitude
+	 * @return The Z where Field(Relief, Height, Z, Amplitude, 0) is 0
+	 */
+	static float MeanSurfaceZ(const FVoxelRelief3DParams& Relief, float Height, float Amplitude);
+
+	/**
 	 * The field's gradient. With P = (Z > Height ? AboveHeightPull : 1), the factor on the vertical distance (Field):
 	 * (P * HeightGradient.X + Amplitude * NoiseGradient.X, P * HeightGradient.Y + Amplitude * NoiseGradient.Y,
 	 * -P + Amplitude * NoiseGradient.Z). Over the height the pull scales the height's horizontal terms as it scales the

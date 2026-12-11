@@ -367,26 +367,39 @@ float FVoxelFarFieldSurface::SampleTerrainAltitude(const FVoxelFarFieldSample& S
 	{
 		*OutReliefAmplitude = Amplitude;
 	}
-	// Where the relief's ground lies on average (its field's zero with the noise at its mean, 0); with a bias of 0 the
-	// height itself, bit for bit
-	return Relief->Bias != 0.0f ? Height + Amplitude * Relief->Bias : Height;
+	// Where the relief's ground lies on average: its field's zero with the noise at its mean, 0 (the pull over the height
+	// in it); with a bias of 0 the height itself, bit for bit
+	return FVoxelRelief3D::MeanSurfaceZ(*Relief, Height, Amplitude);
 }
 
 FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleTerrainMaterialMix(const FVoxelFarFieldSample& Sample, float Altitude, float Continentalness,
 	float ReliefAmplitude, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels* WaterOver) const
 {
-	FVoxelSurfaceMaterialMix Mix = SampleMaterialMix(Sample, Altitude, Continentalness, Conditioning, WaterOver);
 	const FVoxelRelief3DParams* Relief = GetFarFieldRelief();
 	if (!Relief || Relief->FarFieldRockShare <= 0.0f || ReliefAmplitude <= 0.0f || Relief->Amplitude <= 0.0f)
 	{
-		return Mix;
+		return SampleMaterialMix(Sample, Altitude, Continentalness, Conditioning, WaterOver);
 	}
-	// The rock the relief exposes: the material generation writes on its underside or a rock face here (the surface's
-	// material read at the underside depth, FVoxelRelief3D::MaterialDepthVoxels), never a fixed id
+	// The mix, and the rock the relief exposes: the material generation writes on its underside or a rock face here (the
+	// surface's material read at the underside depth, FVoxelRelief3D::MaterialDepthVoxels), never a fixed id. With biomes
+	// both come from one climate and blend (QuerySurfaceMaterialMix's material at a depth: QuerySurfaceConditions' bits);
+	// without, the mix and the material by depth are two cheap reads. GetFarFieldRelief holds on heightmap worlds alone.
 	const FVoxelWaterLevels& Over = WaterOver ? *WaterOver : Water;
+	FVoxelSurfaceMaterialMix Mix;
 	uint8 Rock = 0;
-	uint8 Biome = 0;
-	SampleConditionsXY(Sample.XY.X, Sample.XY.Y, Altitude, Rock, Biome, Conditioning, Over, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS);
+	if (Biomes.bIsValid)
+	{
+		FVoxelWaterSample Column;
+		const bool bWater = Over.Sample(FVector(Sample.XY.X, Sample.XY.Y, Altitude), Column);
+		Mix = FVoxelSurfaceQuery::QuerySurfaceMaterialMix(static_cast<float>(Sample.XY.X), static_cast<float>(Sample.XY.Y), Altitude, Biomes, WorldSeed,
+			bWater, static_cast<float>(Column.SurfaceLevel), Conditioning, &Rock, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS, VoxelSize);
+	}
+	else
+	{
+		Mix = SampleMaterialMixXY(Sample.XY.X, Sample.XY.Y, Altitude, Conditioning, Over);
+		uint8 Biome = 0;
+		SampleConditionsXY(Sample.XY.X, Sample.XY.Y, Altitude, Rock, Biome, Conditioning, Over, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS);
+	}
 	if (Rock == Mix.Materials[0])
 	{
 		// The surface is that rock already
@@ -983,8 +996,8 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 	Samples.SetNum(G * G);
 	Altitudes.SetNumUninitialized(G * G);
 	Continentalness.SetNumUninitialized(G * G);
-	// The 3D relief where the far field reads it (D224 (a)): every altitude the patch samples is the height plus the
-	// column's amplitude times the bias (with a bias of 0, the height), and each vertex keeps its column's amplitude for its
+	// The 3D relief where the far field reads it (D224 (a)): every altitude the patch samples is the relief's mean surface,
+	// from the column's amplitude and the bias (with a bias of 0, the height), and each vertex keeps its column's amplitude for its
 	// material's share of rock. Without it (a planet, a block world, no relief, a relief with no rock share and no bias)
 	// no amplitude is computed and every sample is SampleAltitude's, as before.
 	const FVoxelRelief3DParams* Relief = Surface.GetFarFieldRelief();

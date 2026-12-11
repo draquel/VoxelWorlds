@@ -817,6 +817,28 @@ FVector FVoxelSurfaceQuery::ComputeSurfaceNormal(
 	return FVector(-DX, -DY, 1.0f).GetSafeNormal();
 }
 
+namespace
+{
+	/**
+	 * The surface voxel's material from a column's biome blend at a material depth (0: the surface's own), blend zones
+	 * dithered at the surface's voxel (G39), the height rules applied; a conditioning line's band is the caller's.
+	 * Generation reads a relief voxel's material at the depth under the relief's surface, deep on an underside, with the
+	 * voxel's own Z for the height rules: the depth at the surface's Z is that voxel. One body for QuerySurfaceConditions
+	 * and QuerySurfaceMaterialMix's material at a depth, so the two read the same bits from one blend.
+	 */
+	uint8 BlendMaterialAtDepth(const FVoxelBiomeSnapshot& BiomeSnapshot, const FBiomeBlend& Blend, float WorldX, float WorldY,
+		float TerrainHeight, float VoxelSize, int32 WorldSeed, bool bEnableWaterLevel, float WaterLevel, float MaterialDepthVoxels)
+	{
+		const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(FVector(WorldX, WorldY, TerrainHeight), VoxelSize), WorldSeed);
+		const bool bIsUnderwater = bEnableWaterLevel && TerrainHeight < WaterLevel;
+		const uint8 Material = bIsUnderwater
+			? BiomeSnapshot.GetBlendedMaterialWithWater(Blend, MaterialDepthVoxels, TerrainHeight, WaterLevel, Dither)
+			: BiomeSnapshot.GetBlendedMaterial(Blend, MaterialDepthVoxels, Dither);
+		// Height material rules (snow on peaks, etc.)
+		return BiomeSnapshot.ApplyHeightMaterialRules(Material, TerrainHeight, MaterialDepthVoxels);
+	}
+}
+
 void FVoxelSurfaceQuery::QuerySurfaceConditions(
 	float WorldX, float WorldY, float TerrainHeight, float VoxelSize,
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
@@ -848,22 +870,9 @@ void FVoxelSurfaceQuery::QuerySurfaceConditions(
 	FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
 	OutBiomeID = Blend.GetDominantBiome();
 
-	// The surface voxel's material at its material depth (0: the surface's own), blend zones dithered at the surface's
-	// voxel (G39). Generation reads a relief voxel's material at the depth under the relief's surface, deep on an
-	// underside, with the voxel's own Z for the height rules: the caller's depth at the surface's Z is that voxel.
-	const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(FVector(WorldX, WorldY, TerrainHeight), VoxelSize), WorldSeed);
-	const bool bIsUnderwater = bEnableWaterLevel && TerrainHeight < WaterLevel;
-	if (bIsUnderwater)
-	{
-		OutSurfaceMaterial = BiomeSnapshot.GetBlendedMaterialWithWater(Blend, MaterialDepthVoxels, TerrainHeight, WaterLevel, Dither);
-	}
-	else
-	{
-		OutSurfaceMaterial = BiomeSnapshot.GetBlendedMaterial(Blend, MaterialDepthVoxels, Dither);
-	}
-
-	// Apply height material rules (snow on peaks, etc.)
-	OutSurfaceMaterial = BiomeSnapshot.ApplyHeightMaterialRules(OutSurfaceMaterial, TerrainHeight, MaterialDepthVoxels);
+	// The surface voxel's material at its material depth (0: the surface's own), the height rules applied
+	OutSurfaceMaterial = BlendMaterialAtDepth(BiomeSnapshot, Blend, WorldX, WorldY, TerrainHeight, VoxelSize, WorldSeed, bEnableWaterLevel,
+		WaterLevel, MaterialDepthVoxels);
 
 	// A conditioning line's band, after the height rules, as generation writes it.
 	if (HasLines(Conditioning))
@@ -1129,7 +1138,8 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
 	int32 WorldSeed,
 	bool bEnableWaterLevel, float WaterLevel,
-	const FVoxelConditioning* Conditioning)
+	const FVoxelConditioning* Conditioning,
+	uint8* OutMaterialAtDepth, float MaterialDepthVoxels, float VoxelSize)
 {
 	FVoxelSurfaceMaterialMix Mix;
 	if (!BiomeSnapshot.bIsValid)
@@ -1138,6 +1148,11 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 		if (HasLines(Conditioning) && Conditioning->GetBandAt(WorldX, WorldY, OnlyBand))
 		{
 			SetBandMix(Mix, OnlyBand);
+		}
+		if (OutMaterialAtDepth)
+		{
+			// As QuerySurfaceConditions with no biome pipeline: the band's material, or 0
+			*OutMaterialAtDepth = Mix.Materials[0];
 		}
 		return Mix;
 	}
@@ -1169,7 +1184,15 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 
 	// On a conditioning line's band the surface is the band's material alone (the biome stays the column's).
 	uint8 Band = 0;
-	if (HasLines(Conditioning) && Conditioning->GetBandAt(WorldX, WorldY, Band))
+	const bool bBand = HasLines(Conditioning) && Conditioning->GetBandAt(WorldX, WorldY, Band);
+	if (OutMaterialAtDepth)
+	{
+		// QuerySurfaceConditions' material at the depth, from this blend (the same climate, so the same blend): the band
+		// over it where one lies, as there
+		*OutMaterialAtDepth = bBand ? Band : BlendMaterialAtDepth(BiomeSnapshot, Blend, WorldX, WorldY, TerrainHeight, VoxelSize, WorldSeed,
+			bEnableWaterLevel, WaterLevel, MaterialDepthVoxels);
+	}
+	if (bBand)
 	{
 		SetBandMix(Mix, Band);
 		return Mix;

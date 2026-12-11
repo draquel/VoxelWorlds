@@ -47,7 +47,9 @@
 // The field and the density on the CPU, on the relief plane (MakeReliefPlane: chunks X, Y 0..1, every layer the band
 // reaches):
 // - Generation.Relief3D.Field: the band, the field and the gradient's divisor on given values; the band's edges keep
-//   their solidity at the noise's extremes with a bias of 1 and of -1.
+//   their solidity at the noise's extremes with a bias of 1 and of -1; the field is 0 at MeanSurfaceZ with the noise at
+//   0 for positive and negative biases with a pull of 1.5, MeanSurfaceZ is the height with a bias of 0 and reads a pull
+//   of 0 as 1.
 // - Generation.Relief3D.OutsideBandIdentical: every voxel outside its column's band is the steep-face density's alone;
 //   at least 5 % of those in it differ; with a zone, every voxel of a column of amplitude 0 is the steep-face density's.
 // - Generation.Relief3D.SurfaceInsideBand: farther than the reach over the height is air, under it solid (bias 0, 1, -1).
@@ -1002,6 +1004,25 @@ bool FVoxelRelief3DFieldTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("no amplitude, no band"), FVoxelRelief3D::InBand(R, 500.f, 500.f, 0.f));
 	TestEqual(TEXT("under the height"), FVoxelRelief3D::Field(R, 500.f, 300.f, 1000.f, -0.5f), -300.f);
 	TestEqual(TEXT("over the height, pulled"), FVoxelRelief3D::Field(R, 500.f, 600.f, 1000.f, 0.5f), 300.f);
+	// The mean surface: Field's zero with the noise at 0, for a positive and a negative bias, with a pull other than 1
+	for (const float MeanBias : { 0.5f, -0.5f, 0.3f, -0.8f })
+	{
+		FVoxelRelief3DParams M = R;
+		M.Bias = MeanBias;
+		M.AboveHeightPull = 1.5f;
+		const float MeanZ = FVoxelRelief3D::MeanSurfaceZ(M, 500.f, 1800.f);
+		TestEqual(FString::Printf(TEXT("bias %g, pull 1.5: the field is 0 at the mean surface (Z %g)"), MeanBias, MeanZ),
+			FVoxelRelief3D::Field(M, 500.f, MeanZ, 1800.f, 0.0f), 0.0f, 1e-3f);
+		TestTrue(FString::Printf(TEXT("bias %g: the mean surface is on the bias's side of the height"), MeanBias), (MeanZ - 500.f) * MeanBias > 0.0f);
+	}
+	{
+		FVoxelRelief3DParams M = R;
+		M.Bias = 0.0f;
+		TestEqual(TEXT("bias 0: the mean surface is the height"), FVoxelRelief3D::MeanSurfaceZ(M, 123.456f, 1800.f), 123.456f);
+		M.Bias = 0.5f;
+		M.AboveHeightPull = 0.0f;
+		TestEqual(TEXT("a pull of 0 is read as 1, not divided by"), FVoxelRelief3D::MeanSurfaceZ(M, 500.f, 1000.f), 1000.f);
+	}
 	TestEqual(TEXT("flat ground, no noise slope"), FVoxelRelief3D::GradientDivisor(FVector3f(0.f, 0.f, -1.f)), 1.0f);
 	TestEqual(TEXT("a zero gradient is clamped"), FVoxelRelief3D::GradientDivisor(FVector3f::ZeroVector), 0.25f);
 	TestEqual(TEXT("a steep one is clamped"), FVoxelRelief3D::GradientDivisor(FVector3f(20.f, 0.f, -1.f)), 8.06226f, 1e-4f);
