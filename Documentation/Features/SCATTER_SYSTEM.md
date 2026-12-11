@@ -327,11 +327,17 @@ scan reads the height or what lies past the chunk:
   generated voxels: only that layer has the chunk above's edits applied (`GatherFaceLayerEdits`), so a roof the player
   dug away from the second layer up still flags the floor under it (G369).
 - **What the relief does not change here.** A point's normal is still the density's central difference, and the drawn
-  material's slope the height field of the columns' topmost crossings, both from the voxels. Two things were seen in a
-  world and not traced to the read that decides them: plants on a near-vertical relief face
-  (`Documentation/TerrainVariety/t2_relief48_gpu_b.png` at the project root) and grass on top of a floating rock (its top
-  is the column's topmost crossing, under open sky; `t2_floating_5.png`). They belong to the readers' phase
-  (`Documentation/TerrainVariety/T2_LADDER_READERS.md`, the scatter notes).
+  material's slope the height field of the columns' topmost crossings, both from the voxels: scatter's slope and face
+  tests stay on the voxels (the terrain variety plan's D233, 6). Grass on top of a floating rock is the rule as
+  written: its top is the column's topmost crossing, under open sky (`t2_floating_5.png` in
+  `Documentation/TerrainVariety/` at the project root). Plants on a near-vertical relief face
+  (`t2_relief48_gpu_b.png`) were traced in T2b: where the density is saturated one voxel out (255 on a side, the steep
+  faces of a relief at part of its amplitude) the central difference over two voxels tilts the normal toward up, so a
+  few faces read gentler than they are. At the default relief (1800, the slope weight's floor 0.5) on the steep plane,
+  16 of 16,470 points are Top faces under 45 degrees where the field's zero set is over 60 (up to 37 degrees
+  under-read) and 2 of 8,157 grass-eligible points stand on such a face; at `T2_Relief48`'s setting none. Not fixed: a
+  change to the slope moves plants on worlds without the relief and needs its own plan (G373).
+  `Scatter.Relief3D.PlantsOnFaces` pins the counts, so they cannot grow unseen.
 
 #### On a Planet: Radial Rays on the Cube-Sphere Grid (spherical Phase 4, SP-G1; world modes review G31)
 

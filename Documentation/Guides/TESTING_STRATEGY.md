@@ -186,7 +186,18 @@ slows beside its own kind (G275).
 `[GenTiming] <case> ms=<mean ms a chunk>` line per case; they assert nothing about the times. The relief's cases come in
 pairs over the same chunks, the 3D relief and the steep-face density alone, the relief side first; with the
 environment variable `VOXEL_RELIEF_TIMING_FLAG_FIRST=1` the other side of each pair runs first, to see whether the
-order moves a ratio. The header of each test file lists its cases.
+order moves a ratio. The header of each test file lists its cases. The relief's timing also logs `[ReliefTopTiming]`
+lines: the mean microseconds of the relief's top and of the height a column over 10,000 columns of the default world.
+`VoxelWorlds.Streaming.Relief3D.FarField.Timing` (`Source/VoxelStreaming/Tests/VoxelReliefReadersTests.cpp`) logs a far
+field patch's build with the relief's rock share at 0 and over it (`[FarFieldPatchTiming]` lines), and asserts nothing about the time.
+
+The readers of the 3D relief (the terrain variety plan's T2b) are tested headless: `VoxelWorlds.Generation.Relief3D.Top.*`
+(the relief's top against generated chunks), `VoxelWorlds.Streaming.Relief3D.Readers.*` (each reader through the chunk
+manager, the switch `voxel.Relief.ReadersOnHeight` as the control, and `OffIsFree`: a world without the relief answers
+bit for bit as before), `VoxelWorlds.Streaming.Relief3D.FarField.*`, `VoxelWorlds.Scatter.Relief3D.PlantsOnFaces`,
+`VoxelWorlds.POI.Conditioning.NoPadSuppressesRelief`, `VoxelWorlds.POI.Search.PadOnHeight` and the arrow's
+`VoxelCharacter.Combat.Arrow.UncookedRelief`. A test that changes the switch sets it with `VoxelTesting::FScopedCVar`
+and restores it when it ends.
 
 ## Test worlds and the garbage collector
 
