@@ -227,6 +227,7 @@ void UVoxelBiomeConfiguration::InitializeDefaults()
 		SetLinearKeys(ErosionHeightScaleCurve, { { -1.0f, 0.35f }, { 0.0f, 1.0f }, { 1.0f, 1.6f } });
 		SetLinearKeys(ErosionRidgeCurve, { { -1.0f, 0.0f }, { 0.2f, 0.0f }, { 0.7f, 1.0f }, { 1.0f, 1.0f } });
 		SetLinearKeys(ErosionShapeWeightCurve, { { -1.0f, 1.0f }, { 1.0f, 1.0f } });
+		SetLinearKeys(NoiseShapeCurve, { { -1.0f, -1.0f }, { 1.0f, 1.0f } });
 	}
 
 	// Eagerly rebuild caches so they're ready for worker threads (not thread-safe to rebuild lazily)
@@ -283,21 +284,37 @@ void UVoxelBiomeConfiguration::RebuildBakedCurves()
 	{
 		Sample = FMath::Clamp(Sample, 0.0f, 1.0f);
 	}
+
+	// The noise shape's table (D234): a curve with no keys is the identity, which is not a constant, so the ramp is
+	// written out; the samples are not clamped (a curve may reach beyond [-1, 1], and the bounds account for it)
+	FVoxelCurveBake::Bake(NoiseShapeCurve, VOXELGEN_FINE_CURVE_SAMPLES, 0.0f, BakedNoiseShape);
+	const FRichCurve* ShapeRich = NoiseShapeCurve.GetRichCurveConst();
+	if (!ShapeRich || ShapeRich->GetNumKeys() == 0)
+	{
+		for (int32 Index = 0; Index < BakedNoiseShape.Num(); ++Index)
+		{
+			BakedNoiseShape[Index] = -1.0f + 2.0f * static_cast<float>(Index) / static_cast<float>(BakedNoiseShape.Num() - 1);
+		}
+	}
 }
 
-FString UVoxelBiomeConfiguration::DescribeTerrainRegions() const
+FString UVoxelBiomeConfiguration::DescribeTerrainRegions(bool bHeightmapWorld) const
 {
 	TArray<FString> Parts;
 	if (bEnableContinentalness && bFineContinentalnessCurves)
 	{
 		Parts.Add(TEXT("FineCont=1"));
 	}
-	if (bEnableErosion)
+	if (bHeightmapWorld && bEnableErosion)
 	{
 		const uint32 Curves = FVoxelCurveBake::Hash(BakedErosionShapeWeight,
 			FVoxelCurveBake::Hash(BakedErosionRidge, FVoxelCurveBake::Hash(BakedErosionHeightScale)));
 		Parts.Add(FString::Printf(TEXT("Erosion=1;EroFreq=%.9g;EroSeed=%d;EroEq=%d;EroCurves=%08X"),
 			ErosionNoiseFrequency, ErosionSeedOffset, bEqualizeErosion ? 1 : 0, Curves));
+	}
+	if (bHeightmapWorld && bEnableNoiseShape)
+	{
+		Parts.Add(FString::Printf(TEXT("NoiseShape=%08X"), FVoxelCurveBake::Hash(BakedNoiseShape)));
 	}
 	return FString::Join(Parts, TEXT(";"));
 }
@@ -582,6 +599,12 @@ void UVoxelBiomeConfiguration::LogConfiguration() const
 		UE_LOG(LogVoxelCore, Log, TEXT("Erosion: Freq=%.7f, Seed=%d, Equalize=%s, HeightScale(%.2f..%.2f), Ridge(%.2f..%.2f), ShapeWeight(%.2f..%.2f)"),
 			ErosionNoiseFrequency, ErosionSeedOffset, bEqualizeErosion ? TEXT("ON") : TEXT("OFF"),
 			ScaleMin, ScaleMax, RidgeMin, RidgeMax, WeightMin, WeightMax);
+	}
+	if (bEnableNoiseShape)
+	{
+		const float ShapeMin = BakedNoiseShape.Num() > 0 ? FMath::Min(BakedNoiseShape) : 0.0f;
+		const float ShapeMax = BakedNoiseShape.Num() > 0 ? FMath::Max(BakedNoiseShape) : 0.0f;
+		UE_LOG(LogVoxelCore, Log, TEXT("Noise shape: range(%.2f..%.2f)"), ShapeMin, ShapeMax);
 	}
 
 	UE_LOG(LogVoxelCore, Log, TEXT("--- Biomes (%d) ---"), Biomes.Num());

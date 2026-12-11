@@ -295,15 +295,40 @@ public:
 	/** ErosionShapeWeightCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], each in [0, 1] */
 	TArray<float> BakedErosionShapeWeight;
 
+	// ==================== Terrain noise shape ====================
+
+	/**
+	 * Reshapes the hill noise before it is scaled into a height (D234): the noise's value goes through NoiseShapeCurve,
+	 * blended by the erosion's shape weight where the erosion field is on (everywhere with it off). Steps in the curve
+	 * give terraces and mesas. Heightmap worlds only: a planet ignores it.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Terrain noise shape")
+	bool bEnableNoiseShape = false;
+
+	/**
+	 * The hill noise's value, in [-1, 1], to the value that is scaled into a height. Not clamped: a curve may reach
+	 * beyond [-1, 1] and the terrain's bounds widen to hold it. A curve with no keys is the identity. Default keys
+	 * (-1, -1), (1, 1): the identity
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Terrain noise shape", meta = (EditCondition = "bEnableNoiseShape"))
+	FRuntimeFloatCurve NoiseShapeCurve;
+
+	/** NoiseShapeCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], unclamped */
+	TArray<float> BakedNoiseShape;
+
 	/**
 	 * The settings of this configuration that reshape the terrain beyond the continentalness curves' 32-sample bake, as
 	 * one line in a fixed order and format; empty when none is on. The save fingerprint's TerrainRegions term is its CRC
 	 * (FVoxelWorldModeFactory::MakeFingerprint).
-	 * @return The line's parts joined by ';' (none leading): "FineCont=1" with the continentalness and its fine bake on;
-	 *         "Erosion=1;EroFreq=...;EroSeed=...;EroEq=...;EroCurves=..." with the erosion field on (EroCurves the
-	 *         three erosion tables' hash, chained); empty when none is on
+	 * @param bHeightmapWorld Whether the world's surface is the heightmap function (the plane, the island, a block world).
+	 *        A planet ignores the erosion field and the noise shape, so for it they are left out: switching them on
+	 *        changes no voxel and must not refuse a save
+	 * @return The line's parts joined by ';' (none leading): "FineCont=1" with the continentalness and its fine bake on
+	 *         (every world); with bHeightmapWorld, "Erosion=1;EroFreq=...;EroSeed=...;EroEq=...;EroCurves=..." with the
+	 *         erosion field on (EroCurves the three erosion tables' hash, chained) and "NoiseShape=<hash>" with the noise
+	 *         shape on (the shape table's hash); empty when none is on
 	 */
-	FString DescribeTerrainRegions() const;
+	FString DescribeTerrainRegions(bool bHeightmapWorld) const;
 
 	// ==================== GPU Generation Data (Phase B) ====================
 	// Baked, GPU-uploadable mirror of the biome/height-rule/ore-vein data for the density compute shader.

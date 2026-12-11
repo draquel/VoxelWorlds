@@ -75,6 +75,17 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	/** Mirrors UVoxelBiomeConfiguration::BakedErosionShapeWeight (copied only with bEnableErosion). */
 	TArray<float> BakedErosionShapeWeight;
 
+	/** The gain GetTerrainNoiseGain returns (RefreshTerrainNoiseGain); 1 with erosion and the noise shape off. */
+	float TerrainNoiseGain = 1.0f;
+
+	// ==================== Terrain noise shape (D234) ====================
+
+	/** Mirrors UVoxelBiomeConfiguration::bEnableNoiseShape. False (default) = the hill noise is not reshaped. */
+	bool bEnableNoiseShape = false;
+
+	/** Mirrors UVoxelBiomeConfiguration::BakedNoiseShape (copied only with bEnableNoiseShape). */
+	TArray<float> BakedNoiseShape;
+
 	// ==================== Biome / material selection ====================
 
 	/** Biome definitions, in the config's array order (the blend visits them in the same order). */
@@ -182,12 +193,19 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	}
 
 	/**
-	 * The largest factor the region terms multiply the hill noise's amplitude by: the height scale table's maximum (1
-	 * with erosion off or a table of fewer than 2 samples, which reads as the identity). The height bounds multiply
-	 * their amplitude by it (FInfinitePlaneWorldMode::GetTerrainHeightBounds).
+	 * The largest factor the region terms multiply the hill noise's amplitude by, kept in TerrainNoiseGain: the height
+	 * scale table's maximum with erosion on, times max(1, the largest |sample| of the noise shape table) with the shape
+	 * on; exactly 1 with both off. The height bounds multiply their amplitude by it
+	 * (FInfinitePlaneWorldMode::GetTerrainHeightBounds).
 	 * @return The gain, at least 0
 	 */
-	float GetTerrainNoiseGain() const;
+	float GetTerrainNoiseGain() const { return TerrainNoiseGain; }
+
+	/**
+	 * Works out TerrainNoiseGain from the flags and tables the snapshot holds now. FromConfig calls it; call it again
+	 * after changing a flag or a table by hand.
+	 */
+	void RefreshTerrainNoiseGain();
 
 	// ==================== Continentalness queries ====================
 

@@ -253,12 +253,33 @@ public:
 	static float SampleErosion(float X, float Y, int32 WorldSeed, const FVoxelBiomeSnapshot& BiomeSnapshot);
 
 	/**
+	 * The hill noise through the shape curve (D234): N + Weight * (Shape(N) - N), where Shape(N) is the snapshot's baked
+	 * noise shape table at N (its lookup clamps N to [-1, 1]). A weight of 0 or less leaves N as it is. The GPU's
+	 * height function makes the same operations in the same order.
+	 *
+	 * @param NoiseValue The hill noise's value, as it is about to be scaled into a height
+	 * @param Weight     How far the shape acts: 0 not at all, 1 the whole curve (the erosion's shape weight; 1 with the field off)
+	 * @param Snapshot   Value-captured biome data with bEnableNoiseShape on and BakedNoiseShape
+	 * @return The reshaped noise value
+	 */
+	static FORCEINLINE float ApplyNoiseShape(float NoiseValue, float Weight, const FVoxelBiomeSnapshot& Snapshot)
+	{
+		if (Weight <= 0.0f)
+		{
+			return NoiseValue;
+		}
+		const float Shaped = FVoxelCurveBake::Eval(Snapshot.BakedNoiseShape, NoiseValue, NoiseValue);
+		return NoiseValue + Weight * (Shaped - NoiseValue);
+	}
+
+	/**
 	 * The one copy of a heightmap column's natural height: every CPU reader calls it (the plane, the island before
 	 * its falloff, a chunk's column pass, the valley network). The terrain noise, then the continentalness-modulated
 	 * params, then the height from the two; defined here so a column pass keeps it inlined. With the snapshot's erosion
 	 * field on (D225), the field's tables at the column's erosion E give a ridge weight that blends the terrain noise
-	 * toward its ridged form and a multiplier of the height scale; with it off the column runs the same operations as
-	 * before the field existed.
+	 * toward its ridged form and a multiplier of the height scale. With the snapshot's noise shape on (D234), the noise then
+	 * goes through the shape curve, weighted by the field's third table (1 with the field off). With both off the column
+	 * runs the same operations as before either existed.
 	 *
 	 * @param X,Y           World XY sample position
 	 * @param BaseParams    Un-modulated terrain params (SeaLevel, HeightScale, BaseHeight)
@@ -304,6 +325,13 @@ public:
 				}
 			}
 
+			// The shape curve, weighted by the erosion's shape weight
+			if (BiomeSnapshot->bEnableNoiseShape)
+			{
+				const float ShapeWeight = FVoxelCurveBake::Eval(BiomeSnapshot->BakedErosionShapeWeight, Sample.Erosion, 1.0f);
+				NoiseValue = ApplyNoiseShape(NoiseValue, ShapeWeight, *BiomeSnapshot);
+			}
+
 			// SeaLevel + (BaseHeight + Offset) + N * ((HeightScale * ContScale) * ErosionScale)
 			FWorldModeTerrainParams EffectiveParams =
 				ComputeEffectiveTerrainParams(X, Y, BaseParams, NoiseParams, BiomeSnapshot, Sample.Continentalness);
@@ -311,7 +339,12 @@ public:
 			Sample.Height = NoiseToTerrainHeight(NoiseValue, EffectiveParams);
 			return Sample;
 		}
-		const float NoiseValue = SampleTerrainNoise2D(X, Y, NoiseParams);
+		float NoiseValue = SampleTerrainNoise2D(X, Y, NoiseParams);
+		if (BiomeSnapshot && BiomeSnapshot->bEnableNoiseShape)
+		{
+			// With no erosion field the shape weight is 1 everywhere: the whole curve
+			NoiseValue = ApplyNoiseShape(NoiseValue, 1.0f, *BiomeSnapshot);
+		}
 		const FWorldModeTerrainParams EffectiveParams =
 			ComputeEffectiveTerrainParams(X, Y, BaseParams, NoiseParams, BiomeSnapshot, Sample.Continentalness);
 		Sample.Height = NoiseToTerrainHeight(NoiseValue, EffectiveParams);
@@ -380,7 +413,8 @@ public:
 	 * NoiseToTerrainHeight / ComputeEffectiveTerrainParams).
 	 *
 	 * Accounts for the base noise amplitude (BaseHeight ± HeightScale), continentalness (height
-	 * offset range + max scale multiplier) and the erosion field's gain (FVoxelBiomeSnapshot::GetTerrainNoiseGain). The returned range is a conservative superset that CONTAINS
+	 * offset range + max scale multiplier) and the gain of the erosion field's height scale and the noise shape curve
+	 * (FVoxelBiomeSnapshot::GetTerrainNoiseGain). The returned range is a conservative superset that CONTAINS
 	 * every value the generator can produce at any (X,Y), so culling to it can never remove a chunk that
 	 * holds real terrain. Callers add their own per-chunk buffer for meshing / edit slack.
 	 *

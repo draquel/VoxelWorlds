@@ -29,6 +29,13 @@ FVoxelBiomeSnapshot FVoxelBiomeSnapshot::FromConfig(const UVoxelBiomeConfigurati
 			Snapshot.BakedErosionShapeWeight = Config->BakedErosionShapeWeight;
 		}
 
+		// The noise shape (D234): the table only when it is on
+		Snapshot.bEnableNoiseShape = Config->bEnableNoiseShape;
+		if (Config->bEnableNoiseShape)
+		{
+			Snapshot.BakedNoiseShape = Config->BakedNoiseShape;
+		}
+
 		// Biome / material selection
 		Snapshot.Biomes = Config->Biomes;
 		Snapshot.BiomeBlendWidth = Config->BiomeBlendWidth;
@@ -57,6 +64,7 @@ FVoxelBiomeSnapshot FVoxelBiomeSnapshot::FromConfig(const UVoxelBiomeConfigurati
 		Snapshot.TemperatureLatitudeWeight = Config->TemperatureLatitudeWeight;
 		Snapshot.TemperatureLapseRate = Config->TemperatureLapseRate;
 	}
+	Snapshot.RefreshTerrainNoiseGain();
 	return Snapshot;
 }
 
@@ -114,15 +122,27 @@ void FVoxelBiomeSnapshot::EvalBakedCurves(
 	OutHeightScaleMultiplier = FMath::Lerp(ScaleCurve[Idx0], ScaleCurve[Idx0 + 1], Frac);
 }
 
-float FVoxelBiomeSnapshot::GetTerrainNoiseGain() const
+void FVoxelBiomeSnapshot::RefreshTerrainNoiseGain()
 {
-	// The lookup lerps between neighbouring samples, so no value it gives exceeds the table's largest sample; a table of
-	// fewer than 2 samples reads as the identity, 1 (FVoxelCurveBake::Eval's missing value)
-	if (!bEnableErosion || BakedErosionHeightScale.Num() < 2)
+	// The lookups lerp between neighbouring samples, so no value they give exceeds the table's largest sample; a table of
+	// fewer than 2 samples reads as its missing value (FVoxelCurveBake::Eval): 1 for the scale, the identity for the shape
+	float Gain = 1.0f;
+	if (bEnableErosion && BakedErosionHeightScale.Num() >= 2)
 	{
-		return 1.0f;
+		Gain = FMath::Max(0.0f, FMath::Max(BakedErosionHeightScale));
 	}
-	return FMath::Max(0.0f, FMath::Max(BakedErosionHeightScale));
+	if (bEnableNoiseShape && BakedNoiseShape.Num() >= 2)
+	{
+		// The shape's output is at most its largest |sample|, and never less than the noise's own 1 (a weight under 1
+		// blends toward the input)
+		float ShapeReach = 1.0f;
+		for (const float Sample : BakedNoiseShape)
+		{
+			ShapeReach = FMath::Max(ShapeReach, FMath::Abs(Sample));
+		}
+		Gain *= ShapeReach;
+	}
+	TerrainNoiseGain = Gain;
 }
 
 void FVoxelBiomeSnapshot::GetContinentalnessExtremes(float& OutMinOffset, float& OutMaxOffset, float& OutMaxScaleMult) const

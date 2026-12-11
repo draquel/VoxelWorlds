@@ -242,11 +242,11 @@ bool FVoxelTerrainRegionsFingerprintTest::RunTest(const FString& Parameters)
 	const FString Off = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
 	TestFalse(TEXT("flag off: no TerrainRegions term"), Off.Contains(TEXT("TerrainRegions")));
 	TestEqual(TEXT("flag off: the fingerprint it had"), Off, Before);
-	TestTrue(TEXT("flag off: nothing described"), Biomes->DescribeTerrainRegions().IsEmpty());
+	TestTrue(TEXT("flag off: nothing described"), Biomes->DescribeTerrainRegions(true).IsEmpty());
 
 	Biomes->bFineContinentalnessCurves = true;
 	const FString On = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
-	TestEqual(TEXT("flag on: the description"), Biomes->DescribeTerrainRegions(), FString(TEXT("FineCont=1")));
+	TestEqual(TEXT("flag on: the description"), Biomes->DescribeTerrainRegions(true), FString(TEXT("FineCont=1")));
 	TestTrue(TEXT("flag on: the term"), On.Contains(FString::Printf(TEXT("TerrainRegions=1:%08X"), FCrc::StrCrc32(TEXT("FineCont=1")))));
 
 	Biomes->bEnableContinentalness = false;
@@ -262,14 +262,14 @@ bool FVoxelTerrainRegionsFingerprintTest::RunTest(const FString& Parameters)
 		FVoxelCurveBake::Hash(Biomes->BakedErosionRidge, FVoxelCurveBake::Hash(Biomes->BakedErosionHeightScale)));
 	const FString ErosionLine = FString::Printf(TEXT("Erosion=1;EroFreq=%.9g;EroSeed=%d;EroEq=%d;EroCurves=%08X"),
 		Biomes->ErosionNoiseFrequency, Biomes->ErosionSeedOffset, Biomes->bEqualizeErosion ? 1 : 0, Curves);
-	TestEqual(TEXT("erosion on: the description"), Biomes->DescribeTerrainRegions(), ErosionLine);
+	TestEqual(TEXT("erosion on: the description"), Biomes->DescribeTerrainRegions(true), ErosionLine);
 	const FString ErosionOn = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
 	TestTrue(TEXT("erosion on: the term"), ErosionOn.Contains(FString::Printf(TEXT("TerrainRegions=1:%08X"), FCrc::StrCrc32(*ErosionLine))));
 
 	// With the fine bake too, the fine bake's part first
 	Biomes->bEnableContinentalness = true;
 	Biomes->bFineContinentalnessCurves = true;
-	TestEqual(TEXT("fine bake and erosion: the description"), Biomes->DescribeTerrainRegions(), FString(TEXT("FineCont=1;")) + ErosionLine);
+	TestEqual(TEXT("fine bake and erosion: the description"), Biomes->DescribeTerrainRegions(true), FString(TEXT("FineCont=1;")) + ErosionLine);
 	Biomes->bEnableContinentalness = false;
 	Biomes->bFineContinentalnessCurves = false;
 
@@ -287,6 +287,52 @@ bool FVoxelTerrainRegionsFingerprintTest::RunTest(const FString& Parameters)
 	const FString RidgeMoved = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
 	TestTrue(TEXT("a ridge key moved: still a term"), RidgeMoved.Contains(TEXT("TerrainRegions=1:")));
 	TestNotEqual(TEXT("a ridge key moved: another fingerprint"), RidgeMoved, ErosionOn);
+
+	// The noise shape (D234): on, it adds its part after the erosion's; a moved key changes it
+	Biomes->bEnableErosion = false;
+	TestTrue(TEXT("shape off: nothing described"), Biomes->DescribeTerrainRegions(true).IsEmpty());
+	Biomes->bEnableNoiseShape = true;
+	Biomes->RebuildBakedCurves();
+	Biomes->BuildGpuData();
+	const FString ShapeLine = FString::Printf(TEXT("NoiseShape=%08X"), FVoxelCurveBake::Hash(Biomes->BakedNoiseShape));
+	TestEqual(TEXT("shape on: the description"), Biomes->DescribeTerrainRegions(true), ShapeLine);
+	const FString ShapeOn = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
+	TestTrue(TEXT("shape on: the term"), ShapeOn.Contains(FString::Printf(TEXT("TerrainRegions=1:%08X"), FCrc::StrCrc32(*ShapeLine))));
+	Biomes->bEnableErosion = true;
+	const uint32 MovedCurves = FVoxelCurveBake::Hash(Biomes->BakedErosionShapeWeight,
+		FVoxelCurveBake::Hash(Biomes->BakedErosionRidge, FVoxelCurveBake::Hash(Biomes->BakedErosionHeightScale)));
+	const FString MovedErosionLine = FString::Printf(TEXT("Erosion=1;EroFreq=%.9g;EroSeed=%d;EroEq=%d;EroCurves=%08X"),
+		Biomes->ErosionNoiseFrequency, Biomes->ErosionSeedOffset, Biomes->bEqualizeErosion ? 1 : 0, MovedCurves);
+	TestEqual(TEXT("erosion and shape: the description"), Biomes->DescribeTerrainRegions(true), MovedErosionLine + TEXT(";") + ShapeLine);
+	Biomes->bEnableErosion = false;
+	if (FRichCurve* Shape = Biomes->NoiseShapeCurve.GetRichCurve(); Shape && Shape->Keys.Num() > 1)
+	{
+		Shape->Keys[1].Value = 0.9f;
+	}
+	else
+	{
+		AddError(TEXT("the default shape curve has under 2 keys"));
+	}
+	Biomes->RebuildBakedCurves();
+	Biomes->BuildGpuData();
+	const FString ShapeMoved = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
+	TestTrue(TEXT("a shape key moved: still a term"), ShapeMoved.Contains(TEXT("TerrainRegions=1:")));
+	TestNotEqual(TEXT("a shape key moved: another fingerprint"), ShapeMoved, ShapeOn);
+
+	// A planet ignores the erosion field and the noise shape: they change no voxel, so they add no term
+	Biomes->bEnableErosion = true;
+	Config->WorldMode = EWorldMode::SphericalPlanet;
+	const FString PlanetOn = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
+	TestFalse(TEXT("planet: erosion and shape on add no term"), PlanetOn.Contains(TEXT("TerrainRegions")));
+	Biomes->bEnableErosion = false;
+	Biomes->bEnableNoiseShape = false;
+	const FString PlanetOff = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
+	TestEqual(TEXT("planet: the same fingerprint as with both off"), PlanetOn, PlanetOff);
+	Biomes->bEnableContinentalness = true;
+	Biomes->bFineContinentalnessCurves = true;
+	const FString PlanetFine = FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape;
+	TestNotEqual(TEXT("planet: the fine bake still changes it"), PlanetFine, PlanetOff);
+	TestTrue(TEXT("planet: the fine bake's term"), PlanetFine.Contains(TEXT("TerrainRegions=1:")));
 	return true;
 }
 

@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/ScopeExit.h"
+#include <initializer_list>
 #include "VoxelNoiseTypes.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelBiomeConfiguration.h"
@@ -94,8 +95,15 @@ bool FVoxelTerrainRegionsOffIsFreeTest::RunTest(const FString& Parameters)
 //   the scale table's maximum.
 // - Generation.TerrainRegions.CopiesAgree: the mode's height, the column pass's and the valley network's ground agree
 //   bit for bit on the plane and the island where no valley carves; the column pass's Erosion is SampleErosion's.
-// - Generation.TerrainRegions.PlanetIgnores: a planet with erosion on has the surface of its twin without, and the
-//   settings check warns once.
+// - Generation.TerrainRegions.PlanetIgnores: a planet with erosion and the shape on has the surface of its twin without,
+//   and the settings check warns once, naming each.
+//
+// The shape curve on the hill noise (D234):
+//
+// - Generation.TerrainRegions.ShapeIdentity: the shape on with the identity curve changes no height; the shape off is the
+//   chain's bits.
+// - Generation.TerrainRegions.Terraces: a four-step curve puts the heights on four levels.
+// - Generation.TerrainRegions.ShapeWeight: the erosion's third table says where the curve acts.
 // ---------------------------------------------------------------------------
 
 namespace VoxelTerrainRegionsTest
@@ -112,6 +120,49 @@ namespace VoxelTerrainRegionsTest
 			Rich->Reset();
 			Rich->AddKey(0.0f, Value);
 		}
+	}
+
+	/**
+	 * Sets a curve to linear keys.
+	 * @param Curve The curve
+	 * @param Keys The keys (time, value), in time order
+	 */
+	static void SetKeys(FRuntimeFloatCurve& Curve, std::initializer_list<FVector2f> Keys)
+	{
+		FRichCurve* Rich = Curve.GetRichCurve();
+		Rich->Reset();
+		for (const FVector2f& Key : Keys)
+		{
+			Rich->AddKey(Key.X, Key.Y);
+		}
+		for (auto It = Rich->GetKeyHandleIterator(); It; ++It)
+		{
+			Rich->SetKeyInterpMode(*It, RCIM_Linear);
+		}
+	}
+
+	/**
+	 * Sets the shape curve to four steps: -1 up to -0.52, -0.33 from -0.48 to -0.02, 0.33 from 0.02 to 0.48, 1 from 0.52.
+	 * @param Curve The shape curve
+	 */
+	static void SetFourSteps(FRuntimeFloatCurve& Curve)
+	{
+		SetKeys(Curve, { { -1.0f, -1.0f }, { -0.52f, -1.0f }, { -0.48f, -0.33f }, { -0.02f, -0.33f },
+			{ 0.02f, 0.33f }, { 0.48f, 0.33f }, { 0.52f, 1.0f }, { 1.0f, 1.0f } });
+	}
+
+	/**
+	 * A snapshot of the regions plane's configuration with the settings given.
+	 * @param Biomes The configuration (its curves already set and baked)
+	 * @param bErosion Whether the erosion field is on
+	 * @param bShape Whether the noise shape is on
+	 * @return The snapshot
+	 */
+	static FVoxelBiomeSnapshot Snapshot(UVoxelBiomeConfiguration* Biomes, bool bErosion, bool bShape)
+	{
+		Biomes->bEnableErosion = bErosion;
+		Biomes->bEnableNoiseShape = bShape;
+		return FVoxelBiomeSnapshot::FromConfig(Biomes);
 	}
 
 	/**
@@ -196,7 +247,7 @@ bool FVoxelTerrainRegionsDefaultsTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("the ridge table at -1"), Config->BakedErosionRidge[0], 0.0f);
 		TestEqual(TEXT("the ridge table at 1"), Config->BakedErosionRidge.Last(), 1.0f);
 	}
-	TestTrue(TEXT("erosion off: nothing described"), Config->DescribeTerrainRegions().IsEmpty());
+	TestTrue(TEXT("erosion off: nothing described"), Config->DescribeTerrainRegions(true).IsEmpty());
 
 	const FVoxelBiomeSnapshot Empty;
 	TestFalse(TEXT("a snapshot's erosion is off"), Empty.bEnableErosion);
@@ -355,6 +406,7 @@ bool FVoxelTerrainRegionsBoundsTest::RunTest(const FString& Parameters)
 	const FVoxelBiomeSnapshot Scaled = FVoxelBiomeSnapshot::FromConfig(Biomes);
 	FVoxelBiomeSnapshot Off = Scaled;
 	Off.bEnableErosion = false;
+	Off.RefreshTerrainNoiseGain();
 	float ScaledMin = 0.0f, ScaledMax = 0.0f, OffMin = 0.0f, OffMax = 0.0f;
 	FInfinitePlaneWorldMode::GetTerrainHeightBounds(Terrain, &Scaled, ScaledMin, ScaledMax);
 	FInfinitePlaneWorldMode::GetTerrainHeightBounds(Terrain, &Off, OffMin, OffMax);
@@ -364,6 +416,217 @@ bool FVoxelTerrainRegionsBoundsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("the gain"), Scaled.GetTerrainNoiseGain(), 1.6f, 1e-6f);
 	TestEqual(TEXT("the amplitude with the scale 1.6"), ScaledAmplitude, 1.6f * OffAmplitude, 1e-2f);
 	TestEqual(TEXT("the same centre"), 0.5f * (ScaledMax + ScaledMin), 0.5f * (OffMax + OffMin), 1e-2f);
+
+	// A shape curve reaching 1.3 (erosion off): the amplitude 1.3 times the plain one's, and the heights inside
+	SetKeys(Biomes->NoiseShapeCurve, { { -1.0f, -1.3f }, { 1.0f, 1.3f } });
+	Rebake(Biomes);
+	const FVoxelBiomeSnapshot Plain = Snapshot(Biomes, false, false);
+	const FVoxelBiomeSnapshot Shaped = Snapshot(Biomes, false, true);
+	float PlainMin = 0.0f, PlainMax = 0.0f, ShapedMin = 0.0f, ShapedMax = 0.0f;
+	FInfinitePlaneWorldMode::GetTerrainHeightBounds(Terrain, &Plain, PlainMin, PlainMax);
+	FInfinitePlaneWorldMode::GetTerrainHeightBounds(Terrain, &Shaped, ShapedMin, ShapedMax);
+	TestEqual(TEXT("the gain with the shape off"), Plain.GetTerrainNoiseGain(), 1.0f);
+	TestEqual(TEXT("the gain with a shape reaching 1.3"), Shaped.GetTerrainNoiseGain(), 1.3f, 1e-6f);
+	TestEqual(TEXT("the amplitude with a shape reaching 1.3"), 0.5f * (ShapedMax - ShapedMin), 1.3f * 0.5f * (PlainMax - PlainMin), 1e-2f);
+	int32 ShapedOutside = 0;
+	for (int32 Index = 0; Index < 16384; ++Index)
+	{
+		const FVector2f P = ColumnAt(Index, 128);
+		const float Height = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Shaped).Height;
+		ShapedOutside += (Height < ShapedMin || Height > ShapedMax) ? 1 : 0;
+	}
+	TestEqual(TEXT("shape reaching 1.3: heights outside the bounds"), ShapedOutside, 0);
+
+	// A shape that stays inside [-1, 1] adds nothing; with the erosion's scale the gains multiply
+	SetFourSteps(Biomes->NoiseShapeCurve);
+	Rebake(Biomes);
+	TestEqual(TEXT("the gain with a shape inside [-1, 1]"), Snapshot(Biomes, false, true).GetTerrainNoiseGain(), 1.0f);
+	SetKeys(Biomes->NoiseShapeCurve, { { -1.0f, -1.3f }, { 1.0f, 1.3f } });
+	Rebake(Biomes);
+	TestEqual(TEXT("the gain with erosion (1.6) and a shape reaching 1.3"), Snapshot(Biomes, true, true).GetTerrainNoiseGain(), 1.6f * 1.3f, 1e-5f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsShapeIdentityTest,
+	"VoxelWorlds.Generation.TerrainRegions.ShapeIdentity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsShapeIdentityTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelTerrainRegionsTest;
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeRegionsPlane();
+	UVoxelBiomeConfiguration* Biomes = Request.BiomeConfiguration;
+	ON_SCOPE_EXIT { Biomes->RemoveFromRoot(); };
+	const FWorldModeTerrainParams Terrain = TerrainOf(Request);
+
+	// The defaults: the shape curve is the identity, and a curve with no keys bakes to the same ramp
+	const FRichCurve* Keys = Biomes->NoiseShapeCurve.GetRichCurveConst();
+	TestFalse(TEXT("the shape is off by default"), NewObject<UVoxelBiomeConfiguration>()->bEnableNoiseShape);
+	TestEqual(TEXT("256 shape samples"), Biomes->BakedNoiseShape.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+	TestEqual(TEXT("the default shape curve's keys"), Keys ? Keys->GetNumKeys() : -1, 2);
+	TArray<float> FromKeys = Biomes->BakedNoiseShape;
+	Biomes->NoiseShapeCurve.GetRichCurve()->Reset();
+	Rebake(Biomes);
+	TestEqual(TEXT("a curve with no keys bakes to the identity ramp"), Biomes->BakedNoiseShape.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+	int32 RampOff = 0;
+	for (int32 Index = 0; Index < Biomes->BakedNoiseShape.Num() && Index < FromKeys.Num(); ++Index)
+	{
+		RampOff += FMath::Abs(Biomes->BakedNoiseShape[Index] - (-1.0f + 2.0f * static_cast<float>(Index) / 255.0f)) > 1e-6f ? 1 : 0;
+		RampOff += FMath::Abs(Biomes->BakedNoiseShape[Index] - FromKeys[Index]) > 1e-5f ? 1 : 0;
+	}
+	TestEqual(TEXT("samples off the identity ramp"), RampOff, 0);
+	SetKeys(Biomes->NoiseShapeCurve, { { -1.0f, -1.0f }, { 1.0f, 1.0f } });
+	Rebake(Biomes);
+
+	// Erosion off: the shape off is the chain's bits, the shape on with the identity within 1e-2 uu
+	const FVoxelBiomeSnapshot Off = Snapshot(Biomes, false, false);
+	const FVoxelBiomeSnapshot On = Snapshot(Biomes, false, true);
+	TestEqual(TEXT("the shape table is not copied with the shape off"), Off.BakedNoiseShape.Num(), 0);
+	int32 OffMismatches = 0;
+	int32 Outside = 0;
+	float Worst = 0.0f;
+	for (int32 Index = 0; Index < 4096; ++Index)
+	{
+		const FVector2f P = ColumnAt(Index, 64);
+		float C = 0.0f;
+		const float Chain = FInfinitePlaneWorldMode::NoiseToTerrainHeight(
+			FInfinitePlaneWorldMode::SampleTerrainNoise2D(P.X, P.Y, Request.NoiseParams),
+			FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(P.X, P.Y, Terrain, Request.NoiseParams, &Off, C));
+		const float WithOff = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Off).Height;
+		const float WithOn = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &On).Height;
+		OffMismatches += SameBits(WithOff, Chain) ? 0 : 1;
+		Worst = FMath::Max(Worst, FMath::Abs(WithOn - WithOff));
+		Outside += FMath::Abs(WithOn - WithOff) > 1e-2f ? 1 : 0;
+	}
+	AddInfo(FString::Printf(TEXT("identity shape: worst difference %.6f uu"), Worst));
+	TestEqual(TEXT("shape off: heights that differ from the chain"), OffMismatches, 0);
+	TestEqual(TEXT("identity shape: heights more than 1e-2 uu from the shape off"), Outside, 0);
+
+	// Erosion on with a constant scale 1 and ridge 0: the same with the weight 1 (the default curve)
+	SetConstant(Biomes->ErosionHeightScaleCurve, 1.0f);
+	SetConstant(Biomes->ErosionRidgeCurve, 0.0f);
+	Rebake(Biomes);
+	const FVoxelBiomeSnapshot ErosionOff = Snapshot(Biomes, true, false);
+	const FVoxelBiomeSnapshot ErosionOn = Snapshot(Biomes, true, true);
+	int32 ErosionOutside = 0;
+	for (int32 Index = 0; Index < 4096; ++Index)
+	{
+		const FVector2f P = ColumnAt(Index, 64);
+		const float WithOff = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &ErosionOff).Height;
+		const float WithOn = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &ErosionOn).Height;
+		ErosionOutside += FMath::Abs(WithOn - WithOff) > 1e-2f ? 1 : 0;
+	}
+	TestEqual(TEXT("erosion on, identity shape: heights more than 1e-2 uu from the shape off"), ErosionOutside, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsTerracesTest,
+	"VoxelWorlds.Generation.TerrainRegions.Terraces",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsTerracesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelTerrainRegionsTest;
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeRegionsPlane();
+	UVoxelBiomeConfiguration* Biomes = Request.BiomeConfiguration;
+	ON_SCOPE_EXIT { Biomes->RemoveFromRoot(); };
+	SetFourSteps(Biomes->NoiseShapeCurve);
+	Rebake(Biomes);
+	const FVoxelBiomeSnapshot Snap = Snapshot(Biomes, false, true);
+	const FWorldModeTerrainParams Terrain = TerrainOf(Request);
+
+	// The fixture has no continentalness: the centre is SeaLevel + BaseHeight
+	const float Centre = Request.SeaLevel + Request.BaseHeight;
+	const float Levels[4] = { -1.0f, -0.33f, 0.33f, 1.0f };
+	int32 OnALevel = 0;
+	constexpr int32 Columns = 16384;
+	for (int32 Index = 0; Index < Columns; ++Index)
+	{
+		const FVector2f P = ColumnAt(Index, 128);
+		const float Height = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Snap).Height;
+		for (const float Level : Levels)
+		{
+			if (FMath::Abs(Height - (Centre + Level * Request.HeightScale)) <= 0.01f * Request.HeightScale)
+			{
+				++OnALevel;
+				break;
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d of %d columns within 1 %% of the height scale of a level"), OnALevel, Columns));
+	TestTrue(TEXT("at least 85 % of the heights on one of the four levels"), OnALevel * 100 >= Columns * 85);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsShapeWeightTest,
+	"VoxelWorlds.Generation.TerrainRegions.ShapeWeight",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsShapeWeightTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelTerrainRegionsTest;
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeRegionsPlane();
+	UVoxelBiomeConfiguration* Biomes = Request.BiomeConfiguration;
+	ON_SCOPE_EXIT { Biomes->RemoveFromRoot(); };
+	const FWorldModeTerrainParams Terrain = TerrainOf(Request);
+
+	// Erosion on with the scale constant 1 and the ridge constant 0, so only the weight acts
+	SetConstant(Biomes->ErosionHeightScaleCurve, 1.0f);
+	SetConstant(Biomes->ErosionRidgeCurve, 0.0f);
+	SetFourSteps(Biomes->NoiseShapeCurve);
+	auto SnapshotWithWeight = [Biomes](std::initializer_list<FVector2f> Keys)
+	{
+		SetKeys(Biomes->ErosionShapeWeightCurve, Keys);
+		Rebake(Biomes);
+		return Snapshot(Biomes, true, true);
+	};
+	const FVoxelBiomeSnapshot Weight0 = SnapshotWithWeight({ { -1.0f, 0.0f }, { 1.0f, 0.0f } });
+	const FVoxelBiomeSnapshot Weight1 = SnapshotWithWeight({ { -1.0f, 1.0f }, { 1.0f, 1.0f } });
+	const FVoxelBiomeSnapshot Stepped = SnapshotWithWeight({ { -1.0f, 0.0f }, { 0.2f, 0.0f }, { 0.3f, 1.0f }, { 1.0f, 1.0f } });
+	const FVoxelBiomeSnapshot ShapeOff = Snapshot(Biomes, true, false);
+	const FVoxelBiomeSnapshot Terraced = Snapshot(Biomes, false, true);
+
+	int32 Weight0Mismatches = 0;
+	int32 Weight1Outside = 0;
+	int32 Low = 0, High = 0, Between = 0;
+	int32 LowMismatches = 0, HighOutside = 0;
+	float Worst = 0.0f;
+	for (int32 Index = 0; Index < 4096; ++Index)
+	{
+		const FVector2f P = ColumnAt(Index, 64);
+		const FVoxelTerrainColumnSample Plain = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &ShapeOff);
+		const float Full = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Terraced).Height;
+		const float At0 = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Weight0).Height;
+		const float At1 = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Weight1).Height;
+		const FVoxelTerrainColumnSample AtStepped = FInfinitePlaneWorldMode::SampleTerrainColumn(P.X, P.Y, Terrain, Request.NoiseParams, &Stepped);
+		Weight0Mismatches += SameBits(At0, Plain.Height) ? 0 : 1;
+		Weight1Outside += FMath::Abs(At1 - Full) > 1e-2f ? 1 : 0;
+		Worst = FMath::Max(Worst, FMath::Abs(At1 - Full));
+		// A key that falls between two of the table's 256 samples is spread over one sample spacing (2/255), so the
+		// columns within a spacing of the keys 0.2 and 0.3 are not compared
+		if (Plain.Erosion < 0.19f)
+		{
+			++Low;
+			LowMismatches += SameBits(AtStepped.Height, Plain.Height) ? 0 : 1;
+		}
+		else if (Plain.Erosion > 0.31f)
+		{
+			++High;
+			HighOutside += FMath::Abs(AtStepped.Height - Full) > 1e-2f ? 1 : 0;
+		}
+		else
+		{
+			++Between;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("weight 1 against the shape alone: worst %.6f uu; columns below 0.19: %d, above 0.31: %d, between: %d"),
+		Worst, Low, High, Between));
+	TestTrue(TEXT("at least 256 columns compared under the ramp"), Low >= 256);
+	TestTrue(TEXT("at least 256 columns compared over the ramp"), High >= 256);
+	TestEqual(TEXT("weight 0: columns that differ from the shape off"), Weight0Mismatches, 0);
+	TestEqual(TEXT("weight 1: columns more than 1e-2 uu from the shape alone"), Weight1Outside, 0);
+	TestEqual(TEXT("stepped weight, erosion under 0.19: columns that differ from the shape off"), LowMismatches, 0);
+	TestEqual(TEXT("stepped weight, erosion over 0.31: columns more than 1e-2 uu from the shape alone"), HighOutside, 0);
 	return true;
 }
 
@@ -500,6 +763,8 @@ bool FVoxelTerrainRegionsPlanetIgnoresTest::RunTest(const FString& Parameters)
 	BiomesOn->ErosionNoiseFrequency = 0.0008f;
 	VoxelTerrainRegionsTest::SetConstant(BiomesOn->ErosionHeightScaleCurve, 1.6f);
 	VoxelTerrainRegionsTest::SetConstant(BiomesOn->ErosionRidgeCurve, 1.0f);
+	BiomesOn->bEnableNoiseShape = true;
+	VoxelTerrainRegionsTest::SetFourSteps(BiomesOn->NoiseShapeCurve);
 	VoxelTerrainRegionsTest::Rebake(BiomesOn);
 
 	const TSharedRef<IVoxelWorldMode> ModeOn = FVoxelWorldModeFactory::Create(*On);
@@ -531,6 +796,22 @@ bool FVoxelTerrainRegionsPlanetIgnoresTest::RunTest(const FString& Parameters)
 	};
 	TestEqual(TEXT("the settings check: one warning that names erosion"), ErosionWarnings(*On), 1);
 	TestEqual(TEXT("the twin without erosion: none"), ErosionWarnings(*Off), 0);
+	auto ShapeWarnings = [](const UVoxelWorldConfiguration& Config)
+	{
+		int32 Count = 0;
+		for (const FString& Warning : Config.GetSettingsWarnings())
+		{
+			Count += Warning.Contains(TEXT("noise shape"), ESearchCase::IgnoreCase) ? 1 : 0;
+		}
+		return Count;
+	};
+	TestEqual(TEXT("the settings check: the same warning names the noise shape"), ShapeWarnings(*On), 1);
+	TestEqual(TEXT("the twin without the shape: none"), ShapeWarnings(*Off), 0);
+
+	// The shape alone is named too
+	BiomesOn->bEnableErosion = false;
+	TestEqual(TEXT("the shape alone: one warning that names it"), ShapeWarnings(*On), 1);
+	TestEqual(TEXT("the shape alone: none that names erosion"), ErosionWarnings(*On), 0);
 	return true;
 }
 
