@@ -3403,6 +3403,8 @@ namespace VoxelTerrainRegionsParity
 		bool bMayMoveInZ = false;
 		/** The distinct dominant biomes the CPU writes in the chunk at LOD 0, at least (0: not checked) */
 		int32 MinBiomes = 0;
+		/** Every setting off: the case holds the GPU's off path (its crc line against the record), not a setting's effect */
+		bool bOffPath = false;
 	};
 
 	/**
@@ -3631,7 +3633,11 @@ namespace VoxelTerrainRegionsParity
 // material: the blend's erosion gate; its chunk holds at least two of them) and planet_ignores (fine_planet's planet
 // with the erosion field, the noise shape and erosion ranges no planet column is in: the planet ignores all three, the
 // CPU's voxels equal those without the field and the shape).
-// A CPU run without each case's settings shows they change at least 100 voxels over its chunks (non-vacuous).
+// The off path: off_demo_a to _f (VoxelDemo's terrain built in code, VoxelGenerationTestRequests::MakeDemoTerrainWorld,
+// every setting off, at six of its chunks): their GPU crc lines are the base's, so a change of the off path's code
+// generation (a rounding in the height) differs from the record.
+// A CPU run without each case's settings shows they change at least 100 voxels over its chunks (non-vacuous); the off
+// path's cases have no setting and are not checked so.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUTerrainRegionsParityTest, "VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -3807,6 +3813,28 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 		PlanetIgnoresIndex = Cases.Add({ TEXT("planet_ignores"), Request, IgnoringBiomes, PlanetAll });
 	}
 
+	// off_demo_a to _f: VoxelDemo's terrain (Requests::MakeDemoTerrainWorld, no asset) with every setting off, at six of
+	// its chunks whose heights showed a rounding change in the GPU's height step when the region terms' code sat on the
+	// off path (a to c with one form of it, d to f with others). The off path is the density shader's variant without the
+	// terms, the base's code: their GPU crc lines are the record's, so a change of the off path's code generation shows.
+	UVoxelBiomeConfiguration* DemoBiomes = nullptr;
+	UVoxelWorldConfiguration* DemoWorld = Requests::MakeDemoTerrainWorld(DemoBiomes);
+	Rooted.Add(DemoBiomes);
+	Rooted.Add(DemoWorld);
+	{
+		const FSettings Off;
+		const TCHAR* Labels[] = { TEXT("off_demo_a"), TEXT("off_demo_b"), TEXT("off_demo_c"), TEXT("off_demo_d"), TEXT("off_demo_e"),
+			TEXT("off_demo_f") };
+		const FIntVector Chunks[] = { FIntVector(-5, -11, -1), FIntVector(-4, -10, -1), FIntVector(-5, -10, -1),
+			FIntVector(-5, -14, 0), FIntVector(-3, -14, 0), FIntVector(-3, -11, -1) };
+		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Chunks); ++Index)
+		{
+			FCase Case{ Labels[Index], Requests::MakeWorldRequest(*DemoWorld, Chunks[Index]), DemoBiomes, Off };
+			Case.bOffPath = true;
+			Cases.Add(Case);
+		}
+	}
+
 	// CPU with the case's settings against CPU without them: the case exercises its settings. A case whose chunk was
 	// chosen for other settings (the island's and the valley's) and whose settings change fewer than 100 voxels there is
 	// moved up to two chunks in Z, keeping the first that passes; any other case stays at its chunk and fails instead.
@@ -3814,6 +3842,10 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 	CPUGenerator.Initialize();
 	for (FCase& Case : Cases)
 	{
+		if (Case.bOffPath)
+		{
+			continue;
+		}
 		int32 Changed = CountChanged(CPUGenerator, Case);
 		const FIntVector Start = Case.Request.ChunkCoord;
 		for (const int32 DZ : { -1, 1, -2, 2 })

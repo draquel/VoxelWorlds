@@ -100,6 +100,7 @@ BiomeBlendResult SampleGpuBiomeBlend(float Temperature, float Moisture, float Co
         if (contDist >= BW) { contFactor = 1.0; }
         else { float t = (contDist + BW) / (2.0 * BW); contFactor = t * t * (3.0 - 2.0 * t); }
 
+#if VOXELGEN_TERRAIN_REGIONS
         // Step 2b: the erosion gate where the world has an erosion field, the continentalness gate's arithmetic on the
         // biome's erosion range, its factor multiplying the continentalness one (the CPU's GateFactor)
         float gateFactor = contFactor;
@@ -110,6 +111,7 @@ BiomeBlendResult SampleGpuBiomeBlend(float Temperature, float Moisture, float Co
             if (eroDist < -BW) { continue; }
             if (eroDist < BW) { float t = (eroDist + BW) / (2.0 * BW); gateFactor = contFactor * (t * t * (3.0 - 2.0 * t)); }
         }
+#endif
 
         // Step 3: temperature/moisture 2D signed distance + smoothstep weight
         float tmDist = min(min(T - bio.TempRange.x, bio.TempRange.y - T),
@@ -121,7 +123,12 @@ BiomeBlendResult SampleGpuBiomeBlend(float Temperature, float Moisture, float Co
 
         // Step 4: combined weight with priority boost (Priority 0 -> 1x, 10 -> 4x)
         float priorityBoost = pow(2.0, bio.Priority * 0.2);
+#if VOXELGEN_TERRAIN_REGIONS
         float finalWeight = tmWeight * gateFactor * priorityBoost;
+#else
+        // The variant without the region terms: the continentalness gate alone, as before the erosion gate
+        float finalWeight = tmWeight * contFactor * priorityBoost;
+#endif
 
         if (finalWeight <= 0.001) { continue; }
 

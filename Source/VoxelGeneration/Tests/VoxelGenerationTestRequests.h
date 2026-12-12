@@ -1332,6 +1332,58 @@ namespace VoxelGenerationTestRequests
 		return Request;
 	}
 
+	/**
+	 * VoxelDemo's terrain without its assets (the values `Scripts/setup_demo_world.py` writes): InfinitePlane with dual
+	 * contouring, chunks of 64 voxels of 75, the grid origin (12345, 54321, 0), sea level -1000, height scale 8000,
+	 * Simplex seed 248675 at frequency 0.000006, 5 octaves, continentalness on at 0.0000033 (seed offset 9012, equalised)
+	 * with the demo's two curves (32-sample bake), the default biomes, the water level at -1500, caves off; the erosion
+	 * field, the shape curve and the fine bake off. Its heights are the ones a rounding change in the GPU's height step
+	 * shows in (the terrain variety plan's T3: the off path's height step).
+	 * @param OutBiomes The biome configuration made (rooted; the caller removes it from the root)
+	 * @return The world (rooted; the caller removes it from the root)
+	 */
+	inline UVoxelWorldConfiguration* MakeDemoTerrainWorld(UVoxelBiomeConfiguration*& OutBiomes)
+	{
+		UVoxelBiomeConfiguration* Biomes = NewObject<UVoxelBiomeConfiguration>();
+		Biomes->AddToRoot();
+		Biomes->InitializeDefaults();
+		Biomes->bEnableContinentalness = true;
+		Biomes->ContinentalnessNoiseFrequency = 0.0000033f;
+		Biomes->ContinentalnessSeedOffset = 9012;
+		Biomes->bEqualizeContinentalness = true;
+		SetLinearCurveKeys(Biomes->ContinentalnessHeightCurve,
+			{ { -1.0f, -3000.0f }, { -0.45f, -800.0f }, { -0.25f, 150.0f }, { 0.3f, 1200.0f }, { 0.75f, 3500.0f }, { 1.0f, 6000.0f } });
+		SetLinearCurveKeys(Biomes->ContinentalnessHeightScaleCurve,
+			{ { -1.0f, 0.15f }, { -0.3f, 0.2f }, { 0.2f, 0.5f }, { 0.7f, 1.1f }, { 1.0f, 1.5f } });
+		Biomes->RebuildBakedCurves();
+		Biomes->BuildGpuData();
+
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->AddToRoot();
+		Config->WorldMode = EWorldMode::InfinitePlane;
+		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->WorldOrigin = FVector(12345.0, 54321.0, 0.0);
+		Config->ChunkSize = 64;
+		Config->VoxelSize = 75.0f;
+		Config->SeaLevel = -1000.0f;
+		Config->BaseHeight = 0.0f;
+		Config->HeightScale = 8000.0f;
+		Config->WorldSeed = 203652;
+		Config->NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
+		Config->NoiseParams.Seed = 248675;
+		Config->NoiseParams.Frequency = 0.000006f;
+		Config->NoiseParams.Octaves = 5;
+		Config->NoiseParams.Lacunarity = 2.0f;
+		Config->NoiseParams.Persistence = 0.5f;
+		Config->bEnableBiomes = true;
+		Config->BiomeConfiguration = Biomes;
+		Config->bEnableCaves = false;
+		Config->bEnableWaterLevel = true;
+		Config->WaterLevel = -1500.0f;
+		OutBiomes = Biomes;
+		return Config;
+	}
+
 	// ---- The digest's cases ----
 
 	/**

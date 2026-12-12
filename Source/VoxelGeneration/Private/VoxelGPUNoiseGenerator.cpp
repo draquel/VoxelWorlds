@@ -592,6 +592,21 @@ static FRDGBufferSRVRef CreateFloat4StructuredSRV(FRDGBuilder& GraphBuilder, con
 	return GraphBuilder.CreateSRV(Buffer);
 }
 
+/**
+ * The density shader's variant for a request: the region terms (the erosion field, the shape curve) compiled in only
+ * where the request uses one of them, the same conditions that set ErosionEnabled and NoiseShapeEnabled; otherwise the
+ * variant whose height step and biome gate are the ones from before the terms, so a world without them keeps its GPU output.
+ *
+ * @param Request The generation request
+ * @return The permutation vector to fetch FGenerateVoxelDensityCS with
+ */
+static FGenerateVoxelDensityCS::FPermutationDomain DensityShaderPermutation(const FVoxelNoiseGenerationRequest& Request)
+{
+	FGenerateVoxelDensityCS::FPermutationDomain Permutation;
+	Permutation.Set<FGenerateVoxelDensityCS::FTerrainRegions>(UsesGpuErosion(Request) || UsesGpuNoiseShape(Request));
+	return Permutation;
+}
+
 static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	FRDGBuilder& GraphBuilder,
 	const FVoxelNoiseGenerationRequest& Request,
@@ -1154,8 +1169,8 @@ void FVoxelGPUNoiseGenerator::DispatchComputeShader(
 
 			FGenerateVoxelDensityCS::FParameters* Parameters = BuildDensityShaderParameters(GraphBuilder, CapturedRequest, VoxelBuffer, WaterColumns, WaterColumnSRV, ReliefKeep);
 
-			// Get shader
-			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			// Get shader: the variant with the region terms only where the request uses them
+			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), DensityShaderPermutation(CapturedRequest));
 
 			// Calculate dispatch dimensions (4x4x4 thread groups)
 			const int32 ThreadGroupSize = 4;
@@ -1248,7 +1263,7 @@ FVoxelGenerationHandle FVoxelGPUNoiseGenerator::BeginGenerateChunkGPU(const FVox
 
 			FGenerateVoxelDensityCS::FParameters* Parameters = BuildDensityShaderParameters(GraphBuilder, CapturedRequest, VoxelBuffer, WaterColumns, WaterColumnSRV, ReliefKeep);
 
-			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), DensityShaderPermutation(CapturedRequest));
 
 			const int32 ThreadGroupSize = 4;
 			FIntVector GroupCount(

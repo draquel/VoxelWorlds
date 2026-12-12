@@ -540,6 +540,7 @@ float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float 
         OutContinentalness = GpuApplyContinentalness(Offset2D, EffectiveBaseHeight, EffectiveHeightScale);
     }
 
+#if VOXELGEN_TERRAIN_REGIONS
     // The erosion field (D225; FInfinitePlaneWorldMode::SampleTerrainColumn): its tables at the column's erosion give the
     // height scale's multiplier and the ridge weight. With the field off: 0, and the identities 1 and 0.
     OutErosion = 0.0f;
@@ -606,6 +607,16 @@ float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float 
         EffectiveHeightScale *= ErosionScale;
     }
     float TerrainHeight = NoiseToTerrainHeight(TerrainNoise, SeaLevel, EffectiveHeightScale, EffectiveBaseHeight);
+#else
+    // The variant without the region terms (FGenerateVoxelDensityCS's FTerrainRegions false: no erosion field, no shape
+    // curve): the height step as it stood before them, so a world that does not use them keeps its GPU output. The
+    // erosion is 0.
+    OutErosion = 0.0f;
+    // The terrain noise at the chunk's terrain origin + the column's offset in the plane, then the height from it.
+    const float TerrainNoise = NoiseFBM3DRidged(TerrainNoiseOrigin, Offset2D,
+        NoiseType, NoiseSeed, NoiseOctaves, NoiseFrequency, NoiseLacunarity, NoisePersistence, NoiseRidged);
+    float TerrainHeight = NoiseToTerrainHeight(TerrainNoise, SeaLevel, EffectiveHeightScale, EffectiveBaseHeight);
+#endif
     // IslandBowl: fade the (continentalness-modulated) height toward EdgeHeight at the world edge.
     if (WorldMode == VOXELGEN_WORLD_MODE_ISLAND_BOWL)
     {

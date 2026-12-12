@@ -36,6 +36,13 @@ public:
 	DECLARE_GLOBAL_SHADER(FGenerateVoxelDensityCS);
 	SHADER_USE_PARAMETER_STRUCT(FGenerateVoxelDensityCS, FGlobalShader);
 
+	// The region terms (the erosion field and the shape curve) as a variant of the shader: true compiles them, false compiles
+	// the height step and the biome gate as they stood before them (VOXELGEN_TERRAIN_REGIONS 0). A world that uses neither
+	// gets the false variant, so its GPU output is the same as before the terms existed: their code in the shader, even
+	// skipped at run time, moved the height by a rounding in a few voxels (the terrain variety plan's T3).
+	class FTerrainRegions : SHADER_PERMUTATION_BOOL("VOXELGEN_TERRAIN_REGIONS");
+	using FPermutationDomain = TShaderPermutationDomain<FTerrainRegions>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER(FVector3f, ChunkWorldPosition)
 		SHADER_PARAMETER(uint32, ChunkSize)
