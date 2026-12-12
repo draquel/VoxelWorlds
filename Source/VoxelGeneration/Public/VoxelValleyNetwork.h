@@ -255,6 +255,9 @@ public:
 	 */
 	static constexpr int32 Version = 3;
 
+	/** The ravines' version, in their fingerprint term: it moves when the same ravine settings would make other ravines */
+	static constexpr int32 RavineVersion = 1;
+
 	FVoxelValleyNetwork(const FVoxelValleySettings& InSettings, FVoxelValleyGround InGround);
 
 	/**
@@ -266,11 +269,20 @@ public:
 	/** @return The save fingerprint's term ("Valleys=<version>:<hash>") of a world that has valleys, else empty */
 	static FString GetFingerprintTerm(const UVoxelWorldConfiguration& Config);
 
+	/**
+	 * @return The save fingerprint's ravine term ("Ravines=<version>:<hash>") of a world whose valleys have ravines on
+	 *         and whose ground is not a planet's, else empty: a world with ravines off keeps the fingerprint it had (D237)
+	 */
+	static FString GetRavineFingerprintTerm(const UVoxelWorldConfiguration& Config);
+
 	/** @return The network of a world that has valleys, else null */
 	static TSharedPtr<FVoxelValleyNetwork> Create(const UVoxelWorldConfiguration& Config);
 
 	/** @return The settings with every value in its range */
 	static FVoxelValleySettings Sanitize(const FVoxelValleySettings& Settings);
+
+	/** @return Whether this world cuts ravines: its settings turn them on and its ground is a heightmap (a planet ignores them) */
+	bool HasRavines() const;
 
 	/** @return Whether the point queries keep the reach a thread asked for last (voxel.World.Valleys.ReachPerThread when the network was made; G318) */
 	bool UsesReachPerThread() const { return bReachPerThread; }

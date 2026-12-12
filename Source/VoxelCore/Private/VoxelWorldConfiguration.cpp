@@ -6,6 +6,7 @@
 #include "VoxelBiomeConfiguration.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelTreeTypes.h"
+#include "VoxelValleyConfiguration.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/CommandLine.h"
@@ -275,6 +276,13 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 				TEXT("the biome configuration %s turns on %s, but a planet ignores %s: the terrain generates without %s"),
 				*BiomeConfiguration->GetName(), *FString::Join(Ignored, TEXT(" and ")),
 				Ignored.Num() > 1 ? TEXT("them") : TEXT("it"), Ignored.Num() > 1 ? TEXT("them") : TEXT("it")));
+		}
+		// Ravines cut the heightmap worlds' valley network only (D237): a planet's valleys are carved without them
+		if (ValleyConfiguration && ValleyConfiguration->Settings.bEnableRavines)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the valley configuration %s turns on ravines, but a planet ignores ravines: the terrain generates without them"),
+				*ValleyConfiguration->GetName()));
 		}
 	}
 

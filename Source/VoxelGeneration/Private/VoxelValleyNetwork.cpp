@@ -11,6 +11,7 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/Crc.h"
 #include <atomic>
 
 namespace VoxelValleyNetworkPrivate
@@ -366,6 +367,26 @@ FString FVoxelValleyNetwork::GetFingerprintTerm(const UVoxelWorldConfiguration& 
 	return FString::Printf(TEXT("Valleys=%d:%08X"), Version, Sanitize(Config.ValleyConfiguration->Settings).GetGenerationHash());
 }
 
+FString FVoxelValleyNetwork::GetRavineFingerprintTerm(const UVoxelWorldConfiguration& Config)
+{
+	// Valleys and a ground that is not a planet's: a planet ignores ravines, so they add nothing to its fingerprint
+	if (!IsEnabled(Config) || Config.WorldMode == EWorldMode::SphericalPlanet)
+	{
+		return FString();
+	}
+	const FString Described = Sanitize(Config.ValleyConfiguration->Settings).DescribeRavines();
+	if (Described.IsEmpty())
+	{
+		return FString();
+	}
+	return FString::Printf(TEXT("Ravines=%d:%08X"), RavineVersion, FCrc::StrCrc32(*Described));
+}
+
+bool FVoxelValleyNetwork::HasRavines() const
+{
+	return Settings.bEnableRavines && !Ground.bRadial;
+}
+
 TSharedPtr<FVoxelValleyNetwork> FVoxelValleyNetwork::Create(const UVoxelWorldConfiguration& Config)
 {
 	if (!IsEnabled(Config))
@@ -397,6 +418,23 @@ FVoxelValleySettings FVoxelValleyNetwork::Sanitize(const FVoxelValleySettings& I
 	Out.RiverWinding = FMath::Clamp(Out.RiverWinding, 0.0f, 1.0f);
 	Out.RiverHalfWaves = FMath::Clamp(Out.RiverHalfWaves, 1, 8);
 	Out.TileCells = FMath::Clamp(Out.TileCells, 2, 64);
+
+	// Ravines (D237). A ravine's width and wander stay a part of a cell, so a ravine seen from the tiles about it never
+	// reaches past the cells the network gathers.
+	Out.RavineDensity = FMath::Clamp(Out.RavineDensity, 0.0f, 1.0f);
+	Out.RavineDepthMin = FMath::Max(Out.RavineDepthMin, 100.0f);
+	Out.RavineDepthMax = FMath::Max(Out.RavineDepthMax, Out.RavineDepthMin);
+	Out.RavineWallWidth = FMath::Max(Out.RavineWallWidth, 50.0f);
+	// The floor and the wall together, from the line, at most a quarter of a cell
+	const float MaxFloorHalfWidth = FMath::Max(Out.CellSize * 0.25f - Out.RavineWallWidth, 100.0f);
+	Out.RavineFloorHalfWidthMax = FMath::Min(FMath::Max(Out.RavineFloorHalfWidthMax, 100.0f), MaxFloorHalfWidth);
+	Out.RavineFloorHalfWidthMin = FMath::Min(FMath::Max(Out.RavineFloorHalfWidthMin, 100.0f), Out.RavineFloorHalfWidthMax);
+	Out.RavineMaxLinks = FMath::Clamp(Out.RavineMaxLinks, 1, 6);
+	Out.RavineRunMin = FMath::Clamp(Out.RavineRunMin, 0.25f, static_cast<float>(Out.RavineMaxLinks));
+	Out.RavineRunMax = FMath::Clamp(Out.RavineRunMax, Out.RavineRunMin, static_cast<float>(Out.RavineMaxLinks));
+	Out.RavineMinCut = FMath::Max(Out.RavineMinCut, 0.0f);
+	Out.RavineWander = FMath::Clamp(Out.RavineWander, 0.0f, Out.CellSize * 0.25f);
+	Out.RavineWanderLength = FMath::Max(Out.RavineWanderLength, Out.CellSize / 6.0f);
 	return Out;
 }
 
