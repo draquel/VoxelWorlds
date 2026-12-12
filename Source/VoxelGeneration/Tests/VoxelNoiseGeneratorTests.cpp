@@ -3628,7 +3628,7 @@ namespace VoxelTerrainRegionsParity
 // terraces: scale (the height scale curve alone), ridge (the default ridge curve alone), terraces (the shape with the
 // field off), weight_band (the shape under the banded weight), all (every setting with the fine bake), island
 // (fine_island's request), valleys (the valley side chunk), relief (the relief plane: the neighbours'
-// heights) and far (all, 1,000 km and 2,000 km out); the plane cases at a chunk where the settings move the height.
+// heights) and far (all, 10 km and 20 km out); the plane cases at a chunk where the settings move the height.
 // A biome's range of the erosion field: biome_range (three biomes, one to a part of the field, each with its own surface
 // material: the blend's erosion gate; its chunk holds at least two of them) and planet_ignores (fine_planet's planet
 // with the erosion field, the noise shape and erosion ranges no planet column is in: the planet ignores all three, the
@@ -3768,7 +3768,7 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 		Base.BiomeConfiguration = RegionsBiomes();
 		AddPlaneCase(*this, TEXT("relief"), Base, ErosionShape, Cases);
 	}
-	// far: "all" on a grid origin 1,000 km and 2,000 km out
+	// far: "all" on a grid origin 10 km and 20 km out
 	{
 		bool bFound = false;
 		UVoxelBiomeConfiguration* Biomes = Requests::MakeAllRegionsBiomes();

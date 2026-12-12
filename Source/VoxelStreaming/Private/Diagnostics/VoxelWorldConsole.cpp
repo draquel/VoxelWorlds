@@ -246,13 +246,16 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelHeightProfileCmd(
 				if (CM->QuerySurfacePoint(FVector(P.X, P.Y, 0.0), EVoxelSurfaceLayer::Natural, Surface))
 				{
 					// The climate fields the height and the biome came from: cont= always (0 with continentalness off), ero= only
-					// on a world whose biome configuration has the erosion field (a planet has none)
+					// on a world whose biome configuration has the erosion field (a planet has none); n/a for both when the climate
+					// query fails
 					FVoxelClimateSample Climate;
-					CM->GetClimateAt(FVector(P.X, P.Y, 0.0), Climate);
-					const FString Erosion = bHasErosion ? FString::Printf(TEXT(" ero=%6.3f"), Climate.Erosion) : FString();
-					UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.HeightProfile: %4d (%10.1f, %10.1f) height %9.1f biome %3d material %3d slope %5.1f cont=%6.3f%s"),
+					const bool bClimate = CM->GetClimateAt(FVector(P.X, P.Y, 0.0), Climate);
+					const FString Continentalness = bClimate ? FString::Printf(TEXT("%6.3f"), Climate.Continentalness) : FString(TEXT("   n/a"));
+					const FString Erosion = !bHasErosion ? FString()
+						: (bClimate ? FString::Printf(TEXT(" ero=%6.3f"), Climate.Erosion) : FString(TEXT(" ero=   n/a")));
+					UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.HeightProfile: %4d (%10.1f, %10.1f) height %9.1f biome %3d material %3d slope %5.1f cont=%s%s"),
 						i, P.X, P.Y, bPlanet ? Surface.Altitude : Surface.Position.Z, Surface.BiomeID, Surface.MaterialID, Surface.SlopeDegrees,
-						Climate.Continentalness, *Erosion);
+						*Continentalness, *Erosion);
 				}
 			}
 		}

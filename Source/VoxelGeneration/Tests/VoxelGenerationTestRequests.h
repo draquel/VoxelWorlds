@@ -1338,7 +1338,9 @@ namespace VoxelGenerationTestRequests
 	 * Simplex seed 248675 at frequency 0.000006, 5 octaves, continentalness on at 0.0000033 (seed offset 9012, equalised)
 	 * with the demo's two curves (32-sample bake), the default biomes, the water level at -1500, caves off; the erosion
 	 * field, the shape curve and the fine bake off. Its heights are the ones a rounding change in the GPU's height step
-	 * shows in (the terrain variety plan's T3: the off path's height step).
+	 * shows in (the terrain variety plan's T3: the off path's height step). The values are a copy frozen at 2026-12-12:
+	 * when the script's values move, this stays as it is and is no longer VoxelDemo's terrain, only a fixed world whose
+	 * lines are recorded.
 	 * @param OutBiomes The biome configuration made (rooted; the caller removes it from the root)
 	 * @return The world (rooted; the caller removes it from the root)
 	 */

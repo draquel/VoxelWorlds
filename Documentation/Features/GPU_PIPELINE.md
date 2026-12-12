@@ -130,8 +130,8 @@ the CPU). Per voxel, in the CPU generator's order:
      second time. No DXIL was read.
 
    `VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity` holds the two sides to each other (below). The density shader's
-   compile with the change: about 2.6 s on SM6 (DXC) in the gate editor, the same as before it; SM5 is no longer a
-   target (D211 (b)) and was not timed.
+   compile with the change: about 2.6 s on SM6 (DXC) in the gate editor, the same as before it, timed before the shader
+   had two variants (it now compiles both, not re-timed); SM5 is no longer a target (D211 (b)) and was not timed.
 
    **Conditioning lines** (`ConditioningLines.ush`; `WORLD_MODES.md`, "Conditioning lines"). The upload builds the
    chunk's segment list with the function the CPU generator uses (`FVoxelChunkLineSegments::Build`) and sends it as
@@ -290,7 +290,7 @@ density, none by more than 2 steps), and its 27 lines joined the record
 `GPUvsCPUTerrainRegionsParity` holds relief per region to the CPU's at LOD 0, 1 and 2 on 20 cases at the default
 thresholds: the fine bake on the plane, the island and a planet; the erosion field's height scale and ridge weight
 alone; the shape curve alone and under a banded shape weight; everything on, on the plane, the island, a valley's side,
-the 3D relief's plane and 1,000 and 2,000 km out; a biome's erosion range; and a planet with every setting on, which
+the 3D relief's plane and 10 and 20 km out; a biome's erosion range; and a planet with every setting on, which
 ignores them. A CPU run without each case's settings shows they change its chunks. The fine bake's plane case has 133
 voxels whose material alone differs (99.59 % among voxels of equal density at voxel size 75: G363, the material bands
 without biomes). Six cases, `off_demo_a` to `_f`, check the off path: VoxelDemo's terrain built in code with every
