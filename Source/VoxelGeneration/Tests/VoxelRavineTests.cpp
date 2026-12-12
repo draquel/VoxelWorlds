@@ -30,6 +30,10 @@
 //   on to the path's lowest ground; no piece starts on a valley's floor; each tile's seeds are its kept and dropped.
 // - Generation.Ravines.Regions: the same ravines from tiles of 8 cells and of 4, bit for bit; a tile asked for from
 //   four threads at once is one kept tile, the one built alone; the gather finds every piece that reaches a box.
+// - Generation.Ravines.Shape: with no wander, a ravine's samples lie on the line the rule draws (straight from the seed
+//   to the first link's middle, a quadratic Bezier about each node between, straight to the last node), from the seed to
+//   the last node, L / 24 of arc apart; with the wander they stray from those points by no more than RavineWander, and
+//   not at the seed or the last node.
 // - Generation.Ravines.Seeds: the seeds are exactly the eligible nodes the seed's hash picks at the density, and each
 //   ravine's depth and floor half width are the lerps of their hashes.
 // ---------------------------------------------------------------------------
@@ -451,6 +455,24 @@ namespace VoxelRavineTest
 		return bSame;
 	}
 
+	/** @return A kept ravine's path nodes as the rule walks them: the seed, then down the links to the first sea or valley node, at most RavineMaxLinks links */
+	TArray<FVector> PathNodes(const FVoxelValleyNetwork& Network, const FIntPoint& Seed)
+	{
+		TArray<FVector> Nodes;
+		FVoxelValleyNode Node = Network.GetNode(Seed);
+		Nodes.Add(Node.Position);
+		for (int32 Link = 0; Link < Network.GetSettings().RavineMaxLinks && Node.bHasLink; ++Link)
+		{
+			Node = Network.GetNode(Node.Down);
+			Nodes.Add(Node.Position);
+			if (Node.bSea || Node.bValley)
+			{
+				break;
+			}
+		}
+		return Nodes;
+	}
+
 	/** What a walk over a window's ravines counted */
 	struct FRuleStats
 	{
@@ -492,13 +514,15 @@ namespace VoxelRavineTest
 				Test.AddError(FString::Printf(TEXT("%s: ravine [%d, %d]: %s"), *Case, Seed.X, Seed.Y, What));
 			}
 		};
+		const double Step = L / 24.0;
+		double ShortestPiece = MAX_dbl;
 		FRuleStats Stats;
 		for (const FIntPoint& TileCoord : WindowTiles(Network))
 		{
 			const TSharedRef<const FVoxelRavineTile> Tile = Network.GetRavineTile(TileCoord);
-			if (Tile->Seeds != Tile->Ravines.Num() + Tile->DroppedSink + Tile->DroppedShort + Tile->DroppedShallow)
+			if (Tile->Seeds != Tile->Ravines.Num() + Tile->DroppedSink + Tile->DroppedShort + Tile->DroppedShallow && ++Failures <= 10)
 			{
-				Fail(TileCoord, TEXT("(a tile) its seeds are not its kept and dropped ravines"));
+				Test.AddError(FString::Printf(TEXT("%s: tile [%d, %d]: its seeds are not its kept and dropped ravines"), *Case, TileCoord.X, TileCoord.Y));
 			}
 			Stats.Seeds += Tile->Seeds;
 			Stats.DroppedSink += Tile->DroppedSink;
@@ -532,14 +556,6 @@ namespace VoxelRavineTest
 				if (Ravine.OuterHalfWidth != Ravine.FloorHalfWidth + S.RavineWallWidth)
 				{
 					Fail(Seed, TEXT("its outer half width is not the floor's plus the wall"));
-				}
-				if (Ravine.GreatestCut < S.RavineMinCut)
-				{
-					Fail(Seed, TEXT("its greatest cut is under the least"));
-				}
-				if (Ravine.Length < L / 2.0)
-				{
-					Fail(Seed, TEXT("it is shorter than half a cell"));
 				}
 				for (int32 K = 0; K < Ravine.NumSegments; ++K)
 				{
@@ -575,6 +591,13 @@ namespace VoxelRavineTest
 					if (Ground.bSea && FMath::Min(Piece.FloorA, Piece.FloorB) < Hold)
 					{
 						Fail(Seed, TEXT("a floor lies under the sea's level plus MinFloorHeight"));
+					}
+					// No piece of near-zero length (SegmentAt divides by its length squared, which the CPU and the shader round apart)
+					const double Chord = FVector2D::Distance(FVector2D(Piece.A), FVector2D(Piece.B));
+					ShortestPiece = FMath::Min(ShortestPiece, Chord);
+					if (Chord < L / 192.0)
+					{
+						Fail(Seed, TEXT("a piece is shorter than L / 192 in XY"));
 					}
 					float Weight = 0.0f;
 					CarvedGroundAt(Network, Piece.A, SeedNode.Position, Weight);
@@ -617,10 +640,44 @@ namespace VoxelRavineTest
 						break;
 					}
 				}
+				// The greatest cut and the length, recomputed from the path, against what the tile stored and the least the rule keeps
+				double Cut = -MAX_dbl;
+				for (int32 J = 0; J <= EndIndex; ++J)
+				{
+					Cut = FMath::Max(Cut, PathGround[J] - PathFloor[J]);
+				}
+				if (FMath::Abs(Cut - Ravine.GreatestCut) > 1e-9)
+				{
+					Fail(Seed, TEXT("its stored greatest cut is not the path's"));
+				}
+				if (Cut < S.RavineMinCut)
+				{
+					Fail(Seed, TEXT("its greatest cut is under the least"));
+				}
+				// The length is the arc to the end along the line through the nodes: a regular sample's is its index times
+				// L / 24; the last node's lies a quarter step to a step and a quarter past the regular sample before it
+				const TArray<FVector> Nodes = PathNodes(Network, Seed);
+				const bool bEndAtLastNode = Points[EndIndex] == Nodes.Last();
+				if (!bEndAtLastNode && FMath::Abs(Ravine.Length - EndIndex * Step) > 1e-6)
+				{
+					Fail(Seed, TEXT("its stored length is not its end's arc (the end's index times L / 24)"));
+				}
+				if (bEndAtLastNode && (Ravine.Length < (EndIndex - 1) * Step + 0.25 * Step || Ravine.Length >= EndIndex * Step + 0.25 * Step))
+				{
+					Fail(Seed, TEXT("its stored length is not its last node's arc (a quarter step to a step and a quarter past the sample before)"));
+				}
+				if ((!bEndAtLastNode && EndIndex * Step < L / 2.0) || Ravine.Length < L / 2.0)
+				{
+					Fail(Seed, TEXT("it is shorter than half a cell"));
+				}
 				int32 LowIndex = 0;
 				for (int32 J = 1; J < PathGround.Num(); ++J)
 				{
 					LowIndex = PathGround[J] < PathGround[LowIndex] ? J : LowIndex;
+				}
+				if (EndIndex > LowIndex)
+				{
+					Fail(Seed, TEXT("its end lies past the path's lowest ground"));
 				}
 				for (int32 J = EndIndex; J <= LowIndex; ++J)
 				{
@@ -643,9 +700,9 @@ namespace VoxelRavineTest
 		{
 			GreatestCut = FMath::Max(GreatestCut, Value);
 		}
-		Test.AddInfo(FString::Printf(TEXT("[RavineRules] %s: %d seeds, %d kept (ends: %d daylight, %d valley, %d shore); dropped %d sink, %d short, %d shallow; length median %.0f, greatest %.0f uu; cut median %.0f, greatest %.0f uu"),
+		Test.AddInfo(FString::Printf(TEXT("[RavineRules] %s: %d seeds, %d kept (ends: %d daylight, %d valley, %d shore); dropped %d sink, %d short, %d shallow; length median %.0f, greatest %.0f uu; cut median %.0f, greatest %.0f uu; shortest piece %.1f uu"),
 			*Case, Stats.Seeds, Stats.Kept, Stats.Ends[0], Stats.Ends[1], Stats.Ends[2], Stats.DroppedSink, Stats.DroppedShort, Stats.DroppedShallow,
-			Median(Stats.Lengths), LongestLength, Median(Stats.Cuts), GreatestCut));
+			Median(Stats.Lengths), LongestLength, Median(Stats.Cuts), GreatestCut, ShortestPiece));
 		return Stats;
 	}
 
@@ -911,6 +968,203 @@ bool FVoxelRavineSeedsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("each tile's seeds are the hash's in its cells"), TileMismatches, 0);
 	TestTrue(FString::Printf(TEXT("the window holds at least 20 kept ravines (%d)"), Kept), Kept >= 20);
 	TestEqual(TEXT("each ravine's depth and floor half width are the lerps of their hashes"), ValueMismatches, 0);
+	return true;
+}
+
+namespace VoxelRavineTest
+{
+	/** The line the rule draws through a path's nodes, measured densely: its points and their arc lengths */
+	struct FDenseLine
+	{
+		TArray<FVector> Points;
+		TArray<double> Arc;
+
+		/** @return The distance in XY from a point to the line, and the arc length of the line's nearest place */
+		double Project(const FVector& Point, double& OutArc) const
+		{
+			double Best = MAX_dbl;
+			for (int32 K = 0; K + 1 < Points.Num(); ++K)
+			{
+				const FVector2D A(Points[K]), B(Points[K + 1]), P(Point);
+				const FVector2D AB = B - A;
+				const double Length2 = AB.SizeSquared();
+				const double T = Length2 > 0.0 ? FMath::Clamp(FVector2D::DotProduct(P - A, AB) / Length2, 0.0, 1.0) : 0.0;
+				const double D = FVector2D::Distance(P, A + AB * T);
+				if (D < Best)
+				{
+					Best = D;
+					OutArc = FMath::Lerp(Arc[K], Arc[K + 1], T);
+				}
+			}
+			return Best;
+		}
+	};
+
+	/** @return The rule's centre line through nodes, drawn again here in 512 steps a piece */
+	FDenseLine DrawLine(const TArray<FVector>& Nodes)
+	{
+		struct FPiece { FVector A, C, B; bool bCurve; };
+		TArray<FPiece> Pieces;
+		const int32 Links = Nodes.Num() - 1;
+		auto Middle = [&Nodes](int32 Link) { return 0.5 * (Nodes[Link - 1] + Nodes[Link]); };
+		Pieces.Add({ Nodes[0], FVector::ZeroVector, Middle(1), false });
+		for (int32 Index = 1; Index < Links; ++Index)
+		{
+			Pieces.Add({ Middle(Index), Nodes[Index], Middle(Index + 1), true });
+		}
+		Pieces.Add({ Middle(Links), FVector::ZeroVector, Nodes[Links], false });
+		FDenseLine Line;
+		for (const FPiece& Piece : Pieces)
+		{
+			for (int32 Q = Line.Points.Num() == 0 ? 0 : 1; Q <= 512; ++Q)
+			{
+				const double T = Q / 512.0;
+				const FVector At = Piece.bCurve ? (1.0 - T) * (1.0 - T) * Piece.A + 2.0 * T * (1.0 - T) * Piece.C + T * T * Piece.B : (1.0 - T) * Piece.A + T * Piece.B;
+				Line.Arc.Add(Line.Points.Num() == 0 ? 0.0 : Line.Arc.Last() + FVector::Distance(Line.Points.Last(), At));
+				Line.Points.Add(At);
+			}
+		}
+		return Line;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineShapeTest,
+	"VoxelWorlds.Generation.Ravines.Shape",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineShapeTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	FVoxelValleySettings StillSettings = MakeRavineSettings(8, 0.5f);
+	StillSettings.RavineWander = 0.0f;
+	const TSharedRef<FVoxelValleyNetwork> Still = MakeShared<FVoxelValleyNetwork>(StillSettings, MakeHillsGround());
+	const TSharedRef<FVoxelValleyNetwork> Wandering = MakeRavineNetwork(8);
+	const double L = StillSettings.CellSize;
+	const double Step = L / 24.0;
+	const double Wander = Wandering->GetSettings().RavineWander;
+	// The test draws the line in 512 steps a piece, the rule measures it in 64: their arc lengths differ by up to about
+	// 1 % of a step on the tightest corners, so a gap is checked to 2 % of a step; a point lies on the line to 1 uu
+	const double GapTolerance = 0.02 * Step;
+
+	int32 Kept = 0, Untruncated = 0, Curved = 0, Failures = 0, Wandered = 0;
+	double WorstGap = 0.0, WorstOffLine = 0.0, WorstStray = 0.0;
+	auto Fail = [this, &Failures](const FIntPoint& Seed, const TCHAR* What)
+	{
+		if (++Failures <= 10)
+		{
+			AddError(FString::Printf(TEXT("ravine [%d, %d]: %s"), Seed.X, Seed.Y, What));
+		}
+	};
+	for (const FIntPoint& TileCoord : WindowTiles(*Still))
+	{
+		for (const FVoxelRavine& Ravine : Still->GetRavineTile(TileCoord)->Ravines)
+		{
+			const FIntPoint Seed = Ravine.Seed;
+			++Kept;
+			TArray<FVector> Points;
+			TArray<double> PathGround, PathFloor;
+			if (!Still->BuildRavinePathForTests(Seed, Points, PathGround, PathFloor) || Points.Num() < 2)
+			{
+				Fail(Seed, TEXT("its path is not given"));
+				continue;
+			}
+			const TArray<FVector> Nodes = PathNodes(*Still, Seed);
+			if (Points[0] != Nodes[0])
+			{
+				Fail(Seed, TEXT("its first point is not the seed node's position"));
+			}
+			// Untruncated, its last point is the last node; truncated, it stopped on a valley's floor
+			const bool bWhole = Points.Last() == Nodes.Last();
+			Untruncated += bWhole ? 1 : 0;
+			if (!bWhole)
+			{
+				float Weight = 0.0f;
+				CarvedGroundAt(*Still, Points.Last(), Nodes[0], Weight);
+				if (Weight < 0.5f)
+				{
+					Fail(Seed, TEXT("its path ends short of its last node off a valley's floor"));
+				}
+			}
+
+			// On the line, L / 24 of arc apart (the last gap of a whole path a quarter step to a step and a quarter)
+			const FDenseLine Line = DrawLine(Nodes);
+			double Before = 0.0;
+			for (int32 K = 0; K < Points.Num(); ++K)
+			{
+				double Arc = 0.0;
+				const double Off = Line.Project(Points[K], Arc);
+				WorstOffLine = FMath::Max(WorstOffLine, Off);
+				if (Off > 1.0)
+				{
+					Fail(Seed, TEXT("a point lies off the rule's line"));
+					break;
+				}
+				if (K > 0)
+				{
+					const double Gap = Arc - Before;
+					const bool bLastGap = bWhole && K == Points.Num() - 1;
+					if (bLastGap ? (Gap < 0.25 * Step - GapTolerance || Gap > 1.25 * Step + GapTolerance) : FMath::Abs(Gap - Step) > GapTolerance)
+					{
+						Fail(Seed, TEXT("two samples are not L / 24 of arc apart"));
+						break;
+					}
+					if (!bLastGap)
+					{
+						WorstGap = FMath::Max(WorstGap, FMath::Abs(Gap - Step));
+					}
+				}
+				Before = Arc;
+			}
+			// The line is curved: some point lies off the straight polyline through the nodes (a straight line would not)
+			FDenseLine Straight;
+			for (int32 K = 0; K < Nodes.Num(); ++K)
+			{
+				Straight.Arc.Add(K == 0 ? 0.0 : Straight.Arc.Last() + FVector::Distance(Nodes[K - 1], Nodes[K]));
+				Straight.Points.Add(Nodes[K]);
+			}
+			bool bCurved = false;
+			for (const FVector& Point : Points)
+			{
+				double Unused = 0.0;
+				bCurved |= Straight.Project(Point, Unused) > 100.0;
+			}
+			Curved += bCurved ? 1 : 0;
+
+			// The wander: the same samples moved by at most RavineWander, not at the seed or the last node, and somewhere by more than 1 uu
+			TArray<FVector> Moved;
+			if (!Wandering->BuildRavinePathForTests(Seed, Moved, PathGround, PathFloor) || Moved.Num() < 2)
+			{
+				Fail(Seed, TEXT("its path with the wander is not given"));
+				continue;
+			}
+			if (Moved[0] != Points[0])
+			{
+				Fail(Seed, TEXT("the wander moves the seed"));
+			}
+			if (bWhole && Moved.Num() == Points.Num() && Moved.Last() != Points.Last())
+			{
+				Fail(Seed, TEXT("the wander moves the last node"));
+			}
+			double Most = 0.0;
+			for (int32 K = 0; K < FMath::Min(Points.Num(), Moved.Num()); ++K)
+			{
+				Most = FMath::Max(Most, FVector2D::Distance(FVector2D(Points[K]), FVector2D(Moved[K])));
+			}
+			WorstStray = FMath::Max(WorstStray, Most);
+			if (Most > Wander + 0.01)
+			{
+				Fail(Seed, TEXT("the wander moves a sample further than RavineWander"));
+			}
+			Wandered += Most > 1.0 ? 1 : 0;
+		}
+	}
+	TestTrue(FString::Printf(TEXT("the window holds at least 20 kept ravines (%d)"), Kept), Kept >= 20);
+	TestTrue(FString::Printf(TEXT("... at least 20 of them whole to their last node (%d)"), Untruncated), Untruncated >= 20);
+	TestTrue(FString::Printf(TEXT("... at least 20 of them off the straight line through their nodes (%d)"), Curved), Curved >= 20);
+	TestEqual(TEXT("every ravine's line is the rule's"), Failures, 0);
+	TestEqual(TEXT("the wander moves every ravine somewhere by more than 1 uu"), Wandered, Kept);
+	AddInfo(FString::Printf(TEXT("[RavineShape] %d kept, %d whole, %d curved; worst off the line %.3f uu, worst gap error %.2f uu, the most the wander moved a sample %.0f uu"),
+		Kept, Untruncated, Curved, WorstOffLine, WorstGap, WorstStray));
 	return true;
 }
 

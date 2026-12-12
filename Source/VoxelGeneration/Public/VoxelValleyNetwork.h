@@ -274,6 +274,7 @@ struct FVoxelRavine
 /** The ravines seeded in one tile's cells. Their pieces may lie outside the tile's square. */
 struct FVoxelRavineTile
 {
+	/** The tile's coordinate (the valley network's tiling): its ravines are those seeded in its cells */
 	FIntPoint Tile = FIntPoint::ZeroValue;
 
 	/** The kept ravines, in the order of their seeds' cells (Y, then X) */

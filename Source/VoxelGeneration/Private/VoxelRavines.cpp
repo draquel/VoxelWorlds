@@ -16,7 +16,7 @@ namespace VoxelValleyNetworkPrivate
 
 namespace VoxelRavinesPrivate
 {
-	/** The salts of a seed node's hashes: whether it seeds a ravine, its depth, its floor half width, its run (the T4a spike's) */
+	/** The salts of a seed node's hashes: whether it seeds a ravine, its depth, its floor half width, its run: the hashes the ravine spike's seeds and sizes were drawn by, on which D237's defaults were chosen */
 	constexpr uint32 SeedSalt = 0x52415649u;
 	constexpr uint32 DepthSalt = 0x44455054u;
 	constexpr uint32 WidthSalt = 0x57494454u;
@@ -197,14 +197,18 @@ bool FVoxelValleyNetwork::BuildRavinePath(const FIntPoint& SeedCell, FRavinePath
 	}
 
 	// ---- The samples: every L / 24 of arc and the last node, each moved sideways by the wander, which fades in from the
-	// seed and out to the last node over a period, so the line starts at the seed and ends at the last node ----
+	// seed and out to the last node over a period, so the line starts at the seed and ends at the last node. A regular
+	// sample within a quarter step (L / 96 of arc) of the last node is left out, the last node's kept: a piece of
+	// near-zero length divides by its length squared in SegmentAt, which the CPU and the shader would round apart ----
 	const double Step = L / 24.0;
 	const double Wander = Settings.RavineWander;
 	const double Period = Settings.RavineWanderLength;
 	int32 At = 0;
 	for (int32 K = 0;; ++K)
 	{
-		const double S = FMath::Min(K * Step, Length);
+		const double Regular = K * Step;
+		const bool bLast = K > 0 && Length - Regular < 0.25 * Step;
+		const double S = bLast ? Length : Regular;
 		while (At + 1 < Measures.Num() && Measures[At].Arc1 < S)
 		{
 			++At;
@@ -218,7 +222,7 @@ bool FVoxelValleyNetwork::BuildRavinePath(const FIntPoint& SeedCell, FRavinePath
 		const double Amount = Wander * FMath::SmoothStep(0.0, Period, S) * FMath::SmoothStep(0.0, Period, Length - S) * WanderNoise(S, Period, SeedCell, Ground.Seed);
 		Out.Points.Add(Piece.At(T) + FVector(Side.X, Side.Y, 0.0) * Amount);
 		Out.Arc.Add(S);
-		if (S >= Length)
+		if (bLast)
 		{
 			break;
 		}
