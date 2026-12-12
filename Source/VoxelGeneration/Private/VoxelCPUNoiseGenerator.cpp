@@ -266,8 +266,9 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	// Get biome configuration (may be null if biomes disabled)
 	const UVoxelBiomeConfiguration* BiomeConfig = Request.BiomeConfiguration;
 
-	// Hoisted continentalness snapshot for the columns' height modulation (plain data; ComputeEffectiveTerrainParams
-	// takes this instead of the UObject) and the climate's shaping in the loop.
+	// Hoisted biome snapshot for the columns' heights (plain data; FInfinitePlaneWorldMode::SampleTerrainColumn takes
+	// this instead of the UObject: continentalness, and the erosion field and the shape curve where they are on) and the
+	// climate's shaping in the loop.
 	const FVoxelBiomeSnapshot BiomeSnapshot = FVoxelBiomeSnapshot::FromConfig(BiomeConfig);
 
 	// Set up biome noise parameters from configuration
@@ -377,8 +378,9 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					const float Temperature = BiomeSnapshot.ShapeTemperature(FBM3D(BiomeSamplePos, TempNoiseParams), TerrainHeight, 0.0f, false);
 					const float Moisture = BiomeSnapshot.ShapeMoisture(FBM3D(BiomeSamplePos, MoistureNoiseParams));
 
-					// Get blended biome selection for smooth transitions
-					ColumnBlends[ColumnIndex] = BiomeConfig->GetBiomeBlend(Temperature, Moisture, Continentalness);
+					// Get blended biome selection for smooth transitions; the column's erosion gates the biomes' erosion
+					// ranges where the configuration has the field (0, and not read, without it)
+					ColumnBlends[ColumnIndex] = BiomeConfig->GetBiomeBlend(Temperature, Moisture, Continentalness, Columns.Erosion[ColumnIndex]);
 				}
 				else
 				{
@@ -822,7 +824,8 @@ void FVoxelCPUNoiseGenerator::GenerateChunkSphericalPlanet(
 					Temperature = BiomeSnapshot.ShapeTemperature(Temperature, TerrainAltitude, static_cast<float>(Direction.Z), true);
 					Moisture = BiomeSnapshot.ShapeMoisture(Moisture);
 
-					FBiomeBlend Blend = BiomeConfig->GetBiomeBlend(Temperature, Moisture, Continentalness);
+					// A planet has no erosion field, whatever the configuration says: no biome's erosion range is read
+					FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlendWithoutErosion(Temperature, Moisture, Continentalness);
 					BiomeID = Blend.GetDominantBiome();
 
 					// Cave carving: subtract density for underground cavities

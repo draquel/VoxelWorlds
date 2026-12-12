@@ -5,6 +5,7 @@
 #include "VoxelCore.h"
 #include "VoxelMaterialRegistry.h"
 #include "VoxelBiomeDefinition.h"
+#include "VoxelCurveBake.h"
 
 #if WITH_EDITOR
 #include "Misc/DataValidation.h"
@@ -208,6 +209,27 @@ void UVoxelBiomeConfiguration::InitializeDefaults()
 		}
 	}
 
+	// The erosion curves' default keys (D225, D234), linear between them
+	{
+		auto SetLinearKeys = [](FRuntimeFloatCurve& Curve, std::initializer_list<FVector2f> Keys)
+		{
+			FRichCurve* Rich = Curve.GetRichCurve();
+			Rich->Reset();
+			for (const FVector2f& Key : Keys)
+			{
+				Rich->AddKey(Key.X, Key.Y);
+			}
+			for (auto It = Rich->GetKeyHandleIterator(); It; ++It)
+			{
+				Rich->SetKeyInterpMode(*It, RCIM_Linear);
+			}
+		};
+		SetLinearKeys(ErosionHeightScaleCurve, { { -1.0f, 0.35f }, { 0.0f, 1.0f }, { 1.0f, 1.6f } });
+		SetLinearKeys(ErosionRidgeCurve, { { -1.0f, 0.0f }, { 0.2f, 0.0f }, { 0.7f, 1.0f }, { 1.0f, 1.0f } });
+		SetLinearKeys(ErosionShapeWeightCurve, { { -1.0f, 1.0f }, { 1.0f, 1.0f } });
+		SetLinearKeys(NoiseShapeCurve, { { -1.0f, -1.0f }, { 1.0f, 1.0f } });
+	}
+
 	// Eagerly rebuild caches so they're ready for worker threads (not thread-safe to rebuild lazily)
 	RebuildBiomeIndexCache();
 	RebuildHeightRulesCache();
@@ -233,20 +255,68 @@ void UVoxelBiomeConfiguration::ScaleContinentalnessHeights(float Factor)
 
 void UVoxelBiomeConfiguration::RebuildBakedCurves()
 {
-	const int32 N = CONTINENTALNESS_CURVE_SAMPLE_COUNT;
-	BakedHeightCurve.SetNum(N);
-	BakedHeightScaleCurve.SetNum(N);
+	const int32 N = bFineContinentalnessCurves ? VOXELGEN_FINE_CURVE_SAMPLES : CONTINENTALNESS_CURVE_SAMPLE_COUNT;
 
-	const FRichCurve* HeightCurve = ContinentalnessHeightCurve.GetRichCurveConst();
-	const FRichCurve* ScaleCurve = ContinentalnessHeightScaleCurve.GetRichCurveConst();
-
-	for (int32 i = 0; i < N; ++i)
+	// A curve with no keys bakes to what its Eval gives at any time (its default value, else 0), as the bake has always
+	// done; a missing curve to 0 for the offset and 1 for the multiplier.
+	auto MissingValue = [](const FRuntimeFloatCurve& Curve, float NoCurveValue)
 	{
-		// Evenly space samples across [-1, 1]
-		const float T = -1.0f + 2.0f * static_cast<float>(i) / static_cast<float>(N - 1);
-		BakedHeightCurve[i] = HeightCurve ? HeightCurve->Eval(T) : 0.0f;
-		BakedHeightScaleCurve[i] = ScaleCurve ? ScaleCurve->Eval(T) : 1.0f;
+		const FRichCurve* Rich = Curve.GetRichCurveConst();
+		return Rich ? Rich->Eval(0.0f) : NoCurveValue;
+	};
+	FVoxelCurveBake::Bake(ContinentalnessHeightCurve, N, MissingValue(ContinentalnessHeightCurve, 0.0f), BakedHeightCurve);
+	FVoxelCurveBake::Bake(ContinentalnessHeightScaleCurve, N, MissingValue(ContinentalnessHeightScaleCurve, 1.0f), BakedHeightScaleCurve);
+
+	// The erosion tables: always the fine size; a curve with no keys bakes to its identity, then each sample is clamped to
+	// what its reader can take (a scale at least 0, a ridge or a shape weight in [0, 1])
+	FVoxelCurveBake::Bake(ErosionHeightScaleCurve, VOXELGEN_FINE_CURVE_SAMPLES, 1.0f, BakedErosionHeightScale);
+	FVoxelCurveBake::Bake(ErosionRidgeCurve, VOXELGEN_FINE_CURVE_SAMPLES, 0.0f, BakedErosionRidge);
+	FVoxelCurveBake::Bake(ErosionShapeWeightCurve, VOXELGEN_FINE_CURVE_SAMPLES, 1.0f, BakedErosionShapeWeight);
+	for (float& Sample : BakedErosionHeightScale)
+	{
+		Sample = FMath::Max(Sample, 0.0f);
 	}
+	for (float& Sample : BakedErosionRidge)
+	{
+		Sample = FMath::Clamp(Sample, 0.0f, 1.0f);
+	}
+	for (float& Sample : BakedErosionShapeWeight)
+	{
+		Sample = FMath::Clamp(Sample, 0.0f, 1.0f);
+	}
+
+	// The noise shape's table (D234): a curve with no keys is the identity, which is not a constant, so the ramp is
+	// written out; the samples are not clamped (a curve may reach beyond [-1, 1], and the bounds account for it)
+	FVoxelCurveBake::Bake(NoiseShapeCurve, VOXELGEN_FINE_CURVE_SAMPLES, 0.0f, BakedNoiseShape);
+	const FRichCurve* ShapeRich = NoiseShapeCurve.GetRichCurveConst();
+	if (!ShapeRich || ShapeRich->GetNumKeys() == 0)
+	{
+		for (int32 Index = 0; Index < BakedNoiseShape.Num(); ++Index)
+		{
+			BakedNoiseShape[Index] = -1.0f + 2.0f * static_cast<float>(Index) / static_cast<float>(BakedNoiseShape.Num() - 1);
+		}
+	}
+}
+
+FString UVoxelBiomeConfiguration::DescribeTerrainRegions(bool bHeightmapWorld) const
+{
+	TArray<FString> Parts;
+	if (bEnableContinentalness && bFineContinentalnessCurves)
+	{
+		Parts.Add(TEXT("FineCont=1"));
+	}
+	if (bHeightmapWorld && bEnableErosion)
+	{
+		const uint32 Curves = FVoxelCurveBake::Hash(BakedErosionShapeWeight,
+			FVoxelCurveBake::Hash(BakedErosionRidge, FVoxelCurveBake::Hash(BakedErosionHeightScale)));
+		Parts.Add(FString::Printf(TEXT("Erosion=1;EroFreq=%.9g;EroSeed=%d;EroEq=%d;EroCurves=%08X"),
+			ErosionNoiseFrequency, ErosionSeedOffset, bEqualizeErosion ? 1 : 0, Curves));
+	}
+	if (bHeightmapWorld && bEnableNoiseShape)
+	{
+		Parts.Add(FString::Printf(TEXT("NoiseShape=%08X"), FVoxelCurveBake::Hash(BakedNoiseShape)));
+	}
+	return FString::Join(Parts, TEXT(";"));
 }
 
 void UVoxelBiomeConfiguration::BuildGpuData()
@@ -276,7 +346,7 @@ void UVoxelBiomeConfiguration::BuildGpuData()
 		BakedGpuBiomes.Add(FVector4f(Biome.ContinentalnessRange.X, Biome.ContinentalnessRange.Y, Biome.SurfaceDepth, Biome.SubsurfaceDepth));
 		BakedGpuBiomes.Add(FVector4f(static_cast<float>(Biome.SurfaceMaterial), static_cast<float>(Biome.SubsurfaceMaterial), static_cast<float>(Biome.DeepMaterial), static_cast<float>(Biome.UnderwaterSurfaceMaterial)));
 		BakedGpuBiomes.Add(FVector4f(static_cast<float>(Biome.UnderwaterSubsurfaceMaterial), static_cast<float>(Biome.SelectionPriority), static_cast<float>(OreStart), static_cast<float>(OreCount)));
-		BakedGpuBiomes.Add(FVector4f(static_cast<float>(Biome.BiomeID), 0.0f, 0.0f, 0.0f));
+		BakedGpuBiomes.Add(FVector4f(static_cast<float>(Biome.BiomeID), static_cast<float>(Biome.ErosionRange.X), static_cast<float>(Biome.ErosionRange.Y), 0.0f));
 	}
 
 	// Height rules — priority-sorted mirror of ApplyHeightMaterialRules (first applicable wins).
@@ -290,9 +360,70 @@ void UVoxelBiomeConfiguration::BuildGpuData()
 		BakedGpuHeightRules.Add(FVector4f(Rule.bSurfaceOnly ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f));
 	}
 
+	// The curve tables, built when the shader reads any of them: with the fine bake, the two continentalness curves in
+	// their tables (without it those two stay zero: the shader reads the 32-sample curves from its constant arrays); with
+	// the erosion field or the noise shape, the erosion's three tables and the shape's (always baked at the fine size)
+	BakedGpuCurveTables.Reset();
+	const bool bFineTables = bFineContinentalnessCurves && BakedHeightCurve.Num() == VOXELGEN_FINE_CURVE_SAMPLES
+		&& BakedHeightScaleCurve.Num() == VOXELGEN_FINE_CURVE_SAMPLES;
+	if (bFineTables || bEnableErosion || bEnableNoiseShape)
+	{
+		constexpr int32 Float4sPerTable = VOXELGEN_FINE_CURVE_SAMPLES / 4;
+		BakedGpuCurveTables.SetNumZeroed(VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable);
+		if (bFineTables)
+		{
+			PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_CONT_OFFSET, BakedHeightCurve);
+			PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_CONT_SCALE, BakedHeightScaleCurve);
+		}
+		PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_ERO_SCALE, BakedErosionHeightScale);
+		PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_ERO_RIDGE, BakedErosionRidge);
+		PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_ERO_SHAPE_WEIGHT, BakedErosionShapeWeight);
+		PackGpuCurveTable(BakedGpuCurveTables, VOXELGEN_CURVE_TABLE_NOISE_SHAPE, BakedNoiseShape);
+	}
+
 	BakedGpuBiomeCount = Biomes.Num();
 	BakedGpuHeightRuleCount = SortedHeightRules.Num();
 	BakedGpuOreVeinCount = BakedGpuOreVeins.Num() / GPU_OREVEIN_FLOAT4_STRIDE;
+}
+
+bool UVoxelBiomeConfiguration::PackGpuCurveTable(TArray<FVector4f>& Tables, int32 Table, const TArray<float>& Samples)
+{
+	constexpr int32 Float4sPerTable = VOXELGEN_FINE_CURVE_SAMPLES / 4;
+	if (Table < 0 || Table >= VOXELGEN_CURVE_TABLE_COUNT || Tables.Num() < VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable)
+	{
+		UE_LOG(LogVoxelCore, Warning, TEXT("PackGpuCurveTable: table %d does not fit the %d float4s given"), Table, Tables.Num());
+		return false;
+	}
+	const int32 NumSamples = FMath::Min(Samples.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+	for (int32 i = 0; i < NumSamples; ++i)
+	{
+		Tables[Table * Float4sPerTable + i / 4][i % 4] = Samples[i];
+	}
+	// The samples a short table lacks: its identity (FVoxelCurveBake::Eval's missing value), the continentalness tables
+	// excepted, which keep what the array holds
+	if (Table == VOXELGEN_CURVE_TABLE_CONT_OFFSET || Table == VOXELGEN_CURVE_TABLE_CONT_SCALE)
+	{
+		return true;
+	}
+	for (int32 i = NumSamples; i < VOXELGEN_FINE_CURVE_SAMPLES; ++i)
+	{
+		float Identity = 0.0f;
+		switch (Table)
+		{
+		case VOXELGEN_CURVE_TABLE_ERO_SCALE:
+		case VOXELGEN_CURVE_TABLE_ERO_SHAPE_WEIGHT:
+			Identity = 1.0f;
+			break;
+		case VOXELGEN_CURVE_TABLE_NOISE_SHAPE:
+			Identity = -1.0f + 2.0f * static_cast<float>(i) / static_cast<float>(VOXELGEN_FINE_CURVE_SAMPLES - 1);
+			break;
+		default: // VOXELGEN_CURVE_TABLE_ERO_RIDGE
+			Identity = 0.0f;
+			break;
+		}
+		Tables[Table * Float4sPerTable + i / 4][i % 4] = Identity;
+	}
+	return true;
 }
 
 void UVoxelBiomeConfiguration::GetContinentalnessTerrainParams(float Continentalness, float& OutHeightOffset, float& OutHeightScaleMultiplier) const
@@ -430,11 +561,11 @@ uint8 UVoxelBiomeConfiguration::SelectBiomeID(float Temperature, float Moisture,
 	return Biome ? Biome->BiomeID : 0;
 }
 
-FBiomeBlend UVoxelBiomeConfiguration::GetBiomeBlend(float Temperature, float Moisture, float Continentalness) const
+FBiomeBlend UVoxelBiomeConfiguration::GetBiomeBlend(float Temperature, float Moisture, float Continentalness, float Erosion) const
 {
 	// Shared algorithm core (FVoxelBiomeSnapshot uses the same one, so the UObject and snapshot
-	// paths cannot drift).
-	return FVoxelBiomeSnapshot::ComputeBiomeBlend(Biomes, BiomeBlendWidth, Temperature, Moisture, Continentalness);
+	// paths cannot drift). The erosion gate only where the configuration has the field.
+	return FVoxelBiomeSnapshot::ComputeBiomeBlend(Biomes, BiomeBlendWidth, Temperature, Moisture, Continentalness, Erosion, bEnableErosion);
 }
 
 uint8 UVoxelBiomeConfiguration::GetBlendedMaterial(const FBiomeBlend& Blend, float DepthBelowSurface, const FVoxelBlendDitherKey& Dither) const
@@ -502,14 +633,36 @@ void UVoxelBiomeConfiguration::LogConfiguration() const
 			ContinentalnessNoiseFrequency, ContinentalnessSeedOffset,
 			HKeys, HMin, HMax, SKeys, SMin, SMax);
 	}
+	if (bEnableErosion)
+	{
+		auto Range = [](const TArray<float>& Samples, float& OutMin, float& OutMax)
+		{
+			OutMin = Samples.Num() > 0 ? FMath::Min(Samples) : 0.0f;
+			OutMax = Samples.Num() > 0 ? FMath::Max(Samples) : 0.0f;
+		};
+		float ScaleMin, ScaleMax, RidgeMin, RidgeMax, WeightMin, WeightMax;
+		Range(BakedErosionHeightScale, ScaleMin, ScaleMax);
+		Range(BakedErosionRidge, RidgeMin, RidgeMax);
+		Range(BakedErosionShapeWeight, WeightMin, WeightMax);
+		UE_LOG(LogVoxelCore, Log, TEXT("Erosion: Freq=%.7f, Seed=%d, Equalize=%s, HeightScale(%.2f..%.2f), Ridge(%.2f..%.2f), ShapeWeight(%.2f..%.2f)"),
+			ErosionNoiseFrequency, ErosionSeedOffset, bEqualizeErosion ? TEXT("ON") : TEXT("OFF"),
+			ScaleMin, ScaleMax, RidgeMin, RidgeMax, WeightMin, WeightMax);
+	}
+	if (bEnableNoiseShape)
+	{
+		const float ShapeMin = BakedNoiseShape.Num() > 0 ? FMath::Min(BakedNoiseShape) : 0.0f;
+		const float ShapeMax = BakedNoiseShape.Num() > 0 ? FMath::Max(BakedNoiseShape) : 0.0f;
+		UE_LOG(LogVoxelCore, Log, TEXT("Noise shape: range(%.2f..%.2f)"), ShapeMin, ShapeMax);
+	}
 
 	UE_LOG(LogVoxelCore, Log, TEXT("--- Biomes (%d) ---"), Biomes.Num());
 	for (const FBiomeDefinition& B : Biomes)
 	{
-		UE_LOG(LogVoxelCore, Log, TEXT("  [%d] %s (Pri=%d): Temp(%.2f..%.2f) Moist(%.2f..%.2f) Cont(%.2f..%.2f)"),
+		UE_LOG(LogVoxelCore, Log, TEXT("  [%d] %s (Pri=%d): Temp(%.2f..%.2f) Moist(%.2f..%.2f) Cont(%.2f..%.2f) Erosion(%.2f..%.2f)"),
 			B.BiomeID, *B.Name, B.SelectionPriority, B.TemperatureRange.X, B.TemperatureRange.Y,
 			B.MoistureRange.X, B.MoistureRange.Y,
-			B.ContinentalnessRange.X, B.ContinentalnessRange.Y);
+			B.ContinentalnessRange.X, B.ContinentalnessRange.Y,
+			B.ErosionRange.X, B.ErosionRange.Y);
 		UE_LOG(LogVoxelCore, Log, TEXT("       Surface=%d Subsurface=%d Deep=%d  SurfDepth=%.1f SubDepth=%.1f"),
 			B.SurfaceMaterial, B.SubsurfaceMaterial, B.DeepMaterial,
 			B.SurfaceDepth, B.SubsurfaceDepth);
@@ -580,6 +733,29 @@ EDataValidationResult UVoxelBiomeConfiguration::IsDataValid(FDataValidationConte
 			Context.AddWarning(FText::FromString(FString::Printf(
 				TEXT("Biome '%s' has invalid continentalness range (min > max)."), *Biome.Name)));
 		}
+		// A biome's erosion range is ignored without the erosion field, so it is checked only with bEnableErosion
+		if (bEnableErosion)
+		{
+			if (Biome.ErosionRange.X > Biome.ErosionRange.Y)
+			{
+				Context.AddWarning(FText::FromString(FString::Printf(
+					TEXT("Biome '%s' has invalid erosion range (min > max)."), *Biome.Name)));
+			}
+			else if (Biome.ErosionRange.X > 1.0 || Biome.ErosionRange.Y < -1.0)
+			{
+				// The erosion field lies in [-1, 1]: a range wholly outside it holds no column
+				Context.AddWarning(FText::FromString(FString::Printf(
+					TEXT("Biome '%s' has an erosion range (%.2f..%.2f) outside the field's -1..1: no erosion value reaches it."),
+					*Biome.Name, Biome.ErosionRange.X, Biome.ErosionRange.Y)));
+			}
+		}
+	}
+
+	if (bEnableErosion && !(ErosionNoiseFrequency > 0.0f))
+	{
+		Context.AddError(FText::FromString(FString::Printf(
+			TEXT("ErosionNoiseFrequency is %g: the erosion field needs a frequency over 0."), ErosionNoiseFrequency)));
+		Result = EDataValidationResult::Invalid;
 	}
 
 	// Validate height rules

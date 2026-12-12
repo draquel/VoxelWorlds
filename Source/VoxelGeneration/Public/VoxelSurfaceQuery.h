@@ -84,6 +84,10 @@ struct VOXELGENERATION_API FVoxelClimateSample
 	/** Continentalness in [-1, 1]; 0 where the biome configuration has it off. */
 	float Continentalness = 0.0f;
 
+	/** The erosion field at the column (FInfinitePlaneWorldMode::SampleErosion), the biome's input with its erosion ranges;
+	 *  0 where the biome configuration has the field off and on a planet (which has none). */
+	float Erosion = 0.0f;
+
 	/** The generated surface's altitude over the datum on the position's up-line (what the lapse rate read), uu. */
 	float SurfaceAltitude = 0.0f;
 
@@ -239,7 +243,8 @@ public:
 	 * The climate fields at a heightmap column, as the CPU generator and QuerySurfaceConditions read them: the temperature
 	 * and moisture fields (FVoxelNoise::MakeFieldParams of the snapshot's seed offsets and frequencies) sampled at (X, Y,
 	 * 0) and shaped (the lapse rate from the terrain height; no latitude), continentalness where the snapshot has it on,
-	 * else 0. The one implementation the biome and the climate queries share.
+	 * else 0; with OutErosion, the erosion field (FInfinitePlaneWorldMode::SampleErosion, 0 with the field off), which the
+	 * biome blend's erosion gate reads. The one implementation the biome and the climate queries share.
 	 *
 	 * @param WorldX World X
 	 * @param WorldY World Y
@@ -249,12 +254,13 @@ public:
 	 * @param OutTemperature Shaped temperature
 	 * @param OutMoisture Shaped moisture
 	 * @param OutContinentalness Shaped continentalness, 0 when off
+	 * @param OutErosion Where given, the column's erosion, 0 when off or when the snapshot is invalid
 	 */
 	static void SampleHeightmapClimate(
 		float WorldX, float WorldY, float TerrainHeight,
 		int32 WorldSeed,
 		const FVoxelBiomeSnapshot& BiomeSnapshot,
-		float& OutTemperature, float& OutMoisture, float& OutContinentalness);
+		float& OutTemperature, float& OutMoisture, float& OutContinentalness, float* OutErosion = nullptr);
 
 	/**
 	 * The climate fields along a planet direction, as GenerateChunkSphericalPlanet and the planet queries read them: the

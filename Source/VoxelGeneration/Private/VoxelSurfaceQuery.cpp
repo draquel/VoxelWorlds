@@ -159,14 +159,23 @@ void FVoxelSurfaceQuery::SampleHeightmapClimate(
 	float WorldX, float WorldY, float TerrainHeight,
 	int32 WorldSeed,
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
-	float& OutTemperature, float& OutMoisture, float& OutContinentalness)
+	float& OutTemperature, float& OutMoisture, float& OutContinentalness, float* OutErosion)
 {
 	OutTemperature = 0.0f;
 	OutMoisture = 0.0f;
 	OutContinentalness = 0.0f;
+	if (OutErosion)
+	{
+		*OutErosion = 0.0f;
+	}
 	if (!BiomeSnapshot.bIsValid)
 	{
 		return;
+	}
+	if (OutErosion)
+	{
+		// The erosion field (0 with it off): the biome blend's erosion gate reads it as the generator's column pass samples it
+		*OutErosion = FInfinitePlaneWorldMode::SampleErosion(WorldX, WorldY, WorldSeed, BiomeSnapshot);
 	}
 	// The fields the CPU generator samples (FVoxelNoise::MakeFieldParams: simplex, two octaves), at (X, Y, 0): the climate is 2D.
 	const FVector BiomeSamplePos(WorldX, WorldY, 0.0f);
@@ -228,19 +237,23 @@ bool FVoxelSurfaceQuery::QueryClimateAt(
 	{
 		// A heightmap column: the fields at (X, Y) with the surface's height; the seed is the noise's (the configuration's world seed).
 		SampleHeightmapClimate(static_cast<float>(WorldPos.X), static_cast<float>(WorldPos.Y), static_cast<float>(Surface.Position.Z), NoiseParams.Seed,
-			BiomeSnapshot, OutSample.Temperature, OutSample.Moisture, OutSample.Continentalness);
+			BiomeSnapshot, OutSample.Temperature, OutSample.Moisture, OutSample.Continentalness, &OutSample.Erosion);
+		OutSample.BiomeID = BiomeSnapshot.GetBiomeBlend(OutSample.Temperature, OutSample.Moisture, OutSample.Continentalness,
+			OutSample.Erosion).GetDominantBiome();
 	}
 	else
 	{
 		// A planet: the fields along the direction at the terrain's altitude; the continentalness the radial height sampled.
+		// A planet has no erosion field: the sample's Erosion stays 0 and no biome's erosion range is read.
 		const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(WorldMode);
 		const FVector Direction = FSphericalPlanetWorldMode::GetDirectionFromCenter(WorldPos, Planet.GetPlanetParams().PlanetCenter);
 		OutSample.SinLatitude = static_cast<float>(Direction.Z);
 		OutSample.Continentalness = Continentalness;
 		SamplePlanetClimate(Direction, Planet.GetPlanetParams().PlanetRadius, Surface.Altitude, NoiseParams.Seed, BiomeSnapshot,
 			OutSample.Temperature, OutSample.Moisture);
+		OutSample.BiomeID = BiomeSnapshot.GetBiomeBlendWithoutErosion(OutSample.Temperature, OutSample.Moisture,
+			OutSample.Continentalness).GetDominantBiome();
 	}
-	OutSample.BiomeID = BiomeSnapshot.GetBiomeBlend(OutSample.Temperature, OutSample.Moisture, OutSample.Continentalness).GetDominantBiome();
 	return true;
 }
 
@@ -575,7 +588,7 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 				Moisture = Snapshot.ShapeMoisture(Moisture);
 			}
 			BiomeID = Snapshot.bIsValid
-				? Snapshot.GetBiomeBlend(Temperature, Moisture, Continentalness).GetDominantBiome()
+				? Snapshot.GetBiomeBlendWithoutErosion(Temperature, Moisture, Continentalness).GetDominantBiome()
 				: FVoxelBiomeRegistry::GetBiomeBlend(Temperature, Moisture, 0.15f).GetDominantBiome();
 		}
 		// The lines over the column keep caves under their minimum depth, as generation does; so does a lake over its
@@ -865,11 +878,11 @@ void FVoxelSurfaceQuery::QuerySurfaceConditions(
 	}
 
 	// The climate fields as the CPU generator samples them (the shared sampler)
-	float Temperature = 0.0f, Moisture = 0.0f, Continentalness = 0.0f;
-	SampleHeightmapClimate(WorldX, WorldY, TerrainHeight, WorldSeed, BiomeSnapshot, Temperature, Moisture, Continentalness);
+	float Temperature = 0.0f, Moisture = 0.0f, Continentalness = 0.0f, Erosion = 0.0f;
+	SampleHeightmapClimate(WorldX, WorldY, TerrainHeight, WorldSeed, BiomeSnapshot, Temperature, Moisture, Continentalness, &Erosion);
 
-	// Select biome (now with continentalness for proper tiered gating)
-	FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
+	// Select biome (continentalness, and the erosion where the field is on, for the tiered gates)
+	FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness, Erosion);
 	OutBiomeID = Blend.GetDominantBiome();
 
 	// The surface voxel's material at its material depth (0: the surface's own), the height rules applied
@@ -1028,7 +1041,8 @@ void FVoxelSurfaceQuery::QueryPlanetSurfaceConditionsAt(
 	float Temperature = 0.0f, Moisture = 0.0f;
 	SamplePlanetClimate(Direction, Params.PlanetRadius, TerrainAltitude, NoiseParams.Seed, BiomeSnapshot, Temperature, Moisture);
 
-	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
+	// A planet has no erosion field: no biome's erosion range is read
+	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlendWithoutErosion(Temperature, Moisture, Continentalness);
 	OutBiomeID = Blend.GetDominantBiome();
 	// Blend zones dithered at the voxel's key (G39): its position along the direction, in double
 	const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(
@@ -1077,7 +1091,8 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QueryPlanetSurfaceMaterialMixAt(
 	// Climate and the blend as QueryPlanetSurfaceConditionsAt has them
 	float Temperature = 0.0f, Moisture = 0.0f;
 	SamplePlanetClimate(Direction, Params.PlanetRadius, TerrainAltitude, NoiseParams.Seed, BiomeSnapshot, Temperature, Moisture);
-	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
+	// A planet has no erosion field: no biome's erosion range is read
+	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlendWithoutErosion(Temperature, Moisture, Continentalness);
 	Mix.BiomeID = Blend.GetDominantBiome();
 
 	// On a conditioning line's band the surface is the band's material alone (the biome stays the column's).
@@ -1181,7 +1196,9 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 		? BiomeSnapshot.ShapeContinentalness(
 			FVoxelCPUNoiseGenerator::FBM3D(BiomeSamplePos, ClimateParams(BiomeSnapshot.ContinentalnessSeedOffset, BiomeSnapshot.ContinentalnessNoiseFrequency)))
 		: 0.0f;
-	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
+	// The erosion field, as SampleHeightmapClimate samples it (0 with the field off)
+	const float Erosion = FInfinitePlaneWorldMode::SampleErosion(WorldX, WorldY, WorldSeed, BiomeSnapshot);
+	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness, Erosion);
 	Mix.BiomeID = Blend.GetDominantBiome();
 
 	// On a conditioning line's band the surface is the band's material alone (the biome stays the column's).

@@ -18,10 +18,11 @@
 // as it was: `Scripts/qa/mesh_digest.py <a.log> <b.log> --tag=GenDigest` compares two suite logs. Then the four chunks
 // generated three more times, "[GenTiming] <case> ms=<mean milliseconds a chunk>". Pure CPU; headless.
 //
-// The supplementary digest, VoxelWorlds.Generation.DigestExtra (the terrain variety plan's T1): four more
+// The supplementary digest, VoxelWorlds.Generation.DigestExtra (the terrain variety plan's T1): five more
 // worlds in the same form under the tag "[GenDigestExtra]", with no timing: the biomes' static registry fallback (alone,
 // then with the caves and the water), and an island and a plane with the valleys, a line and a zone (the plane also with
-// the caves, a sea and a lake) in the same chunks. Its base was recorded on the generator from before the heights were
+// the caves, a sea and a lake) in the same chunks; and "regions", a plane with the fine continentalness bake, the erosion
+// field and the noise shape (T3). The first four's base was recorded on the generator from before the heights were
 // worked out once per column: a suite run of a base build, compared with a change's run with `--tag=GenDigestExtra`.
 // ---------------------------------------------------------------------------
 
@@ -245,9 +246,22 @@ bool FVoxelGenerationDigestExtraTest::RunTest(const FString& Parameters)
 			D.Run(TEXT("plane_all"), Held.Request);
 		}
 	}
+	{
+		bool bFound = false;
+		const FHeldRequest Held = Requests::MakeRegions(bFound);
+		TestTrue(TEXT("regions: a chunk where the terrain regions move the height"), bFound);
+		if (bFound)
+		{
+			const UVoxelBiomeConfiguration* Biomes = Held.Request.BiomeConfiguration;
+			TestTrue(TEXT("regions: a plane with the fine continentalness bake, the erosion field and the noise shape"),
+				Held.Request.WorldMode == EWorldMode::InfinitePlane && Biomes && Biomes->bEnableContinentalness
+				&& Biomes->bFineContinentalnessCurves && Biomes->bEnableErosion && Biomes->bEnableNoiseShape);
+			D.Run(TEXT("regions"), Held.Request);
+		}
+	}
 
 	D.LogTotal();
-	TestEqual(TEXT("cases"), D.NumCases, 4);
+	TestEqual(TEXT("cases"), D.NumCases, 5);
 	return true;
 }
 

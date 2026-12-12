@@ -36,6 +36,13 @@ public:
 	DECLARE_GLOBAL_SHADER(FGenerateVoxelDensityCS);
 	SHADER_USE_PARAMETER_STRUCT(FGenerateVoxelDensityCS, FGlobalShader);
 
+	// The region terms (the erosion field and the shape curve) as a variant of the shader: true compiles them, false compiles
+	// the height step and the biome gate as they stood before them (VOXELGEN_TERRAIN_REGIONS 0). A world that uses neither
+	// gets the false variant, so its GPU output is the same as before the terms existed: their code in the shader, even
+	// skipped at run time, moved the height by a rounding in a few voxels (the terrain variety plan's T3).
+	class FTerrainRegions : SHADER_PERMUTATION_BOOL("VOXELGEN_TERRAIN_REGIONS");
+	using FPermutationDomain = TShaderPermutationDomain<FTerrainRegions>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER(FVector3f, ChunkWorldPosition)
 		SHADER_PARAMETER(uint32, ChunkSize)
@@ -75,9 +82,24 @@ public:
 		SHADER_PARAMETER(int32, ContinentalnessSeed)
 		SHADER_PARAMETER(float, ContinentalnessFrequency)
 		SHADER_PARAMETER(int32, ContinentalnessEqualize)
+		// The baked curves' sample count: 32 reads the two arrays below, VOXELGEN_FINE_CURVE_SAMPLES the curve tables' first two
 		SHADER_PARAMETER(int32, ContinentalnessCurveSamples)
 		SHADER_PARAMETER_SCALAR_ARRAY(float, ContinentalnessHeightCurve, [32])
 		SHADER_PARAMETER_SCALAR_ARRAY(float, ContinentalnessHeightScaleCurve, [32])
+		// The curve tables (UVoxelBiomeConfiguration::BakedGpuCurveTables; TerrainRegions.ush): VOXELGEN_CURVE_TABLE_COUNT tables
+		// of VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4; a stand-in when no fine or region curve is on
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, TerrainCurveTables)
+		// The erosion field (UVoxelBiomeConfiguration's Erosion category; TerrainRegions.ush): 1 on a heightmap world whose
+		// configuration turns it on, 0 on a planet and otherwise; its seed (the world's plus the offset), frequency, whether
+		// it is equalised, and its slot in NoiseOrigins (BuildNoiseOrigins: the last, present only with the field on)
+		SHADER_PARAMETER(int32, ErosionEnabled)
+		SHADER_PARAMETER(int32, ErosionSeed)
+		SHADER_PARAMETER(float, ErosionFrequency)
+		SHADER_PARAMETER(int32, ErosionEqualize)
+		SHADER_PARAMETER(int32, ErosionNoiseOrigin)
+		// The shape curve on the hill noise (D234): 1 on a heightmap world whose configuration turns it on, 0 on a planet and
+		// otherwise
+		SHADER_PARAMETER(int32, NoiseShapeEnabled)
 		// Water level parameters
 		SHADER_PARAMETER(int32, WaterLevelEnabled)
 		SHADER_PARAMETER(float, WaterLevelHeight)

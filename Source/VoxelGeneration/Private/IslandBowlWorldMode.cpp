@@ -52,17 +52,12 @@ float FIslandBowlWorldMode::GetTerrainHeightAt(
 		return GetSeabedHeight(GetDistancePastEdge(X, Y, IslandParams), IslandParams);
 	}
 
-	// Sample base terrain noise (reusing InfinitePlane method)
-	const float NoiseValue = FInfinitePlaneWorldMode::SampleTerrainNoise2D(X, Y, NoiseParams);
-
-	// Continentalness height modulation (internal oceans/mountains) — the SAME shared source of truth as
-	// InfinitePlane; then the island edge falloff. The two compose: continentalness shapes the terrain
-	// inside the island, the falloff fades it toward EdgeHeight at the world edge. Matches generation.
-	float Continentalness = 0.0f;
-	const FWorldModeTerrainParams EffectiveParams = FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(
-		X, Y, TerrainParams, NoiseParams, &BiomeSnapshot, Continentalness);
-
-	const float BaseTerrainHeight = FInfinitePlaneWorldMode::NoiseToTerrainHeight(NoiseValue, EffectiveParams);
+	// The natural height: the terrain noise with continentalness modulation (and the erosion field's terms and the shape
+	// curve where the biome configuration turns them on), the SAME single source of truth as InfinitePlane
+	// (FInfinitePlaneWorldMode::SampleTerrainColumn: internal oceans/mountains); then the island edge falloff. The two compose: continentalness
+	// shapes the terrain inside the island, the falloff fades it toward EdgeHeight at the world edge. Matches generation.
+	const float BaseTerrainHeight =
+		FInfinitePlaneWorldMode::SampleTerrainColumn(X, Y, TerrainParams, NoiseParams, &BiomeSnapshot).Height;
 
 	// Apply falloff, then the valleys (the valleys plan, section 6.2), as generation does
 	const float Natural = ComposeTerrainHeight(X, Y, BaseTerrainHeight, IslandParams);

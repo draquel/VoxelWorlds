@@ -258,6 +258,24 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 				TEXT("planet terrain reaches %.0f uu below WorldRadius (PlanetHeightScale / 2 x %.2f - BaseHeight %.0f - continentalness offset down to %.0f) but PlanetMaxTerrainDepth is %.0f: valleys below the shell are cut off"),
 				Deepest, MaxScaleMult, BaseHeight, MinOffset, PlanetMaxTerrainDepth));
 		}
+		// The erosion field and the noise shape reshape heightmap worlds only (D225, D234): a planet's surface reads
+		// neither, so one warning names what is on
+		if (BiomeConfiguration && (BiomeConfiguration->bEnableErosion || BiomeConfiguration->bEnableNoiseShape))
+		{
+			TArray<FString> Ignored;
+			if (BiomeConfiguration->bEnableErosion)
+			{
+				Ignored.Add(TEXT("the erosion field (bEnableErosion)"));
+			}
+			if (BiomeConfiguration->bEnableNoiseShape)
+			{
+				Ignored.Add(TEXT("the noise shape (bEnableNoiseShape)"));
+			}
+			Warnings.Add(FString::Printf(
+				TEXT("the biome configuration %s turns on %s, but a planet ignores %s: the terrain generates without %s"),
+				*BiomeConfiguration->GetName(), *FString::Join(Ignored, TEXT(" and ")),
+				Ignored.Num() > 1 ? TEXT("them") : TEXT("it"), Ignored.Num() > 1 ? TEXT("them") : TEXT("it")));
+		}
 	}
 
 	// The far ocean (WM-E1) is a flat sea at WaterLevel around an island whose edge lies under it. An edge above the

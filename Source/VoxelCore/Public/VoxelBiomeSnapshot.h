@@ -46,11 +46,47 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	/** Mirrors UVoxelBiomeConfiguration::ContinentalnessNoiseFrequency. */
 	float ContinentalnessNoiseFrequency = 0.00002f;
 
-	/** Baked continentalness→height-offset curve samples (evenly spaced over [-1,1]). */
+	/** Baked continentalness→height-offset curve samples (evenly spaced over [-1,1]; 32, or 256 with the fine bake). */
 	TArray<float> BakedHeightCurve;
 
-	/** Baked continentalness→HeightScale-multiplier curve samples (evenly spaced over [-1,1]). */
+	/** Baked continentalness→HeightScale-multiplier curve samples (evenly spaced over [-1,1]; 32, or 256 with the fine bake). */
 	TArray<float> BakedHeightScaleCurve;
+
+	// ==================== Erosion (relief per region, D225) ====================
+	// Code that changes this section's or the noise shape's flags or tables on a snapshot by hand (FromConfig does it
+	// itself) calls RefreshTerrainNoiseGain() afterwards: the height bounds read the cached TerrainNoiseGain.
+
+	/** Mirrors UVoxelBiomeConfiguration::bEnableErosion. False (default) = no erosion field: the height is unchanged. */
+	bool bEnableErosion = false;
+
+	/** Mirrors UVoxelBiomeConfiguration::ErosionSeedOffset (added to the world seed). */
+	int32 ErosionSeedOffset = 3456;
+
+	/** Mirrors UVoxelBiomeConfiguration::ErosionNoiseFrequency. */
+	float ErosionNoiseFrequency = 0.00001f;
+
+	/** Mirrors UVoxelBiomeConfiguration::bEqualizeErosion. */
+	bool bEqualizeErosion = false;
+
+	/** Mirrors UVoxelBiomeConfiguration::BakedErosionHeightScale (copied only with bEnableErosion). */
+	TArray<float> BakedErosionHeightScale;
+
+	/** Mirrors UVoxelBiomeConfiguration::BakedErosionRidge (copied only with bEnableErosion). */
+	TArray<float> BakedErosionRidge;
+
+	/** Mirrors UVoxelBiomeConfiguration::BakedErosionShapeWeight (copied only with bEnableErosion). */
+	TArray<float> BakedErosionShapeWeight;
+
+	/** The gain GetTerrainNoiseGain returns (RefreshTerrainNoiseGain); 1 with erosion and the noise shape off. */
+	float TerrainNoiseGain = 1.0f;
+
+	// ==================== Terrain noise shape (D234) ====================
+
+	/** Mirrors UVoxelBiomeConfiguration::bEnableNoiseShape. False (default) = the hill noise is not reshaped. */
+	bool bEnableNoiseShape = false;
+
+	/** Mirrors UVoxelBiomeConfiguration::BakedNoiseShape (copied only with bEnableNoiseShape). */
+	TArray<float> BakedNoiseShape;
 
 	// ==================== Biome / material selection ====================
 
@@ -148,6 +184,31 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 		return bEqualizeContinentalness ? EqualizeField(RawContinentalness) : RawContinentalness;
 	}
 
+	/**
+	 * The erosion the curves and the biome gate read: the raw field, equalised when bEqualizeErosion.
+	 * @param RawErosion The erosion field's value at the column
+	 * @return The shaped erosion
+	 */
+	float ShapeErosion(float RawErosion) const
+	{
+		return bEqualizeErosion ? EqualizeField(RawErosion) : RawErosion;
+	}
+
+	/**
+	 * The largest factor the region terms multiply the hill noise's amplitude by, kept in TerrainNoiseGain: the height
+	 * scale table's maximum with erosion on, times max(1, the largest |sample| of the noise shape table) with the shape
+	 * on; exactly 1 with both off. The height bounds multiply their amplitude by it
+	 * (FInfinitePlaneWorldMode::GetTerrainHeightBounds).
+	 * @return The gain, at least 0
+	 */
+	float GetTerrainNoiseGain() const { return TerrainNoiseGain; }
+
+	/**
+	 * Works out TerrainNoiseGain from the flags and tables the snapshot holds now. FromConfig calls it; call it again
+	 * after changing a flag or a table by hand.
+	 */
+	void RefreshTerrainNoiseGain();
+
 	// ==================== Continentalness queries ====================
 
 	/**
@@ -186,8 +247,29 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 
 	// ==================== Biome / material queries (instance wrappers) ====================
 
-	/** Blended biome selection for smooth transitions. See UVoxelBiomeConfiguration::GetBiomeBlend. */
-	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness = 0.0f) const
+	/**
+	 * Blended biome selection for smooth transitions, on a heightmap column. See UVoxelBiomeConfiguration::GetBiomeBlend.
+	 * With bEnableErosion each biome's ErosionRange gates its weight at Erosion; without it Erosion is not read.
+	 * @param Temperature Normalized temperature (-1 to 1)
+	 * @param Moisture Normalized moisture (-1 to 1)
+	 * @param Continentalness Normalized continentalness (-1 to 1) (no default: a caller states the erosion it means, so it states this too)
+	 * @param Erosion The column's erosion (FInfinitePlaneWorldMode::SampleErosion; 0 with the field off)
+	 * @return The blend
+	 */
+	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness, float Erosion) const
+	{
+		return ComputeBiomeBlend(Biomes, BiomeBlendWidth, Temperature, Moisture, Continentalness, Erosion, bEnableErosion);
+	}
+
+	/**
+	 * The blend on a world that has no erosion field whatever the configuration says (a planet): no biome's ErosionRange
+	 * is read, as with bEnableErosion off.
+	 * @param Temperature Normalized temperature (-1 to 1)
+	 * @param Moisture Normalized moisture (-1 to 1)
+	 * @param Continentalness Normalized continentalness (-1 to 1)
+	 * @return The blend
+	 */
+	FBiomeBlend GetBiomeBlendWithoutErosion(float Temperature, float Moisture, float Continentalness = 0.0f) const
 	{
 		return ComputeBiomeBlend(Biomes, BiomeBlendWidth, Temperature, Moisture, Continentalness);
 	}
@@ -239,10 +321,24 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	/** Find a biome definition by ID (linear scan — biome counts are single-digit in practice). */
 	static const FBiomeDefinition* FindBiome(const TArray<FBiomeDefinition>& InBiomes, uint8 BiomeID);
 
-	/** Tiered biome blend: continentalness soft gate × temperature/moisture smoothstep × priority boost. */
+	/**
+	 * Tiered biome blend: continentalness soft gate (× erosion soft gate with bUseErosion) × temperature/moisture
+	 * smoothstep × priority boost, the top MAX_BIOME_BLEND by weight, normalized. Each gate excludes a biome further than
+	 * the blend width outside its range and smoothsteps its factor from 0 to 1 across the width on each side of the range's
+	 * ends. Mirrored by SampleGpuBiomeBlend (BiomeMaterial.ush). Without bUseErosion the erosion is not read and the
+	 * blend is the one before biomes had an erosion range, bit for bit.
+	 * @param InBiomes The biomes, in order
+	 * @param InBiomeBlendWidth The blend width (at least 0.01 is used)
+	 * @param Temperature Normalized temperature (clamped to -1 to 1)
+	 * @param Moisture Normalized moisture (clamped to -1 to 1)
+	 * @param Continentalness Normalized continentalness (clamped to -1 to 1)
+	 * @param Erosion The column's erosion (clamped to -1 to 1); read only with bUseErosion
+	 * @param bUseErosion Whether the world has an erosion field: then each biome's ErosionRange gates its weight
+	 * @return The blend (the first biome alone when none has weight)
+	 */
 	static FBiomeBlend ComputeBiomeBlend(
 		const TArray<FBiomeDefinition>& InBiomes, float InBiomeBlendWidth,
-		float Temperature, float Moisture, float Continentalness);
+		float Temperature, float Moisture, float Continentalness, float Erosion = 0.0f, bool bUseErosion = false);
 
 	/**
 	 * Which of a blend's biomes a voxel takes: the dominant one when it holds over 0.9 of the weight, else a weighted pick by

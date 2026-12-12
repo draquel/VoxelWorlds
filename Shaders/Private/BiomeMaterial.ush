@@ -6,12 +6,13 @@
 //
 // Include AFTER the loose shader-parameter globals are declared in GenerateVoxelDensity.usf — this
 // file reads them directly: StructuredBuffer<float4> BiomeData; int BiomeCount; float BiomeBlendWidth;
-// int EnableUnderwaterMaterials; uint DefaultUnderwaterMaterial; int WaterLevelEnabled; float WaterLevelHeight.
+// int EnableUnderwaterMaterials; uint DefaultUnderwaterMaterial; int WaterLevelEnabled; float WaterLevelHeight;
+// int ErosionEnabled.
 //
 // BiomeData layout (VOXELGEN_BIOME_FLOAT4_STRIDE float4s per biome, see UVoxelBiomeConfiguration::BuildGpuData):
 //   [b*5+0]=(TempMin,TempMax,MoistMin,MoistMax) [b*5+1]=(ContMin,ContMax,SurfaceDepth,SubsurfaceDepth)
 //   [b*5+2]=(SurfMat,SubMat,DeepMat,UwSurfMat)  [b*5+3]=(UwSubMat,Priority,OreStart,OreCount)
-//   [b*5+4]=(BiomeID,0,0,0)
+//   [b*5+4]=(BiomeID,ErosionMin,ErosionMax,0)
 
 #include "/Plugin/VoxelWorlds/Shared/VoxelHash.ush"
 
@@ -31,6 +32,7 @@ struct GpuBiome
     uint   OreStart;
     uint   OreCount;
     uint   BiomeID;
+    float2 EroRange;
 };
 
 GpuBiome LoadGpuBiome(uint b)
@@ -56,6 +58,7 @@ GpuBiome LoadGpuBiome(uint b)
     bio.OreStart = (uint)(n.z + 0.5);
     bio.OreCount = (uint)(n.w + 0.5);
     bio.BiomeID = (uint)(p.x + 0.5);
+    bio.EroRange = p.yz;
     return bio;
 }
 
@@ -66,9 +69,10 @@ struct BiomeBlendResult
     int   Count;
 };
 
-// Mirror of UVoxelBiomeConfiguration::GetBiomeBlend: tiered continentalness gate + temp/moisture
-// smoothstep + priority boost -> top-4 by weight -> normalize.
-BiomeBlendResult SampleGpuBiomeBlend(float Temperature, float Moisture, float Continentalness)
+// Mirror of FVoxelBiomeSnapshot::ComputeBiomeBlend (UVoxelBiomeConfiguration::GetBiomeBlend): tiered continentalness
+// gate (x the erosion gate where ErosionEnabled) + temp/moisture smoothstep + priority boost -> top-4 by weight ->
+// normalize. Erosion is the column's erosion (GpuHeightmapHeightAt's), read only where ErosionEnabled (never on a planet).
+BiomeBlendResult SampleGpuBiomeBlend(float Temperature, float Moisture, float Continentalness, float Erosion)
 {
     BiomeBlendResult R;
     R.Count = 0;
@@ -96,6 +100,19 @@ BiomeBlendResult SampleGpuBiomeBlend(float Temperature, float Moisture, float Co
         if (contDist >= BW) { contFactor = 1.0; }
         else { float t = (contDist + BW) / (2.0 * BW); contFactor = t * t * (3.0 - 2.0 * t); }
 
+#if VOXELGEN_TERRAIN_REGIONS
+        // Step 2b: the erosion gate where the world has an erosion field, the continentalness gate's arithmetic on the
+        // biome's erosion range, its factor multiplying the continentalness one (the CPU's GateFactor)
+        float gateFactor = contFactor;
+        if (ErosionEnabled != 0)
+        {
+            float E = clamp(Erosion, -1.0, 1.0);
+            float eroDist = min(E - bio.EroRange.x, bio.EroRange.y - E);
+            if (eroDist < -BW) { continue; }
+            if (eroDist < BW) { float t = (eroDist + BW) / (2.0 * BW); gateFactor = contFactor * (t * t * (3.0 - 2.0 * t)); }
+        }
+#endif
+
         // Step 3: temperature/moisture 2D signed distance + smoothstep weight
         float tmDist = min(min(T - bio.TempRange.x, bio.TempRange.y - T),
                            min(M - bio.MoistRange.x, bio.MoistRange.y - M));
@@ -106,7 +123,12 @@ BiomeBlendResult SampleGpuBiomeBlend(float Temperature, float Moisture, float Co
 
         // Step 4: combined weight with priority boost (Priority 0 -> 1x, 10 -> 4x)
         float priorityBoost = pow(2.0, bio.Priority * 0.2);
+#if VOXELGEN_TERRAIN_REGIONS
+        float finalWeight = tmWeight * gateFactor * priorityBoost;
+#else
+        // The variant without the region terms: the continentalness gate alone, as before the erosion gate
         float finalWeight = tmWeight * contFactor * priorityBoost;
+#endif
 
         if (finalWeight <= 0.001) { continue; }
 

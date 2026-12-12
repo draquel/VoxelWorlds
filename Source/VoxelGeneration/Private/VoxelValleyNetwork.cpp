@@ -226,14 +226,12 @@ FVoxelValleyGround FVoxelValleyGround::FromConfig(const UVoxelWorldConfiguration
 	const FWorldModeTerrainParams Terrain = FVoxelWorldModeFactory::MakeTerrainParams(Config);
 	const bool bIsland = Config.WorldMode == EWorldMode::IslandBowl;
 	const FIslandBowlParams Island = bIsland ? FVoxelWorldModeFactory::MakeIslandParams(Config) : FIslandBowlParams();
-	// The world mode's natural height (FInfinitePlaneWorldMode::SampleTerrainHeight, the island's falloff composed on
+	// The world mode's natural height (FInfinitePlaneWorldMode::SampleTerrainColumn's, the island's falloff composed on
 	// it), from plain values captured by copy: the valleys are not in it.
 	Ground.Height = [Terrain, Noise, Biome, bIsland, Island](double X, double Y) -> double
 	{
 		const float FX = static_cast<float>(X), FY = static_cast<float>(Y);
-		float Continentalness = 0.0f;
-		const FWorldModeTerrainParams Effective = FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(FX, FY, Terrain, Noise, &Biome, Continentalness);
-		float Height = FInfinitePlaneWorldMode::NoiseToTerrainHeight(FInfinitePlaneWorldMode::SampleTerrainNoise2D(FX, FY, Noise), Effective);
+		float Height = FInfinitePlaneWorldMode::SampleTerrainColumn(FX, FY, Terrain, Noise, &Biome).Height;
 		if (bIsland)
 		{
 			Height = FIslandBowlWorldMode::ComposeTerrainHeight(FX, FY, Height, Island);

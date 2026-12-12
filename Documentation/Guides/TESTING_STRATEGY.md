@@ -81,6 +81,7 @@ without running them:
 | `VoxelWorlds.Generation.GPUvsCPUSphericalParity` | GPU generation | yes |
 | `VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity` | GPU generation (the steep-face density: the density shader's neighbour heights and slope divisor against the CPU's) | yes |
 | `VoxelWorlds.Generation.GPUvsCPURelief3DParity` | GPU generation (the 3D relief: the density shader's relief field, its gradient, the keep table and the two depths against the CPU's, on nine cases: the plain relief, the region mask, a zone and a line, a valley, a lake, caves under water, the same with the slope weight, the island, the shaped field) | yes |
+| `VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity` | GPU generation (relief per region: the fine bake, the erosion field's terms, the shape curve and its weight, a biome's erosion range in the density shader against the CPU's, on 20 cases, a planet's that ignores them among them, and six of VoxelDemo's terrain with every setting off, whose lines are the base's) | yes |
 | `VoxelWorlds.Rendering.Crossfade.SwapReachesProxy` | a scene proxy | yes |
 | `VoxelWorlds.Rendering.RayTracing.ChunkGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not allowed) | yes |
 | `VoxelWorlds.Rendering.RayTracing.FarFieldGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not enabled) | yes |
@@ -137,12 +138,19 @@ GPU against the CPU:
    the 20 GPU and proxy tests (VoxelWorlds#263's `Generation.GPUvsCPUClimateShapingParity` the 18th, the terrain lines plan's `Generation.GPUvsCPULineParity` the 19th, the hydrology plan's `Generation.GPUvsCPUWaterBodiesParity` the 20th), the six crossfade tests and G116's `Rendering.ChunkPrimitives.CardsFromBounds` and
    `Rendering.ChunkPrimitives.FittedCards` that also run headless, and the game module's two replication tests (a
    dedicated server and a client in PIE: `Replication.Framework`, the framework plugins' flows, and
-   `Replication.TerrainBase`, a pawn on voxel terrain on `VoxelDemo`, G215), **30 results**
+   `Replication.TerrainBase`, a pawn on voxel terrain on `VoxelDemo`, G215), **30 results** at the hydrology plan's
+   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **46**
+   since the terrain variety plan's T3 added `Generation.GPUvsCPUTerrainRegionsParity`
    (29 before the water bodies' parity test, 28 before `Replication.TerrainBase`, 27 before the conditioning lines' parity test, 19 before F3.3's `Rendering.RayTracing.ChunkGeometry`, 20 before G121's `Rendering.RayTracing.FarFieldGeometry`, 21 before G116's three `Rendering.ChunkPrimitives` tests, 24 before step 4's, 25 before the fitted cards', 26 before the climate shaping's),
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
-   material, biome and metadata agreement and the GPU's CRC) and compares all **210** with the record,
-   `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-11-15_h2.txt` in the parent repository (`parity_lines.py`;
+   material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
+   variety plan's T3 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-12_t3.txt` in the parent repository
+   (360 lines: T2b's 300 and `GPUvsCPUTerrainRegionsParity`'s 60, 20 cases at three LODs). The lines cover their own
+   cases only. In T3 the code of the region terms moved VoxelDemo's GPU density by one step in a few voxels with every
+   setting off. The parity lines passed, and VoxelDemo's scatter digest (`digest_gate.py`) caught it. That test's
+   `off_demo` cases now hold the chunks that moved. At the hydrology plan's H2
+   it compared **210** with `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-11-15_h2.txt` (`parity_lines.py`;
    the 132 of `gpu_parity_lines_2026-11-06_g132.txt` unchanged, the conditioning lines' 39, `GPUvsCPULineParity`'s
    13 chunks at three LODs, the 15 of the surface under a line, that test's five more chunks, and the water bodies' 24,
    `GPUvsCPUWaterBodiesParity`'s 8 chunks; before that:
@@ -190,6 +198,16 @@ order moves a ratio. The header of each test file lists its cases. The relief's 
 lines: the mean microseconds of the relief's top and of the height a column over 10,000 columns of the default world.
 `VoxelWorlds.Streaming.Relief3D.FarField.Timing` (`Source/VoxelStreaming/Tests/VoxelReliefReadersTests.cpp`) logs a far
 field patch's build with the relief's rock share at 0 and over it (`[FarFieldPatchTiming]` lines), and asserts nothing about the time.
+`VoxelWorlds.Generation.TerrainRegions.Timing` (`Source/VoxelGeneration/Tests/VoxelTerrainRegionsTests.cpp`) generates
+the same 64 chunks of the steep plane with relief per region off, the erosion field alone, the shape curve alone and
+everything, five passes each, and logs `[RegionTiming] <setting> median_ms=<ms a chunk>` lines; it asserts that every
+chunk generated and that each setting changes the chunks, and nothing about a time.
+
+Relief per region (the terrain variety plan's T3) is tested headless by `VoxelWorlds.Generation.TerrainRegions.*` (the
+height's terms, the bounds, the copies of the height agreeing, a planet ignoring the settings, the fingerprint),
+`VoxelWorlds.Biome.CurveBake.*` (the 32- and 256-sample bakes and their lookup) and `VoxelWorlds.Biome.ErosionRange.*`
+(the blend's erosion gate, off with the field off, and the climate query agreeing with generation); the extra digest's
+case `regions` (`VoxelWorlds.Generation.DigestExtra`) holds its chunks.
 
 The readers of the 3D relief (the terrain variety plan's T2b) are tested headless: `VoxelWorlds.Generation.Relief3D.Top.*`
 (the relief's top against generated chunks; `VoxelWorlds.Generation.Relief3D.Top.InsideItsCell`: the top never lies

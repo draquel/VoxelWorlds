@@ -369,6 +369,28 @@ static bool UsesGpuRelief3D(const FVoxelNoiseGenerationRequest& Request)
 		&& (Request.WorldMode == EWorldMode::InfinitePlane || Request.WorldMode == EWorldMode::IslandBowl);
 }
 
+/**
+ * Whether the density shader reads a request's erosion field (D225), as the CPU does: the biome configuration turns it on
+ * and the world is not a planet (a planet ignores it: FSphericalPlanetWorldMode reads neither the field nor the shape).
+ * @param Request The chunk's generation request
+ * @return Whether the erosion field applies to the chunk
+ */
+static bool UsesGpuErosion(const FVoxelNoiseGenerationRequest& Request)
+{
+	return Request.BiomeConfiguration && Request.BiomeConfiguration->bEnableErosion && Request.WorldMode != EWorldMode::SphericalPlanet;
+}
+
+/**
+ * Whether the density shader reads a request's shape curve on the hill noise (D234), as the CPU does: the biome
+ * configuration turns it on and the world is not a planet.
+ * @param Request The chunk's generation request
+ * @return Whether the noise shape applies to the chunk
+ */
+static bool UsesGpuNoiseShape(const FVoxelNoiseGenerationRequest& Request)
+{
+	return Request.BiomeConfiguration && Request.BiomeConfiguration->bEnableNoiseShape && Request.WorldMode != EWorldMode::SphericalPlanet;
+}
+
 // ==================== Shared Shader Parameter Setup ====================
 
 /**
@@ -401,6 +423,8 @@ struct FNoiseOrigins
 	/** The 3D relief's noise and its region mask's (UsesGpuRelief3D only) */
 	int32 Relief = 0;
 	int32 ReliefMask = 0;
+	/** The erosion field's (UsesGpuErosion only) */
+	int32 Erosion = 0;
 	FVector AnchorRelative = FVector::ZeroVector;
 	FVector3f AnchorLocal = FVector3f::ZeroVector;
 
@@ -537,6 +561,13 @@ static FNoiseOrigins BuildNoiseOrigins(const FVoxelNoiseGenerationRequest& Reque
 			Out.ReliefMask = Out.Add(FVector(Out.AnchorRelative.X, Out.AnchorRelative.Y, 0.0), Mask);
 		}
 	}
+
+	// The erosion field (FInfinitePlaneWorldMode::SampleErosion): continentalness's kind of field at (X, Y, 0). Added
+	// last and only with the field on, so every other slot is where it is without it.
+	if (UsesGpuErosion(Request))
+	{
+		Out.Erosion = Out.Add(SurfaceOrigin, FVoxelNoise::MakeFieldParams(Seed + BiomeConfig->ErosionSeedOffset, BiomeConfig->ErosionNoiseFrequency));
+	}
 	return Out;
 }
 
@@ -559,6 +590,21 @@ static FRDGBufferSRVRef CreateFloat4StructuredSRV(FRDGBuilder& GraphBuilder, con
 	const void* Src = Data.Num() > 0 ? static_cast<const void*>(Data.GetData()) : static_cast<const void*>(&Dummy);
 	FRDGBufferRef Buffer = CreateStructuredBuffer(GraphBuilder, Name, sizeof(FVector4f), Num, Src, static_cast<uint64>(Num) * sizeof(FVector4f));
 	return GraphBuilder.CreateSRV(Buffer);
+}
+
+/**
+ * The density shader's variant for a request: the region terms (the erosion field, the shape curve) compiled in only
+ * where the request uses one of them, the same conditions that set ErosionEnabled and NoiseShapeEnabled; otherwise the
+ * variant whose height step and biome gate are the ones from before the terms, so a world without them keeps its GPU output.
+ *
+ * @param Request The generation request
+ * @return The permutation vector to fetch FGenerateVoxelDensityCS with
+ */
+static FGenerateVoxelDensityCS::FPermutationDomain DensityShaderPermutation(const FVoxelNoiseGenerationRequest& Request)
+{
+	FGenerateVoxelDensityCS::FPermutationDomain Permutation;
+	Permutation.Set<FGenerateVoxelDensityCS::FTerrainRegions>(UsesGpuErosion(Request) || UsesGpuNoiseShape(Request));
+	return Permutation;
 }
 
 static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
@@ -608,17 +654,104 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 		Parameters->ContinentalnessFrequency = BiomeConfig->ContinentalnessNoiseFrequency;
 		Parameters->ContinentalnessEqualize = BiomeConfig->bEqualizeContinentalness ? 1 : 0;
 
-		// Upload baked curve arrays to shader — pack 4 floats per FVector4f
-		const int32 NumSamples = FMath::Min(BiomeConfig->BakedHeightCurve.Num(), 32);
-		Parameters->ContinentalnessCurveSamples = NumSamples;
-		for (int32 i = 0; i < NumSamples; ++i)
+		const int32 BakedSamples = BiomeConfig->BakedHeightCurve.Num();
+		if (BakedSamples <= 32)
 		{
-			const int32 VecIdx = i / 4;
-			const int32 CompIdx = i % 4;
-			reinterpret_cast<float*>(&Parameters->ContinentalnessHeightCurve[VecIdx])[CompIdx] = BiomeConfig->BakedHeightCurve[i];
-			reinterpret_cast<float*>(&Parameters->ContinentalnessHeightScaleCurve[VecIdx])[CompIdx] = BiomeConfig->BakedHeightScaleCurve[i];
+			// The 32-sample bake: upload the baked curve arrays to the shader, 4 floats per FVector4f
+			const int32 NumSamples = FMath::Min(BakedSamples, 32);
+			Parameters->ContinentalnessCurveSamples = NumSamples;
+			for (int32 i = 0; i < NumSamples; ++i)
+			{
+				const int32 VecIdx = i / 4;
+				const int32 CompIdx = i % 4;
+				reinterpret_cast<float*>(&Parameters->ContinentalnessHeightCurve[VecIdx])[CompIdx] = BiomeConfig->BakedHeightCurve[i];
+				reinterpret_cast<float*>(&Parameters->ContinentalnessHeightScaleCurve[VecIdx])[CompIdx] = BiomeConfig->BakedHeightScaleCurve[i];
+			}
+		}
+		else
+		{
+			// The fine bake: the shader reads the curves from the curve tables' first two
+			Parameters->ContinentalnessCurveSamples = BakedSamples;
 		}
 	}
+
+	// The erosion field and the shape curve (TerrainRegions.ush): read on a heightmap world whose configuration turns them on
+	const bool bErosion = UsesGpuErosion(Request);
+	const bool bNoiseShape = UsesGpuNoiseShape(Request);
+	Parameters->ErosionEnabled = bErosion ? 1 : 0;
+	Parameters->ErosionSeed = bErosion ? Request.NoiseParams.Seed + Request.BiomeConfiguration->ErosionSeedOffset : 0;
+	Parameters->ErosionFrequency = bErosion ? Request.BiomeConfiguration->ErosionNoiseFrequency : 0.0f;
+	Parameters->ErosionEqualize = (bErosion && Request.BiomeConfiguration->bEqualizeErosion) ? 1 : 0;
+	Parameters->NoiseShapeEnabled = bNoiseShape ? 1 : 0;
+
+	// The curve tables: the configuration's when the shader reads any of them (the fine bake, the erosion's three, the
+	// shape), else the empty array's stand-in. The configuration's are taken when every table the shader reads holds that
+	// curve's baked samples; otherwise (its GPU data never built, or built before a curve changed) they are packed here
+	// for the chunk.
+	TArray<FVector4f> PackedCurveTables;
+	const TArray<FVector4f>* CurveTables = &PackedCurveTables;
+	const bool bFineContinentalness = Parameters->ContinentalnessCurveSamples > 32;
+	if (bFineContinentalness || bErosion || bNoiseShape)
+	{
+		const UVoxelBiomeConfiguration* BiomeConfig = Request.BiomeConfiguration;
+		constexpr int32 Float4sPerTable = VOXELGEN_FINE_CURVE_SAMPLES / 4;
+		// Each table the shader reads, with the baked curve it must hold
+		struct FTableSource
+		{
+			int32 Table;
+			const TArray<float>* Samples;
+		};
+		TArray<FTableSource, TInlineAllocator<VOXELGEN_CURVE_TABLE_COUNT>> Sources;
+		if (bFineContinentalness)
+		{
+			Sources.Add({ VOXELGEN_CURVE_TABLE_CONT_OFFSET, &BiomeConfig->BakedHeightCurve });
+			Sources.Add({ VOXELGEN_CURVE_TABLE_CONT_SCALE, &BiomeConfig->BakedHeightScaleCurve });
+		}
+		if (bErosion)
+		{
+			Sources.Add({ VOXELGEN_CURVE_TABLE_ERO_SCALE, &BiomeConfig->BakedErosionHeightScale });
+			Sources.Add({ VOXELGEN_CURVE_TABLE_ERO_RIDGE, &BiomeConfig->BakedErosionRidge });
+			Sources.Add({ VOXELGEN_CURVE_TABLE_ERO_SHAPE_WEIGHT, &BiomeConfig->BakedErosionShapeWeight });
+		}
+		if (bNoiseShape)
+		{
+			Sources.Add({ VOXELGEN_CURVE_TABLE_NOISE_SHAPE, &BiomeConfig->BakedNoiseShape });
+		}
+
+		// The configuration's tables hold the curves when they are all there and each table read equals its curve's samples
+		const TArray<FVector4f>& Baked = BiomeConfig->BakedGpuCurveTables;
+		bool bBakedHoldsCurves = Baked.Num() == VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable;
+		for (const FTableSource& Source : Sources)
+		{
+			bBakedHoldsCurves = bBakedHoldsCurves && Source.Samples->Num() == VOXELGEN_FINE_CURVE_SAMPLES
+				&& FMemory::Memcmp(&Baked[Source.Table * Float4sPerTable], Source.Samples->GetData(), VOXELGEN_FINE_CURVE_SAMPLES * sizeof(float)) == 0;
+		}
+		if (bBakedHoldsCurves)
+		{
+			CurveTables = &Baked;
+		}
+		else
+		{
+			// Once a process: a configuration in this state stays so for every chunk until its GPU data is built again
+			static std::atomic<bool> bWarned(false);
+			if (!bWarned.exchange(true))
+			{
+				UE_LOG(LogVoxelGeneration, Warning,
+					TEXT("The biome configuration %s reads curve tables that its GPU data does not hold (BuildGpuData was not called after its curves were baked): packing them for each chunk"),
+					*BiomeConfig->GetName());
+			}
+			if (bFineContinentalness)
+			{
+				Parameters->ContinentalnessCurveSamples = FMath::Min3(Parameters->ContinentalnessCurveSamples, BiomeConfig->BakedHeightScaleCurve.Num(), VOXELGEN_FINE_CURVE_SAMPLES);
+			}
+			PackedCurveTables.SetNumZeroed(VOXELGEN_CURVE_TABLE_COUNT * Float4sPerTable);
+			for (const FTableSource& Source : Sources)
+			{
+				UVoxelBiomeConfiguration::PackGpuCurveTable(PackedCurveTables, Source.Table, *Source.Samples);
+			}
+		}
+	}
+	Parameters->TerrainCurveTables = CreateFloat4StructuredSRV(GraphBuilder, *CurveTables, TEXT("VoxelTerrainCurveTables"));
 
 	// Water level parameters
 	Parameters->WaterLevelEnabled = Request.bEnableWaterLevel ? 1 : 0;
@@ -870,6 +1003,7 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	Parameters->OreNoiseOrigin = Origins.Ore;
 	Parameters->ReliefNoiseOrigin = Origins.Relief;
 	Parameters->ReliefMaskNoiseOrigin = Origins.ReliefMask;
+	Parameters->ErosionNoiseOrigin = Origins.Erosion;
 	Parameters->PlanetAnchorLocal = Origins.AnchorLocal;
 	Parameters->PlanetAnchorDir = FVector3f(AnchorDir);
 	Parameters->PlanetAnchorDist = static_cast<float>(AnchorDist);
@@ -1035,8 +1169,8 @@ void FVoxelGPUNoiseGenerator::DispatchComputeShader(
 
 			FGenerateVoxelDensityCS::FParameters* Parameters = BuildDensityShaderParameters(GraphBuilder, CapturedRequest, VoxelBuffer, WaterColumns, WaterColumnSRV, ReliefKeep);
 
-			// Get shader
-			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			// Get shader: the variant with the region terms only where the request uses them
+			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), DensityShaderPermutation(CapturedRequest));
 
 			// Calculate dispatch dimensions (4x4x4 thread groups)
 			const int32 ThreadGroupSize = 4;
@@ -1129,7 +1263,7 @@ FVoxelGenerationHandle FVoxelGPUNoiseGenerator::BeginGenerateChunkGPU(const FVox
 
 			FGenerateVoxelDensityCS::FParameters* Parameters = BuildDensityShaderParameters(GraphBuilder, CapturedRequest, VoxelBuffer, WaterColumns, WaterColumnSRV, ReliefKeep);
 
-			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			TShaderMapRef<FGenerateVoxelDensityCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), DensityShaderPermutation(CapturedRequest));
 
 			const int32 ThreadGroupSize = 4;
 			FIntVector GroupCount(

@@ -57,6 +57,7 @@ To avoid static initialisation problems in GPU modules:
 | `Shaders/Private/GenerateVoxelDensity.usf` | `MainCS` (`FGenerateVoxelDensityCS`), 4x4x4 threads, one thread per voxel |
 | `Shaders/Private/VoxelPostPasses.usf` | the water and underground post-passes (below) |
 | `WorldModeSDF.ush`, `IslandFalloff.ush` | the heightmap terrain and the island's edge falloff |
+| `TerrainRegions.ush` | the curve tables' lookup (`GpuCurveTableSample`, `GpuCurveTableEval`) and the erosion field (`GpuErosionAt`): relief per region (`WORLD_MODES.md`) |
 | `SphericalPlanet.ush`, `PlanetFrame.ush` | the planet branch, in the chunk's frame |
 | `VoxelNoise.ush`, `VoxelNoiseCommon.ush` | the hashed split-origin noise (`NOISE_LIBRARY.md`) |
 | `CaveGeneration.ush` | `GpuCaveCarve`, one carve for every world mode (`CAVE_SYSTEM.md`) |
@@ -86,6 +87,51 @@ the CPU). Per voxel, in the CPU generator's order:
    Two copies of the height are inlined (the centre's and the loop's): FGenerateVoxelDensityCS compiled in 0.56 s for
    SM6 (DXC) and 12.12 s for SM5 (FXC) after the change (the terrain variety plan's T1). On a planet the radial height along the voxel's direction
    (`SphericalPlanet.ush`), with the planet's lines and zones.
+
+   **Relief per region** (`TerrainRegions.ush`; `WORLD_MODES.md`, "Relief per region"; the terrain variety plan's T3).
+   `GpuHeightmapHeightAt` makes `FInfinitePlaneWorldMode::SampleTerrainColumn`'s operations in its order:
+   continentalness, then with `ErosionEnabled` the erosion at the column (`GpuErosionAt`: the 2-octave field at the
+   chunk's erosion origin plus the column's offset, equalised with `ErosionEqualize`) and the erosion's three tables
+   there (`GpuCurveTableEval`, `FVoxelCurveBake::Eval`'s arithmetic), the terrain noise in the forms the ridge weight
+   needs (the world's form and the ridged one, in one `[loop]` with one call site of the noise, so FXC inlines one
+   copy; with the field off the loop runs the world's form alone), the blend, then with `NoiseShapeEnabled` the shape
+   curve weighted by the erosion's shape weight (1 without the field), and the height with the erosion's scale
+   multiplier. It returns the erosion with the continentalness (`OutErosion`), which the biome blend's erosion gate
+   reads.
+   - **The tables.** `TerrainCurveTables`, a `StructuredBuffer<float4>`: `VOXELGEN_CURVE_TABLE_COUNT` (6) tables of
+     `VOXELGEN_FINE_CURVE_SAMPLES` (256) floats, four to a float4, in the order of the `VOXELGEN_CURVE_TABLE_*`
+     constants (`VoxelGenerationShared.ush`): the continentalness height offset and height scale (filled with the fine
+     bake only), the erosion's height scale, ridge weight and shape weight, the shape curve. The biome configuration
+     builds them (`BakedGpuCurveTables`, in `BuildGpuData`, through `UVoxelBiomeConfiguration::PackGpuCurveTable`, which
+     pads a short table with its identity) when the fine bake, the field or the shape is on, and is empty otherwise;
+     with none of them the parameter stands on an empty array's stand-in. The dispatch takes the configuration's tables
+     when each table the shader reads holds its curve's baked samples, byte for byte, and otherwise packs them for the
+     chunk and warns once a process (a configuration whose GPU data was not built again after a curve changed).
+   - **The parameters.** `ErosionEnabled` and `NoiseShapeEnabled` (1 on a heightmap world whose configuration turns
+     each on, 0 on a planet: `UsesGpuErosion`, `UsesGpuNoiseShape` in `VoxelGPUNoiseGenerator.cpp`), `ErosionSeed`
+     (the world's seed plus `ErosionSeedOffset`), `ErosionFrequency`, `ErosionEqualize`, `ErosionNoiseOrigin`.
+     `ContinentalnessCurveSamples` is 32 for the 32-sample bake (the shader reads the two 32-float arrays, as before) and
+     256 with the fine bake (`GpuContinentalnessCurves` reads the first two tables behind one `[branch]`; its index and
+     lerps unchanged).
+   - **The origin slot.** The erosion field's origin is added to `NoiseOrigins` last, and only with the field on
+     (`BuildNoiseOrigins`), so every other field's slot is where it is without it.
+   - **The variant.** The region terms are a permutation of the density shader, `FGenerateVoxelDensityCS::FTerrainRegions`
+     (`VOXELGEN_TERRAIN_REGIONS`). The dispatch fetches the true variant where the request uses the erosion field or
+     the shape curve (`DensityShaderPermutation`: `UsesGpuErosion` or `UsesGpuNoiseShape`) and the false one otherwise.
+     The true variant is the code described above. The false variant compiles out every region term with `#if`: in
+     `GpuHeightmapHeightAt` the erosion, the ridge blend, the shape step and the scale multiplier, and in
+     `SampleGpuBiomeBlend` the erosion gate. Its height step and biome gate are the source from before the terms, and
+     `OutErosion` is 0. The fine bake is not a region term and is the same in both. Without the variant, the terms' code
+     moved the output of a world that turns none of them on, even though it was skipped at run time. In VoxelDemo the
+     GPU's density moved by one step in a few voxels, and its scatter digest moved in two chunks. Three restructures of
+     the height step (a branch of two calls, the base's call overwritten under a branch, the scale moved to the noise)
+     each made the first two chunks the base's but moved three others. This is proven at the level of the output; the
+     cause is inferred to be DXC's reassociation of the height scale, which the base uses once and the terms use a
+     second time. No DXIL was read.
+
+   `VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity` holds the two sides to each other (below). The density shader's
+   compile with the change: about 2.6 s on SM6 (DXC) in the gate editor, the same as before it, timed before the shader
+   had two variants (it now compiles both, not re-timed); SM5 is no longer a target (D211 (b)) and was not timed.
 
    **Conditioning lines** (`ConditioningLines.ush`; `WORLD_MODES.md`, "Conditioning lines"). The upload builds the
    chunk's segment list with the function the CPU generator uses (`FVoxelChunkLineSegments::Build`) and sends it as
@@ -224,7 +270,7 @@ server process"). `-VoxelForceCPU` and
 
 Generation on the GPU must equal the CPU's within float rounding. The `VoxelWorlds.Generation.GPUvsCPU*Parity` tests
 (`Material`, `BlendDither`, `IslandBowl`, `Caves`, `NoiseType`, `Water`, `OreVariant`, `Spherical`, `ClimateShaping`,
-`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, `Relief3D`, and `GPUvsCPUValleyPlanetParity`) and
+`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, `Relief3D`, `TerrainRegions`, and `GPUvsCPUValleyPlanetParity`) and
 `Generation.GPUNoiseGeneratorAsync` compare whole chunks and log a CRC per case. They need a real RHI: under
 `-nullrhi` they skip themselves, so run them in the editor (the project `CLAUDE.md`, "Running correctness tests").
 `GPUvsCPUSlopeDensityParity` holds the steep-face density to the CPU's at LOD 0, 1 and 2: the steep plane at voxel
@@ -241,6 +287,16 @@ a shaped field; each is also generated on the CPU without the relief to show it 
 DirectX 11 every case passes at the default thresholds (at most 85 voxels of the zone and line case's 32,768 differ in
 density, none by more than 2 steps), and its 27 lines joined the record
 (`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-10_t2a.txt`).
+`GPUvsCPUTerrainRegionsParity` holds relief per region to the CPU's at LOD 0, 1 and 2 on 20 cases at the default
+thresholds: the fine bake on the plane, the island and a planet; the erosion field's height scale and ridge weight
+alone; the shape curve alone and under a banded shape weight; everything on, on the plane, the island, a valley's side,
+the 3D relief's plane and 10 and 20 km out; a biome's erosion range; and a planet with every setting on, which
+ignores them. A CPU run without each case's settings shows they change its chunks. The fine bake's plane case has 133
+voxels whose material alone differs (99.59 % among voxels of equal density at voxel size 75: G363, the material bands
+without biomes). Six cases, `off_demo_a` to `_f`, check the off path: VoxelDemo's terrain built in code with every
+setting off, at the six chunks whose density moved with the terms' code on that path. Their GPU CRC lines are the
+base's, so a change of the off path's code generation shows in the record. Its 60 lines joined the record
+(`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-12_t3.txt`).
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;

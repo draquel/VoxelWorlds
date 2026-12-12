@@ -50,6 +50,21 @@
 // The most cave layers the density shader takes (one int4 / float4 per layer parameter).
 #define VOXELGEN_MAX_GPU_CAVE_LAYERS 4
 
+// ==================== The curve tables (FVoxelCurveBake, TerrainRegions.ush) ====================
+
+// Samples in a fine curve table, evenly spaced over [-1, 1] (sample i at -1 + 2 i / (N - 1)).
+#define VOXELGEN_FINE_CURVE_SAMPLES 256
+// The tables' order in UVoxelBiomeConfiguration::BakedGpuCurveTables (the density shader's TerrainCurveTables): each
+// VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4. The continentalness height offset and height scale (with the fine
+// bake), then the erosion's height scale, ridge weight and shape weight, then the noise's shape curve.
+#define VOXELGEN_CURVE_TABLE_CONT_OFFSET 0
+#define VOXELGEN_CURVE_TABLE_CONT_SCALE 1
+#define VOXELGEN_CURVE_TABLE_ERO_SCALE 2
+#define VOXELGEN_CURVE_TABLE_ERO_RIDGE 3
+#define VOXELGEN_CURVE_TABLE_ERO_SHAPE_WEIGHT 4
+#define VOXELGEN_CURVE_TABLE_NOISE_SHAPE 5
+#define VOXELGEN_CURVE_TABLE_COUNT 6
+
 // ==================== The steep-face density (FVoxelTerrainShape::SlopeDivisor) ====================
 
 // The slope the steep face's divisor stops growing at: the divisor is sqrt(1 + min(slope^2, this^2)), about 83 degrees.

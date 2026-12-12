@@ -5,8 +5,20 @@
 #include "CoreMinimal.h"
 #include "IVoxelWorldMode.h"
 #include "VoxelBiomeSnapshot.h"
+#include "VoxelCurveBake.h"
 
 class UVoxelBiomeConfiguration;
+
+/** A heightmap column's natural terrain, before the island's falloff, the valleys and the conditioning */
+struct FVoxelTerrainColumnSample
+{
+	/** World Z of the natural height */
+	float Height = 0.0f;
+	/** The shaped continentalness the height read; 0 with continentalness off */
+	float Continentalness = 0.0f;
+	/** The shaped erosion the height read; 0 with the field off */
+	float Erosion = 0.0f;
+};
 
 /**
  * Infinite Plane World Mode implementation.
@@ -211,7 +223,8 @@ public:
 		const FVoxelNoiseParams& NoiseParams);
 
 	/**
-	 * The terrain height generation produces at (X,Y): base noise with continentalness applied. The one
+	 * The terrain height generation produces at (X,Y): SampleTerrainColumn's height (base noise with continentalness
+	 * applied, and the erosion field's terms and the shape curve where the biome configuration turns them on). The one
 	 * analytic height for code that runs off the chunk manager's world mode (POI placement and the pad
 	 * conditioner, which must stay pure and thread-safe); GetTerrainHeightAt wraps it.
 	 *
@@ -227,6 +240,117 @@ public:
 		const FWorldModeTerrainParams& BaseParams,
 		const FVoxelNoiseParams& NoiseParams,
 		const FVoxelBiomeSnapshot* BiomeSnapshot);
+
+	/**
+	 * The erosion field at a column (D225): the snapshot's 2-octave Simplex field (FVoxelNoise::MakeFieldParams, seed
+	 * WorldSeed + ErosionSeedOffset) at (X, Y, 0), shaped by FVoxelBiomeSnapshot::ShapeErosion. It reads neither the
+	 * height nor the climate nor the biomes. The one copy every reader of the erosion value calls.
+	 *
+	 * @param X,Y           World XY sample position
+	 * @param WorldSeed     The world's seed (the terrain noise's)
+	 * @param BiomeSnapshot Value-captured biome data with the erosion settings
+	 * @return The shaped erosion; 0 with the field off
+	 */
+	static float SampleErosion(float X, float Y, int32 WorldSeed, const FVoxelBiomeSnapshot& BiomeSnapshot);
+
+	/**
+	 * The hill noise through the shape curve (D234): N + Weight * (Shape(N) - N), where Shape(N) is the snapshot's baked
+	 * noise shape table at N (its lookup clamps N to [-1, 1]). A weight of 0 or less leaves N as it is. The GPU's
+	 * height function makes the same operations in the same order.
+	 *
+	 * @param NoiseValue The hill noise's value, as it is about to be scaled into a height
+	 * @param Weight     How far the shape acts: 0 not at all, 1 the whole curve (the erosion's shape weight; 1 with the field off)
+	 * @param Snapshot   Value-captured biome data with bEnableNoiseShape on and BakedNoiseShape
+	 * @return The reshaped noise value
+	 */
+	static FORCEINLINE float ApplyNoiseShape(float NoiseValue, float Weight, const FVoxelBiomeSnapshot& Snapshot)
+	{
+		if (Weight <= 0.0f)
+		{
+			return NoiseValue;
+		}
+		const float Shaped = FVoxelCurveBake::Eval(Snapshot.BakedNoiseShape, NoiseValue, NoiseValue);
+		return NoiseValue + Weight * (Shaped - NoiseValue);
+	}
+
+	/**
+	 * The one copy of a heightmap column's natural height: every CPU reader calls it (the plane, the island before
+	 * its falloff, a chunk's column pass, the valley network). The terrain noise, then the continentalness-modulated
+	 * params, then the height from the two; defined here so a column pass keeps it inlined. With the snapshot's erosion
+	 * field on (D225), the field's tables at the column's erosion E give a ridge weight that blends the terrain noise
+	 * toward its ridged form and a multiplier of the height scale. With the snapshot's noise shape on (D234), the noise then
+	 * goes through the shape curve, weighted by the field's third table (1 with the field off). With both off the column
+	 * runs the same operations as before either existed.
+	 *
+	 * @param X,Y           World XY sample position
+	 * @param BaseParams    Un-modulated terrain params (SeaLevel, HeightScale, BaseHeight)
+	 * @param NoiseParams   Terrain noise params
+	 * @param BiomeSnapshot Value-captured biome data for continentalness, or null for the raw base height
+	 * @return The column's natural height and the shaped fields it read
+	 */
+	static FORCEINLINE FVoxelTerrainColumnSample SampleTerrainColumn(
+		float X,
+		float Y,
+		const FWorldModeTerrainParams& BaseParams,
+		const FVoxelNoiseParams& NoiseParams,
+		const FVoxelBiomeSnapshot* BiomeSnapshot)
+	{
+		FVoxelTerrainColumnSample Sample;
+		if (BiomeSnapshot && BiomeSnapshot->bEnableErosion)
+		{
+			// The erosion's tables at the column: the height scale's multiplier and the ridge weight
+			Sample.Erosion = SampleErosion(X, Y, NoiseParams.Seed, *BiomeSnapshot);
+			const float ErosionScale = FVoxelCurveBake::Eval(BiomeSnapshot->BakedErosionHeightScale, Sample.Erosion, 1.0f);
+			const float Ridge = FVoxelCurveBake::Eval(BiomeSnapshot->BakedErosionRidge, Sample.Erosion, 0.0f);
+
+			// The terrain noise as the world configures it (N0), its ridged form (N1), or the lerp N0 + Ridge (N1 - N0);
+			// only the forms the weight needs are evaluated
+			float NoiseValue;
+			if (Ridge <= 0.0f)
+			{
+				NoiseValue = SampleTerrainNoise2D(X, Y, NoiseParams);
+			}
+			else
+			{
+				FVoxelNoiseParams RidgedParams = NoiseParams;
+				RidgedParams.bRidged = true;
+				const float Ridged = SampleTerrainNoise2D(X, Y, RidgedParams);
+				if (Ridge >= 1.0f)
+				{
+					NoiseValue = Ridged;
+				}
+				else
+				{
+					const float Plain = SampleTerrainNoise2D(X, Y, NoiseParams);
+					NoiseValue = Plain + Ridge * (Ridged - Plain);
+				}
+			}
+
+			// The shape curve, weighted by the erosion's shape weight
+			if (BiomeSnapshot->bEnableNoiseShape)
+			{
+				const float ShapeWeight = FVoxelCurveBake::Eval(BiomeSnapshot->BakedErosionShapeWeight, Sample.Erosion, 1.0f);
+				NoiseValue = ApplyNoiseShape(NoiseValue, ShapeWeight, *BiomeSnapshot);
+			}
+
+			// SeaLevel + (BaseHeight + Offset) + N * ((HeightScale * ContScale) * ErosionScale)
+			FWorldModeTerrainParams EffectiveParams =
+				ComputeEffectiveTerrainParams(X, Y, BaseParams, NoiseParams, BiomeSnapshot, Sample.Continentalness);
+			EffectiveParams.HeightScale *= ErosionScale;
+			Sample.Height = NoiseToTerrainHeight(NoiseValue, EffectiveParams);
+			return Sample;
+		}
+		float NoiseValue = SampleTerrainNoise2D(X, Y, NoiseParams);
+		if (BiomeSnapshot && BiomeSnapshot->bEnableNoiseShape)
+		{
+			// With no erosion field the shape weight is 1 everywhere: the whole curve
+			NoiseValue = ApplyNoiseShape(NoiseValue, 1.0f, *BiomeSnapshot);
+		}
+		const FWorldModeTerrainParams EffectiveParams =
+			ComputeEffectiveTerrainParams(X, Y, BaseParams, NoiseParams, BiomeSnapshot, Sample.Continentalness);
+		Sample.Height = NoiseToTerrainHeight(NoiseValue, EffectiveParams);
+		return Sample;
+	}
 
 	/**
 	 * Convert terrain noise to height.
@@ -289,8 +413,9 @@ public:
 	 * stays in sync as height-affecting features are added (add a feature -> update it here, next to
 	 * NoiseToTerrainHeight / ComputeEffectiveTerrainParams).
 	 *
-	 * Accounts for the base noise amplitude (BaseHeight ± HeightScale) AND continentalness (height
-	 * offset range + max scale multiplier). The returned range is a conservative superset that CONTAINS
+	 * Accounts for the base noise amplitude (BaseHeight ± HeightScale), continentalness (height
+	 * offset range + max scale multiplier) and the gain of the erosion field's height scale and the noise shape curve
+	 * (FVoxelBiomeSnapshot::GetTerrainNoiseGain). The returned range is a conservative superset that CONTAINS
 	 * every value the generator can produce at any (X,Y), so culling to it can never remove a chunk that
 	 * holds real terrain. Callers add their own per-chunk buffer for meshing / edit slack.
 	 *

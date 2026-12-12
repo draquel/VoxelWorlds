@@ -74,6 +74,16 @@ ranges with sharp ridges and wide valleys; the continentalness height-scale curv
   lowers `BaseHeight` to keep its sea level.
 - Tests: `VoxelWorlds.Noise.Ridged` checks the range, the double reference and the split origin; GPU and CPU agree in
   `GPUvsCPUClimateShapingParity`.
+- **Per region.** With the biome configuration's erosion field (`WORLD_MODES.md`, "Relief per region") the height
+  reads the terrain noise in both forms, the world's and the ridged one, and blends them by the erosion's ridge weight,
+  so a world that is not ridged has ridged ground where the field is high (the default ridge curve: from erosion 0.7
+  up). The ridged form is the terrain's own parameters with `bRidged` forced on (`FInfinitePlaneWorldMode`, the shader's
+  `GpuHeightmapHeightAt` with `NoiseRidged` 1), so the two forms sample the same points.
+- **Creases (G378).** The heightmap samples the noise on the plane z = 0, a lattice plane at every octave. On lattice
+  lines in it the Simplex value is 0 over long runs, and the ridged octave turns such a line into a straight crease: a
+  kink in the slope with no step in the height, on the CPU and the GPU alike. It has been so since the ridged form came;
+  the region blend makes it reachable on any heightmap world with the field. Whether to change it is D235 (the terrain
+  variety plan's section 5).
 
 ## How it samples
 

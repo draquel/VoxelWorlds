@@ -26,6 +26,7 @@ lazily with no lock, and the first queries of several map tile tasks at once cra
 | `BiomeID`, `Name` | the ID written into each voxel's `BiomeID` (the blend's leading biome) |
 | `TemperatureRange`, `MoistureRange` | the biome's box in climate space, each in [-1, 1] |
 | `ContinentalnessRange` | a gate: -1 deep ocean, 0 coastline, 1 continental interior (default the full range) |
+| `ErosionRange` | a gate on the erosion field: -1 gentle ground, 1 rugged (default the full range); read only on a world whose configuration has the field (`bEnableErosion`), ignored elsewhere |
 | `SurfaceMaterial`, `SubsurfaceMaterial`, `DeepMaterial` | by depth under the terrain surface |
 | `SurfaceDepth`, `SubsurfaceDepth` | the depths, in voxels, where the surface and subsurface layers end (1 and 4) |
 | `UnderwaterSurfaceMaterial`, `UnderwaterSubsurfaceMaterial` | used where the column's terrain is under the sea |
@@ -44,6 +45,18 @@ lazily with no lock, and the first queries of several map tile tasks at once cra
 - Continentalness (`bEnableContinentalness`): two curves, `ContinentalnessHeightCurve` (a height offset) and
   `ContinentalnessHeightScaleCurve` (a multiplier on the height scale), baked to 32 samples, which turn the field into
   oceans, coasts and inland heights. `ScaleContinentalnessHeights` rescales the offsets (used for planets).
+  - **The fine bake** (`bFineContinentalnessCurves`, off by default): the two curves baked to 256 samples
+    (`VOXELGEN_FINE_CURVE_SAMPLES`) in place of 32, so a step in a curve can be an eighth as wide (the terrain variety
+    plan's T3). The 32-sample path is unchanged (`CONTINENTALNESS_CURVE_SAMPLE_COUNT`, the density shader's two
+    32-float arrays); with the fine bake the shader reads the curves from the curve tables (`GPU_PIPELINE.md`). It
+    changes the terrain a little everywhere, so it adds a term to the save fingerprint; it is a table's size and
+    applies on every world kind, a planet included.
+- The erosion field and the shape curve (the terrain variety plan's T3; `WORLD_MODES.md`, "Relief per region"), beside
+  continentalness: `bEnableErosion` with `ErosionNoiseFrequency` (0.00001), `ErosionSeedOffset` (3456),
+  `bEqualizeErosion` (on) and three curves over the field, `ErosionHeightScaleCurve`, `ErosionRidgeCurve` and
+  `ErosionShapeWeightCurve`; `bEnableNoiseShape` with `NoiseShapeCurve`. The four curves are always baked to 256 samples
+  (`RebuildBakedCurves`). Heightmap worlds only: a planet ignores them, and the world configuration's settings check
+  warns. Off by default.
 - Height rules (`bEnableHeightMaterials`, `HeightMaterialRules`): `FHeightMaterialRule` puts a material between
   `MinHeight` and `MaxHeight` (world Z on a heightmap, altitude on a planet), at the surface only or down to
   `MaxDepthBelowSurface`, by `Priority` (snow on peaks, rock at altitude).
@@ -147,7 +160,15 @@ On the planet, latitude and the lapse rate cool most of the land, so the hot bio
 (temperature, moisture, continentalness) point:
 
 1. **Continentalness gate.** A biome whose continentalness range lies further than the blend width away is excluded;
-   inside the width a smoothstep fades it in.
+   inside the width a smoothstep fades it in. On a world with the erosion field (`bEnableErosion`) the biome's
+   `ErosionRange` gates it the same way at the column's erosion, the two factors multiplied
+   (`FBiomeDefinition::GetErosionSignedDistance`); without the field the erosion is not read and the blend is the one
+   before biomes had an erosion range, bit for bit (`Biome.ErosionRange.OffIgnoresRange`, `.Gates`). The CPU's callers
+   pass the column's erosion (`GetBiomeBlend`'s fourth argument, which the snapshot's form takes with no default); a
+   planet's callers take the blend without it (`FVoxelBiomeSnapshot::GetBiomeBlendWithoutErosion`), and the shader's
+   `SampleGpuBiomeBlend` (`BiomeMaterial.ush`) reads the range from the biome's fifth float4 behind `ErosionEnabled`.
+   `SelectBiome` and `SelectBiomeID` take no erosion and do not honour a biome's erosion range: a reader that must agree
+   with generation calls `GetBiomeBlend`.
 2. **Climate weight.** The signed distance from the point to the biome's temperature-moisture box, smoothstepped over
    plus or minus the blend width.
 3. **Priority.** The product of the two is multiplied by the priority boost.
