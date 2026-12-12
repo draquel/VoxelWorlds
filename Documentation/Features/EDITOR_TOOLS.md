@@ -37,8 +37,10 @@ All user-facing surfaces are thin shells over one core, so adding a visualizatio
 
 ### Built-in fields
 
-`Height`, `Slope`, `SurfaceMaterial`, `Biome`, `Temperature`, `Moisture`, `Continentalness`,
-`CavePresence`. Scalars use a heatmap ramp (Height auto-ranges for contrast); `SurfaceMaterial` uses
+`Height`, `Slope`, `SurfaceMaterial`, `Biome`, `Temperature`, `Moisture`, `Continentalness`, `Erosion`,
+`CavePresence`. `Erosion` is the value generation reads (`FInfinitePlaneWorldMode::SampleErosion`, in [-1, 1]; `WORLD_MODES.md`,
+"Relief per region"): flat 0 when the biome configuration has no erosion field, and on a planet, which has none
+(`VoxelWorlds.Editor.FieldSampler.Parity` checks it against `SampleErosion`). Scalars use a heatmap ramp (Height auto-ranges for contrast); `SurfaceMaterial` uses
 the voxel material palette; `Biome` uses a distinct hashed hue; `CavePresence` is a 3D field sampled
 at `SampleZ`.
 

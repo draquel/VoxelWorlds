@@ -223,7 +223,8 @@ public:
 		const FVoxelNoiseParams& NoiseParams);
 
 	/**
-	 * The terrain height generation produces at (X,Y): base noise with continentalness applied. The one
+	 * The terrain height generation produces at (X,Y): SampleTerrainColumn's height (base noise with continentalness
+	 * applied, and the erosion field's terms and the shape curve where the biome configuration turns them on). The one
 	 * analytic height for code that runs off the chunk manager's world mode (POI placement and the pad
 	 * conditioner, which must stay pure and thread-safe); GetTerrainHeightAt wraps it.
 	 *

@@ -50,7 +50,7 @@ int ContinentalnessSeed;
 float ContinentalnessFrequency;
 int ContinentalnessEqualize;    // UVoxelBiomeConfiguration::bEqualizeContinentalness (ClimateShaping.ush)
 int ContinentalnessCurveSamples;         // 32: the two arrays below; VOXELGEN_FINE_CURVE_SAMPLES: the curve tables' first two
-float4 ContinentalnessHeightCurve[8];    // 32 floats packed into 8 float4s
+float4 ContinentalnessHeightCurve[8];    // The 32-sample bake: 32 floats packed into 8 float4s (zero with the fine bake)
 float4 ContinentalnessHeightScaleCurve[8];
 // The curve tables (TerrainRegions.ush): VOXELGEN_CURVE_TABLE_COUNT tables of VOXELGEN_FINE_CURVE_SAMPLES floats, four to a
 // float4; a stand-in when no fine or region curve is on.
@@ -690,9 +690,9 @@ void MainCS(
         // The 2D fields (terrain, continentalness, climate) sample (X, Y, 0): their origins are the corner's (X, Y, 0).
         const float3 Offset2D = float3(VoxelOffset.x, VoxelOffset.y, 0.0f);
 
-        // The column's generated height, in the CPU's order (SampleTerrainNoise2D -> NoiseToTerrainHeight -> the island ->
-        // the valleys -> the lines -> the zones -> CalculateSignedDistance -> density), with the continentalness the biome
-        // blend reuses below and the surface the lines leave at this column (the band's material and depth, the caves'
+        // The column's generated height, in the CPU's order (SampleTerrainColumn -> the island -> the valleys -> the lines
+        // -> the zones -> CalculateSignedDistance -> density), with the continentalness and the erosion the biome blend
+        // reuses below and the surface the lines leave at this column (the band's material and depth, the caves'
         // minimum depth).
         const int2 Column = int2(VoxelCoord.xy);
         float ContinentalnessValue;

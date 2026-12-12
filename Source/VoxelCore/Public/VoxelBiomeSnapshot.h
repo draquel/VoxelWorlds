@@ -46,10 +46,10 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	/** Mirrors UVoxelBiomeConfiguration::ContinentalnessNoiseFrequency. */
 	float ContinentalnessNoiseFrequency = 0.00002f;
 
-	/** Baked continentalness→height-offset curve samples (evenly spaced over [-1,1]). */
+	/** Baked continentalness→height-offset curve samples (evenly spaced over [-1,1]; 32, or 256 with the fine bake). */
 	TArray<float> BakedHeightCurve;
 
-	/** Baked continentalness→HeightScale-multiplier curve samples (evenly spaced over [-1,1]). */
+	/** Baked continentalness→HeightScale-multiplier curve samples (evenly spaced over [-1,1]; 32, or 256 with the fine bake). */
 	TArray<float> BakedHeightScaleCurve;
 
 	// ==================== Erosion (relief per region, D225) ====================

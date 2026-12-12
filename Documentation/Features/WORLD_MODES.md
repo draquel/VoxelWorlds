@@ -349,8 +349,9 @@ float BaseHeight = 0.0f;         // additional offset
 
 The terrain noise at (X, Y, 0) gives the height, `SeaLevel + BaseHeight + Noise * HeightScale`
 (`NoiseToTerrainHeight`, unclamped, as the GPU's `WorldModeSDF.ush`), with continentalness's offset and scale
-multiplier when the biome configuration enables it (`ComputeEffectiveTerrainParams`, `BIOME_SYSTEM.md`), then the
-conditioning lines and zones. The density is the signed distance to that height:
+multiplier when the biome configuration enables it (`ComputeEffectiveTerrainParams`, `BIOME_SYSTEM.md`) and the erosion
+field's terms and the shape curve where it turns them on ("Relief per region" below; the one function is
+`SampleTerrainColumn`), then the conditioning lines and zones. The density is the signed distance to that height:
 
 ```cpp
 float FInfinitePlaneWorldMode::GetDensityAt(const FVector& WorldPos, int32 LODLevel, float NoiseValue) const
@@ -981,6 +982,84 @@ writes them from a control file's `terrain_shape.relief3d`.
 
 ---
 
+## Relief per region
+
+A heightmap world can have gentle ground, rugged ground and terraced ground side by side (the terrain variety plan's
+T3, `Documentation/TERRAIN_VARIETY_PLAN.md` at the project root, section 6.4, D225, D234). The settings sit on the
+world's biome configuration beside continentalness (`BIOME_SYSTEM.md`), each off by default; a configuration with all
+three off generates the bits it did.
+
+- **The erosion field** (`bEnableErosion`). A second field beside continentalness: a 2-octave Simplex field
+  (`FVoxelNoise::MakeFieldParams`, seed the world's plus `ErosionSeedOffset`, 3456; `ErosionNoiseFrequency`, 0.00001)
+  at (X, Y, 0), equalised through the climate fields' CDF when `bEqualizeErosion` (on by default), so a band of its
+  [-1, 1] is that share of the world (`FInfinitePlaneWorldMode::SampleErosion`, `FVoxelBiomeSnapshot::ShapeErosion`).
+  It reads neither the height nor the climate nor the biomes, so nothing is circular (D225). Three curves over it: the
+  height scale multiplier (`ErosionHeightScaleCurve`; default keys (-1, 0.35), (0, 1), (1, 1.6): gentle under 1, rugged
+  over it), the ridge weight (`ErosionRidgeCurve`; (-1, 0), (0.2, 0), (0.7, 1), (1, 1): 0 the terrain noise as the
+  world sets it, 1 its ridged form, between them a blend) and the shape weight (`ErosionShapeWeightCurve`; (-1, 1),
+  (1, 1): how far the shape curve acts, D234).
+- **The shape curve** (`bEnableNoiseShape`, `NoiseShapeCurve`). The hill noise's value, in [-1, 1], through a curve
+  before it is scaled into a height: steps in the curve give terraces and mesas. The default keys (-1, -1), (1, 1) are
+  the identity, so terraces come from a world's own curve. The output is not clamped: a curve may reach past [-1, 1].
+- **The tables.** The four curves are always baked to 256 samples over [-1, 1] (`VOXELGEN_FINE_CURVE_SAMPLES`, sample i
+  at -1 + 2 i / 255; `FVoxelCurveBake::Bake`): a height scale sample is clamped to at least 0, a ridge or shape weight
+  sample to [0, 1], the shape's samples are left as they are, and a curve with no keys bakes to its identity (1, 0, 1,
+  the input). The lookup (`FVoxelCurveBake::Eval`) clamps its input to [-1, 1] and lerps between neighbouring samples,
+  so a key falling between two samples is spread over one sample's spacing (2/255).
+- **The height.** One function makes a heightmap column's natural height,
+  `FInfinitePlaneWorldMode::SampleTerrainColumn`, called by every CPU reader (the plane's `SampleTerrainHeight`, the
+  island's height before its falloff, a chunk's column pass `FVoxelColumnHeights`, the valley network's ground), and
+  the density shader's `GpuHeightmapHeightAt` makes the same operations in the same order (`GPU_PIPELINE.md`; a world
+  with neither the field nor the shape gets the shader's variant without them, its height step the one from before
+  them, "The variant"):
+  1. C, the shaped continentalness, and its height offset and scale (`ComputeEffectiveTerrainParams`).
+  2. E, the shaped erosion (0 with the field off), and the three tables at E: EroScale, Ridge and Weight (1, 0 and 1
+     with the field off).
+  3. N0, the terrain noise as the world configures it, and N1, the same noise with the ridged flag forced on: N is N0
+     where Ridge is 0 or less, N1 where it is 1 or more, else N0 + Ridge (N1 - N0); only the forms needed are
+     evaluated.
+  4. With the shape curve on, N + Weight (Shape(N) - N) (`ApplyNoiseShape`; skipped where Weight is 0 or less).
+  5. SeaLevel + (BaseHeight + Offset) + N ((HeightScale x ContScale) x EroScale); with the field off the last
+     multiplication is not made.
+
+  Then, as before, the island's falloff, the valleys, the conditioning lines and zones. With the field and the shape
+  off the function runs the operations it ran before either existed (`Generation.TerrainRegions.OffIsFree`).
+- **The bounds.** `GetTerrainHeightBounds` multiplies the noise's amplitude by the snapshot's gain
+  (`FVoxelBiomeSnapshot::GetTerrainNoiseGain`: the height scale table's largest sample with the field on, times the
+  shape table's largest magnitude when that is over 1 with the shape on; exactly 1 with both off, when the
+  multiplication is skipped), so the bounds still hold every height the generator can make
+  (`Generation.TerrainRegions.Bounds`).
+- **A biome's range of the field** (`FBiomeDefinition::ErosionRange`, default the whole field): it gates the biome's
+  weight as its continentalness range does, and only on a world with the field (`BIOME_SYSTEM.md`, "Selection and
+  blend"), so a rugged region can be a rock biome.
+- **What reads it.** The height's readers (the far field, the map, the surface queries, POI placement and the pads,
+  the roads, the valleys, the hydrology) read the height above, so they read the new terms with no change of their own.
+  The erosion value travels with the height where a biome is chosen: `FVoxelColumnHeights::Erosion` for a chunk's
+  blend, `FVoxelClimateSample::Erosion` from `FVoxelSurfaceQuery::QueryClimateAt`, and the surface conditions and the
+  surface material mix sample it as generation does (`Biome.ErosionRange.ClimateMatchesGeneration`). The editor's
+  field viewer has an `Erosion` field (`EDITOR_TOOLS.md`) and `voxel.World.HeightProfile` logs `cont=` and, on a world
+  with the field, `ero=` at each point.
+- **The world kinds.** Erosion and the shape curve act where the height is this function: the plane and the island,
+  smooth or cubic (a block world shares the function). A planet ignores them: `FSphericalPlanetWorldMode` and the
+  shader's planet branch read neither, the biome blend on a planet reads no erosion range
+  (`FVoxelBiomeSnapshot::GetBiomeBlendWithoutErosion`), and the world configuration's settings check
+  (`CollectSettingsWarnings`) adds one warning naming what is on and ignored. The fine bake of the continentalness curves (`BIOME_SYSTEM.md`) is a table's size and applies to
+  every world kind.
+- **Saves.** The fingerprint gains `TerrainRegions=1:<hash>` (`UVoxelBiomeConfiguration::DescribeTerrainRegions`: the
+  fine bake on every world; the field's settings and its three tables' hash, and the shape table's hash, on a heightmap
+  world only, so turning them on for a planet refuses no save). `GenerationVersion` does not move.
+- **Tuning.** A shape curve's step is in the hill noise's units, so its height in metres follows the local height scale
+  (continentalness's and the erosion's multipliers): on the plan's candidate world one curve gave 26 m cliffs where
+  continentalness was high and 5 m benches where it was low. The candidate's final curve, twenty levels 0.1 of the noise
+  apart with risers 0.03 wide, gave steps of 7 to 13 m; its values are in the plan's section 9 (T3) and the shots in
+  `Documentation/TerrainVariety/` (`t3_*`).
+- **Known.** Where the ridge weight is over 0 the ridged form's straight creases along the noise's lattice lines show
+  (G378; older than T3, made reachable in every rugged region by the default ridge curve). The cost against the plan's
+  budget is G377: about 0.2 ms more a chunk on the CPU with the field on, +20 % of the cheapest chunk (the heightmap
+  alone) and, by arithmetic, 1 to 4 % of a full one.
+
+---
+
 ## Mode parity
 
 The heightmap modes have every planet feature that is not tied to the sphere (world modes review §23, milestones
@@ -1015,7 +1094,8 @@ local solar clock.
 
 `Shaders/Private/GenerateVoxelDensity.usf` mirrors the CPU generator for every mode (`GPU_PIPELINE.md`):
 
-- **InfinitePlane:** the terrain noise at the chunk's noise origin plus the voxel's offset, continentalness,
+- **InfinitePlane:** the terrain noise at the chunk's noise origin plus the voxel's offset, continentalness, the
+  erosion field's terms and the shape curve ("Relief per region", `TerrainRegions.ush`),
   `NoiseToTerrainHeight` (`WorldModeSDF.ush`), the conditioning lines and zones, then the signed distance to that height. Then, in
   the CPU's order, the biome blend, the caves (`GpuCaveCarve`), materials, height rules, the cave-wall override and
   ores.

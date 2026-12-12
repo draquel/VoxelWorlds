@@ -40,8 +40,8 @@ namespace VoxelColumnHeightsPrivate
 		FORCEINLINE float Height(const FVector& WorldPos, float& OutContinentalness, float& OutErosion, FuncType&& ValleysAndLines) const
 		{
 			// The column's natural height, shared with the analytic surface query (the modes' own height) so spawn,
-			// nav and POI placement match this generated surface. The sampled continentalness is kept for the biome
-			// blend; the island's edge falloff composes on the height (FIslandBowlWorldMode::ComposeTerrainHeight),
+			// nav and POI placement match this generated surface. The sampled continentalness and erosion are kept for
+			// the biome blend; the island's edge falloff composes on the height (FIslandBowlWorldMode::ComposeTerrainHeight),
 			// as its analytic height does.
 			const FVoxelTerrainColumnSample Column = FInfinitePlaneWorldMode::SampleTerrainColumn(
 				WorldPos.X, WorldPos.Y, TerrainParams, Request.NoiseParams, &BiomeSnapshot);

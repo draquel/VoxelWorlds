@@ -52,8 +52,9 @@ float FIslandBowlWorldMode::GetTerrainHeightAt(
 		return GetSeabedHeight(GetDistancePastEdge(X, Y, IslandParams), IslandParams);
 	}
 
-	// The natural height: the terrain noise with continentalness modulation, the SAME single source of truth as
-	// InfinitePlane (internal oceans/mountains); then the island edge falloff. The two compose: continentalness
+	// The natural height: the terrain noise with continentalness modulation (and the erosion field's terms and the shape
+	// curve where the biome configuration turns them on), the SAME single source of truth as InfinitePlane
+	// (FInfinitePlaneWorldMode::SampleTerrainColumn: internal oceans/mountains); then the island edge falloff. The two compose: continentalness
 	// shapes the terrain inside the island, the falloff fades it toward EdgeHeight at the world edge. Matches generation.
 	const float BaseTerrainHeight =
 		FInfinitePlaneWorldMode::SampleTerrainColumn(X, Y, TerrainParams, NoiseParams, &BiomeSnapshot).Height;

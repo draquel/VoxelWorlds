@@ -266,8 +266,9 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	// Get biome configuration (may be null if biomes disabled)
 	const UVoxelBiomeConfiguration* BiomeConfig = Request.BiomeConfiguration;
 
-	// Hoisted continentalness snapshot for the columns' height modulation (plain data; ComputeEffectiveTerrainParams
-	// takes this instead of the UObject) and the climate's shaping in the loop.
+	// Hoisted biome snapshot for the columns' heights (plain data; FInfinitePlaneWorldMode::SampleTerrainColumn takes
+	// this instead of the UObject: continentalness, and the erosion field and the shape curve where they are on) and the
+	// climate's shaping in the loop.
 	const FVoxelBiomeSnapshot BiomeSnapshot = FVoxelBiomeSnapshot::FromConfig(BiomeConfig);
 
 	// Set up biome noise parameters from configuration

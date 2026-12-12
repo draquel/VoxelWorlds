@@ -226,7 +226,7 @@ FVoxelValleyGround FVoxelValleyGround::FromConfig(const UVoxelWorldConfiguration
 	const FWorldModeTerrainParams Terrain = FVoxelWorldModeFactory::MakeTerrainParams(Config);
 	const bool bIsland = Config.WorldMode == EWorldMode::IslandBowl;
 	const FIslandBowlParams Island = bIsland ? FVoxelWorldModeFactory::MakeIslandParams(Config) : FIslandBowlParams();
-	// The world mode's natural height (FInfinitePlaneWorldMode::SampleTerrainHeight, the island's falloff composed on
+	// The world mode's natural height (FInfinitePlaneWorldMode::SampleTerrainColumn's, the island's falloff composed on
 	// it), from plain values captured by copy: the valleys are not in it.
 	Ground.Height = [Terrain, Noise, Biome, bIsland, Island](double X, double Y) -> double
 	{
