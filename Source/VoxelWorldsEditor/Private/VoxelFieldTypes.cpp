@@ -380,6 +380,25 @@ void FVoxelFieldRegistry::EnsureBuiltinsRegistered()
 		RegisterField(F);
 	}
 
+	// --- Erosion ([-1,1]; flat 0 when the biome config has no erosion field, and on a planet, which has none) ---
+	{
+		FVoxelEditorField F;
+		F.Id = TEXT("Erosion");
+		F.DisplayName = LOCTEXT("FieldErosion", "Erosion");
+		F.Kind = EVoxelFieldKind::Scalar2D;
+		F.DisplayMin = -1.0f;
+		F.DisplayMax = 1.0f;
+		F.RampLow = FLinearColor(0.35f, 0.55f, 0.30f);   // low erosion -> green
+		F.RampHigh = FLinearColor(0.60f, 0.40f, 0.30f);  // high erosion -> rust
+		F.Sample = [](const FVoxelFieldSampleContext& C, double X, double Y, double /*Z*/)
+		{
+			// The value generation reads (FInfinitePlaneWorldMode::SampleErosion; 0 with the field off). A planet generates no erosion.
+			return C.bPlanet ? 0.0f
+				: FInfinitePlaneWorldMode::SampleErosion(static_cast<float>(X), static_cast<float>(Y), C.GetSeed(), C.BiomeSnapshot);
+		};
+		RegisterField(F);
+	}
+
 	// --- Cave presence (3D carve density [0,1] at SampleZ) ---
 	{
 		FVoxelEditorField F;

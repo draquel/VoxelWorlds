@@ -43,7 +43,7 @@ bool FBiomeSnapshotParityTest::RunTest(const FString& Parameters)
 			for (float C = -1.0f; C <= 1.0f; C += 0.25f)
 			{
 				const FBiomeBlend A = Config->GetBiomeBlend(T, M, C);
-				const FBiomeBlend B = Snapshot.GetBiomeBlend(T, M, C);
+				const FBiomeBlend B = Snapshot.GetBiomeBlendWithoutErosion(T, M, C);
 
 				bool bEqual = (A.BiomeCount == B.BiomeCount);
 				for (int32 i = 0; bEqual && i < A.BiomeCount; ++i)
@@ -263,7 +263,7 @@ bool FBiomeErosionRangeOffIgnoresRangeTest::RunTest(const FString& Parameters)
 			for (float C = -1.0f; C <= 1.0f; C += 0.25f)
 			{
 				const FBiomeBlend Reference = Defaults->GetBiomeBlend(T, M, C);
-				Mismatches += SameBlend(DefaultsSnapshot.GetBiomeBlend(T, M, C), Reference) ? 0 : 1;
+				Mismatches += SameBlend(DefaultsSnapshot.GetBiomeBlendWithoutErosion(T, M, C), Reference) ? 0 : 1;
 				for (const float E : { -1.0f, -0.6f, -0.2f, 0.0f, 0.4f, 0.7f, 1.0f })
 				{
 					Mismatches += SameBlend(WithRanges->GetBiomeBlend(T, M, C, E), Reference) ? 0 : 1;

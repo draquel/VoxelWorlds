@@ -733,17 +733,21 @@ EDataValidationResult UVoxelBiomeConfiguration::IsDataValid(FDataValidationConte
 			Context.AddWarning(FText::FromString(FString::Printf(
 				TEXT("Biome '%s' has invalid continentalness range (min > max)."), *Biome.Name)));
 		}
-		if (Biome.ErosionRange.X > Biome.ErosionRange.Y)
+		// A biome's erosion range is ignored without the erosion field, so it is checked only with bEnableErosion
+		if (bEnableErosion)
 		{
-			Context.AddWarning(FText::FromString(FString::Printf(
-				TEXT("Biome '%s' has invalid erosion range (min > max)."), *Biome.Name)));
-		}
-		else if (Biome.ErosionRange.X > 1.0 || Biome.ErosionRange.Y < -1.0)
-		{
-			// The erosion field lies in [-1, 1]: a range wholly outside it holds no column
-			Context.AddWarning(FText::FromString(FString::Printf(
-				TEXT("Biome '%s' has an erosion range (%.2f..%.2f) outside the field's -1..1: no erosion value reaches it."),
-				*Biome.Name, Biome.ErosionRange.X, Biome.ErosionRange.Y)));
+			if (Biome.ErosionRange.X > Biome.ErosionRange.Y)
+			{
+				Context.AddWarning(FText::FromString(FString::Printf(
+					TEXT("Biome '%s' has invalid erosion range (min > max)."), *Biome.Name)));
+			}
+			else if (Biome.ErosionRange.X > 1.0 || Biome.ErosionRange.Y < -1.0)
+			{
+				// The erosion field lies in [-1, 1]: a range wholly outside it holds no column
+				Context.AddWarning(FText::FromString(FString::Printf(
+					TEXT("Biome '%s' has an erosion range (%.2f..%.2f) outside the field's -1..1: no erosion value reaches it."),
+					*Biome.Name, Biome.ErosionRange.X, Biome.ErosionRange.Y)));
+			}
 		}
 	}
 

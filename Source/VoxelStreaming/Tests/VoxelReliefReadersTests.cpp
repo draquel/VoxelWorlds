@@ -1607,10 +1607,10 @@ namespace VoxelReliefFarFieldTest
 	uint8 UndersideMaterial(const FVoxelFarFieldSurface& Surface, double X, double Y, float Height)
 	{
 		const FVoxelBiomeSnapshot& Biomes = Surface.Biomes;
-		float Temperature = 0.0f, Moisture = 0.0f, Continentalness = 0.0f;
+		float Temperature = 0.0f, Moisture = 0.0f, Continentalness = 0.0f, Erosion = 0.0f;
 		FVoxelSurfaceQuery::SampleHeightmapClimate(static_cast<float>(X), static_cast<float>(Y), Height, Surface.WorldSeed, Biomes,
-			Temperature, Moisture, Continentalness);
-		const FBiomeBlend Blend = Biomes.GetBiomeBlend(Temperature, Moisture, Continentalness);
+			Temperature, Moisture, Continentalness, &Erosion);
+		const FBiomeBlend Blend = Biomes.GetBiomeBlend(Temperature, Moisture, Continentalness, Erosion);
 		const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(FVector(static_cast<float>(X), static_cast<float>(Y), Height), Surface.VoxelSize),
 			Surface.WorldSeed);
 		const uint8 Material = Biomes.GetBlendedMaterial(Blend, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS, Dither);

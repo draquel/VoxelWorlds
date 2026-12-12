@@ -252,11 +252,11 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	 * With bEnableErosion each biome's ErosionRange gates its weight at Erosion; without it Erosion is not read.
 	 * @param Temperature Normalized temperature (-1 to 1)
 	 * @param Moisture Normalized moisture (-1 to 1)
-	 * @param Continentalness Normalized continentalness (-1 to 1)
+	 * @param Continentalness Normalized continentalness (-1 to 1) (no default: a caller states the erosion it means, so it states this too)
 	 * @param Erosion The column's erosion (FInfinitePlaneWorldMode::SampleErosion; 0 with the field off)
 	 * @return The blend
 	 */
-	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness = 0.0f, float Erosion = 0.0f) const
+	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness, float Erosion) const
 	{
 		return ComputeBiomeBlend(Biomes, BiomeBlendWidth, Temperature, Moisture, Continentalness, Erosion, bEnableErosion);
 	}

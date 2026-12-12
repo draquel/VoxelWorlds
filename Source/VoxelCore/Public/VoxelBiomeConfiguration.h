@@ -428,7 +428,8 @@ public:
 
 	/**
 	 * Select the appropriate biome for given climate values.
-	 * Uses simple priority-based selection (first matching biome wins).
+	 * Uses simple priority-based selection (first matching biome wins). It takes no erosion, so it does not honour a
+	 * biome's ErosionRange: a reader that must agree with generation calls GetBiomeBlend.
 	 * @param Temperature Normalized temperature (-1 to 1)
 	 * @param Moisture Normalized moisture (-1 to 1)
 	 * @param Continentalness Normalized continentalness (-1 to 1), default 0 for backward compat
@@ -437,7 +438,8 @@ public:
 	const FBiomeDefinition* SelectBiome(float Temperature, float Moisture, float Continentalness = 0.0f) const;
 
 	/**
-	 * Select the biome ID for given climate values.
+	 * Select the biome ID for given climate values. It takes no erosion, so it does not honour a biome's ErosionRange:
+	 * a reader that must agree with generation calls GetBiomeBlend.
 	 * @param Temperature Normalized temperature (-1 to 1)
 	 * @param Moisture Normalized moisture (-1 to 1)
 	 * @param Continentalness Normalized continentalness (-1 to 1), default 0 for backward compat

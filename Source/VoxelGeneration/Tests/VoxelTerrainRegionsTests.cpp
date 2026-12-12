@@ -822,7 +822,8 @@ bool FVoxelTerrainRegionsPlanetIgnoresTest::RunTest(const FString& Parameters)
 //
 // - Biome.ErosionRange.ClimateMatchesGeneration: on the regions plane with three biomes, one to a part of the erosion
 //   field, the dominant biome the CPU generator writes in each column of a chunk is the climate query's at that column,
-//   and the query's erosion is SampleErosion's.
+//   and the query's erosion is SampleErosion's; the surface conditions' and the material mix's biome at the column are
+//   the generated dominant biome too.
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelErosionRangeClimateMatchesGenerationTest,
@@ -857,6 +858,8 @@ bool FVoxelErosionRangeClimateMatchesGenerationTest::RunTest(const FString& Para
 	int32 Columns = 0;
 	int32 BiomeMismatches = 0;
 	int32 ErosionMismatches = 0;
+	int32 ConditionsBiomeMismatches = 0;
+	int32 MixBiomeMismatches = 0;
 	TSet<uint8> Seen;
 	for (int32 Y = 0; Y < ChunkSize; ++Y)
 	{
@@ -874,6 +877,16 @@ bool FVoxelErosionRangeClimateMatchesGenerationTest::RunTest(const FString& Para
 			BiomeMismatches += Climate.BiomeID == Generated ? 0 : 1;
 			ErosionMismatches += SameBits(Climate.Erosion, FInfinitePlaneWorldMode::SampleErosion(static_cast<float>(Column.X),
 				static_cast<float>(Column.Y), Request.NoiseParams.Seed, Snapshot)) ? 0 : 1;
+			// The surface conditions' and the material mix's biome at the column's generated height, with no sea and no conditioning
+			const float Height = FVoxelSurfaceQuery::GetSurfaceHeight(Mode, static_cast<float>(Column.X), static_cast<float>(Column.Y), Request.NoiseParams);
+			uint8 ConditionsMaterial = 0;
+			uint8 ConditionsBiome = 0;
+			FVoxelSurfaceQuery::QuerySurfaceConditions(static_cast<float>(Column.X), static_cast<float>(Column.Y), Height, Request.VoxelSize,
+				Snapshot, Request.NoiseParams.Seed, false, 0.0f, ConditionsMaterial, ConditionsBiome);
+			const FVoxelSurfaceMaterialMix Mix = FVoxelSurfaceQuery::QuerySurfaceMaterialMix(static_cast<float>(Column.X), static_cast<float>(Column.Y),
+				Height, Snapshot, Request.NoiseParams.Seed, false, 0.0f);
+			ConditionsBiomeMismatches += ConditionsBiome == Generated ? 0 : 1;
+			MixBiomeMismatches += Mix.BiomeID == Generated ? 0 : 1;
 			Seen.Add(Generated);
 			++Columns;
 		}
@@ -883,6 +896,8 @@ bool FVoxelErosionRangeClimateMatchesGenerationTest::RunTest(const FString& Para
 	TestTrue(TEXT("the chunk crosses at least two of the erosion ranges (two biomes)"), Seen.Num() >= 2);
 	TestEqual(TEXT("columns whose generated biome is not the climate query's"), BiomeMismatches, 0);
 	TestEqual(TEXT("columns whose climate erosion is not SampleErosion's"), ErosionMismatches, 0);
+	TestEqual(TEXT("columns whose surface conditions' biome is not the generated one"), ConditionsBiomeMismatches, 0);
+	TestEqual(TEXT("columns whose material mix's biome is not the generated one"), MixBiomeMismatches, 0);
 	return true;
 }
 
