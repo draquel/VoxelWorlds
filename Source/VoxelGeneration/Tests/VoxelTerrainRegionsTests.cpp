@@ -901,4 +901,138 @@ bool FVoxelErosionRangeClimateMatchesGenerationTest::RunTest(const FString& Para
 	return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// The cost of the region terms on the CPU.
+//
+// - Generation.TerrainRegions.Timing: the same 64 chunks of the steep plane's terrain with continentalness on, five
+//   passes each, with the region settings off, erosion alone, the shape alone and everything (the fine bake of the
+//   continentalness curves included); logs "[RegionTiming] <setting> median_ms=<ms a chunk>" and asserts that every chunk
+//   generated and that each setting's chunks differ from the off chunks, and nothing about a time.
+// ---------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainRegionsTimingTest,
+	"VoxelWorlds.Generation.TerrainRegions.Timing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainRegionsTimingTest::RunTest(const FString& Parameters)
+{
+	namespace Requests = VoxelGenerationTestRequests;
+
+	// The four settings: continentalness on in each (frequency 0.0008, equalised, the default curves); the regions' erosion
+	// field, banded shape weight and four terraces as the parity cases set them
+	struct FSetting
+	{
+		const TCHAR* Name;
+		bool bFine;
+		bool bErosion;
+		bool bShape;
+	};
+	const FSetting Settings[] = {
+		{ TEXT("off"), false, false, false },
+		{ TEXT("erosion"), false, true, false },
+		{ TEXT("shape"), false, false, true },
+		{ TEXT("all"), true, true, true },
+	};
+	constexpr int32 SettingCount = UE_ARRAY_COUNT(Settings);
+
+	TArray<UVoxelBiomeConfiguration*> Configurations;
+	ON_SCOPE_EXIT
+	{
+		for (UVoxelBiomeConfiguration* Configuration : Configurations)
+		{
+			Configuration->RemoveFromRoot();
+		}
+	};
+	TArray<FVoxelNoiseGenerationRequest> Bases;
+	for (const FSetting& Setting : Settings)
+	{
+		UVoxelBiomeConfiguration* Biomes = Requests::MakeRegionsBiomes();
+		Configurations.Add(Biomes);
+		Biomes->bEnableContinentalness = true;
+		Biomes->ContinentalnessNoiseFrequency = 0.0008f;
+		Biomes->bEqualizeContinentalness = true;
+		Biomes->bFineContinentalnessCurves = Setting.bFine;
+		Biomes->bEnableErosion = Setting.bErosion;
+		Biomes->bEnableNoiseShape = Setting.bShape;
+		Biomes->RebuildBakedCurves();
+		Biomes->BuildGpuData();
+		FVoxelNoiseGenerationRequest Base = Requests::MakeSteepPlane();
+		Base.BiomeConfiguration = Biomes;
+		Bases.Add(Base);
+	}
+
+	// 64 chunks: 4 x 4 columns of chunks, 4 layers around the surface (the terrain reaches +-3000 uu, a chunk is 2400)
+	TArray<FIntVector> Chunks;
+	for (int32 Z = -2; Z <= 1; ++Z)
+	{
+		for (int32 Y = -2; Y <= 1; ++Y)
+		{
+			for (int32 X = -2; X <= 1; ++X)
+			{
+				Chunks.Add(FIntVector(X, Y, Z));
+			}
+		}
+	}
+
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	auto Generate = [&](int32 SettingIndex, const FIntVector& Coord, TArray<FVoxelData>& OutVoxels)
+	{
+		FVoxelNoiseGenerationRequest Request = Bases[SettingIndex];
+		Request.ChunkCoord = Coord;
+		Request.LODLevel = 0;
+		return Generator.GenerateChunkCPU(Request, OutVoxels);
+	};
+
+	// Every chunk generated, and each setting's differ from the off chunks
+	int32 NotGenerated = 0;
+	int32 Differing[SettingCount] = {};
+	for (const FIntVector& Coord : Chunks)
+	{
+		TArray<FVoxelData> Off;
+		NotGenerated += Generate(0, Coord, Off) ? 0 : 1;
+		for (int32 Index = 1; Index < SettingCount; ++Index)
+		{
+			TArray<FVoxelData> On;
+			NotGenerated += Generate(Index, Coord, On) ? 0 : 1;
+			const bool bSame = On.Num() == Off.Num() && FMemory::Memcmp(On.GetData(), Off.GetData(), On.Num() * sizeof(FVoxelData)) == 0;
+			Differing[Index] += bSame ? 0 : 1;
+		}
+	}
+	TestEqual(TEXT("chunks that did not generate"), NotGenerated, 0);
+	for (int32 Index = 1; Index < SettingCount; ++Index)
+	{
+		TestTrue(FString::Printf(TEXT("%s: some chunk differs from the off chunks"), Settings[Index].Name), Differing[Index] > 0);
+		AddInfo(FString::Printf(TEXT("%s: %d of %d chunks differ from off"), Settings[Index].Name, Differing[Index], Chunks.Num()));
+	}
+
+	// Five timed passes, the settings alternated inside each pass so a drift in the machine falls on all four
+	constexpr int32 Passes = 5;
+	TArray<double> PassMs[SettingCount];
+	for (int32 Pass = 0; Pass < Passes; ++Pass)
+	{
+		for (int32 Index = 0; Index < SettingCount; ++Index)
+		{
+			const double Start = FPlatformTime::Seconds();
+			for (const FIntVector& Coord : Chunks)
+			{
+				TArray<FVoxelData> Voxels;
+				NotGenerated += Generate(Index, Coord, Voxels) ? 0 : 1;
+			}
+			PassMs[Index].Add((FPlatformTime::Seconds() - Start) * 1000.0 / Chunks.Num());
+		}
+	}
+	TestEqual(TEXT("chunks that did not generate in the timed passes"), NotGenerated, 0);
+	for (int32 Index = 0; Index < SettingCount; ++Index)
+	{
+		PassMs[Index].Sort();
+		const double Median = PassMs[Index][Passes / 2];
+		const FString Line = FString::Printf(TEXT("[RegionTiming] %s median_ms=%.3f min_ms=%.3f max_ms=%.3f"), Settings[Index].Name, Median, PassMs[Index][0], PassMs[Index].Last());
+		UE_LOG(LogTemp, Display, TEXT("%s"), *Line);
+		AddInfo(Line);
+	}
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS
