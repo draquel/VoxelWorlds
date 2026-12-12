@@ -225,6 +225,79 @@ struct FVoxelValleyTile
 	const FVoxelValleyNode* FindNode(const FIntPoint& Cell) const;
 };
 
+/** How a ravine's lower end meets the ground */
+enum class EVoxelRavineEnd : uint8
+{
+	/** The ground came down to its floor */
+	Daylight,
+	/** It stopped on a valley's floor or at a valley node */
+	Valley,
+	/** Its floor was held at the sea's level plus MinFloorHeight there */
+	Shore
+};
+
+/**
+ * One ravine (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.5; D237): a narrow cut down the valley network's links
+ * from its seed node, its floor the valley-carved ground less a depth, never rising, held at no less than its path's
+ * lowest ground (and over a sea at its level plus MinFloorHeight), ending where the ground stays at or under it; with
+ * what was measured when it was built.
+ */
+struct FVoxelRavine
+{
+	/** Its seed node's cell */
+	FIntPoint Seed = FIntPoint::ZeroValue;
+
+	/** The depth it asks for under the ground, uu */
+	float Depth = 0.0f;
+
+	/** Half its floor's width, and its outer half width: the floor's plus the wall's width */
+	float FloorHalfWidth = 0.0f;
+	float OuterHalfWidth = 0.0f;
+
+	/** Its length along its line, from the seed to its end */
+	double Length = 0.0;
+
+	/** The most its floor lies under the ground it was built on */
+	double GreatestCut = 0.0;
+
+	/** How its end meets the ground */
+	EVoxelRavineEnd End = EVoxelRavineEnd::Daylight;
+
+	/** Its pieces in its tile's Segments, upper to lower */
+	int32 FirstSegment = 0;
+	int32 NumSegments = 0;
+
+	/** Its pieces' bounds, widened by its outer half width */
+	FBox Bounds = FBox(ForceInit);
+};
+
+/** The ravines seeded in one tile's cells. Their pieces may lie outside the tile's square. */
+struct FVoxelRavineTile
+{
+	FIntPoint Tile = FIntPoint::ZeroValue;
+
+	/** The kept ravines, in the order of their seeds' cells (Y, then X) */
+	TArray<FVoxelRavine> Ravines;
+
+	/** Their pieces: valley segments (a floor, a floor half width, the outer half width as the valley's, no river) */
+	TArray<FVoxelValleySegment> Segments;
+
+	/** The kept ravines' bounds */
+	FBox Bounds = FBox(ForceInit);
+
+	/** The eligible nodes whose hash seeded a ravine: the kept ones and the three kinds dropped */
+	int32 Seeds = 0;
+
+	/** Dropped: the path reached a sink or a breach step */
+	int32 DroppedSink = 0;
+
+	/** Dropped: the end lies within half a cell of the seed */
+	int32 DroppedShort = 0;
+
+	/** Dropped: the greatest cut is under RavineMinCut */
+	int32 DroppedShallow = 0;
+};
+
 /**
  * The valley network of a world (Documentation/VALLEYS_PLAN.md, section 6.1): a pure function of the seed, the settings
  * and the natural ground, worked out by tiles that any thread may build and keeps once built. Two tiles never disagree:
@@ -407,7 +480,58 @@ public:
 	 */
 	bool FindFloorAt(const FVector& Point, FVoxelValleySegment& OutSegment) const;
 
+	/**
+	 * The ravines seeded in a tile's cells (D237): built on first use and kept (any thread; a tile asked for twice at once
+	 * is built twice and the first kept). Each is built from the valley layer's nodes (GetNode) and its carve
+	 * (GatherSegments) only, so it is the same from any tile size and any order of asking.
+	 * @param Tile The tile (the valley network's tiling)
+	 * @return The tile's ravines; an empty tile, built and kept nowhere, when the world has no ravines
+	 */
+	TSharedRef<const FVoxelRavineTile> GetRavineTile(const FIntPoint& Tile) const;
+
+	/**
+	 * The ravine pieces that can reach a box of a heightmap world: those whose own box, widened by their outer half width,
+	 * meets it, from the ravine tiles within GetRavineReachCells of it. Nothing when the world has no ravines.
+	 * @param Bounds The box (world X, Y)
+	 * @param Out The pieces, appended
+	 */
+	void GatherRavineSegments(const FBox2D& Bounds, TArray<FVoxelValleySegment>& Out) const;
+
+	/** @return How far from its seed's tile a ravine's piece can lie, in cells: RavineMaxLinks + 1 */
+	int32 GetRavineReachCells() const;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	/**
+	 * A seed's path as the rule samples it, kept or dropped: the same build the ravine tiles make.
+	 * @param Seed The seed's cell
+	 * @param OutPoints Each sample's point, up to where the samples stop (empty for a path dropped at a sink)
+	 * @param OutGround The valley-carved ground at each
+	 * @param OutFloor The floor at each
+	 * @return False when the cell seeds nothing
+	 */
+	bool BuildRavinePathForTests(const FIntPoint& Seed, TArray<FVector>& OutPoints, TArray<double>& OutGround, TArray<double>& OutFloor) const;
+#endif
+
 private:
+	/** A seed's ravine as the rule builds it (VoxelRavines.cpp) */
+	struct FRavinePath;
+
+	/**
+	 * Builds a seed's ravine by the rule: its path down the links, its line, its samples, their ground, its floor and its
+	 * end, or why it is dropped. What the tiles keep and the tests read.
+	 * @return False when the cell seeds nothing (not eligible, or its hash is over the density)
+	 */
+	bool BuildRavinePath(const FIntPoint& Seed, FRavinePath& Out) const;
+
+	/**
+	 * The valley-carved ground and the greatest valley weight at a ravine's samples: the valley segments about all of
+	 * them gathered once (GatherSegments, never a reach), folded in float in a frame at an origin (the seed's position).
+	 */
+	void SampleRavineGround(const TArray<FVector>& Points, const FVector& Origin, TArray<double>& OutGround, TArray<float>& OutWeight) const;
+
+	/** @return A ravine tile built from nothing */
+	TSharedRef<FVoxelRavineTile> BuildRavineTile(const FIntPoint& Tile) const;
+
 	/**
 	 * Every segment that reaches a tile, as rows in the tile's frame, bucketed for the point query: a heightmap world's
 	 * tile in 8 x 8 squares, a planet's by its cells.
@@ -452,6 +576,10 @@ private:
 	mutable TMap<FIntPoint, TSharedRef<const FVoxelValleyTile>> Tiles;
 	mutable FRWLock ReachLock;
 	mutable TMap<FIntPoint, TSharedRef<const FReach>> Reaches;
+
+	/** The ravine tiles built so far, under a lock of their own */
+	mutable FRWLock RavineLock;
+	mutable TMap<FIntPoint, TSharedRef<const FVoxelRavineTile>> RavineTiles;
 
 	/** This network's id among every one made in the process (never 0, never used again): what a thread's last reach is kept for (FindReach) */
 	uint64 InstanceId = 0;

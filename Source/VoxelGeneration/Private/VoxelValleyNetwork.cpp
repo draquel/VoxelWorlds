@@ -40,7 +40,7 @@ namespace VoxelValleyNetworkPrivate
 	thread_local int64 GReachLookups = 0;
 #endif
 
-	/** A hash of a cell and the seed: where the cell's node lies in it. */
+	/** A hash of a cell and the seed: where the cell's node lies in it, and a ravine's values (declared again in VoxelRavines.cpp, which shares it). */
 	uint32 HashCell(int32 X, int32 Y, int32 Seed)
 	{
 		uint32 H = static_cast<uint32>(X) * 0x8da6b343u ^ static_cast<uint32>(Y) * 0xd8163841u ^ static_cast<uint32>(Seed) * 0xcb1ab31fu;
@@ -424,7 +424,7 @@ FVoxelValleySettings FVoxelValleyNetwork::Sanitize(const FVoxelValleySettings& I
 	Out.RavineDensity = FMath::Clamp(Out.RavineDensity, 0.0f, 1.0f);
 	Out.RavineDepthMin = FMath::Max(Out.RavineDepthMin, 100.0f);
 	Out.RavineDepthMax = FMath::Max(Out.RavineDepthMax, Out.RavineDepthMin);
-	Out.RavineWallWidth = FMath::Max(Out.RavineWallWidth, 50.0f);
+	Out.RavineWallWidth = FMath::Clamp(Out.RavineWallWidth, 50.0f, Out.CellSize * 0.25f - 100.0f);
 	// The floor and the wall together, from the line, at most a quarter of a cell
 	const float MaxFloorHalfWidth = FMath::Max(Out.CellSize * 0.25f - Out.RavineWallWidth, 100.0f);
 	Out.RavineFloorHalfWidthMax = FMath::Min(FMath::Max(Out.RavineFloorHalfWidthMax, 100.0f), MaxFloorHalfWidth);
