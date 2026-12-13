@@ -72,8 +72,9 @@
 //
 // The cost:
 // - Generation.Ravines.Timing: CPU generation of 64 chunks along the ravines of the noise plane (set B's density, the
-//   steep face's density on), five passes with ravines off and on alternated, the median milliseconds a chunk of each
-//   logged ("[RavineTiming]"); it asserts no time, only that the ravines change the chunks' voxels.
+//   steep face's density on), five passes, each chunk off and on in turn (even chunks off first, odd ones on first),
+//   the median milliseconds a chunk of each logged ("[RavineTiming]"); it asserts no time, only that the ravines
+//   change the chunks' voxels.
 // ---------------------------------------------------------------------------
 
 namespace VoxelValleyNetworkPrivate
@@ -2077,37 +2078,63 @@ bool FVoxelRavineTimingTest::RunTest(const FString& Parameters)
 	Generator.Initialize();
 	bool bGenerated = true;
 
-	/** Generates every chunk of a request's world once; the milliseconds a chunk, and the voxels if asked */
-	auto Pass = [&](const FVoxelNoiseGenerationRequest& Which, TArray<TArray<FVoxelData>>* OutVoxels)
+	/** Generates one chunk of a request's world; the milliseconds it took, and its voxels if asked */
+	auto Generate = [&](const FVoxelNoiseGenerationRequest& Which, int32 Index, TArray<FVoxelData>* OutVoxels)
 	{
+		FVoxelNoiseGenerationRequest Request = Which;
+		Request.ChunkCoord = Chunks[Index];
+		TArray<FVoxelData> Voxels;
 		const double Start = FPlatformTime::Seconds();
-		for (int32 Index = 0; Index < Chunks.Num(); ++Index)
+		bGenerated &= Generator.GenerateChunkCPU(Request, Voxels);
+		const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0;
+		if (OutVoxels)
 		{
-			FVoxelNoiseGenerationRequest Request = Which;
-			Request.ChunkCoord = Chunks[Index];
-			TArray<FVoxelData> Voxels;
-			bGenerated &= Generator.GenerateChunkCPU(Request, Voxels);
-			if (OutVoxels)
-			{
-				(*OutVoxels)[Index] = MoveTemp(Voxels);
-			}
+			*OutVoxels = MoveTemp(Voxels);
 		}
-		return (FPlatformTime::Seconds() - Start) * 1000.0 / FMath::Max(Chunks.Num(), 1);
+		return Ms;
 	};
 
-	// A first pass of each, untimed (the tiles, the reaches, the ravine tiles built and kept), which keeps the voxels
+	/**
+	 * One pass over every chunk, each chunk generated off and on in turn, the even chunks off first and the odd ones on
+	 * first, so neither configuration always follows the other; the milliseconds a chunk of each, and the voxels if asked
+	 */
+	auto Pass = [&](double& OutOffMs, double& OutOnMs, TArray<TArray<FVoxelData>>* OutOff, TArray<TArray<FVoxelData>>* OutOn)
+	{
+		double OffTotal = 0.0, OnTotal = 0.0;
+		for (int32 Index = 0; Index < Chunks.Num(); ++Index)
+		{
+			TArray<FVoxelData>* OffVoxels = OutOff ? &(*OutOff)[Index] : nullptr;
+			TArray<FVoxelData>* OnVoxels = OutOn ? &(*OutOn)[Index] : nullptr;
+			if (Index % 2 == 0)
+			{
+				OffTotal += Generate(OffBase, Index, OffVoxels);
+				OnTotal += Generate(OnBase, Index, OnVoxels);
+			}
+			else
+			{
+				OnTotal += Generate(OnBase, Index, OnVoxels);
+				OffTotal += Generate(OffBase, Index, OffVoxels);
+			}
+		}
+		OutOffMs = OffTotal / FMath::Max(Chunks.Num(), 1);
+		OutOnMs = OnTotal / FMath::Max(Chunks.Num(), 1);
+	};
+
+	// A first pass, untimed (the tiles, the reaches, the ravine tiles built and kept), which keeps the voxels
 	TArray<TArray<FVoxelData>> OffVoxels, OnVoxels;
 	OffVoxels.SetNum(Chunks.Num());
 	OnVoxels.SetNum(Chunks.Num());
-	Pass(OffBase, &OffVoxels);
-	Pass(OnBase, &OnVoxels);
+	double Unused = 0.0;
+	Pass(Unused, Unused, &OffVoxels, &OnVoxels);
 
-	// The timed passes, off and on alternated so drift falls on both alike
+	// The timed passes
 	TArray<double> OffMs, OnMs;
 	for (int32 Index = 0; Index < Passes; ++Index)
 	{
-		OffMs.Add(Pass(OffBase, nullptr));
-		OnMs.Add(Pass(OnBase, nullptr));
+		double PassOff = 0.0, PassOn = 0.0;
+		Pass(PassOff, PassOn, nullptr, nullptr);
+		OffMs.Add(PassOff);
+		OnMs.Add(PassOn);
 	}
 	Generator.Shutdown();
 	TestTrue(TEXT("every chunk generated"), bGenerated);

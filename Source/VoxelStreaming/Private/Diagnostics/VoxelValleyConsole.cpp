@@ -109,12 +109,19 @@ namespace VoxelValleyConsole
 	 * @param InWindow Whether a network point lies in the window
 	 * @param WindowLand The land nodes that lie in the window
 	 * @param bLines Whether the JSON lists each kept ravine
-	 * @param OutJson The "ravines" object, its key included
-	 * @param OutLine The log line
+	 * @param OutJson The "ravines" object, its key included; empty when the window has no tile
+	 * @param OutLine The log line; empty when the window has no tile
 	 */
 	void SurveyRavines(const UVoxelWorldConfiguration& Config, const FVoxelValleyNetwork& Network, const TArray<FIntPoint>& TileCoords,
 		TFunctionRef<bool(const FVector&)> InWindow, int32 WindowLand, bool bLines, FString& OutJson, FString& OutLine)
 	{
+		OutJson.Reset();
+		OutLine.Reset();
+		if (TileCoords.Num() == 0)
+		{
+			// No tile in the window: no ravine line and no object, as a world without ravines
+			return;
+		}
 		const FVoxelValleySettings& Settings = Network.GetSettings();
 		const FVoxelValleyGround& Ground = Network.GetGround();
 		const double L = Network.GetLattice().GetCellSize();
@@ -170,8 +177,8 @@ namespace VoxelValleyConsole
 			List.Add(&Pair.Value);
 		}
 
-		// Per km2 of land: the tiles' kept over their land, and (the spike's measure) the kept seeded in the window over the
-		// window's land nodes' cells. A km2 is 1e10 uu2.
+		// Per km2 of land: the tiles' kept over their land, and the ravines seeded in the window over the window's land
+		// nodes' cells. A km2 is 1e10 uu2.
 		const double CellKm2 = L * L / 1.0e10;
 		const double LandKm2 = TileLand * CellKm2;
 		const double WindowLandKm2 = WindowLand * CellKm2;
@@ -457,7 +464,7 @@ namespace VoxelValleyConsole
 		if (Network->HasRavines())
 		{
 			SurveyRavines(Config, *Network, TileCoords, InWindow, Land, bLines, RavineJson, RavineLine);
-			RavineTail = TEXT(",\n") + RavineJson;
+			RavineTail = RavineJson.IsEmpty() ? FString() : TEXT(",\n") + RavineJson;
 		}
 
 		const FString Json = FString::Printf(
