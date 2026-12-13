@@ -135,6 +135,12 @@ StructuredBuffer<float4> ConditioningLineData;
 int ValleySegmentCount;
 float ValleySeaLevel;
 StructuredBuffer<float4> ValleyData;
+#if VOXELGEN_RAVINES
+// The chunk's ravine pieces (FVoxelChunkValleySegments::RavineData), the valleys' 3 float4s a piece; layout in
+// Ravines.ush. Declared only in the variant with ravines (FGenerateVoxelDensityCS::FRavines).
+int RavineSegmentCount;
+StructuredBuffer<float4> RavineData;
+#endif
 // The steep-face density (FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity), 1 or 0: on a heightmap world, within
 // VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's four
 // neighbours' heights (SlopeDensityDivisor). With it the line and valley segment lists reach one voxel past the chunk.
@@ -227,6 +233,10 @@ RWStructuredBuffer<uint> OutputVoxelData;
 #include "/Plugin/VoxelWorlds/Private/BiomeMaterial.ush"
 #include "/Plugin/VoxelWorlds/Private/ConditioningLines.ush"
 #include "/Plugin/VoxelWorlds/Private/Valleys.ush"
+#if VOXELGEN_RAVINES
+// The ravines' cut (references the ravine globals declared above and Valleys.ush's stride).
+#include "/Plugin/VoxelWorlds/Private/Ravines.ush"
+#endif
 // The planet noise (references NoiseOrigins) and the chunk frame.
 #include "/Plugin/VoxelWorlds/Private/VoxelNoise.ush"
 #include "/Plugin/VoxelWorlds/Private/PlanetFrame.ush"
@@ -622,11 +632,23 @@ float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float 
     {
         TerrainHeight = ApplyIslandFalloffToHeight(ColumnPos.x, ColumnPos.y, TerrainHeight);
     }
+#if VOXELGEN_RAVINES
+    // The natural height, for the ravines' sea rule below
+    const float NaturalHeight = TerrainHeight;
+#endif
     // The valleys (the chunk's valley segments), carved into the natural height before the conditioning.
     if (ValleySegmentCount > 0)
     {
         TerrainHeight = GpuApplyValleys(Offset2D, TerrainHeight);
     }
+#if VOXELGEN_RAVINES
+    // The ravines (the chunk's ravine pieces), cut into the valleys' height; not where the valleys' sea rule left the
+    // natural height under the sea as it is (FVoxelChunkValleyColumns::Apply returns it before either list).
+    if (RavineSegmentCount > 0 && !(NaturalHeight < ValleySeaLevel))
+    {
+        TerrainHeight = GpuApplyRavines(Offset2D, TerrainHeight);
+    }
+#endif
     // Terrain conditioning: the lines (the chunk's segment list, in the chunk's frame), then the zones. The lines also
     // leave a surface at the column.
     OutLineSurface.BandMaterial = -1;

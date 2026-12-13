@@ -41,7 +41,12 @@ public:
 	// gets the false variant, so its GPU output is the same as before the terms existed: their code in the shader, even
 	// skipped at run time, moved the height by a rounding in a few voxels (the terrain variety plan's T3).
 	class FTerrainRegions : SHADER_PERMUTATION_BOOL("VOXELGEN_TERRAIN_REGIONS");
-	using FPermutationDomain = TShaderPermutationDomain<FTerrainRegions>;
+	// The ravines' cut (D237; Ravines.ush) as a variant of its own: true compiles the ravine globals and the cut after the
+	// valleys, false compiles neither (VOXELGEN_RAVINES 0). Chosen per world, not per chunk (the network's HasRavines), so
+	// a world without ravines keeps its GPU output (code skipped at run time can still move it through a rounding, G379)
+	// and two chunks of a world with ravines never differ by a variant's rounding.
+	class FRavines : SHADER_PERMUTATION_BOOL("VOXELGEN_RAVINES");
+	using FPermutationDomain = TShaderPermutationDomain<FTerrainRegions, FRavines>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER(FVector3f, ChunkWorldPosition)
@@ -151,6 +156,10 @@ public:
 		SHADER_PARAMETER(int32, ValleySegmentCount)
 		SHADER_PARAMETER(float, ValleySeaLevel)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, ValleyData)
+		// The chunk's ravine pieces (FVoxelChunkValleySegments::RavineData): the valleys' 3 float4s a piece, in their frame;
+		// a count of 0 and one zero row for a chunk none reaches. Read only by the variant with ravines (FRavines)
+		SHADER_PARAMETER(int32, RavineSegmentCount)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, RavineData)
 		// The steep-face density (FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity), 1 or 0: on a heightmap world,
 		// within VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's
 		// four neighbours' heights (SlopeDensityDivisor); 0 leaves the density the vertical distance

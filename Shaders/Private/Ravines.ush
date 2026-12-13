@@ -1,0 +1,62 @@
+// Copyright Daniel Raquel. All Rights Reserved.
+//
+// The ravines on the GPU (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.5; D237): the chunk's ravine pieces cut into
+// the height the valleys have carved (GpuApplyValleys, Valleys.ush), in the heightmap branch (GenerateVoxelDensity.usf).
+// Mirrors FVoxelChunkValleySegments::Apply's ravine fold (VoxelValleyCarve::SegmentAt and FoldRavine,
+// VoxelChunkValleySegments.h) operation for operation: the CPU generator evaluates the same float4s, so GPU and CPU match
+// (VoxelWorlds.Generation.GPUvsCPURavineParity). Any change here must be mirrored there.
+//
+// Only the density shader's variant with ravines (VOXELGEN_RAVINES, FGenerateVoxelDensityCS::FRavines) includes this
+// file: a world without ravines compiles none of it, so its GPU output is the one it had before the ravines existed
+// (code skipped at run time can still move a world's voxels through the compiler's rounding, G379).
+//
+// Include AFTER Valleys.ush (VOXELGEN_VALLEY_SEGMENT_STRIDE) and the ravine globals: this file reads RavineSegmentCount
+// and RavineData.
+//
+// RavineData is the chunk's ravine piece list, in the valleys' layout and frame: 3 float4s a piece, positions relative to
+// the chunk's origin corner with every z 0:
+//   [A.xyz, floor at A] [B.xyz, floor at B] [floor half width, outer half width, taper at A, taper at B]
+
+#pragma once
+
+/**
+ * The height with the ravines at a point of the chunk's frame: each piece's weight (1 on the floor, a smoothstep to 0
+ * across the wall, times the head's taper) and floor, as the valleys' segments give theirs; the deepest of the pieces'
+ * cuts, each its weight times how far the floor lies under the valleys' height (none where the floor is over it), added
+ * to the valleys' height. Only ever a lowering. The caller leaves ground the valleys' sea rule kept as it is.
+ *
+ * @param Offset The point in the list's frame: from the chunk's origin corner with z 0
+ * @param Carved The height with the valleys there (GpuApplyValleys)
+ * @return The height with the ravines
+ */
+float GpuApplyRavines(float3 Offset, float Carved)
+{
+    float RavineCut = 0.0f;
+    for (int Segment = 0; Segment < RavineSegmentCount; ++Segment)
+    {
+        const float4 r0 = RavineData[Segment * VOXELGEN_VALLEY_SEGMENT_STRIDE + 0];
+        const float4 r1 = RavineData[Segment * VOXELGEN_VALLEY_SEGMENT_STRIDE + 1];
+        const float4 r2 = RavineData[Segment * VOXELGEN_VALLEY_SEGMENT_STRIDE + 2];
+        const float ABx = r1.x - r0.x;
+        const float ABy = r1.y - r0.y;
+        const float ABz = r1.z - r0.z;
+        const float Length2 = ABx * ABx + ABy * ABy + ABz * ABz;
+        const float T = Length2 > 0.0f ? clamp(((Offset.x - r0.x) * ABx + (Offset.y - r0.y) * ABy + (Offset.z - r0.z) * ABz) / Length2, 0.0f, 1.0f) : 0.0f;
+        const float Dx = Offset.x - (r0.x + ABx * T);
+        const float Dy = Offset.y - (r0.y + ABy * T);
+        const float Dz = Offset.z - (r0.z + ABz * T);
+        const float D = sqrt(Dx * Dx + Dy * Dy + Dz * Dz);
+        if (D >= r2.y)
+        {
+            continue;
+        }
+        const float Floor = r0.w + (r1.w - r0.w) * T;
+        const float U = clamp((D - r2.x) / max(1.0f, r2.y - r2.x), 0.0f, 1.0f);
+        const float Weight = (1.0f - U * U * (3.0f - 2.0f * U)) * (r2.z + (r2.w - r2.z) * T);
+        if (Weight > 0.0f)
+        {
+            RavineCut = min(RavineCut, Weight * min(Floor - Carved, 0.0f));
+        }
+    }
+    return Carved + RavineCut;
+}

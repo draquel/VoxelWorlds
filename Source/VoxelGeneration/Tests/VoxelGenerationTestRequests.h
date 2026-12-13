@@ -641,7 +641,8 @@ namespace VoxelGenerationTestRequests
 		const float VoxelSize = 75.0f;
 		const int32 ChunkSize = 32;
 		const double ChunkWorldSize = ChunkSize * VoxelSize;
-		const FVector PlaneOrigin = FVector(1.0e6 + 37.5, -2.0e6 + 112.5, 0.0);
+		/** The plane's grid origin: 1,000 km out unless the world is made on another */
+		const FVector PlaneOrigin;
 		/** The plane's noise. */
 		FVoxelNoiseParams Noise;
 		/** The plane's sea level, height scale and base height. */
@@ -658,7 +659,19 @@ namespace VoxelGenerationTestRequests
 		 * @param InBiomeConfig The biomes (MakeDefaultParityBiomes)
 		 */
 		explicit FValleyParityWorld(UVoxelBiomeConfiguration* InBiomeConfig)
-			: BiomeConfig(InBiomeConfig)
+			: FValleyParityWorld(InBiomeConfig, FVector(1.0e6 + 37.5, -2.0e6 + 112.5, 0.0))
+		{
+		}
+
+		/**
+		 * Builds the world on another grid origin (the natural height and the network are the same: both are functions of
+		 * the world position).
+		 * @param InBiomeConfig The biomes (MakeDefaultParityBiomes)
+		 * @param InPlaneOrigin The plane's grid origin
+		 */
+		FValleyParityWorld(UVoxelBiomeConfiguration* InBiomeConfig, const FVector& InPlaneOrigin)
+			: PlaneOrigin(InPlaneOrigin)
+			, BiomeConfig(InBiomeConfig)
 		{
 			Noise.NoiseType = EVoxelNoiseType::Simplex;
 			Noise.Seed = 248675;
