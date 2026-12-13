@@ -70,6 +70,19 @@
 // - Generation.Ravines.Off (extended): with ravines off the point query is the valleys' alone, bit for bit, and a
 //   chunk's list holds no ravine segment.
 //
+// The floor along the line (a piece's cap before its start counts only in the wedge its predecessor leaves open):
+// - Generation.Ravines.FloorFollowsLine: on the made hills, every 25 uu of arc along every kept ravine's centre line,
+//   where no other ravine and no valley reaches: the height is not under the line's floor (or the valleys' height, where
+//   that is lower) by more than 2 uu, nor over the floor by more than 2 uu where the piece's weight is 1 and the ground
+//   stands over it; at half the floor half width to either side not under it by more than 30 uu (a bend's inner side
+//   keeps a small step). Logs the steepest ravine's profile ("[RavineProfile]") and what decides a place under its floor.
+// - Generation.Ravines.StraightChain: three hand-made pieces through the ravines' own step and fold: straight, the height
+//   is linear in the arc along the axis and at half the floor half width; bent 30 degrees a joint, the axis is the line's
+//   floor and every point within the floor half width has a weight of 1, the outer wedge included.
+// - Generation.Ravines.RowsNotValleys: a ravine row with a predecessor gives, at a parameter of 0 or more and in the
+//   wedge, what the same piece with none gives, bit for bit, and nothing behind its predecessor's end; with none, the
+//   valleys' step's values.
+//
 // The cost:
 // - Generation.Ravines.Timing: CPU generation of 64 chunks along the ravines of the noise plane (set B's density, the
 //   steep face's density on), five passes, each chunk off and on in turn (even chunks off first, odd ones on first),
@@ -441,7 +454,8 @@ namespace VoxelRavineTest
 	{
 		return SameBits(P.A, Q.A) && SameBits(P.B, Q.B) && SameBits(P.FloorA, Q.FloorA) && SameBits(P.FloorB, Q.FloorB)
 			&& P.FloorHalfWidth == Q.FloorHalfWidth && P.ValleyHalfWidth == Q.ValleyHalfWidth && P.RiverHalfWidth == Q.RiverHalfWidth
-			&& P.TaperA == Q.TaperA && P.TaperB == Q.TaperB && P.LinkA == Q.LinkA && P.LinkB == Q.LinkB && P.Link == Q.Link;
+			&& P.TaperA == Q.TaperA && P.TaperB == Q.TaperB && P.LinkA == Q.LinkA && P.LinkB == Q.LinkB && P.Link == Q.Link
+			&& P.RavinePreviousX == Q.RavinePreviousX && P.RavinePreviousY == Q.RavinePreviousY;
 	}
 
 	/** A kept ravine and its pieces, copied out of its tile */
@@ -629,12 +643,22 @@ namespace VoxelRavineTest
 					{
 						Fail(Seed, TEXT("its first piece does not start at a taper of 0"));
 					}
+					if (K == 0 && (Piece.RavinePreviousX != 0 || Piece.RavinePreviousY != 0))
+					{
+						Fail(Seed, TEXT("its first piece has a predecessor"));
+					}
 					if (K > 0)
 					{
 						const FVoxelValleySegment& Before = Tile->Segments[Ravine.FirstSegment + K - 1];
 						if (Piece.A != Before.B || Piece.FloorA != Before.FloorB || Piece.TaperA != Before.TaperB || Piece.LinkA != Before.LinkB)
 						{
 							Fail(Seed, TEXT("its pieces do not chain"));
+						}
+						// Its predecessor's direction: the piece before's, in XY, to the rounding of 32767ths
+						const FVector2D Direction = FVector2D(Before.B - Before.A).GetSafeNormal();
+						if (FMath::Abs(Piece.RavinePreviousX / 32767.0 - Direction.X) > 1.0 / 32767.0 || FMath::Abs(Piece.RavinePreviousY / 32767.0 - Direction.Y) > 1.0 / 32767.0)
+						{
+							Fail(Seed, TEXT("its predecessor's direction is not the piece before's"));
 						}
 					}
 					if (Ground.bSea && FMath::Min(Piece.FloorA, Piece.FloorB) < Hold)
@@ -1622,7 +1646,9 @@ bool FVoxelRavineCarveTest::RunTest(const FString& Parameters)
 				Above += Height >= Floor + 1.0 ? 1 : 0;
 				if (Height <= Floor - 1.0)
 				{
-					// Deeper only where another piece (of another ravine, or of its own further down) reaches the point with a floor at or under the height there
+					// Deeper only where a piece of another ravine reaches the point with a floor at or under the height there,
+					// or a piece of its own that counts there: one whose parameter at the point is 0 or more, or which lies
+					// in the wedge past its predecessor's end (RavineSegmentAt's rule)
 					++Deeper;
 					TArray<FVoxelValleySegment> Others;
 					Network->GatherRavineSegments(FBox2D(Middle - FVector2D(1.0), Middle + FVector2D(1.0)), Others);
@@ -1631,9 +1657,13 @@ bool FVoxelRavineCarveTest::RunTest(const FString& Parameters)
 					{
 						const FVector2D OA(Other.A), OB(Other.B);
 						const double Length2 = FVector2D::DistSquared(OA, OB);
-						const double T = Length2 > 0.0 ? FMath::Clamp(FVector2D::DotProduct(Middle - OA, OB - OA) / Length2, 0.0, 1.0) : 0.0;
+						const double Raw = Length2 > 0.0 ? FVector2D::DotProduct(Middle - OA, OB - OA) / Length2 : 0.0;
+						const double T = FMath::Clamp(Raw, 0.0, 1.0);
 						const double Distance = FVector2D::Distance(Middle, OA + (OB - OA) * T);
-						bExplained |= !(Other.A == Piece.A && Other.B == Piece.B) && Distance < Other.ValleyHalfWidth && FMath::Lerp(Other.FloorA, Other.FloorB, T) <= Height + 1.0;
+						const bool bHasPrevious = Other.RavinePreviousX != 0 || Other.RavinePreviousY != 0;
+						const bool bCounts = Other.Link != Piece.Link || Raw >= 0.0 || !bHasPrevious
+							|| FVector2D::DotProduct(Middle - OA, FVector2D(Other.RavinePreviousX, Other.RavinePreviousY)) > 0.0;
+						bExplained |= !(Other.A == Piece.A && Other.B == Piece.B) && bCounts && Distance < Other.ValleyHalfWidth && FMath::Lerp(Other.FloorA, Other.FloorB, T) <= Height + 1.0;
 					}
 					Unexplained += bExplained ? 0 : 1;
 				}
@@ -2010,6 +2040,541 @@ bool FVoxelRavineReliefWeightTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the ravine's floor keeps the relief off some columns"), Gone > 0);
 	TestTrue(TEXT("the ravine keeps the relief off columns the valleys alone do not (non-vacuous)"), ByRavine > 0);
 	TestTrue(FString::Printf(TEXT("the table is KeepAt at every column (worst %g)"), Worst), Worst <= 1e-4f);
+	return true;
+}
+
+namespace VoxelRavineTest
+{
+	/** A place on a ravine's centre line: the line through its pieces' ends, sampled by arc */
+	struct FLineSample
+	{
+		/** The place, and the unit normal of its piece in XY */
+		FVector2D At = FVector2D::ZeroVector;
+		FVector2D Across = FVector2D::ZeroVector;
+
+		/** Its arc from the seed along the pieces */
+		double Arc = 0.0;
+
+		/** The line's floor and taper there: the lerps of its piece's two ends' */
+		double Floor = 0.0;
+		float Taper = 0.0f;
+
+		/** Its piece's index in the ravine, and its distance along the piece to the piece's end (the next joint) */
+		int32 Piece = 0;
+		double ToJoint = 0.0;
+	};
+
+	/**
+	 * A ravine's centre line sampled every Step of arc along its pieces (the straight chords between its samples), from
+	 * the seed to its end.
+	 * @param Ravine The kept ravine
+	 * @param Step The arc between two places
+	 * @return The places
+	 */
+	TArray<FLineSample> SampleLine(const FKept& Ravine, double Step)
+	{
+		TArray<FLineSample> Out;
+		double Start = 0.0, Next = 0.0;
+		for (int32 K = 0; K < Ravine.Pieces.Num(); ++K)
+		{
+			const FVoxelValleySegment& Piece = Ravine.Pieces[K];
+			const FVector2D A(Piece.A), B(Piece.B);
+			const double Chord = FVector2D::Distance(A, B);
+			const FVector2D Across = (B - A).GetSafeNormal().GetRotated(90.0);
+			for (; Next <= Start + Chord; Next += Step)
+			{
+				const double F = Chord > 0.0 ? (Next - Start) / Chord : 0.0;
+				FLineSample& Sample = Out.AddDefaulted_GetRef();
+				Sample.At = FMath::Lerp(A, B, F);
+				Sample.Across = Across;
+				Sample.Arc = Next;
+				Sample.Floor = FMath::Lerp(Piece.FloorA, Piece.FloorB, F);
+				Sample.Taper = FMath::Lerp(Piece.TaperA, Piece.TaperB, static_cast<float>(F));
+				Sample.Piece = K;
+				Sample.ToJoint = (1.0 - F) * Chord;
+			}
+			Start += Chord;
+		}
+		return Out;
+	}
+
+	/** @return Whether a piece of a ravine other than the one seeded at a cell comes within its outer half width of a point (XY) */
+	bool OtherRavineReaches(const FVoxelValleyNetwork& Network, const FVector2D& P, const FIntPoint& Seed)
+	{
+		TArray<FVoxelValleySegment> Pieces;
+		Network.GatherRavineSegments(FBox2D(P - FVector2D(1.0), P + FVector2D(1.0)), Pieces);
+		for (const FVoxelValleySegment& Piece : Pieces)
+		{
+			if (Piece.Link != Seed && FVector2D::Distance(P, FMath::ClosestPointOnSegment2D(P, FVector2D(Piece.A), FVector2D(Piece.B))) < Piece.ValleyHalfWidth)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Which of a ravine's own pieces decides the ravines' cut at a point, recomputed in double as the capsule step gives
+	 * it (the distance to the piece clamped to its two ends): the piece whose weight times its floor under the valleys'
+	 * height is the least, and its parameter along itself unclamped.
+	 * @param Ravine The ravine
+	 * @param P The point
+	 * @param Valleys The valleys' height there
+	 * @param OutT The deciding piece's unclamped parameter at the point
+	 * @return The deciding piece's index, -1 when none of its pieces cuts there
+	 */
+	int32 DecidingOwnPiece(const FKept& Ravine, const FVector2D& P, double Valleys, double& OutT)
+	{
+		int32 Best = -1;
+		double BestCut = 0.0;
+		for (int32 K = 0; K < Ravine.Pieces.Num(); ++K)
+		{
+			const FVoxelValleySegment& Piece = Ravine.Pieces[K];
+			const FVector2D A(Piece.A), AB = FVector2D(Piece.B) - A;
+			const double Length2 = AB.SizeSquared();
+			const double Raw = Length2 > 0.0 ? FVector2D::DotProduct(P - A, AB) / Length2 : 0.0;
+			const double T = FMath::Clamp(Raw, 0.0, 1.0);
+			const double D = FVector2D::Distance(P, A + AB * T);
+			if (D >= Piece.ValleyHalfWidth)
+			{
+				continue;
+			}
+			const double U = FMath::Clamp((D - Piece.FloorHalfWidth) / FMath::Max(1.0, static_cast<double>(Piece.ValleyHalfWidth - Piece.FloorHalfWidth)), 0.0, 1.0);
+			const double Weight = (1.0 - U * U * (3.0 - 2.0 * U)) * FMath::Lerp(static_cast<double>(Piece.TaperA), static_cast<double>(Piece.TaperB), T);
+			const double Cut = Weight * FMath::Min(FMath::Lerp(Piece.FloorA, Piece.FloorB, T) - Valleys, 0.0);
+			if (Cut < BestCut)
+			{
+				BestCut = Cut;
+				Best = K;
+				OutT = Raw;
+			}
+		}
+		return Best;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineFloorFollowsLineTest,
+	"VoxelWorlds.Generation.Ravines.FloorFollowsLine",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineFloorFollowsLineTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+	FVoxelValleySettings OffSettings = MakeRavineSettings(8, 0.5f);
+	OffSettings.bEnableRavines = false;
+	const FVoxelValleyNetwork Off(OffSettings, MakeHillsGround());
+	const FVoxelValleyGround& Ground = Network->GetGround();
+	TArray<FKept> Kept;
+	for (const TPair<FIntPoint, FKept>& Pair : RavinesBySeed(*Network))
+	{
+		Kept.Add(Pair.Value);
+	}
+	if (!TestTrue(FString::Printf(TEXT("the window holds 20 kept ravines or more (%d)"), Kept.Num()), Kept.Num() >= 20))
+	{
+		return false;
+	}
+	Kept.Sort([](const FKept& P, const FKept& Q) { return SeedLess(P.Ravine.Seed, Q.Ravine.Seed); });
+
+	// The steepest ravine: the one with the greatest fall of its floor over one piece, ties by the seed's cell
+	int32 Steepest = 0;
+	double SteepestFall = -1.0;
+	for (int32 Index = 0; Index < Kept.Num(); ++Index)
+	{
+		for (const FVoxelValleySegment& Piece : Kept[Index].Pieces)
+		{
+			if (Piece.FloorA - Piece.FloorB > SteepestFall)
+			{
+				SteepestFall = Piece.FloorA - Piece.FloorB;
+				Steepest = Index;
+			}
+		}
+	}
+
+	// Every 25 uu of arc along each ravine's centre line and at half its floor half width to either side, where no other
+	// ravine reaches, no valley does and the ground is land: the height against the line's floor there (or the valleys'
+	// height, where that lies under the floor: nothing cuts the ground there)
+	constexpr double Step = 25.0;
+	int32 Checked = 0, OnSteep = 0, UnderCentre = 0, UnderSide = 0, Above = 0;
+	double WorstCentre = 0.0, WorstSide = 0.0, WorstAbove = 0.0, WorstDrop = 0.0;
+	FString WorstCentreAt, WorstSideAt, WorstAboveAt, WorstDropAt;
+	// Where an under-floor sample on the centre line is decided: a later piece of its own ravine before that piece's start
+	// (parameter under 0), a later piece's body, its own piece or an earlier one
+	int32 ByLaterStartCap = 0, ByLaterBody = 0, ByOwnOrEarlier = 0, ByNone = 0;
+	for (int32 Index = 0; Index < Kept.Num(); ++Index)
+	{
+		const FKept& Ravine = Kept[Index];
+		const FIntPoint Seed = Ravine.Ravine.Seed;
+		const double Half = 0.5 * Ravine.Ravine.FloorHalfWidth;
+		const TArray<FLineSample> Samples = SampleLine(Ravine, Step);
+		double LastHeight = 0.0;
+		int32 LastChecked = -2;
+		for (int32 S = 0; S < Samples.Num(); ++S)
+		{
+			const FLineSample& Sample = Samples[S];
+			const FVoxelValleySegment& Piece = Ravine.Pieces[Sample.Piece];
+			for (const double Side : { 0.0, -1.0, 1.0 })
+			{
+				const FVector2D Q = Sample.At + Sample.Across * (Side * Half);
+				const double Natural = Hills(Q.X, Q.Y);
+				if ((Ground.bSea && Natural < Ground.SeaLevel) || Off.GetCarveWeightAt(Q.X, Q.Y) > 0.0f || OtherRavineReaches(*Network, Q, Seed))
+				{
+					continue;
+				}
+				const double Valleys = Network->ApplyValleysToHeight(Q.X, Q.Y, Natural);
+				const double Height = Network->ApplyToHeight(Q.X, Q.Y, Natural);
+				const double Under = FMath::Min(Valleys, Sample.Floor) - Height;
+				++Checked;
+				OnSteep += Piece.FloorA - Piece.FloorB >= 100.0 ? 1 : 0;
+				const FString Where = FString::Printf(TEXT("ravine [%d, %d] piece %d of %d, %.0f uu before its end, arc %.0f, side %+.0f: height %.1f, line floor %.1f, valleys %.1f"),
+					Seed.X, Seed.Y, Sample.Piece, Ravine.Pieces.Num(), Sample.ToJoint, Sample.Arc, Side * Half, Height, Sample.Floor, Valleys);
+				if (Side == 0.0)
+				{
+					if (Under > WorstCentre)
+					{
+						WorstCentre = Under;
+						WorstCentreAt = Where;
+					}
+					if (Under > 2.0)
+					{
+						++UnderCentre;
+						double T = 0.0;
+						const int32 Decider = DecidingOwnPiece(Ravine, Q, Valleys, T);
+						ByNone += Decider < 0 ? 1 : 0;
+						ByLaterStartCap += Decider > Sample.Piece && T < 0.0 ? 1 : 0;
+						ByLaterBody += Decider > Sample.Piece && T >= 0.0 ? 1 : 0;
+						ByOwnOrEarlier += Decider >= 0 && Decider <= Sample.Piece ? 1 : 0;
+					}
+					// The largest drop between two neighbouring places on the centre line, both checked
+					if (LastChecked == S - 1 && LastHeight - Height > WorstDrop)
+					{
+						WorstDrop = LastHeight - Height;
+						WorstDropAt = Where;
+					}
+					LastHeight = Height;
+					LastChecked = S;
+					if (Index == Steepest)
+					{
+						UE_LOG(LogTemp, Display, TEXT("[RavineProfile] [%d, %d] arc %7.0f piece %3d before_joint %6.0f line_floor %8.1f valleys %8.1f height %8.1f under %7.1f"),
+							Seed.X, Seed.Y, Sample.Arc, Sample.Piece, Sample.ToJoint, Sample.Floor, Valleys, Height, Under);
+					}
+				}
+				else
+				{
+					if (Under > WorstSide)
+					{
+						WorstSide = Under;
+						WorstSideAt = Where;
+					}
+					UnderSide += Under > 30.0 ? 1 : 0;
+				}
+				// Over the floor where the piece's weight is 1 and the ground stands over the floor
+				if (Sample.Taper >= 1.0f && Valleys > Sample.Floor + 2.0)
+				{
+					const double Over = Height - Sample.Floor;
+					if (Over > WorstAbove)
+					{
+						WorstAbove = Over;
+						WorstAboveAt = Where;
+					}
+					Above += Over > 2.0 ? 1 : 0;
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("[FloorFollowsLine] %d ravines, the steepest [%d, %d] (its floor falls %.1f uu over one piece); %d places checked, %d on pieces whose floor falls 100 uu or more"),
+		Kept.Num(), Kept[Steepest].Ravine.Seed.X, Kept[Steepest].Ravine.Seed.Y, SteepestFall, Checked, OnSteep));
+	AddInfo(FString::Printf(TEXT("[FloorFollowsLine] on the line: %d places more than 2 uu under the line's floor, the worst %.1f uu (%s)"), UnderCentre, WorstCentre, *WorstCentreAt));
+	AddInfo(FString::Printf(TEXT("[FloorFollowsLine] under the line's floor on the line, decided by: a later piece of its own before that piece's start %d, a later piece's body %d, its own or an earlier piece %d, none of its own %d"),
+		ByLaterStartCap, ByLaterBody, ByOwnOrEarlier, ByNone));
+	AddInfo(FString::Printf(TEXT("[FloorFollowsLine] the largest drop between two places 25 uu apart on the line: %.1f uu (%s)"), WorstDrop, *WorstDropAt));
+	AddInfo(FString::Printf(TEXT("[FloorFollowsLine] at half the floor half width to a side: %d places more than 30 uu under, the worst %.1f uu (%s)"), UnderSide, WorstSide, *WorstSideAt));
+	AddInfo(FString::Printf(TEXT("[FloorFollowsLine] over the floor where the weight is 1: %d places more than 2 uu over, the worst %.2f uu (%s)"), Above, WorstAbove, *WorstAboveAt));
+	TestTrue(FString::Printf(TEXT("1000 places or more checked (%d)"), Checked), Checked >= 1000);
+	TestTrue(FString::Printf(TEXT("100 places or more on pieces whose floor falls 100 uu or more (%d)"), OnSteep), OnSteep >= 100);
+	TestEqual(TEXT("on the line, no place lies more than 2 uu under the line's floor"), UnderCentre, 0);
+	TestEqual(TEXT("at half the floor half width to a side, no place lies more than 30 uu under the line's floor"), UnderSide, 0);
+	TestEqual(TEXT("where the weight is 1 and the ground stands over the floor, no place lies more than 2 uu over it"), Above, 0);
+	return true;
+}
+
+namespace VoxelRavineTest
+{
+	/**
+	 * A hand-made ravine: one piece between each two neighbouring points, a floor at each point, one floor half width and
+	 * outer half width, a taper of 1, each piece's predecessor set as the tile build sets it.
+	 * @param Points The line's vertices (XY, z 0)
+	 * @param Floors The floor at each vertex
+	 * @return The pieces, upper to lower
+	 */
+	TArray<FVoxelValleySegment> MakeChain(const TArray<FVector>& Points, const TArray<double>& Floors, float FloorHalfWidth, float OuterHalfWidth)
+	{
+		TArray<FVoxelValleySegment> Pieces;
+		for (int32 K = 0; K + 1 < Points.Num(); ++K)
+		{
+			FVoxelValleySegment Piece;
+			Piece.A = Points[K];
+			Piece.B = Points[K + 1];
+			Piece.FloorA = Floors[K];
+			Piece.FloorB = Floors[K + 1];
+			Piece.FloorHalfWidth = FloorHalfWidth;
+			Piece.ValleyHalfWidth = OuterHalfWidth;
+			Piece.TaperA = 1.0f;
+			Piece.TaperB = 1.0f;
+			VoxelValleyCarve::SetRavinePrevious(Piece, K > 0 ? &Pieces.Last() : nullptr);
+			Pieces.Add(Piece);
+		}
+		return Pieces;
+	}
+
+	/** @return The pieces' rows as a chunk's list holds them, in the frame of the world's origin */
+	TArray<FVector4f> ChainRows(const TArray<FVoxelValleySegment>& Pieces)
+	{
+		TArray<FVector4f> Rows;
+		for (const FVoxelValleySegment& Piece : Pieces)
+		{
+			VoxelValleyCarve::AppendRavineRows(Piece, FVector::ZeroVector, Rows);
+		}
+		return Rows;
+	}
+
+	/**
+	 * The height a list of ravine rows cuts into flat ground at a point, as a chunk's list folds them (RavineSegmentAt,
+	 * FoldRavine); and the greatest of their weights there.
+	 */
+	float ChainHeight(const TArray<FVector4f>& Rows, const FVector2f& P, float Ground, float& OutWeight)
+	{
+		float RavineCut = 0.0f;
+		OutWeight = 0.0f;
+		for (int32 Row = 0; Row < Rows.Num(); Row += VoxelValleyCarve::SegmentStride)
+		{
+			float Weight = 0.0f, Floor = 0.0f;
+			VoxelValleyCarve::RavineSegmentAt(P, Rows[Row], Rows[Row + 1], Rows[Row + 2], Weight, Floor);
+			OutWeight = FMath::Max(OutWeight, Weight);
+			if (Weight > 0.0f)
+			{
+				VoxelValleyCarve::FoldRavine(Weight, Floor, Ground, RavineCut);
+			}
+		}
+		return Ground + RavineCut;
+	}
+
+	/** @return The place at an arc along a polyline, and through OutDirection its piece's unit direction */
+	FVector2D AlongPolyline(const TArray<FVector>& Points, double Arc, FVector2D& OutDirection)
+	{
+		for (int32 K = 0; K + 1 < Points.Num(); ++K)
+		{
+			const FVector2D A(Points[K]), B(Points[K + 1]);
+			const double Chord = FVector2D::Distance(A, B);
+			OutDirection = (B - A) / Chord;
+			if (Arc <= Chord || K + 2 == Points.Num())
+			{
+				return A + OutDirection * Arc;
+			}
+			Arc -= Chord;
+		}
+		OutDirection = FVector2D(1.0, 0.0);
+		return FVector2D(Points[0]);
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineStraightChainTest,
+	"VoxelWorlds.Generation.Ravines.StraightChain",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineStraightChainTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	// Three pieces of 1500 uu, the floor falling 300 uu a piece from 3000, a floor half width of 600 and an outer one of
+	// 1100, over flat ground at 10000: the floor along the line is 3000 less a fifth of the arc
+	constexpr float FloorHalfWidth = 600.0f, OuterHalfWidth = 1100.0f, Ground = 10000.0f;
+	const TArray<double> Floors = { 3000.0, 2700.0, 2400.0, 2100.0 };
+	auto LineFloor = [](double Arc) { return 3000.0 - 0.2 * Arc; };
+
+	// Straight: along the axis and at half the floor half width to each side, the height is the line's floor
+	{
+		const TArray<FVector> Points = { FVector(0.0), FVector(1500.0, 0.0, 0.0), FVector(3000.0, 0.0, 0.0), FVector(4500.0, 0.0, 0.0) };
+		const TArray<FVector4f> Rows = ChainRows(MakeChain(Points, Floors, FloorHalfWidth, OuterHalfWidth));
+		double Worst = 0.0;
+		FString WorstAt;
+		int32 Places = 0;
+		for (double Arc = 0.0; Arc <= 4500.0; Arc += 10.0)
+		{
+			for (const double Side : { 0.0, -0.5 * FloorHalfWidth, 0.5 * FloorHalfWidth })
+			{
+				float Weight = 0.0f;
+				const float Height = ChainHeight(Rows, FVector2f(static_cast<float>(Arc), static_cast<float>(Side)), Ground, Weight);
+				const double Off = FMath::Abs(Height - LineFloor(Arc));
+				++Places;
+				if (Off > Worst)
+				{
+					Worst = Off;
+					WorstAt = FString::Printf(TEXT("arc %.0f, side %+.0f: height %.2f, line floor %.2f"), Arc, Side, Height, LineFloor(Arc));
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[StraightChain] straight: %d places, the height at most %.3f uu off the line's floor (%s)"), Places, Worst, *WorstAt));
+		TestTrue(FString::Printf(TEXT("straight: the height is linear in the arc within 0.5 uu, with no flat step before a joint (worst %.3f)"), Worst), Worst <= 0.5);
+	}
+
+	// Bent 30 degrees at each joint: along the axis the height is the line's floor; every point within the floor half
+	// width of the line has a weight of 1, the wedge on the bend's outer side included
+	{
+		TArray<FVector> Points = { FVector(0.0) };
+		for (int32 K = 0; K < 3; ++K)
+		{
+			const double Angle = FMath::DegreesToRadians(30.0 * K);
+			Points.Add(Points.Last() + 1500.0 * FVector(FMath::Cos(Angle), FMath::Sin(Angle), 0.0));
+		}
+		const TArray<FVoxelValleySegment> Pieces = MakeChain(Points, Floors, FloorHalfWidth, OuterHalfWidth);
+		const TArray<FVector4f> Rows = ChainRows(Pieces);
+		double Worst = 0.0;
+		FString WorstAt;
+		for (double Arc = 0.0; Arc <= 4500.0; Arc += 10.0)
+		{
+			FVector2D Direction;
+			const FVector2D At = AlongPolyline(Points, Arc, Direction);
+			float Weight = 0.0f;
+			const float Height = ChainHeight(Rows, FVector2f(At), Ground, Weight);
+			const double Off = FMath::Abs(Height - LineFloor(Arc));
+			if (Off > Worst)
+			{
+				Worst = Off;
+				WorstAt = FString::Printf(TEXT("arc %.0f: height %.2f, line floor %.2f"), Arc, Height, LineFloor(Arc));
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[StraightChain] bent: along the axis the height at most %.3f uu off the line's floor (%s)"), Worst, *WorstAt));
+		TestTrue(FString::Printf(TEXT("bent: along the axis the height is the line's floor within 0.5 uu (worst %.3f)"), Worst), Worst <= 0.5);
+
+		// A grid over the line's box widened by the floor half width: each point within it of the line (1 uu of slack)
+		int32 Within = 0, InWedge = 0, NotWhole = 0, WedgeNotWhole = 0;
+		FBox2D Box(ForceInit);
+		for (const FVector& Point : Points)
+		{
+			Box += FVector2D(Point);
+		}
+		Box = Box.ExpandBy(FloorHalfWidth);
+		for (double Y = Box.Min.Y; Y <= Box.Max.Y; Y += 20.0)
+		{
+			for (double X = Box.Min.X; X <= Box.Max.X; X += 20.0)
+			{
+				const FVector2D P(X, Y);
+				double Distance = MAX_dbl;
+				for (const FVoxelValleySegment& Piece : Pieces)
+				{
+					Distance = FMath::Min(Distance, FVector2D::Distance(P, FMath::ClosestPointOnSegment2D(P, FVector2D(Piece.A), FVector2D(Piece.B))));
+				}
+				if (Distance >= FloorHalfWidth - 1.0)
+				{
+					continue;
+				}
+				float Weight = 0.0f;
+				ChainHeight(Rows, FVector2f(P), Ground, Weight);
+				++Within;
+				NotWhole += Weight < 1.0f ? 1 : 0;
+				// The wedge at a joint: before the later piece's start and past the earlier piece's end
+				for (int32 K = 1; K < Pieces.Num(); ++K)
+				{
+					const FVector2D A(Pieces[K].A);
+					if (FVector2D::DotProduct(P - A, FVector2D(Pieces[K].B) - A) < 0.0 && FVector2D::DotProduct(P - A, A - FVector2D(Pieces[K - 1].A)) > 0.0)
+					{
+						++InWedge;
+						WedgeNotWhole += Weight < 1.0f ? 1 : 0;
+					}
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[StraightChain] bent: %d points within the floor half width, %d of them in a joint's outer wedge; %d with a weight under 1"), Within, InWedge, NotWhole));
+		TestTrue(TEXT("bent: points in the joints' outer wedges were tried (100 or more)"), InWedge >= 100);
+		TestEqual(TEXT("bent: the outer wedge is cut: every point in it within the floor half width has a weight of 1"), WedgeNotWhole, 0);
+		TestEqual(TEXT("bent: no uncut sliver: every point within the floor half width of the line has a weight of 1"), NotWhole, 0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineRowsNotValleysTest,
+	"VoxelWorlds.Generation.Ravines.RowsNotValleys",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineRowsNotValleysTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	// A piece with a taper that varies along it, and a predecessor coming in at an angle; the same piece with none
+	FVoxelValleySegment Before;
+	Before.A = FVector(-900.0, -300.0, 0.0);
+	Before.B = FVector(100.0, 200.0, 0.0);
+	FVoxelValleySegment Piece;
+	Piece.A = Before.B;
+	Piece.B = FVector(1600.0, 700.0, 0.0);
+	Piece.FloorA = 500.0;
+	Piece.FloorB = 300.0;
+	Piece.FloorHalfWidth = 400.0f;
+	Piece.ValleyHalfWidth = 900.0f;
+	Piece.TaperA = 0.3f;
+	Piece.TaperB = 0.8f;
+	FVoxelValleySegment Alone = Piece;
+	VoxelValleyCarve::SetRavinePrevious(Piece, &Before);
+	VoxelValleyCarve::SetRavinePrevious(Alone, nullptr);
+	TestTrue(TEXT("the piece carries a predecessor"), Piece.RavinePreviousX != 0 || Piece.RavinePreviousY != 0);
+	TestTrue(TEXT("the piece alone carries none"), Alone.RavinePreviousX == 0 && Alone.RavinePreviousY == 0);
+	TArray<FVector4f> With, Without, Valley;
+	const FVector Origin(-37.5, 112.5, 0.0);
+	VoxelValleyCarve::AppendRavineRows(Piece, Origin, With);
+	VoxelValleyCarve::AppendRavineRows(Alone, Origin, Without);
+	VoxelValleyCarve::AppendRows(Alone, Origin, Valley);
+	TestTrue(TEXT("the ravine rows carry the predecessor's direction in their z slots"), With[0].Z != 0.0f || With[1].Z != 0.0f);
+
+	int32 Ahead = 0, AheadDiffer = 0, Wedge = 0, WedgeDiffer = 0, Behind = 0, BehindCounted = 0, AloneDiffer = 0, ValleyStepDiffers = 0;
+	for (float Y = -1200.0f; Y <= 2000.0f; Y += 13.0f)
+	{
+		for (float X = -1200.0f; X <= 2900.0f; X += 13.0f)
+		{
+			const FVector2f P(X, Y);
+			float W1 = 0.0f, F1 = 0.0f, W0 = 0.0f, F0 = 0.0f, WV = 0.0f, FV = 0.0f, WZ = 0.0f, FZ = 0.0f;
+			VoxelValleyCarve::RavineSegmentAt(P, With[0], With[1], With[2], W1, F1);
+			VoxelValleyCarve::RavineSegmentAt(P, Without[0], Without[1], Without[2], W0, F0);
+			VoxelValleyCarve::SegmentAt(FVector3f(X, Y, 0.0f), Valley[0], Valley[1], Valley[2], WV, FV);
+			// The valleys' step on the ravine rows reads the direction as a height: where it differs, a reader that passed
+			// a ravine row to it would be wrong (the test can tell the two apart)
+			VoxelValleyCarve::SegmentAt(FVector3f(X, Y, 0.0f), With[0], With[1], With[2], WZ, FZ);
+			ValleyStepDiffers += WZ != W1 && W1 > 0.0f ? 1 : 0;
+			// With no predecessor the ravines' step is the valleys' on the same piece, bit for bit
+			AloneDiffer += W0 != WV || F0 != FV ? 1 : 0;
+			if (W0 <= 0.0f)
+			{
+				continue;
+			}
+			// The parameter along the piece and the side of the predecessor's end, as the step forms them
+			const float PAx = X - With[0].X, PAy = Y - With[0].Y;
+			const float Along = PAx * (With[1].X - With[0].X) + PAy * (With[1].Y - With[0].Y);
+			const float Past = PAx * With[0].Z + PAy * With[1].Z;
+			if (Along >= 0.0f)
+			{
+				++Ahead;
+				AheadDiffer += W1 != W0 || F1 != F0 ? 1 : 0;
+			}
+			else if (Past > 0.0f)
+			{
+				++Wedge;
+				WedgeDiffer += W1 != W0 || F1 != F0 ? 1 : 0;
+			}
+			else
+			{
+				++Behind;
+				BehindCounted += W1 > 0.0f ? 1 : 0;
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("[RowsNotValleys] places the piece reaches: %d at a parameter of 0 or more, %d in the wedge past its predecessor's end, %d behind it; the valleys' step on the ravine rows differs at %d"),
+		Ahead, Wedge, Behind, ValleyStepDiffers));
+	TestTrue(TEXT("places at a parameter of 0 or more were tried (1000 or more)"), Ahead >= 1000);
+	TestTrue(TEXT("places in the wedge were tried (100 or more)"), Wedge >= 100);
+	TestTrue(TEXT("places behind the predecessor's end were tried (100 or more)"), Behind >= 100);
+	TestEqual(TEXT("with no predecessor the ravines' step is the valleys' step on the same piece, bit for bit"), AloneDiffer, 0);
+	TestEqual(TEXT("at a parameter of 0 or more the predecessor changes nothing: the direction is never read as a coordinate"), AheadDiffer, 0);
+	TestEqual(TEXT("in the wedge past the predecessor's end the cap is the piece's as with no predecessor"), WedgeDiffer, 0);
+	TestEqual(TEXT("before the start and not past the predecessor's end the piece does not count"), BehindCounted, 0);
+	TestTrue(TEXT("the valleys' step would read the direction as a height (non-vacuous)"), ValleyStepDiffers > 0);
 	return true;
 }
 

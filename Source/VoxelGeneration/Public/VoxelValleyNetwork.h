@@ -200,6 +200,15 @@ struct FVoxelValleySegment
 
 	/** The cell of the link's upper node */
 	FIntPoint Link = FIntPoint::ZeroValue;
+
+	/**
+	 * A ravine piece's predecessor (D237): the unit direction in XY of the piece before it in its ravine, in 32767ths;
+	 * (0, 0) on a ravine's first piece and on every valley segment. The piece's cap before its start counts only past
+	 * that piece's end (VoxelValleyCarve::RavineSegmentAt). The two sit in the tail the struct's alignment leaves, so a
+	 * segment is no larger than it was.
+	 */
+	int16 RavinePreviousX = 0;
+	int16 RavinePreviousY = 0;
 };
 
 /** The network over one tile: the nodes of its cells, and the segments of the valley links out of them. */
@@ -575,7 +584,7 @@ private:
 		TArray<int32> First;
 		TArray<int32> Items;
 
-		/** The ravine pieces' rows, bucket after bucket, each in its bucket's frame (D237) */
+		/** The ravine pieces' rows (VoxelValleyCarve::AppendRavineRows), bucket after bucket, each in its bucket's frame (D237) */
 		TArray<FVector4f> RavineRows;
 
 		/** Per bucket the index of its first piece in RavineRows (in pieces) and one past the last; empty with no ravine piece */

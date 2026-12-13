@@ -1027,7 +1027,7 @@ TSharedRef<const FVoxelValleyNetwork::FReach> FVoxelValleyNetwork::GetReach(cons
 					const FVector Corner = BucketCorner(*Reach, Bucket);
 					for (const int32 Index : RavineLists[Bucket])
 					{
-						VoxelValleyCarve::AppendRows(Pieces[Index], Corner, Reach->RavineRows);
+						VoxelValleyCarve::AppendRavineRows(Pieces[Index], Corner, Reach->RavineRows);
 					}
 					Count += RavineLists[Bucket].Num();
 				}
@@ -1081,14 +1081,14 @@ double FVoxelValleyNetwork::ApplyRavines(const FReach& Reach, int32 Bucket, doub
 	}
 	// In float, in the bucket's frame, as the chunk's list: the cut folded into the valleys' height (only ever a lowering)
 	const FVector Corner = BucketCorner(Reach, Bucket);
-	const FVector3f Local(static_cast<float>(X - Corner.X), static_cast<float>(Y - Corner.Y), 0.0f);
+	const FVector2f Local(static_cast<float>(X - Corner.X), static_cast<float>(Y - Corner.Y));
 	const float C = static_cast<float>(Carved);
 	float RavineCut = 0.0f;
 	for (int32 Piece = Reach.RavineFirst[Bucket]; Piece < Reach.RavineFirst[Bucket + 1]; ++Piece)
 	{
 		const FVector4f* Rows = &Reach.RavineRows[Piece * VoxelValleyCarve::SegmentStride];
 		float Weight = 0.0f, Floor = 0.0f;
-		VoxelValleyCarve::SegmentAt(Local, Rows[0], Rows[1], Rows[2], Weight, Floor);
+		VoxelValleyCarve::RavineSegmentAt(Local, Rows[0], Rows[1], Rows[2], Weight, Floor);
 		if (Weight > 0.0f)
 		{
 			VoxelValleyCarve::FoldRavine(Weight, Floor, C, RavineCut);
@@ -1104,13 +1104,13 @@ float FVoxelValleyNetwork::GreatestRavineWeight(const FReach& Reach, int32 Bucke
 		return 0.0f;
 	}
 	const FVector Corner = BucketCorner(Reach, Bucket);
-	const FVector3f Local(static_cast<float>(X - Corner.X), static_cast<float>(Y - Corner.Y), 0.0f);
+	const FVector2f Local(static_cast<float>(X - Corner.X), static_cast<float>(Y - Corner.Y));
 	float Best = 0.0f;
 	for (int32 Piece = Reach.RavineFirst[Bucket]; Piece < Reach.RavineFirst[Bucket + 1]; ++Piece)
 	{
 		const FVector4f* Rows = &Reach.RavineRows[Piece * VoxelValleyCarve::SegmentStride];
 		float Weight = 0.0f, Floor = 0.0f;
-		VoxelValleyCarve::SegmentAt(Local, Rows[0], Rows[1], Rows[2], Weight, Floor);
+		VoxelValleyCarve::RavineSegmentAt(Local, Rows[0], Rows[1], Rows[2], Weight, Floor);
 		Best = FMath::Max(Best, Weight);
 	}
 	return Best;

@@ -2737,20 +2737,22 @@ namespace VoxelRavineParity
 				}
 				const float Carved = VoxelValleyCarve::Finish(Natural, Cut, Fill);
 				float Deepest = 0.0f, DecidingWeight = 0.0f, DecidingTaper = 1.0f;
+				const FVector2f P2(P.X, P.Y);
 				for (int32 Segment = 0; Segment < Segments.NumRavines(); ++Segment)
 				{
 					const FVector4f* Rows = &Segments.RavineData[Segment * VoxelValleyCarve::SegmentStride];
 					float Weight = 0.0f, Floor = 0.0f;
-					VoxelValleyCarve::SegmentAt(P, Rows[0], Rows[1], Rows[2], Weight, Floor);
+					VoxelValleyCarve::RavineSegmentAt(P2, Rows[0], Rows[1], Rows[2], Weight, Floor);
 					const float Change = Weight * FMath::Min(Floor - Carved, 0.0f);
 					if (Weight > 0.0f && Change < Deepest)
 					{
 						Deepest = Change;
 						DecidingWeight = Weight;
-						// The taper at the point's place along the piece: SegmentAt's T, recomputed
-						const FVector3f A(Rows[0].X, Rows[0].Y, Rows[0].Z), B(Rows[1].X, Rows[1].Y, Rows[1].Z);
+						// The taper at the point's place along the piece: RavineSegmentAt's T, recomputed in XY (the rows'
+						// z slots hold the predecessor's direction)
+						const FVector2f A(Rows[0].X, Rows[0].Y), B(Rows[1].X, Rows[1].Y);
 						const float Length2 = (B - A).SizeSquared();
-						const float T = Length2 > 0.0f ? FMath::Clamp(FVector3f::DotProduct(P - A, B - A) / Length2, 0.0f, 1.0f) : 0.0f;
+						const float T = Length2 > 0.0f ? FMath::Clamp(FVector2f::DotProduct(P2 - A, B - A) / Length2, 0.0f, 1.0f) : 0.0f;
 						DecidingTaper = Rows[2].Z + (Rows[2].W - Rows[2].Z) * T;
 					}
 				}

@@ -13,6 +13,31 @@ void VoxelValleyCarve::AppendRows(const FVoxelValleySegment& Segment, const FVec
 	Out.Add(FVector4f(Segment.FloorHalfWidth, Segment.ValleyHalfWidth, Segment.TaperA, Segment.TaperB));
 }
 
+void VoxelValleyCarve::AppendRavineRows(const FVoxelValleySegment& Piece, const FVector& Origin, TArray<FVector4f>& Out)
+{
+	const FVector A = Piece.A - Origin, B = Piece.B - Origin;
+	const float PreviousX = static_cast<float>(Piece.RavinePreviousX) / 32767.0f;
+	const float PreviousY = static_cast<float>(Piece.RavinePreviousY) / 32767.0f;
+	Out.Add(FVector4f(static_cast<float>(A.X), static_cast<float>(A.Y), PreviousX, static_cast<float>(Piece.FloorA)));
+	Out.Add(FVector4f(static_cast<float>(B.X), static_cast<float>(B.Y), PreviousY, static_cast<float>(Piece.FloorB)));
+	Out.Add(FVector4f(Piece.FloorHalfWidth, Piece.ValleyHalfWidth, Piece.TaperA, Piece.TaperB));
+}
+
+void VoxelValleyCarve::SetRavinePrevious(FVoxelValleySegment& Piece, const FVoxelValleySegment* Previous)
+{
+	Piece.RavinePreviousX = 0;
+	Piece.RavinePreviousY = 0;
+	if (!Previous)
+	{
+		return;
+	}
+	// A piece is never shorter than L / 192 (the samples' least chord), so the direction is defined; one of a unit
+	// vector's components is at least 0.7, so the rounded pair is never (0, 0)
+	const FVector2D Direction = FVector2D(Previous->B - Previous->A).GetSafeNormal();
+	Piece.RavinePreviousX = static_cast<int16>(FMath::RoundToInt32(Direction.X * 32767.0));
+	Piece.RavinePreviousY = static_cast<int16>(FMath::RoundToInt32(Direction.Y * 32767.0));
+}
+
 void FVoxelChunkValleySegments::Build(const FVoxelNoiseGenerationRequest& Request, FVoxelChunkValleySegments& Out)
 {
 	Out.Data.Reset();
@@ -59,7 +84,8 @@ void FVoxelChunkValleySegments::Build(const FVoxelNoiseGenerationRequest& Reques
 	{
 		VoxelValleyCarve::AppendRows(Segment, Origin, Out.Data);
 	}
-	// The ravine pieces over the same box (D237; none when the world has no ravines), in the same layout and frame
+	// The ravine pieces over the same box (D237; none when the world has no ravines), in the same frame, each with its
+	// predecessor's direction (AppendRavineRows)
 	TArray<FVoxelValleySegment> Pieces;
 	Request.Valleys->GatherRavineSegments(Box, Pieces);
 	if (Pieces.Num() == 0)
@@ -69,7 +95,7 @@ void FVoxelChunkValleySegments::Build(const FVoxelNoiseGenerationRequest& Reques
 	Out.RavineData.Reserve(Pieces.Num() * VoxelValleyCarve::SegmentStride);
 	for (const FVoxelValleySegment& Piece : Pieces)
 	{
-		VoxelValleyCarve::AppendRows(Piece, Origin, Out.RavineData);
+		VoxelValleyCarve::AppendRavineRows(Piece, Origin, Out.RavineData);
 	}
 	// Both lists' bounds in the chunk's frame (MayReach)
 	for (const TArray<FVoxelValleySegment>* List : { &Segments, &Pieces })
@@ -131,12 +157,13 @@ float FVoxelChunkValleySegments::Apply(const FVector3f& P, float Natural) const
 		return Carved;
 	}
 	// The ravines (D237): their cut folded into the valleys' height, only ever a lowering
+	const FVector2f P2(P.X, P.Y);
 	float RavineCut = 0.0f;
 	for (int32 Segment = 0; Segment < NumRavines(); ++Segment)
 	{
 		float Weight = 0.0f, Floor = 0.0f;
 		const FVector4f* Rows = &RavineData[Segment * VoxelValleyCarve::SegmentStride];
-		VoxelValleyCarve::SegmentAt(P, Rows[0], Rows[1], Rows[2], Weight, Floor);
+		VoxelValleyCarve::RavineSegmentAt(P2, Rows[0], Rows[1], Rows[2], Weight, Floor);
 		if (Weight > 0.0f)
 		{
 			VoxelValleyCarve::FoldRavine(Weight, Floor, Carved, RavineCut);
@@ -149,9 +176,12 @@ namespace VoxelChunkValleySegmentsPrivate
 {
 	/**
 	 * Each column's (weight, floor) entries of one list of rows: per column the index of its first entry; both arrays
-	 * reset, and First left empty when no column has an entry.
+	 * reset, and First left empty when no column has an entry. Step is the list's segment step, called as
+	 * Step(Point, R0, R1, R2, Weight, Floor): VoxelValleyCarve::SegmentAt for the valleys' rows, RavineSegmentAt for the
+	 * ravines'.
 	 */
-	void EvaluateRows(const TArray<FVector4f>& Data, int32 ChunkSize, float VoxelSize, TArray<int32>& First, TArray<FVector2f>& Entries)
+	template <typename FStep>
+	void EvaluateRows(const TArray<FVector4f>& Data, int32 ChunkSize, float VoxelSize, TArray<int32>& First, TArray<FVector2f>& Entries, FStep Step)
 	{
 		First.Reset();
 		Entries.Reset();
@@ -173,7 +203,7 @@ namespace VoxelChunkValleySegmentsPrivate
 				{
 					float Weight = 0.0f, Floor = 0.0f;
 					const FVector4f* Rows = &Data[Segment * VoxelValleyCarve::SegmentStride];
-					VoxelValleyCarve::SegmentAt(P, Rows[0], Rows[1], Rows[2], Weight, Floor);
+					Step(P, Rows[0], Rows[1], Rows[2], Weight, Floor);
 					if (Weight > 0.0f)
 					{
 						Entries.Add(FVector2f(Weight, Floor));
@@ -192,6 +222,15 @@ namespace VoxelChunkValleySegmentsPrivate
 void FVoxelChunkValleySegments::EvaluateColumns(int32 ChunkSize, float VoxelSize, FVoxelChunkValleyColumns& Out) const
 {
 	Out.SeaLevel = SeaLevel;
-	VoxelChunkValleySegmentsPrivate::EvaluateRows(Data, ChunkSize, VoxelSize, Out.First, Out.Entries);
-	VoxelChunkValleySegmentsPrivate::EvaluateRows(RavineData, ChunkSize, VoxelSize, Out.RavineFirst, Out.RavineEntries);
+	VoxelChunkValleySegmentsPrivate::EvaluateRows(Data, ChunkSize, VoxelSize, Out.First, Out.Entries,
+		[](const FVector3f& P, const FVector4f& R0, const FVector4f& R1, const FVector4f& R2, float& Weight, float& Floor)
+		{
+			VoxelValleyCarve::SegmentAt(P, R0, R1, R2, Weight, Floor);
+		});
+	// The ravine rows' z slots hold their predecessor's direction: their own step, in XY (D237)
+	VoxelChunkValleySegmentsPrivate::EvaluateRows(RavineData, ChunkSize, VoxelSize, Out.RavineFirst, Out.RavineEntries,
+		[](const FVector3f& P, const FVector4f& R0, const FVector4f& R1, const FVector4f& R2, float& Weight, float& Floor)
+		{
+			VoxelValleyCarve::RavineSegmentAt(FVector2f(P.X, P.Y), R0, R1, R2, Weight, Floor);
+		});
 }

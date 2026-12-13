@@ -136,8 +136,8 @@ int ValleySegmentCount;
 float ValleySeaLevel;
 StructuredBuffer<float4> ValleyData;
 #if VOXELGEN_RAVINES
-// The chunk's ravine pieces (FVoxelChunkValleySegments::RavineData), the valleys' 3 float4s a piece; layout in
-// Ravines.ush. Declared only in the variant with ravines (FGenerateVoxelDensityCS::FRavines).
+// The chunk's ravine pieces (FVoxelChunkValleySegments::RavineData), 3 float4s a piece, their z slots the predecessor's
+// direction; layout in Ravines.ush. Declared only in the variant with ravines (FGenerateVoxelDensityCS::FRavines).
 int RavineSegmentCount;
 StructuredBuffer<float4> RavineData;
 #endif

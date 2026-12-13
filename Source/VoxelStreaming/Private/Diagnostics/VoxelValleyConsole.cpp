@@ -40,7 +40,8 @@ namespace VoxelValleyConsole
 	{
 		return SameBits(P.A, Q.A) && SameBits(P.B, Q.B) && SameBits(P.FloorA, Q.FloorA) && SameBits(P.FloorB, Q.FloorB)
 			&& P.FloorHalfWidth == Q.FloorHalfWidth && P.ValleyHalfWidth == Q.ValleyHalfWidth && P.RiverHalfWidth == Q.RiverHalfWidth
-			&& P.TaperA == Q.TaperA && P.TaperB == Q.TaperB && P.LinkA == Q.LinkA && P.LinkB == Q.LinkB && P.Link == Q.Link;
+			&& P.TaperA == Q.TaperA && P.TaperB == Q.TaperB && P.LinkA == Q.LinkA && P.LinkB == Q.LinkB && P.Link == Q.Link
+			&& P.RavinePreviousX == Q.RavinePreviousX && P.RavinePreviousY == Q.RavinePreviousY;
 	}
 
 	/** A kept ravine as the survey reads it: the ravine and its pieces, copied out of its tile */
