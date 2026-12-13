@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Async/ParallelFor.h"
+#include "HAL/PlatformTime.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Crc.h"
 #include "VoxelChunkValleySegments.h"
@@ -68,6 +69,11 @@
 //   half widths off; a chunk's relief keep table over a ravine is KeepAt at every column.
 // - Generation.Ravines.Off (extended): with ravines off the point query is the valleys' alone, bit for bit, and a
 //   chunk's list holds no ravine segment.
+//
+// The cost:
+// - Generation.Ravines.Timing: CPU generation of 64 chunks along the ravines of the noise plane (set B's density, the
+//   steep face's density on), five passes with ravines off and on alternated, the median milliseconds a chunk of each
+//   logged ("[RavineTiming]"); it asserts no time, only that the ravines change the chunks' voxels.
 // ---------------------------------------------------------------------------
 
 namespace VoxelValleyNetworkPrivate
@@ -2003,6 +2009,123 @@ bool FVoxelRavineReliefWeightTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the ravine's floor keeps the relief off some columns"), Gone > 0);
 	TestTrue(TEXT("the ravine keeps the relief off columns the valleys alone do not (non-vacuous)"), ByRavine > 0);
 	TestTrue(FString::Printf(TEXT("the table is KeepAt at every column (worst %g)"), Worst), Worst <= 1e-4f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineTimingTest,
+	"VoxelWorlds.Generation.Ravines.Timing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineTimingTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	namespace Requests = VoxelGenerationTestRequests;
+	constexpr int32 ChunkCount = 64;
+	constexpr int32 Passes = 5;
+
+	// The noise plane with its biomes, its valleys and set B's ravines at set B's density (D237), and the same valleys
+	// with ravines off over the same ground
+	Requests::FHeldRequest Held;
+	Requests::FValleyParityWorld World(Held.Hold(Requests::MakeDefaultParityBiomes()));
+	FVoxelValleySettings OnSettings = Requests::MakeRavineParitySettings();
+	OnSettings.RavineDensity = 0.15f;
+	FVoxelValleySettings OffSettings = OnSettings;
+	OffSettings.bEnableRavines = false;
+	const TSharedRef<FVoxelValleyNetwork> On = MakeShared<FVoxelValleyNetwork>(OnSettings, World.Ground);
+	const TSharedRef<FVoxelValleyNetwork> Off = MakeShared<FVoxelValleyNetwork>(OffSettings, World.Ground);
+
+	// The chunks: each kept ravine's pieces in turn (the first piece of every ravine, then the second, ...), the chunk
+	// that holds a piece's middle at its floor, until 64 different chunks
+	const FIntPoint OriginTile = On->TileOf(On->CellOf(FVector2D(World.PlaneOrigin)));
+	TArray<FKept> Kept = KeptIn(*On, TilesAround(OriginTile, 1));
+	Kept.Sort([](const FKept& P, const FKept& Q) { return SeedLess(P.Ravine.Seed, Q.Ravine.Seed); });
+	if (!TestTrue(FString::Printf(TEXT("20 kept ravines or more about the origin's tile (%d)"), Kept.Num()), Kept.Num() >= 20))
+	{
+		return false;
+	}
+	TArray<FIntVector> Chunks;
+	for (int32 K = 0; Chunks.Num() < ChunkCount; ++K)
+	{
+		bool bAny = false;
+		for (const FKept& Ravine : Kept)
+		{
+			if (K >= Ravine.Pieces.Num() || Chunks.Num() >= ChunkCount)
+			{
+				continue;
+			}
+			bAny = true;
+			const FVoxelValleySegment& Piece = Ravine.Pieces[K];
+			const FVector Middle = 0.5 * (Piece.A + Piece.B);
+			Chunks.AddUnique(World.MakeRequest(FVector(Middle.X, Middle.Y, 0.5 * (Piece.FloorA + Piece.FloorB))).ChunkCoord);
+		}
+		if (!bAny)
+		{
+			break;
+		}
+	}
+	TestEqual(TEXT("64 chunks along the ravines"), Chunks.Num(), ChunkCount);
+
+	// The requests: the world's own, with the steep face's density, on each network
+	FVoxelNoiseGenerationRequest Base = World.MakeRequest(World.PlaneOrigin);
+	Base.bSlopeCorrectedDensity = true;
+	Base.LODLevel = 0;
+	FVoxelNoiseGenerationRequest OnBase = Base;
+	OnBase.Valleys = On;
+	FVoxelNoiseGenerationRequest OffBase = Base;
+	OffBase.Valleys = Off;
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	bool bGenerated = true;
+
+	/** Generates every chunk of a request's world once; the milliseconds a chunk, and the voxels if asked */
+	auto Pass = [&](const FVoxelNoiseGenerationRequest& Which, TArray<TArray<FVoxelData>>* OutVoxels)
+	{
+		const double Start = FPlatformTime::Seconds();
+		for (int32 Index = 0; Index < Chunks.Num(); ++Index)
+		{
+			FVoxelNoiseGenerationRequest Request = Which;
+			Request.ChunkCoord = Chunks[Index];
+			TArray<FVoxelData> Voxels;
+			bGenerated &= Generator.GenerateChunkCPU(Request, Voxels);
+			if (OutVoxels)
+			{
+				(*OutVoxels)[Index] = MoveTemp(Voxels);
+			}
+		}
+		return (FPlatformTime::Seconds() - Start) * 1000.0 / FMath::Max(Chunks.Num(), 1);
+	};
+
+	// A first pass of each, untimed (the tiles, the reaches, the ravine tiles built and kept), which keeps the voxels
+	TArray<TArray<FVoxelData>> OffVoxels, OnVoxels;
+	OffVoxels.SetNum(Chunks.Num());
+	OnVoxels.SetNum(Chunks.Num());
+	Pass(OffBase, &OffVoxels);
+	Pass(OnBase, &OnVoxels);
+
+	// The timed passes, off and on alternated so drift falls on both alike
+	TArray<double> OffMs, OnMs;
+	for (int32 Index = 0; Index < Passes; ++Index)
+	{
+		OffMs.Add(Pass(OffBase, nullptr));
+		OnMs.Add(Pass(OnBase, nullptr));
+	}
+	Generator.Shutdown();
+	TestTrue(TEXT("every chunk generated"), bGenerated);
+	OffMs.Sort();
+	OnMs.Sort();
+	const double OffMedian = OffMs[Passes / 2];
+	const double OnMedian = OnMs[Passes / 2];
+	int32 Changed = 0;
+	for (int32 Index = 0; Index < Chunks.Num(); ++Index)
+	{
+		Changed += OffVoxels[Index].Num() != OnVoxels[Index].Num()
+			|| FMemory::Memcmp(OffVoxels[Index].GetData(), OnVoxels[Index].GetData(), OffVoxels[Index].Num() * sizeof(FVoxelData)) != 0 ? 1 : 0;
+	}
+	const FString Line = FString::Printf(TEXT("[RavineTiming] chunks=%d passes=%d off_ms=%.3f on_ms=%.3f change=%+.1f%% changed_chunks=%d"),
+		Chunks.Num(), Passes, OffMedian, OnMedian, OffMedian > 0.0 ? 100.0 * (OnMedian - OffMedian) / OffMedian : 0.0, Changed);
+	UE_LOG(LogTemp, Display, TEXT("%s"), *Line);
+	AddInfo(Line);
+	TestTrue(TEXT("the ravines change the chunks' voxels"), Changed > 0);
 	return true;
 }
 
