@@ -175,7 +175,9 @@ the CPU). Per voxel, in the CPU generator's order:
      of a world whose network has ravines (`UsesGpuRavines`: `HasRavines`), whether a ravine reaches the chunk or not, so
      two chunks of one world never differ by a variant's rounding; a world without ravines takes the false variant, which
      declares neither buffer nor the cut, so its output is the one it had before the ravines existed (G379). The two
-     parameters are bound in every variant (a count of 0 and one zero row when the list holds none). In the gate editor
+     parameters are bound in every variant (a count of 0 and one zero row when the list holds none): on a world without
+     ravines that one-row buffer is still created and uploaded for every chunk (`CreateFloat4StructuredSRV`, as for the
+     valleys and the lines), and the false variant never reads it; skipping it is a cleanup left for T4c. In the gate editor
      the two variants compiled at the first launch with `Ravines.ush` took 0.80 to 0.88 s each, 0.84 s on average (the
      other two came from the cache; all four together were not timed).
 
@@ -316,7 +318,8 @@ without biomes). Six cases, `off_demo_a` to `_f`, check the off path: VoxelDemo'
 setting off, at the six chunks whose density moved with the terms' code on that path. Their GPU CRC lines are the
 base's, so a change of the off path's code generation shows in the record. Its 60 lines joined the record
 (`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-12_t3.txt`).
-`GPUvsCPURavineParity` holds the ravines' cut to the CPU's at LOD 0, 1 and 2 on 16 cases: ten over ravines of
+`GPUvsCPURavineParity` holds the ravines' cut to the CPU's at LOD 0, 1 and 2 (which today give one result per case, the same
+crc at each: G382) on 16 cases: ten over ravines of
 `GPUvsCPUValleyParity`'s plane with set B's ravines at a density of 0.5 (a floor's middle, a wall, a head in its taper,
 an end, a piece across a tile's border, a ravine in a valley's side, the island, the 3D relief, relief per region, and
 a chunk far from the origin), each also generated on the CPU with the same valleys and no ravines to show the ravines

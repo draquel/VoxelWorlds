@@ -148,7 +148,8 @@ GPU against the CPU:
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
    variety plan's T4b `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-13_t4b.txt` in the parent repository
-   (408 lines: T3's 360 and `GPUvsCPURavineParity`'s 48, 16 cases at three LODs). The lines cover their own
+   (408 lines: T3's 360 and `GPUvsCPURavineParity`'s 48, 16 cases at three LODs, which today give one result per case,
+   the same crc at each: G382). The lines cover their own
    cases only. In T3 the code of the region terms moved VoxelDemo's GPU density by one step in a few voxels with every
    setting off. The parity lines passed, and VoxelDemo's scatter digest (`digest_gate.py`) caught it. That test's
    `off_demo` cases now hold the chunks that moved. At the hydrology plan's H2
