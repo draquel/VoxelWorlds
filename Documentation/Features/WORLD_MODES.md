@@ -744,7 +744,108 @@ also generates hydrology has a river on every valley's floor (`WATER_SYSTEM.md`,
   block tops follow the carved height, so a floor is a level of blocks and a side steps a block a column as any ground
   does. A valley river's bed steps a block a column at most (`WATER_SYSTEM.md`, "Valley rivers").
 - **The survey.** `voxel.World.Valleys.Survey` builds a window's tiles (a planet's every tile) and logs the nodes,
-  sinks, breaches, valley links and length and the longest valley (`Documentation/EDITOR_CONSOLE_GUIDE.md`).
+  sinks, breaches, valley links and length and the longest valley (`Documentation/EDITOR_CONSOLE_GUIDE.md`); on a world
+  with ravines a second line (below).
+
+## Ravines
+
+A valley configuration whose `bEnableRavines` is on cuts ravines into the ground the valleys leave: narrow cuts with
+steep walls and a flat floor a player walks into and out of, down the network's links (`Documentation/TERRAIN_VARIETY_PLAN.md`
+at the project root, section 6.5, its T4b; D226, D237). They are off by default; a world with no valley configuration,
+or with ravines off, generates the voxels it did, and a planet ignores them (below).
+
+- **The settings** (`FVoxelValleySettings`, category Ravines; D237's set B as the defaults): `RavineDensity` (0.15, the
+  share of eligible nodes that seed a ravine), `RavineDepthMin` and `RavineDepthMax` (20 to 40 m), `RavineFloorHalfWidthMin`
+  and `RavineFloorHalfWidthMax` (4 to 8 m), `RavineWallWidth` (5 m, the floor's edge to the rim), `RavineMaxLinks` (4),
+  `RavineRunMin` and `RavineRunMax` (0.5 to 1.5 cells), `RavineMinCut` (3 m), `RavineWander` (20 m) and
+  `RavineWanderLength` (150 m). `FVoxelValleyNetwork::Sanitize` holds each in its range: the wall width to 50 uu up to a
+  quarter cell less 100 uu, the floor half width and the wall together to a quarter cell, the wander to a quarter cell,
+  the wander's period to at least a sixth of a cell, the run's two ends to 0.25 up to `RavineMaxLinks` (the longest no
+  shorter than the shortest), a range given upside down to one value. A ravine takes its depth, floor half width and run
+  between each pair by a hash of its seed's cell.
+- **The layer.** Ravines are a second layer of the network, in tiles of their own on the valleys' tiling (`FVoxelRavineTile`,
+  `GetRavineTile`): a ravine tile holds the ravines seeded in its cells (`FVoxelRavine`) and their pieces, built on first
+  use by any thread and kept. A ravine reads the valley layer only through its nodes (`GetNode`) and its carve
+  (`GatherSegments`), never through a point query's reach or another ravine tile, so it is a pure function of the seed,
+  the settings and the natural ground, the same from any tile size and any order of asking. The valley tiles do not know
+  the ravines: `BuildTile`, the margin, the valley rivers and `FindFloorAt` see valleys only. `GatherRavineSegments`
+  collects the pieces that reach a box from the ravine tiles within `GetRavineReachCells` (`RavineMaxLinks` + 1 cells).
+  On `VoxelDemo`'s world with set B a ravine tile of 8 cells costs about 0.1 ms on one thread, its valley tiles built.
+- **The rule** (`BuildRavinePath`, `VoxelRavines.cpp`), with `L` the lattice's cell:
+  - *Seeds.* A node that is land, has a link, is not a valley and whose link is not a breach step is eligible; it seeds
+    a ravine where a hash of its cell and the seed is under `RavineDensity`.
+  - *The path.* From the seed down the links, at most `RavineMaxLinks`, to the first sea node or valley node, else the
+    node the links run out at. A path that reaches a node with no link or with a breach link is dropped: the ground there
+    is a hollow whose way out climbs.
+  - *The line.* Straight from the seed to the first link's middle, a quadratic Bezier about each node between (from the
+    middle of the link in to the middle of the link out), straight to the last node; sampled every `L / 24` of arc, the
+    last regular sample left out within a quarter step of the last node. Each sample moves sideways by `RavineWander`
+    times a 1D value noise of period `RavineWanderLength`, faded in from the seed and out to the last node over a period,
+    so the line starts at the seed and ends at the last node. A sample within `L / 192` of the last one kept is left
+    out, the seed's and the last node's always kept.
+  - *The ground* at each sample is the natural height with the valleys' carve; the samples stop at the first one on a
+    valley's floor (a valley weight of 0.5 or more), so a ravine never crosses a valley's floor.
+  - *The floor* is the ground less the depth, eased in over half a cell, up to the run (`Run x L`) and not lowered past
+    it, the least so far; held at no less than the path's lowest ground and, on a world with a sea, the sea's level plus
+    `MinFloorHeight`. It never rises.
+  - *The end* is the first sample after the seed from which no sample, down to the path's lowest ground, stands over its
+    floor: a ravine cuts through every rise over its floor on the way to that lowest ground and ends where the ground
+    stays under it, so it holds no water. Its kind (`EVoxelRavineEnd`): shore where the sea's hold set the floor there,
+    valley where the samples stopped on a valley's floor or at a valley node and the end is the last sample, daylight
+    otherwise. A ravine whose end lies within `L / 2` of its seed (short), or whose greatest cut is under `RavineMinCut`
+    (shallow), is dropped.
+  - *The pieces.* One `FVoxelValleySegment` per pair of samples up to the end: the floor at each end, the ravine's one
+    floor half width, an outer half width of the floor's plus `RavineWallWidth`, no river, a taper from 0 at the seed over
+    twice the outer half width, and the direction of the piece before it in its ravine (`RavinePreviousX`, `RavinePreviousY`,
+    in 32767ths, in the tail the struct's alignment leaves; `SetRavinePrevious`).
+- **In the height.** One formula, in float, at the four places the valleys' carve is evaluated (the point query
+  `ApplyToHeight`, a chunk's segment list `FVoxelChunkValleySegments::Apply`, a chunk's columns
+  `FVoxelChunkValleyColumns::Apply`, the density shader's `GpuApplyRavines` in `Ravines.ush`):
+  1. where the valleys' sea rule leaves the natural height as it is (a sea, and ground under its level), nothing more;
+  2. `Carved`, the valleys' height (`VoxelValleyCarve::Finish` over the valley rows), as before;
+  3. for each ravine row its weight and floor (`VoxelValleyCarve::RavineSegmentAt`), and `RavineCut = min(RavineCut,
+     Weight x min(Floor - Carved, 0))` from 0 (`FoldRavine`);
+  4. the height is `Carved + RavineCut`; with no ravine row it is `Carved`.
+  Then the conditioning lines and the zones, as before. A ravine only ever lowers the ground, and where two overlap the
+  deepest cut wins. `RavineSegmentAt` is the valleys' step in XY (a capsule about the piece, the floor and the taper
+  interpolated along it, a smoothstep across the wall) with one rule of its own: before its start a piece counts only
+  where the point also lies past the previous piece's end along that piece's direction, the wedge a bend's outer side
+  leaves; elsewhere the piece before holds the point. A ravine's first piece keeps its whole cap. Without the rule each
+  piece's start cap carried its start floor back over the previous piece's sloping floor and cut a crescent ledge at
+  every joint of a steep floor (up to 132.6 uu on the T4b candidate; 10.3 uu per 25 uu of arc, the floor's own slope,
+  after). What the rule leaves: on a bend's inner side, off the centre line, the floor steps along the ray from a joint
+  by about the slope times the offset times the bend's angle (16.2 uu at half the floor half width in the test; up to
+  22.7 uu per 25 uu at the floor's edge against 10 on the centre line on the candidate). The ravine rows carry the
+  predecessor's direction in the two z slots a heightmap world's rows leave at 0 (`AppendRavineRows`), so a ravine row
+  never goes to `SegmentAt`. `ApplyValleysToHeight` is the point query without the ravines: what the ravines are cut
+  into.
+- **The point query** keeps each bucket's ravine rows in the bucket's own frame (its corner), not the tile's: across a
+  steep wall the tile's frame in float would move the cut by about a tenth of a uu from the chunk's.
+- **The slab.** A column's surface range (`AddValleyFloorsToRange`, `GetFloorRange`) widens by the ravine pieces'
+  floors as by the valleys', or the chunks that hold a ravine's slot under the valleys' floors would be left out as solid.
+- **The relief's weight.** The carve weight that keeps the 3D relief off a floor (`GetCarveWeightAt`,
+  `FVoxelChunkValleyColumns::GetGreatestWeight`) is the greatest of the valleys' and the ravines' weights: a ravine's floor
+  is kept plain, its walls take the relief.
+- **On the GPU** the cut is a variant of the density shader of its own, chosen per world (`GPU_PIPELINE.md`), so a world
+  without ravines compiles none of its code.
+- **Saves.** A world with ravines on gains the term `Ravines=<version>:<hash of DescribeRavines>`
+  (`GetRavineFingerprintTerm`, `RavineVersion` 1) after the valleys' term; the valleys' term, its format and
+  `FVoxelValleyNetwork::Version` do not move, so a world with ravines off keeps its fingerprint, and `GenerationVersion`
+  does not move.
+- **On a planet** `HasRavines` is false: no ravine tile, row or fingerprint term, and the settings check warns that
+  the planet ignores them (`UVoxelWorldConfiguration::CollectSettingsWarnings`). **On a block world** the ravines are the
+  smooth world's, as the valleys are (generation does not know the meshing mode); not looked at in the editor.
+- **The survey.** On a world with ravines `voxel.World.Valleys.Survey` logs a second line and writes a `ravines` object:
+  the seeds and the drops by kind, the kept ravines (over the window's tiles, and those seeded in the window) by end,
+  length and greatest cut, the share cutting 20 m or more and reaching 90 % of their depth, and the rule's checks (a
+  floor that rises, an end whose ground stands over its floor, a ravine that another tile size builds otherwise, the
+  water a ravine adds where there was none by `MeasureRavineNewFlood`'s two depression fills), a ravine tile's time and
+  the most ravine rows an LOD 0 chunk holds along the lines; with `lines` each kept ravine's vertices.
+- **Not settled** (the terrain variety plan's T4c, `Documentation/FINDINGS.md` G384): the readers of the height read a
+  ravine as ground and do not yet do anything of their own at one. A brook's bed that would fall over a ravine's wall is
+  refused and a brook may run on a floor; a road or trail goes round a ravine or dips through a shallow one and never
+  fills it; a POI claim may stand on a floor; trees grow on floors; the wall takes the slope's material like any
+  ground.
 
 ## Terrain shape
 

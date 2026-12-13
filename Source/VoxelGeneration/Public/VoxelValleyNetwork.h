@@ -200,6 +200,15 @@ struct FVoxelValleySegment
 
 	/** The cell of the link's upper node */
 	FIntPoint Link = FIntPoint::ZeroValue;
+
+	/**
+	 * A ravine piece's predecessor (D237): the unit direction in XY of the piece before it in its ravine, in 32767ths;
+	 * (0, 0) on a ravine's first piece and on every valley segment. The piece's cap before its start counts only past
+	 * that piece's end (VoxelValleyCarve::RavineSegmentAt). The two sit in the tail the struct's alignment leaves, so a
+	 * segment is no larger than it was.
+	 */
+	int16 RavinePreviousX = 0;
+	int16 RavinePreviousY = 0;
 };
 
 /** The network over one tile: the nodes of its cells, and the segments of the valley links out of them. */
@@ -223,6 +232,80 @@ struct FVoxelValleyTile
 
 	/** @return The node of a cell of this tile, or null */
 	const FVoxelValleyNode* FindNode(const FIntPoint& Cell) const;
+};
+
+/** How a ravine's lower end meets the ground */
+enum class EVoxelRavineEnd : uint8
+{
+	/** The ground came down to its floor */
+	Daylight,
+	/** It stopped on a valley's floor or at a valley node */
+	Valley,
+	/** Its floor was held at the sea's level plus MinFloorHeight there */
+	Shore
+};
+
+/**
+ * One ravine (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.5; D237): a narrow cut down the valley network's links
+ * from its seed node, its floor the valley-carved ground less a depth, never rising, held at no less than its path's
+ * lowest ground (and over a sea at its level plus MinFloorHeight), ending where the ground stays at or under it; with
+ * what was measured when it was built.
+ */
+struct FVoxelRavine
+{
+	/** Its seed node's cell */
+	FIntPoint Seed = FIntPoint::ZeroValue;
+
+	/** The depth it asks for under the ground, uu */
+	float Depth = 0.0f;
+
+	/** Half its floor's width, and its outer half width: the floor's plus the wall's width */
+	float FloorHalfWidth = 0.0f;
+	float OuterHalfWidth = 0.0f;
+
+	/** Its length along its line, from the seed to its end */
+	double Length = 0.0;
+
+	/** The most its floor lies under the ground it was built on */
+	double GreatestCut = 0.0;
+
+	/** How its end meets the ground */
+	EVoxelRavineEnd End = EVoxelRavineEnd::Daylight;
+
+	/** Its pieces in its tile's Segments, upper to lower */
+	int32 FirstSegment = 0;
+	int32 NumSegments = 0;
+
+	/** Its pieces' bounds, widened by its outer half width */
+	FBox Bounds = FBox(ForceInit);
+};
+
+/** The ravines seeded in one tile's cells. Their pieces may lie outside the tile's square. */
+struct FVoxelRavineTile
+{
+	/** The tile's coordinate (the valley network's tiling): its ravines are those seeded in its cells */
+	FIntPoint Tile = FIntPoint::ZeroValue;
+
+	/** The kept ravines, in the order of their seeds' cells (Y, then X) */
+	TArray<FVoxelRavine> Ravines;
+
+	/** Their pieces: valley segments (a floor, a floor half width, the outer half width as the valley's, no river) */
+	TArray<FVoxelValleySegment> Segments;
+
+	/** The kept ravines' bounds */
+	FBox Bounds = FBox(ForceInit);
+
+	/** The eligible nodes whose hash seeded a ravine: the kept ones and the three kinds dropped */
+	int32 Seeds = 0;
+
+	/** Dropped: the path reached a sink or a breach step */
+	int32 DroppedSink = 0;
+
+	/** Dropped: the end lies within half a cell of the seed */
+	int32 DroppedShort = 0;
+
+	/** Dropped: the greatest cut is under RavineMinCut */
+	int32 DroppedShallow = 0;
 };
 
 /**
@@ -255,6 +338,9 @@ public:
 	 */
 	static constexpr int32 Version = 3;
 
+	/** The ravines' version, in their fingerprint term: it moves when the same ravine settings would make other ravines */
+	static constexpr int32 RavineVersion = 1;
+
 	FVoxelValleyNetwork(const FVoxelValleySettings& InSettings, FVoxelValleyGround InGround);
 
 	/**
@@ -266,11 +352,20 @@ public:
 	/** @return The save fingerprint's term ("Valleys=<version>:<hash>") of a world that has valleys, else empty */
 	static FString GetFingerprintTerm(const UVoxelWorldConfiguration& Config);
 
+	/**
+	 * @return The save fingerprint's ravine term ("Ravines=<version>:<hash>") of a world whose valleys have ravines on
+	 *         and whose ground is not a planet's, else empty: a world with ravines off keeps the fingerprint it had (D237)
+	 */
+	static FString GetRavineFingerprintTerm(const UVoxelWorldConfiguration& Config);
+
 	/** @return The network of a world that has valleys, else null */
 	static TSharedPtr<FVoxelValleyNetwork> Create(const UVoxelWorldConfiguration& Config);
 
 	/** @return The settings with every value in its range */
 	static FVoxelValleySettings Sanitize(const FVoxelValleySettings& Settings);
+
+	/** @return Whether this world cuts ravines: its settings turn them on and its ground is a heightmap (a planet ignores them) */
+	bool HasRavines() const;
 
 	/** @return Whether the point queries keep the reach a thread asked for last (voxel.World.Valleys.ReachPerThread when the network was made; G318) */
 	bool UsesReachPerThread() const { return bReachPerThread; }
@@ -340,23 +435,45 @@ public:
 	int32 GetNumTiles() const;
 
 	/**
-	 * The height with the valleys at a world (X, Y) of a heightmap world (section 6.2): the world modes' point query, the
-	 * same evaluation as the generators' (VoxelValleyCarve), from the segments that reach the point's tile. Any thread.
+	 * The height with the valleys and the ravines at a world (X, Y) of a heightmap world (section 6.2; D237): the world
+	 * modes' point query, the same evaluation as the generators' (VoxelValleyCarve), from the segments and the ravine
+	 * pieces that reach the point's tile. The ravines cut the valleys' height, and nothing where the valleys leave a
+	 * natural height under the sea as it is. Any thread.
 	 * @param X, Y The place
 	 * @param Natural The natural height there (after the island's falloff)
-	 * @return The height with the valleys
+	 * @return The height with the valleys and the ravines; with no ravine there, the valleys' height (ApplyValleysToHeight)
 	 */
 	double ApplyToHeight(double X, double Y, double Natural) const;
 
 	/**
-	 * The largest carve weight of the valleys at a world (X, Y) of a heightmap world: 1 on a floor (but for a head's
-	 * taper), falling across the side, 0 off any valley. The point form of FVoxelChunkValleyColumns' entries (their X),
-	 * from the same segments ApplyToHeight reads, whatever the natural height. A valley's floor keeps the 3D relief off
-	 * itself (FVoxelRelief3D::KeepAt). Any thread.
+	 * The height with the valleys alone at a world (X, Y) of a heightmap world: ApplyToHeight without the ravines' cut.
+	 * What the ravines are cut into, and what a reader of the valleys' own ground reads. Any thread.
+	 * @param X, Y The place
+	 * @param Natural The natural height there (after the island's falloff)
+	 * @return The height with the valleys
+	 */
+	double ApplyValleysToHeight(double X, double Y, double Natural) const;
+
+	/**
+	 * The largest carve weight of the valleys and the ravines at a world (X, Y) of a heightmap world: 1 on a floor (but
+	 * for a head's taper), falling across the side, 0 off any valley or ravine. The point form of
+	 * FVoxelChunkValleyColumns' entries (their X, both lists), from the same segments ApplyToHeight reads, whatever the
+	 * natural height. A floor keeps the 3D relief off itself (FVoxelRelief3D::KeepAt). Any thread.
 	 * @param X, Y The place
 	 * @return The weight in [0, 1]; 0 on a planet
 	 */
 	float GetCarveWeightAt(double X, double Y) const;
+
+	/**
+	 * The deepest standing water a ravine adds where there was none: two depression fills from the border of a grid over
+	 * the ravine's bounds widened by 5000 uu, of the valleys' height (ApplyValleysToHeight) and of the height with ravines
+	 * (ApplyToHeight). A diagnostic of the ravines' floor rule (a ravine is never a pit); any thread.
+	 * @param Ravine A kept ravine of this network
+	 * @param GridStep The grid's spacing, uu
+	 * @return The greatest fill less ground with ravines over the grid points that were dry before (their fill within 1 uu
+	 *         of their ground), 0 when none (and on a planet)
+	 */
+	double MeasureRavineNewFlood(const FVoxelRavine& Ravine, double GridStep) const;
 
 	/**
 	 * A planet's altitude with the valleys along a direction: ApplyToHeight's evaluation at the direction's point on the
@@ -368,11 +485,12 @@ public:
 	double ApplyToAltitude(const FVector& Direction, double Natural) const;
 
 	/**
-	 * The lowest and highest floor among the valley segments that reach a box of a heightmap world: what a column's slab
-	 * widens by, since its samples may miss a valley narrower than the column or a floor over the hills it fills.
+	 * The lowest and highest floor among the valley segments and the ravine pieces that reach a box of a heightmap world:
+	 * what a column's slab widens by, since its samples may miss a valley or a ravine narrower than the column or a floor
+	 * over the hills it fills.
 	 * @param Bounds The box (world X, Y)
 	 * @param OutMin, OutMax The floors' range
-	 * @return Whether any valley reaches the box
+	 * @return Whether any valley or ravine reaches the box
 	 */
 	bool GetFloorRange(const FBox2D& Bounds, double& OutMin, double& OutMax) const;
 
@@ -395,10 +513,64 @@ public:
 	 */
 	bool FindFloorAt(const FVector& Point, FVoxelValleySegment& OutSegment) const;
 
+	/**
+	 * The ravines seeded in a tile's cells (D237): built on first use and kept (any thread; a tile asked for twice at once
+	 * is built twice and the first kept). Each is built from the valley layer's nodes (GetNode) and its carve
+	 * (GatherSegments) only, so it is the same from any tile size and any order of asking.
+	 * @param Tile The tile (the valley network's tiling)
+	 * @return The tile's ravines; an empty tile, built and kept nowhere, when the world has no ravines
+	 */
+	TSharedRef<const FVoxelRavineTile> GetRavineTile(const FIntPoint& Tile) const;
+
+	/**
+	 * The ravine pieces that can reach a box of a heightmap world: those whose own box, widened by their outer half width,
+	 * meets it, from the ravine tiles within GetRavineReachCells of it. Nothing when the world has no ravines.
+	 * @param Bounds The box (world X, Y)
+	 * @param Out The pieces, appended
+	 */
+	void GatherRavineSegments(const FBox2D& Bounds, TArray<FVoxelValleySegment>& Out) const;
+
+	/** @return How far from its seed's tile a ravine's piece can lie, in cells: RavineMaxLinks + 1 */
+	int32 GetRavineReachCells() const;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	/**
+	 * A seed's path as the rule samples it, kept or dropped: the same build the ravine tiles make.
+	 * @param Seed The seed's cell
+	 * @param OutPoints Each sample's point, up to where the samples stop (empty for a path dropped at a sink)
+	 * @param OutGround The valley-carved ground at each
+	 * @param OutFloor The floor at each
+	 * @param OutChordDrops If given, how many samples were left out for lying within L / 192 of the last kept one
+	 * @return False when the cell seeds nothing
+	 */
+	bool BuildRavinePathForTests(const FIntPoint& Seed, TArray<FVector>& OutPoints, TArray<double>& OutGround, TArray<double>& OutFloor, int32* OutChordDrops = nullptr) const;
+#endif
+
 private:
+	/** A seed's ravine as the rule builds it (VoxelRavines.cpp) */
+	struct FRavinePath;
+
+	/**
+	 * Builds a seed's ravine by the rule: its path down the links, its line, its samples, their ground, its floor and its
+	 * end, or why it is dropped. What the tiles keep and the tests read.
+	 * @return False when the cell seeds nothing (not eligible, or its hash is over the density)
+	 */
+	bool BuildRavinePath(const FIntPoint& Seed, FRavinePath& Out) const;
+
+	/**
+	 * The valley-carved ground and the greatest valley weight at a ravine's samples: the valley segments about all of
+	 * them gathered once (GatherSegments, never a reach), folded in float in a frame at an origin (the seed's position).
+	 */
+	void SampleRavineGround(const TArray<FVector>& Points, const FVector& Origin, TArray<double>& OutGround, TArray<float>& OutWeight) const;
+
+	/** @return A ravine tile built from nothing */
+	TSharedRef<FVoxelRavineTile> BuildRavineTile(const FIntPoint& Tile) const;
+
 	/**
 	 * Every segment that reaches a tile, as rows in the tile's frame, bucketed for the point query: a heightmap world's
-	 * tile in 8 x 8 squares, a planet's by its cells.
+	 * tile in 8 x 8 squares, a planet's by its cells. With ravines, the ravine pieces that reach each bucket too, as rows
+	 * in the bucket's own frame (its corner): a tile is 8 cells across, and a ravine's wall is steep enough that the tile's
+	 * frame in float would move its cut by a tenth of a uu from the chunk's.
 	 */
 	struct FReach
 	{
@@ -411,6 +583,12 @@ private:
 		TArray<FVoxelValleySegment> Segments;
 		TArray<int32> First;
 		TArray<int32> Items;
+
+		/** The ravine pieces' rows (VoxelValleyCarve::AppendRavineRows), bucket after bucket, each in its bucket's frame (D237) */
+		TArray<FVector4f> RavineRows;
+
+		/** Per bucket the index of its first piece in RavineRows (in pieces) and one past the last; empty with no ravine piece */
+		TArray<int32> RavineFirst;
 	};
 
 	/** @return The segments that reach a tile, worked out on first use and kept */
@@ -430,8 +608,35 @@ private:
 	/** @return A planet's tiles a cap of the sphere may draw segments from (its cells' tiles within reach) */
 	void GetTilesNear(const FVector& Point, double Distance, TArray<FIntPoint>& OutTiles) const;
 
-	/** @return The point query's evaluation of a bucket's rows at a point of the reach's frame */
+	/** @return The point query's evaluation of a bucket's valley rows at a point of the reach's frame */
 	static double Evaluate(const FReach& Reach, int32 Bucket, const FVector3f& Local, double Natural);
+
+	/**
+	 * The ravines' cut (D237) folded into the valleys' height at a heightmap world's point: a bucket's ravine rows.
+	 * @param Reach A heightmap world's reach
+	 * @param Bucket The bucket that holds the point (HeightmapBucket)
+	 * @param X The point's world X
+	 * @param Y The point's world Y
+	 * @param Carved The valleys' height there (Evaluate)
+	 * @return The height with the ravines' cut; Carved itself where no ravine row reaches
+	 */
+	static double ApplyRavines(const FReach& Reach, int32 Bucket, double X, double Y, double Carved);
+
+	/** @return A heightmap world's bucket's corner, the frame of its ravine rows */
+	static FVector BucketCorner(const FReach& Reach, int32 Bucket);
+
+	/**
+	 * The greatest weight of a bucket's ravine rows at a heightmap world's point.
+	 * @param Reach A heightmap world's reach
+	 * @param Bucket The bucket that holds the point (HeightmapBucket)
+	 * @param X The point's world X
+	 * @param Y The point's world Y
+	 * @return The weight, 0 where no ravine row reaches
+	 */
+	static float GreatestRavineWeight(const FReach& Reach, int32 Bucket, double X, double Y);
+
+	/** @return The bucket of a heightmap world's reach that holds a world (X, Y), and the point in the reach's frame */
+	static int32 HeightmapBucket(const FReach& Reach, double X, double Y, FVector3f& OutLocal);
 
 	FVoxelValleySettings Settings;
 	FVoxelValleyGround Ground;
@@ -440,6 +645,10 @@ private:
 	mutable TMap<FIntPoint, TSharedRef<const FVoxelValleyTile>> Tiles;
 	mutable FRWLock ReachLock;
 	mutable TMap<FIntPoint, TSharedRef<const FReach>> Reaches;
+
+	/** The ravine tiles built so far, under a lock of their own */
+	mutable FRWLock RavineLock;
+	mutable TMap<FIntPoint, TSharedRef<const FVoxelRavineTile>> RavineTiles;
 
 	/** This network's id among every one made in the process (never 0, never used again): what a thread's last reach is kept for (FindReach) */
 	uint64 InstanceId = 0;

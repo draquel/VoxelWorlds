@@ -59,7 +59,7 @@ float FIslandBowlWorldMode::GetTerrainHeightAt(
 	const float BaseTerrainHeight =
 		FInfinitePlaneWorldMode::SampleTerrainColumn(X, Y, TerrainParams, NoiseParams, &BiomeSnapshot).Height;
 
-	// Apply falloff, then the valleys (the valleys plan, section 6.2), as generation does
+	// Apply falloff, then the valleys (the valleys plan, section 6.2) and their ravines (D237), as generation does
 	const float Natural = ComposeTerrainHeight(X, Y, BaseTerrainHeight, IslandParams);
 	return Valleys.IsValid() ? static_cast<float>(Valleys->ApplyToHeight(X, Y, Natural)) : Natural;
 }

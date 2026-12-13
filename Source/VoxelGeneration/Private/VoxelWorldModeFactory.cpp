@@ -174,6 +174,13 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 	{
 		Params.Add(Valleys);
 	}
+	// Ravines (the terrain variety plan's D226, D237): a world whose valley network is cut by ravines has other terrain,
+	// so a save made without them, or with other settings, is refused. A world with ravines off has no term, and a planet
+	// ignores them.
+	if (const FString Ravines = FVoxelValleyNetwork::GetRavineFingerprintTerm(Config); !Ravines.IsEmpty())
+	{
+		Params.Add(Ravines);
+	}
 	// Terrain shape (the terrain variety plan's D220): a world whose density ramps across a steep face has other
 	// voxels, so a save made without it, or with other settings, is refused. A world that has none has no term.
 	if (const FString TerrainShape = FVoxelTerrainShape::GetFingerprintTerm(Config); !TerrainShape.IsEmpty())

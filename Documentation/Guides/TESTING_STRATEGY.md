@@ -82,6 +82,7 @@ without running them:
 | `VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity` | GPU generation (the steep-face density: the density shader's neighbour heights and slope divisor against the CPU's) | yes |
 | `VoxelWorlds.Generation.GPUvsCPURelief3DParity` | GPU generation (the 3D relief: the density shader's relief field, its gradient, the keep table and the two depths against the CPU's, on nine cases: the plain relief, the region mask, a zone and a line, a valley, a lake, caves under water, the same with the slope weight, the island, the shaped field) | yes |
 | `VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity` | GPU generation (relief per region: the fine bake, the erosion field's terms, the shape curve and its weight, a biome's erosion range in the density shader against the CPU's, on 20 cases, a planet's that ignores them among them, and six of VoxelDemo's terrain with every setting off, whose lines are the base's) | yes |
+| `VoxelWorlds.Generation.GPUvsCPURavineParity` | GPU generation (the ravines' cut in the density shader's variant with ravines against the CPU's, on ten ravine cases: a floor, a wall, a head in its taper, an end, a tile's border, a valley's side, the island, the 3D relief, relief per region, far from the origin; and six of VoxelDemo's terrain without ravines, whose lines are `GPUvsCPUTerrainRegionsParity`'s) | yes |
 | `VoxelWorlds.Rendering.Crossfade.SwapReachesProxy` | a scene proxy | yes |
 | `VoxelWorlds.Rendering.RayTracing.ChunkGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not allowed) | yes |
 | `VoxelWorlds.Rendering.RayTracing.FarFieldGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not enabled) | yes |
@@ -139,14 +140,16 @@ GPU against the CPU:
    `Rendering.ChunkPrimitives.FittedCards` that also run headless, and the game module's two replication tests (a
    dedicated server and a client in PIE: `Replication.Framework`, the framework plugins' flows, and
    `Replication.TerrainBase`, a pawn on voxel terrain on `VoxelDemo`, G215), **30 results** at the hydrology plan's
-   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **46**
-   since the terrain variety plan's T3 added `Generation.GPUvsCPUTerrainRegionsParity`
+   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **47**
+   since the terrain variety plan's T4b added `Generation.GPUvsCPURavineParity` (46 since its T3 added
+   `Generation.GPUvsCPUTerrainRegionsParity`)
    (29 before the water bodies' parity test, 28 before `Replication.TerrainBase`, 27 before the conditioning lines' parity test, 19 before F3.3's `Rendering.RayTracing.ChunkGeometry`, 20 before G121's `Rendering.RayTracing.FarFieldGeometry`, 21 before G116's three `Rendering.ChunkPrimitives` tests, 24 before step 4's, 25 before the fitted cards', 26 before the climate shaping's),
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's T3 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-12_t3.txt` in the parent repository
-   (360 lines: T2b's 300 and `GPUvsCPUTerrainRegionsParity`'s 60, 20 cases at three LODs). The lines cover their own
+   variety plan's T4b `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-13_t4b.txt` in the parent repository
+   (408 lines: T3's 360 and `GPUvsCPURavineParity`'s 48, 16 cases at three LODs, which today give one result per case,
+   the same crc at each: G382). The lines cover their own
    cases only. In T3 the code of the region terms moved VoxelDemo's GPU density by one step in a few voxels with every
    setting off. The parity lines passed, and VoxelDemo's scatter digest (`digest_gate.py`) caught it. That test's
    `off_demo` cases now hold the chunks that moved. At the hydrology plan's H2
@@ -202,6 +205,22 @@ field patch's build with the relief's rock share at 0 and over it (`[FarFieldPat
 the same 64 chunks of the steep plane with relief per region off, the erosion field alone, the shape curve alone and
 everything, five passes each, and logs `[RegionTiming] <setting> median_ms=<ms a chunk>` lines; it asserts that every
 chunk generated and that each setting changes the chunks, and nothing about a time.
+`VoxelWorlds.Generation.Ravines.Timing` (`Source/VoxelGeneration/Tests/VoxelRavineTests.cpp`) generates 64 chunks along
+the ravines of the valleys' parity plane with ravines off and on, each chunk off and on in turn (even chunks off first,
+odd ones on first), five passes, and logs `[RavineTiming]` lines with the median ms a chunk of each; it asserts only
+that the ravines change the chunks' voxels.
+
+Ravines (the terrain variety plan's T4b) are tested headless by `VoxelWorlds.Generation.Ravines.*` and
+`VoxelWorlds.Generation.HeightParity.Ravines` (`VoxelRavineTests.cpp`, whose header lists each): the fingerprint and
+the settings' ranges, a planet's warning, a world with ravines off unchanged (`Ravines.Off`), the rule's invariants over
+every kept ravine of a made world (`Ravines.Rules`: the floor never rises, the end's ground at or under its floor, no
+piece starting on a valley's floor; also at a density of 1 and with no valley), the same ravines from two tile sizes and four
+threads (`Ravines.Regions`), the seeds, the line's shape and its least chord, the point query against a chunk's lists
+(`Ravines.Carve`) and the analytic height against the generated surface (`HeightParity.Ravines`), the slab
+(`Ravines.Slab`), no new standing water (`Ravines.NoNewPit`, with the flood measure's own test), the relief's weight,
+and the floor along the line (`Ravines.FloorFollowsLine`, `Ravines.StraightChain`, `Ravines.RowsNotValleys`). A test
+that walks ravines fails as vacuous when its window holds fewer than 20 kept ravines. The extra digest's case
+`ravines` (`VoxelWorlds.Generation.DigestExtra`) holds a ravine world's chunks.
 
 Relief per region (the terrain variety plan's T3) is tested headless by `VoxelWorlds.Generation.TerrainRegions.*` (the
 height's terms, the bounds, the copies of the height agreeing, a planet ignoring the settings, the fingerprint),

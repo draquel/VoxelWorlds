@@ -47,7 +47,7 @@ float FInfinitePlaneWorldMode::GetTerrainHeightAt(
 	// the real generated surface (spawn / nav / POI placement). Generation applies continentalness
 	// whenever a biome config has it enabled; mirror that here.
 	const float Natural = SampleTerrainHeight(X, Y, TerrainParams, NoiseParams, &BiomeSnapshot);
-	// The valleys (the valleys plan, section 6.2): carved into the natural height, as generation carves them
+	// The valleys (the valleys plan, section 6.2) and their ravines (D237): carved into the natural height, as generation carves them
 	return Valleys.IsValid() ? static_cast<float>(Valleys->ApplyToHeight(X, Y, Natural)) : Natural;
 }
 

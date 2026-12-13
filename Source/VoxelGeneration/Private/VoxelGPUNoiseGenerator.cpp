@@ -13,6 +13,7 @@
 #include "VoxelNoise.h"
 #include "VoxelChunkLineSegments.h"
 #include "VoxelChunkValleySegments.h"
+#include "VoxelValleyNetwork.h"
 #include "VoxelChunkReliefColumns.h"
 #include "VoxelRelief3D.h"
 #include "VoxelGenerationShared.ush"
@@ -391,6 +392,18 @@ static bool UsesGpuNoiseShape(const FVoxelNoiseGenerationRequest& Request)
 	return Request.BiomeConfiguration && Request.BiomeConfiguration->bEnableNoiseShape && Request.WorldMode != EWorldMode::SphericalPlanet;
 }
 
+/**
+ * Whether the density shader cuts a request's ravines (D237): its valley network has them, which is a property of the
+ * world (a heightmap world whose valley settings turn them on), not of the chunk, so every chunk of the world takes the
+ * same variant of the shader, whether a ravine reaches it or not.
+ * @param Request The chunk's generation request
+ * @return Whether the request's world cuts ravines
+ */
+static bool UsesGpuRavines(const FVoxelNoiseGenerationRequest& Request)
+{
+	return Request.Valleys.IsValid() && Request.Valleys->HasRavines();
+}
+
 // ==================== Shared Shader Parameter Setup ====================
 
 /**
@@ -596,6 +609,8 @@ static FRDGBufferSRVRef CreateFloat4StructuredSRV(FRDGBuilder& GraphBuilder, con
  * The density shader's variant for a request: the region terms (the erosion field, the shape curve) compiled in only
  * where the request uses one of them, the same conditions that set ErosionEnabled and NoiseShapeEnabled; otherwise the
  * variant whose height step and biome gate are the ones from before the terms, so a world without them keeps its GPU output.
+ * The ravines' cut likewise only where the request's world has ravines (UsesGpuRavines), so a world without them
+ * compiles none of its code.
  *
  * @param Request The generation request
  * @return The permutation vector to fetch FGenerateVoxelDensityCS with
@@ -604,6 +619,7 @@ static FGenerateVoxelDensityCS::FPermutationDomain DensityShaderPermutation(cons
 {
 	FGenerateVoxelDensityCS::FPermutationDomain Permutation;
 	Permutation.Set<FGenerateVoxelDensityCS::FTerrainRegions>(UsesGpuErosion(Request) || UsesGpuNoiseShape(Request));
+	Permutation.Set<FGenerateVoxelDensityCS::FRavines>(UsesGpuRavines(Request));
 	return Permutation;
 }
 
@@ -921,6 +937,10 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	Parameters->ValleySegmentCount = ValleySegments.Num();
 	Parameters->ValleySeaLevel = ValleySegments.SeaLevel;
 	Parameters->ValleyData = CreateFloat4StructuredSRV(GraphBuilder, ValleySegments.Data, TEXT("VoxelValleyData"));
+	// The ravines: the same list's ravine pieces (D237), folded by GpuApplyRavines (Ravines.ush) into the valleys' height in
+	// the variant with ravines. Bound in every variant (the one zero row when the list has none): only that variant reads them.
+	Parameters->RavineSegmentCount = ValleySegments.NumRavines();
+	Parameters->RavineData = CreateFloat4StructuredSRV(GraphBuilder, ValleySegments.RavineData, TEXT("VoxelRavineData"));
 
 	// The steep-face density, as the CPU generator reads it (FVoxelColumnHeights::Build): with the flag the line and valley
 	// segment lists above were gathered one voxel wider, so a column one voxel outside the chunk sees what reaches it.

@@ -16,6 +16,18 @@ FString FVoxelValleySettings::DescribeGeneration() const
 		RiverHalfWidthMin, RiverHalfWidthMax, RiverWinding, RiverHalfWaves);
 }
 
+FString FVoxelValleySettings::DescribeRavines() const
+{
+	if (!bEnableRavines)
+	{
+		return FString();
+	}
+	return FString::Printf(
+		TEXT("ravines=%.4f;depth=%.3f,%.3f;floor=%.3f,%.3f;wall=%.3f;links=%d;run=%.4f,%.4f;cut=%.3f;wander=%.3f,%.3f"),
+		RavineDensity, RavineDepthMin, RavineDepthMax, RavineFloorHalfWidthMin, RavineFloorHalfWidthMax,
+		RavineWallWidth, RavineMaxLinks, RavineRunMin, RavineRunMax, RavineMinCut, RavineWander, RavineWanderLength);
+}
+
 uint32 FVoxelValleySettings::GetGenerationHash() const
 {
 	return FCrc::StrCrc32(*DescribeGeneration());

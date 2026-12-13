@@ -11,6 +11,7 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/Crc.h"
 #include <atomic>
 
 namespace VoxelValleyNetworkPrivate
@@ -39,7 +40,7 @@ namespace VoxelValleyNetworkPrivate
 	thread_local int64 GReachLookups = 0;
 #endif
 
-	/** A hash of a cell and the seed: where the cell's node lies in it. */
+	/** A hash of a cell and the seed: where the cell's node lies in it, and a ravine's values (declared again in VoxelRavines.cpp, which shares it). */
 	uint32 HashCell(int32 X, int32 Y, int32 Seed)
 	{
 		uint32 H = static_cast<uint32>(X) * 0x8da6b343u ^ static_cast<uint32>(Y) * 0xd8163841u ^ static_cast<uint32>(Seed) * 0xcb1ab31fu;
@@ -366,6 +367,26 @@ FString FVoxelValleyNetwork::GetFingerprintTerm(const UVoxelWorldConfiguration& 
 	return FString::Printf(TEXT("Valleys=%d:%08X"), Version, Sanitize(Config.ValleyConfiguration->Settings).GetGenerationHash());
 }
 
+FString FVoxelValleyNetwork::GetRavineFingerprintTerm(const UVoxelWorldConfiguration& Config)
+{
+	// Valleys and a ground that is not a planet's: a planet ignores ravines, so they add nothing to its fingerprint
+	if (!IsEnabled(Config) || Config.WorldMode == EWorldMode::SphericalPlanet)
+	{
+		return FString();
+	}
+	const FString Described = Sanitize(Config.ValleyConfiguration->Settings).DescribeRavines();
+	if (Described.IsEmpty())
+	{
+		return FString();
+	}
+	return FString::Printf(TEXT("Ravines=%d:%08X"), RavineVersion, FCrc::StrCrc32(*Described));
+}
+
+bool FVoxelValleyNetwork::HasRavines() const
+{
+	return Settings.bEnableRavines && !Ground.bRadial;
+}
+
 TSharedPtr<FVoxelValleyNetwork> FVoxelValleyNetwork::Create(const UVoxelWorldConfiguration& Config)
 {
 	if (!IsEnabled(Config))
@@ -397,6 +418,23 @@ FVoxelValleySettings FVoxelValleyNetwork::Sanitize(const FVoxelValleySettings& I
 	Out.RiverWinding = FMath::Clamp(Out.RiverWinding, 0.0f, 1.0f);
 	Out.RiverHalfWaves = FMath::Clamp(Out.RiverHalfWaves, 1, 8);
 	Out.TileCells = FMath::Clamp(Out.TileCells, 2, 64);
+
+	// Ravines (D237). A ravine's width and wander stay a part of a cell, so a ravine seen from the tiles about it never
+	// reaches past the cells the network gathers.
+	Out.RavineDensity = FMath::Clamp(Out.RavineDensity, 0.0f, 1.0f);
+	Out.RavineDepthMin = FMath::Max(Out.RavineDepthMin, 100.0f);
+	Out.RavineDepthMax = FMath::Max(Out.RavineDepthMax, Out.RavineDepthMin);
+	Out.RavineWallWidth = FMath::Clamp(Out.RavineWallWidth, 50.0f, Out.CellSize * 0.25f - 100.0f);
+	// The floor and the wall together, from the line, at most a quarter of a cell
+	const float MaxFloorHalfWidth = FMath::Max(Out.CellSize * 0.25f - Out.RavineWallWidth, 100.0f);
+	Out.RavineFloorHalfWidthMax = FMath::Min(FMath::Max(Out.RavineFloorHalfWidthMax, 100.0f), MaxFloorHalfWidth);
+	Out.RavineFloorHalfWidthMin = FMath::Min(FMath::Max(Out.RavineFloorHalfWidthMin, 100.0f), Out.RavineFloorHalfWidthMax);
+	Out.RavineMaxLinks = FMath::Clamp(Out.RavineMaxLinks, 1, 6);
+	Out.RavineRunMin = FMath::Clamp(Out.RavineRunMin, 0.25f, static_cast<float>(Out.RavineMaxLinks));
+	Out.RavineRunMax = FMath::Clamp(Out.RavineRunMax, Out.RavineRunMin, static_cast<float>(Out.RavineMaxLinks));
+	Out.RavineMinCut = FMath::Max(Out.RavineMinCut, 0.0f);
+	Out.RavineWander = FMath::Clamp(Out.RavineWander, 0.0f, Out.CellSize * 0.25f);
+	Out.RavineWanderLength = FMath::Max(Out.RavineWanderLength, Out.CellSize / 6.0f);
 	return Out;
 }
 
@@ -950,6 +988,52 @@ TSharedRef<const FVoxelValleyNetwork::FReach> FVoxelValleyNetwork::GetReach(cons
 				}
 			}
 		}
+
+		// The ravine pieces (D237) over the tile's square widened by the largest outer half width, in the same buckets,
+		// each bucket's rows in its own frame (FReach). The one place a reach meets the ravine layer: the ravine layer never
+		// asks for a reach (it reads GetNode and GatherSegments), so no build waits on itself.
+		if (HasRavines())
+		{
+			TArray<FVoxelValleySegment> Pieces;
+			const double Outer = static_cast<double>(Settings.RavineFloorHalfWidthMax) + Settings.RavineWallWidth;
+			GatherRavineSegments(FBox2D(Origin2D, Origin2D + FVector2D(Side)).ExpandBy(Outer), Pieces);
+			if (Pieces.Num() > 0)
+			{
+				TArray<TArray<int32>> RavineLists;
+				RavineLists.SetNum(Reach->Buckets * Reach->Buckets);
+				for (int32 Index = 0; Index < Pieces.Num(); ++Index)
+				{
+					const FVoxelValleySegment& Piece = Pieces[Index];
+					const double R = Piece.ValleyHalfWidth;
+					const FVector2D Low = FVector2D(FMath::Min(Piece.A.X, Piece.B.X) - R, FMath::Min(Piece.A.Y, Piece.B.Y) - R) - Origin2D;
+					const FVector2D High = FVector2D(FMath::Max(Piece.A.X, Piece.B.X) + R, FMath::Max(Piece.A.Y, Piece.B.Y) + R) - Origin2D;
+					const int32 X0 = FMath::Clamp(FMath::FloorToInt32(Low.X / Reach->BucketSize), 0, Reach->Buckets - 1);
+					const int32 X1 = FMath::Clamp(FMath::FloorToInt32(High.X / Reach->BucketSize), 0, Reach->Buckets - 1);
+					const int32 Y0 = FMath::Clamp(FMath::FloorToInt32(Low.Y / Reach->BucketSize), 0, Reach->Buckets - 1);
+					const int32 Y1 = FMath::Clamp(FMath::FloorToInt32(High.Y / Reach->BucketSize), 0, Reach->Buckets - 1);
+					for (int32 Y = Y0; Y <= Y1; ++Y)
+					{
+						for (int32 X = X0; X <= X1; ++X)
+						{
+							RavineLists[Y * Reach->Buckets + X].Add(Index);
+						}
+					}
+				}
+				Reach->RavineFirst.Reserve(RavineLists.Num() + 1);
+				int32 Count = 0;
+				for (int32 Bucket = 0; Bucket < RavineLists.Num(); ++Bucket)
+				{
+					Reach->RavineFirst.Add(Count);
+					const FVector Corner = BucketCorner(*Reach, Bucket);
+					for (const int32 Index : RavineLists[Bucket])
+					{
+						VoxelValleyCarve::AppendRavineRows(Pieces[Index], Corner, Reach->RavineRows);
+					}
+					Count += RavineLists[Bucket].Num();
+				}
+				Reach->RavineFirst.Add(Count);
+			}
+		}
 	}
 	Reach->First.Reserve(Lists.Num() + 1);
 	for (const TArray<int32>& List : Lists)
@@ -984,6 +1068,54 @@ double FVoxelValleyNetwork::Evaluate(const FReach& Reach, int32 Bucket, const FV
 	return Cut == 0.0f && Fill == 0.0f ? Natural : static_cast<double>(VoxelValleyCarve::Finish(N, Cut, Fill));
 }
 
+FVector FVoxelValleyNetwork::BucketCorner(const FReach& Reach, int32 Bucket)
+{
+	return Reach.Origin + FVector((Bucket % Reach.Buckets) * Reach.BucketSize, (Bucket / Reach.Buckets) * Reach.BucketSize, 0.0);
+}
+
+double FVoxelValleyNetwork::ApplyRavines(const FReach& Reach, int32 Bucket, double X, double Y, double Carved)
+{
+	if (Reach.RavineFirst.Num() == 0 || Reach.RavineFirst[Bucket] == Reach.RavineFirst[Bucket + 1])
+	{
+		return Carved;
+	}
+	// In float, in the bucket's frame, as the chunk's list: the cut folded into the valleys' height (only ever a lowering)
+	const FVector Corner = BucketCorner(Reach, Bucket);
+	const FVector2f Local(static_cast<float>(X - Corner.X), static_cast<float>(Y - Corner.Y));
+	const float C = static_cast<float>(Carved);
+	float RavineCut = 0.0f;
+	for (int32 Piece = Reach.RavineFirst[Bucket]; Piece < Reach.RavineFirst[Bucket + 1]; ++Piece)
+	{
+		const FVector4f* Rows = &Reach.RavineRows[Piece * VoxelValleyCarve::SegmentStride];
+		float Weight = 0.0f, Floor = 0.0f;
+		VoxelValleyCarve::RavineSegmentAt(Local, Rows[0], Rows[1], Rows[2], Weight, Floor);
+		if (Weight > 0.0f)
+		{
+			VoxelValleyCarve::FoldRavine(Weight, Floor, C, RavineCut);
+		}
+	}
+	return RavineCut == 0.0f ? Carved : static_cast<double>(C + RavineCut);
+}
+
+float FVoxelValleyNetwork::GreatestRavineWeight(const FReach& Reach, int32 Bucket, double X, double Y)
+{
+	if (Reach.RavineFirst.Num() == 0)
+	{
+		return 0.0f;
+	}
+	const FVector Corner = BucketCorner(Reach, Bucket);
+	const FVector2f Local(static_cast<float>(X - Corner.X), static_cast<float>(Y - Corner.Y));
+	float Best = 0.0f;
+	for (int32 Piece = Reach.RavineFirst[Bucket]; Piece < Reach.RavineFirst[Bucket + 1]; ++Piece)
+	{
+		const FVector4f* Rows = &Reach.RavineRows[Piece * VoxelValleyCarve::SegmentStride];
+		float Weight = 0.0f, Floor = 0.0f;
+		VoxelValleyCarve::RavineSegmentAt(Local, Rows[0], Rows[1], Rows[2], Weight, Floor);
+		Best = FMath::Max(Best, Weight);
+	}
+	return Best;
+}
+
 const FVoxelValleyNetwork::FReach& FVoxelValleyNetwork::FindReach(const FIntPoint& Tile) const
 {
 	using namespace VoxelValleyNetworkPrivate;
@@ -1012,10 +1144,30 @@ double FVoxelValleyNetwork::ApplyToHeight(double X, double Y, double Natural) co
 		return Natural;
 	}
 	const FReach& Reach = FindReach(TileOf(CellOf(FVector2D(X, Y))));
+	FVector3f Local;
+	const int32 Bucket = HeightmapBucket(Reach, X, Y, Local);
+	return ApplyRavines(Reach, Bucket, X, Y, Evaluate(Reach, Bucket, Local, Natural));
+}
+
+double FVoxelValleyNetwork::ApplyValleysToHeight(double X, double Y, double Natural) const
+{
+	if (Ground.bRadial || (Ground.bSea && Natural < Ground.SeaLevel))
+	{
+		return Natural;
+	}
+	const FReach& Reach = FindReach(TileOf(CellOf(FVector2D(X, Y))));
+	FVector3f Local;
+	const int32 Bucket = HeightmapBucket(Reach, X, Y, Local);
+	return Evaluate(Reach, Bucket, Local, Natural);
+}
+
+int32 FVoxelValleyNetwork::HeightmapBucket(const FReach& Reach, double X, double Y, FVector3f& OutLocal)
+{
 	const FVector2D Local = FVector2D(X, Y) - FVector2D(Reach.Origin.X, Reach.Origin.Y);
 	const int32 BX = FMath::Clamp(FMath::FloorToInt32(Local.X / Reach.BucketSize), 0, Reach.Buckets - 1);
 	const int32 BY = FMath::Clamp(FMath::FloorToInt32(Local.Y / Reach.BucketSize), 0, Reach.Buckets - 1);
-	return Evaluate(Reach, BY * Reach.Buckets + BX, FVector3f(static_cast<float>(Local.X), static_cast<float>(Local.Y), 0.0f), Natural);
+	OutLocal = FVector3f(static_cast<float>(Local.X), static_cast<float>(Local.Y), 0.0f);
+	return BY * Reach.Buckets + BX;
 }
 
 float FVoxelValleyNetwork::GetCarveWeightAt(double X, double Y) const
@@ -1024,13 +1176,10 @@ float FVoxelValleyNetwork::GetCarveWeightAt(double X, double Y) const
 	{
 		return 0.0f;
 	}
-	// ApplyToHeight's bucket, each of its segments' weight in the tile's frame
+	// ApplyToHeight's bucket, each of its segments' weight in the tile's frame and its ravine pieces' in the bucket's
 	const FReach& Reach = FindReach(TileOf(CellOf(FVector2D(X, Y))));
-	const FVector2D Local = FVector2D(X, Y) - FVector2D(Reach.Origin.X, Reach.Origin.Y);
-	const int32 BX = FMath::Clamp(FMath::FloorToInt32(Local.X / Reach.BucketSize), 0, Reach.Buckets - 1);
-	const int32 BY = FMath::Clamp(FMath::FloorToInt32(Local.Y / Reach.BucketSize), 0, Reach.Buckets - 1);
-	const int32 Bucket = BY * Reach.Buckets + BX;
-	const FVector3f P(static_cast<float>(Local.X), static_cast<float>(Local.Y), 0.0f);
+	FVector3f P;
+	const int32 Bucket = HeightmapBucket(Reach, X, Y, P);
 	float Best = 0.0f;
 	for (int32 Item = Reach.First[Bucket]; Item < Reach.First[Bucket + 1]; ++Item)
 	{
@@ -1039,7 +1188,7 @@ float FVoxelValleyNetwork::GetCarveWeightAt(double X, double Y) const
 		VoxelValleyCarve::SegmentAt(P, Rows[0], Rows[1], Rows[2], Weight, Floor);
 		Best = FMath::Max(Best, Weight);
 	}
-	return Best;
+	return FMath::Max(Best, GreatestRavineWeight(Reach, Bucket, X, Y));
 }
 
 double FVoxelValleyNetwork::ApplyToAltitude(const FVector& Direction, double Natural) const
@@ -1118,6 +1267,9 @@ bool FVoxelValleyNetwork::GetFloorRange(const FBox2D& Bounds, double& OutMin, do
 {
 	TArray<FVoxelValleySegment> Segments;
 	GatherSegments(Bounds, Segments);
+	// A ravine's floor lies under the valleys' (D237): the slab takes the ravine pieces' floors too, or the chunks that
+	// hold a ravine's slot under the valleys' floors are left out as solid
+	GatherRavineSegments(Bounds, Segments);
 	OutMin = MAX_dbl;
 	OutMax = -MAX_dbl;
 	for (const FVoxelValleySegment& Segment : Segments)
