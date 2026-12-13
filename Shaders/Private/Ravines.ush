@@ -6,6 +6,11 @@
 // VoxelChunkValleySegments.h) operation for operation: the CPU generator evaluates the same float4s, so GPU and CPU match
 // (VoxelWorlds.Generation.GPUvsCPURavineParity). Any change here must be mirrored there.
 //
+// The loop's segment step (a piece's weight and floor) is a copy of two others: GpuApplyValleys' segment step in
+// Valleys.ush and the CPU's VoxelValleyCarve::SegmentAt. The three change together, or the ravines' cut parts from the
+// valleys' carve and from the CPU. It is a copy, not a shared function, because a shared one would change Valleys.ush and
+// with it the variants without ravines (G379).
+//
 // Only the density shader's variant with ravines (VOXELGEN_RAVINES, FGenerateVoxelDensityCS::FRavines) includes this
 // file: a world without ravines compiles none of it, so its GPU output is the one it had before the ravines existed
 // (code skipped at run time can still move a world's voxels through the compiler's rounding, G379).
@@ -34,6 +39,8 @@ float GpuApplyRavines(float3 Offset, float Carved)
     float RavineCut = 0.0f;
     for (int Segment = 0; Segment < RavineSegmentCount; ++Segment)
     {
+        // The piece's weight and floor: a copy of GpuApplyValleys' segment step (Valleys.ush) and of the CPU's
+        // VoxelValleyCarve::SegmentAt; the three change together.
         const float4 r0 = RavineData[Segment * VOXELGEN_VALLEY_SEGMENT_STRIDE + 0];
         const float4 r1 = RavineData[Segment * VOXELGEN_VALLEY_SEGMENT_STRIDE + 1];
         const float4 r2 = RavineData[Segment * VOXELGEN_VALLEY_SEGMENT_STRIDE + 2];
