@@ -34,6 +34,8 @@
 //   to the first link's middle, a quadratic Bezier about each node between, straight to the last node), from the seed to
 //   the last node, L / 24 of arc apart; with the wander they stray from those points by no more than RavineWander, and
 //   not at the seed or the last node.
+// - Generation.Ravines.Chord: the samples left out for lying within a least chord of the last one kept: the seed's and
+//   the last node's always kept, a kept sample close to the last node left out instead, each kept sample its own arc.
 // - Generation.Ravines.Seeds: the seeds are exactly the eligible nodes the seed's hash picks at the density, and each
 //   ravine's depth and floor half width are the lerps of their hashes.
 // ---------------------------------------------------------------------------
@@ -42,6 +44,12 @@ namespace VoxelValleyNetworkPrivate
 {
 	/** The network's hash of a cell and a seed (VoxelValleyNetwork.cpp) */
 	uint32 HashCell(int32 X, int32 Y, int32 Seed);
+}
+
+namespace VoxelRavinesPrivate
+{
+	/** The ravine's samples thinned to a least chord (VoxelRavines.cpp) */
+	void ThinSamples(double LeastChord, TArray<FVector>& InOutPoints, TArray<double>& InOutArcs, int32& InOutDrops);
 }
 
 namespace VoxelRavineTest
@@ -482,6 +490,7 @@ namespace VoxelRavineTest
 		int32 DroppedSink = 0;
 		int32 DroppedShort = 0;
 		int32 DroppedShallow = 0;
+		int32 ChordDrops = 0;
 		TArray<double> Lengths;
 		TArray<double> Cuts;
 	};
@@ -620,7 +629,8 @@ namespace VoxelRavineTest
 				// The path as the rule samples it: past the end, on to the path's lowest ground, nothing stands over the end's floor
 				TArray<FVector> Points;
 				TArray<double> PathGround, PathFloor;
-				if (!Network.BuildRavinePathForTests(Seed, Points, PathGround, PathFloor) || Points.Num() != PathGround.Num() || Points.Num() != PathFloor.Num())
+				int32 Drops = 0;
+				if (!Network.BuildRavinePathForTests(Seed, Points, PathGround, PathFloor, &Drops) || Points.Num() != PathGround.Num() || Points.Num() != PathFloor.Num())
 				{
 					Fail(Seed, TEXT("its path is not given"));
 					continue;
@@ -654,19 +664,23 @@ namespace VoxelRavineTest
 				{
 					Fail(Seed, TEXT("its greatest cut is under the least"));
 				}
-				// The length is the arc to the end along the line through the nodes: a regular sample's is its index times
-				// L / 24; the last node's lies a quarter step to a step and a quarter past the regular sample before it
+				// The length is the arc to the end along the line through the nodes: a regular sample's is its place among
+				// the regular samples times L / 24, its index when no sample was left out for the chord and at most that many
+				// places further when some were; the last node's lies a quarter step to a step and a quarter past the regular
+				// sample before it (as many steps further as samples were left out)
+				Stats.ChordDrops += Drops;
 				const TArray<FVector> Nodes = PathNodes(Network, Seed);
 				const bool bEndAtLastNode = Points[EndIndex] == Nodes.Last();
-				if (!bEndAtLastNode && FMath::Abs(Ravine.Length - EndIndex * Step) > 1e-6)
+				const int32 Place = FMath::RoundToInt32(Ravine.Length / Step);
+				if (!bEndAtLastNode && (FMath::Abs(Ravine.Length - Place * Step) > 1e-6 || Place < EndIndex || Place > EndIndex + Drops))
 				{
-					Fail(Seed, TEXT("its stored length is not its end's arc (the end's index times L / 24)"));
+					Fail(Seed, TEXT("its stored length is not its end's arc (its place among the samples times L / 24)"));
 				}
-				if (bEndAtLastNode && (Ravine.Length < (EndIndex - 1) * Step + 0.25 * Step || Ravine.Length >= EndIndex * Step + 0.25 * Step))
+				if (bEndAtLastNode && (Ravine.Length < (EndIndex - 1) * Step + 0.25 * Step || Ravine.Length >= (EndIndex + Drops) * Step + 0.25 * Step))
 				{
 					Fail(Seed, TEXT("its stored length is not its last node's arc (a quarter step to a step and a quarter past the sample before)"));
 				}
-				if ((!bEndAtLastNode && EndIndex * Step < L / 2.0) || Ravine.Length < L / 2.0)
+				if ((!bEndAtLastNode && Place * Step < L / 2.0) || Ravine.Length < L / 2.0)
 				{
 					Fail(Seed, TEXT("it is shorter than half a cell"));
 				}
@@ -700,9 +714,9 @@ namespace VoxelRavineTest
 		{
 			GreatestCut = FMath::Max(GreatestCut, Value);
 		}
-		Test.AddInfo(FString::Printf(TEXT("[RavineRules] %s: %d seeds, %d kept (ends: %d daylight, %d valley, %d shore); dropped %d sink, %d short, %d shallow; length median %.0f, greatest %.0f uu; cut median %.0f, greatest %.0f uu; shortest piece %.1f uu"),
+		Test.AddInfo(FString::Printf(TEXT("[RavineRules] %s: %d seeds, %d kept (ends: %d daylight, %d valley, %d shore); dropped %d sink, %d short, %d shallow; length median %.0f, greatest %.0f uu; cut median %.0f, greatest %.0f uu; shortest piece %.1f uu; %d samples left out for the chord"),
 			*Case, Stats.Seeds, Stats.Kept, Stats.Ends[0], Stats.Ends[1], Stats.Ends[2], Stats.DroppedSink, Stats.DroppedShort, Stats.DroppedShallow,
-			Median(Stats.Lengths), LongestLength, Median(Stats.Cuts), GreatestCut, ShortestPiece));
+			Median(Stats.Lengths), LongestLength, Median(Stats.Cuts), GreatestCut, ShortestPiece, Stats.ChordDrops));
 		return Stats;
 	}
 
@@ -828,6 +842,17 @@ bool FVoxelRavineRulesTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("no valleys: the window has no valley segment"), ValleySegments, 0);
 	const FRuleStats Stats = CheckRavineRules(*this, *NoValleys, TEXT("no valleys"));
 	TestEqual(TEXT("no valleys: no ravine ends at a valley"), Stats.Ends[static_cast<int32>(EVoxelRavineEnd::Valley)], 0);
+
+	// The wander at its clamp (a quarter cell) over its shortest period (a sixth of a cell), every eligible node a seed:
+	// the rule holds. On this fixture no sample comes within L / 192 of the last kept one even so (the shortest piece is
+	// logged): the samples left out for the chord are tested directly, Ravines.Chord
+	FVoxelValleySettings Folded = MakeRavineSettings(8, 1.0f);
+	Folded.RavineWander = Folded.CellSize * 0.25f;
+	Folded.RavineWanderLength = Folded.CellSize / 6.0f;
+	const TSharedRef<FVoxelValleyNetwork> FoldedNetwork = MakeShared<FVoxelValleyNetwork>(Folded, MakeHillsGround());
+	TestEqual(TEXT("folded: the wander is at its clamp"), FoldedNetwork->GetSettings().RavineWander, Folded.CellSize * 0.25f);
+	const FRuleStats FoldedStats = CheckRavineRules(*this, *FoldedNetwork, TEXT("folded"));
+	AddInfo(FString::Printf(TEXT("folded: %d samples left out for the chord"), FoldedStats.ChordDrops));
 	return true;
 }
 
@@ -1046,7 +1071,7 @@ bool FVoxelRavineShapeTest::RunTest(const FString& Parameters)
 	// 1 % of a step on the tightest corners, so a gap is checked to 2 % of a step; a point lies on the line to 1 uu
 	const double GapTolerance = 0.02 * Step;
 
-	int32 Kept = 0, Untruncated = 0, Curved = 0, Failures = 0, Wandered = 0;
+	int32 Kept = 0, Untruncated = 0, Curved = 0, Failures = 0, Wandered = 0, Unpaired = 0;
 	double WorstGap = 0.0, WorstOffLine = 0.0, WorstStray = 0.0;
 	auto Fail = [this, &Failures](const FIntPoint& Seed, const TCHAR* What)
 	{
@@ -1132,7 +1157,8 @@ bool FVoxelRavineShapeTest::RunTest(const FString& Parameters)
 
 			// The wander: the same samples moved by at most RavineWander, not at the seed or the last node, and somewhere by more than 1 uu
 			TArray<FVector> Moved;
-			if (!Wandering->BuildRavinePathForTests(Seed, Moved, PathGround, PathFloor) || Moved.Num() < 2)
+			int32 MovedDrops = 0;
+			if (!Wandering->BuildRavinePathForTests(Seed, Moved, PathGround, PathFloor, &MovedDrops) || Moved.Num() < 2)
 			{
 				Fail(Seed, TEXT("its path with the wander is not given"));
 				continue;
@@ -1144,6 +1170,12 @@ bool FVoxelRavineShapeTest::RunTest(const FString& Parameters)
 			if (bWhole && Moved.Num() == Points.Num() && Moved.Last() != Points.Last())
 			{
 				Fail(Seed, TEXT("the wander moves the last node"));
+			}
+			// Sample for sample, when the wander left none out for the chord (else the samples no longer pair by index)
+			if (MovedDrops > 0)
+			{
+				++Unpaired;
+				continue;
 			}
 			double Most = 0.0;
 			for (int32 K = 0; K < FMath::Min(Points.Num(), Moved.Num()); ++K)
@@ -1162,9 +1194,54 @@ bool FVoxelRavineShapeTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("... at least 20 of them whole to their last node (%d)"), Untruncated), Untruncated >= 20);
 	TestTrue(FString::Printf(TEXT("... at least 20 of them off the straight line through their nodes (%d)"), Curved), Curved >= 20);
 	TestEqual(TEXT("every ravine's line is the rule's"), Failures, 0);
-	TestEqual(TEXT("the wander moves every ravine somewhere by more than 1 uu"), Wandered, Kept);
-	AddInfo(FString::Printf(TEXT("[RavineShape] %d kept, %d whole, %d curved; worst off the line %.3f uu, worst gap error %.2f uu, the most the wander moved a sample %.0f uu"),
-		Kept, Untruncated, Curved, WorstOffLine, WorstGap, WorstStray));
+	TestEqual(TEXT("the wander moves every ravine it pairs with somewhere by more than 1 uu"), Wandered, Kept - Unpaired);
+	TestTrue(FString::Printf(TEXT("... and it pairs with at least 20 (%d unpaired)"), Unpaired), Kept - Unpaired >= 20);
+	AddInfo(FString::Printf(TEXT("[RavineShape] %d kept, %d whole, %d curved; worst off the line %.3f uu, worst gap error %.2f uu, the most the wander moved a sample %.0f uu (%d paths with samples left out, not paired)"),
+		Kept, Untruncated, Curved, WorstOffLine, WorstGap, WorstStray, Unpaired));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineChordTest,
+	"VoxelWorlds.Generation.Ravines.Chord",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineChordTest::RunTest(const FString& Parameters)
+{
+	// Samples along X (Y wanders to show the chord is read in XY and Z is not), the least chord 200
+	auto Run = [this](const TCHAR* Case, const TArray<double>& Xs, const TArray<double>& ExpectedXs, int32 ExpectedDrops)
+	{
+		TArray<FVector> Points;
+		TArray<double> Arcs;
+		for (int32 K = 0; K < Xs.Num(); ++K)
+		{
+			Points.Add(FVector(Xs[K], 0.0, 5000.0 * K));
+			Arcs.Add(1000.0 * K);
+		}
+		const TArray<FVector> Before = Points;
+		int32 Drops = 0;
+		VoxelRavinesPrivate::ThinSamples(200.0, Points, Arcs, Drops);
+		TestEqual(FString::Printf(TEXT("%s: the samples left out"), Case), Drops, ExpectedDrops);
+		bool bSame = Points.Num() == ExpectedXs.Num() && Arcs.Num() == Points.Num();
+		for (int32 K = 0; bSame && K < Points.Num(); ++K)
+		{
+			// Each kept sample is one of the input's, with its own arc
+			const int32 Index = Before.IndexOfByKey(Points[K]);
+			bSame = Points[K].X == ExpectedXs[K] && Index != INDEX_NONE && Arcs[K] == 1000.0 * Index;
+		}
+		TestTrue(FString::Printf(TEXT("%s: the samples kept, each with its own arc"), Case), bSame);
+		bool bApart = Points.Num() >= 2 && Points[0] == Before[0] && Points.Last() == Before.Last();
+		for (int32 K = 1; bApart && K < Points.Num(); ++K)
+		{
+			bApart = FVector2D::Distance(FVector2D(Points[K - 1]), FVector2D(Points[K])) >= 200.0 || Points.Num() == 2;
+		}
+		TestTrue(FString::Printf(TEXT("%s: the first and the last kept, the rest at least the least chord apart"), Case), bApart);
+	};
+	Run(TEXT("nothing close"), { 0.0, 1000.0, 2000.0, 3000.0 }, { 0.0, 1000.0, 2000.0, 3000.0 }, 0);
+	Run(TEXT("one close to the last kept"), { 0.0, 1000.0, 1100.0, 2000.0 }, { 0.0, 1000.0, 2000.0 }, 1);
+	Run(TEXT("a fold: two close to the last kept, one back"), { 0.0, 1000.0, 1500.0, 1400.0, 1450.0, 2500.0 }, { 0.0, 1000.0, 1500.0, 2500.0 }, 2);
+	Run(TEXT("the last node close to the last kept: that one left out"), { 0.0, 1000.0, 1300.0, 1400.0 }, { 0.0, 1000.0, 1400.0 }, 1);
+	Run(TEXT("the last node close to two kept: both left out"), { 0.0, 1000.0, 1250.0, 1450.0, 1400.0 }, { 0.0, 1000.0, 1400.0 }, 2);
+	Run(TEXT("the last node close to the seed: the seed kept"), { 0.0, 300.0, 150.0 }, { 0.0, 150.0 }, 1);
 	return true;
 }
 

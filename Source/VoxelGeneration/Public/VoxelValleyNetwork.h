@@ -508,9 +508,10 @@ public:
 	 * @param OutPoints Each sample's point, up to where the samples stop (empty for a path dropped at a sink)
 	 * @param OutGround The valley-carved ground at each
 	 * @param OutFloor The floor at each
+	 * @param OutChordDrops If given, how many samples were left out for lying within L / 192 of the last kept one
 	 * @return False when the cell seeds nothing
 	 */
-	bool BuildRavinePathForTests(const FIntPoint& Seed, TArray<FVector>& OutPoints, TArray<double>& OutGround, TArray<double>& OutFloor) const;
+	bool BuildRavinePathForTests(const FIntPoint& Seed, TArray<FVector>& OutPoints, TArray<double>& OutGround, TArray<double>& OutFloor, int32* OutChordDrops = nullptr) const;
 #endif
 
 private:

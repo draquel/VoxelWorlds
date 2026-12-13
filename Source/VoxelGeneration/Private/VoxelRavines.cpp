@@ -34,6 +34,46 @@ namespace VoxelRavinesPrivate
 		return (VoxelValleyNetworkPrivate::HashCell(Cell.X, Cell.Y, Seed ^ static_cast<int32>(Salt)) & 0xffffff) / 16777216.0;
 	}
 
+	/**
+	 * Leaves out each sample that lies within a least chord in XY of the last one kept, the first (the seed's) and the
+	 * last (the last node's) always kept: a kept sample that close to the last is left out instead, while one is left
+	 * that is not the first. Each kept sample keeps its own arc.
+	 * @param LeastChord The least chord between two kept samples (L / 192)
+	 * @param InOutPoints The samples
+	 * @param InOutArcs Their arc lengths
+	 * @param InOutDrops Incremented by the samples left out
+	 */
+	void ThinSamples(double LeastChord, TArray<FVector>& InOutPoints, TArray<double>& InOutArcs, int32& InOutDrops)
+	{
+		auto Chord = [](const FVector& A, const FVector& B) { return FVector2D::Distance(FVector2D(A.X, A.Y), FVector2D(B.X, B.Y)); };
+		TArray<FVector> Points;
+		TArray<double> Arcs;
+		Points.Reserve(InOutPoints.Num());
+		Arcs.Reserve(InOutPoints.Num());
+		const int32 Last = InOutPoints.Num() - 1;
+		for (int32 K = 0; K <= Last; ++K)
+		{
+			if (K > 0 && K < Last && Chord(InOutPoints[K], Points.Last()) < LeastChord)
+			{
+				++InOutDrops;
+				continue;
+			}
+			if (K == Last)
+			{
+				while (Points.Num() > 1 && Chord(InOutPoints[K], Points.Last()) < LeastChord)
+				{
+					Points.Pop();
+					Arcs.Pop();
+					++InOutDrops;
+				}
+			}
+			Points.Add(InOutPoints[K]);
+			Arcs.Add(InOutArcs[K]);
+		}
+		InOutPoints = MoveTemp(Points);
+		InOutArcs = MoveTemp(Arcs);
+	}
+
 	/** One piece of a ravine's centre line: straight from A to B, or a quadratic Bezier from A to B with C its control point */
 	struct FLinePiece
 	{
@@ -111,6 +151,9 @@ struct FVoxelValleyNetwork::FRavinePath
 	int32 End = -1;
 	EVoxelRavineEnd Kind = EVoxelRavineEnd::Daylight;
 	double GreatestCut = 0.0;
+
+	/** How many samples the wander brought within L / 192 of the last kept one, left out */
+	int32 ChordDrops = 0;
 };
 
 bool FVoxelValleyNetwork::BuildRavinePath(const FIntPoint& SeedCell, FRavinePath& Out) const
@@ -227,6 +270,12 @@ bool FVoxelValleyNetwork::BuildRavinePath(const FIntPoint& SeedCell, FRavinePath
 			break;
 		}
 	}
+
+	// ---- No two samples closer than L / 192 in XY: where the wander folds the line about a tight corner, a sample that
+	// lies that close to the last one kept is left out (a piece of near-zero length divides by its length squared in
+	// SegmentAt, which the CPU and the shader round apart). The seed's sample and the last node's are always kept: a kept
+	// sample that close to the last node is left out instead. A kept sample keeps its own arc ----
+	ThinSamples(L / 192.0, Out.Points, Out.Arc, Out.ChordDrops);
 
 	// ---- The ground at each sample, and the stop: the first sample on a valley's floor (weight 0.5 or more) is the last ----
 	TArray<float> Weight;
@@ -505,10 +554,14 @@ void FVoxelValleyNetwork::GatherRavineSegments(const FBox2D& Bounds, TArray<FVox
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
-bool FVoxelValleyNetwork::BuildRavinePathForTests(const FIntPoint& Seed, TArray<FVector>& OutPoints, TArray<double>& OutGround, TArray<double>& OutFloor) const
+bool FVoxelValleyNetwork::BuildRavinePathForTests(const FIntPoint& Seed, TArray<FVector>& OutPoints, TArray<double>& OutGround, TArray<double>& OutFloor, int32* OutChordDrops) const
 {
 	FRavinePath Path;
 	const bool bSeeded = BuildRavinePath(Seed, Path);
+	if (OutChordDrops)
+	{
+		*OutChordDrops = Path.ChordDrops;
+	}
 	OutPoints = MoveTemp(Path.Points);
 	OutGround = MoveTemp(Path.Ground);
 	OutFloor = MoveTemp(Path.Floor);
