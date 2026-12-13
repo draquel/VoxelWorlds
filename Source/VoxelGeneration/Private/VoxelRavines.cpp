@@ -553,6 +553,126 @@ void FVoxelValleyNetwork::GatherRavineSegments(const FBox2D& Bounds, TArray<FVox
 	}
 }
 
+namespace VoxelRavinesPrivate
+{
+	/**
+	 * A depression fill (a priority flood) of a grid's heights from its border: each point's water level, the least over
+	 * the paths out to the border (4-neighbours) of the highest height on the path.
+	 * @param NX, NY The grid's points along X and Y
+	 * @param Heights The heights, row by row
+	 * @return The levels, row by row (at or over the heights)
+	 */
+	TArray<double> FillDepressions(int32 NX, int32 NY, const TArray<double>& Heights)
+	{
+		struct FItem
+		{
+			double Level;
+			int32 Index;
+		};
+		auto Lower = [](const FItem& A, const FItem& B) { return A.Level < B.Level; };
+		TArray<double> Level;
+		Level.Init(0.0, NX * NY);
+		TArray<bool> Done;
+		Done.Init(false, NX * NY);
+		TArray<FItem> Heap;
+		for (int32 J = 0; J < NY; ++J)
+		{
+			for (int32 I = 0; I < NX; ++I)
+			{
+				if (I == 0 || J == 0 || I == NX - 1 || J == NY - 1)
+				{
+					const int32 Index = I + J * NX;
+					Level[Index] = Heights[Index];
+					Done[Index] = true;
+					Heap.HeapPush({ Heights[Index], Index }, Lower);
+				}
+			}
+		}
+		while (Heap.Num() > 0)
+		{
+			FItem Item;
+			Heap.HeapPop(Item, Lower, EAllowShrinking::No);
+			const int32 I = Item.Index % NX, J = Item.Index / NX;
+			const FIntPoint Steps[4] = { FIntPoint(-1, 0), FIntPoint(1, 0), FIntPoint(0, -1), FIntPoint(0, 1) };
+			for (const FIntPoint& Step : Steps)
+			{
+				const int32 NI = I + Step.X, NJ = J + Step.Y;
+				if (NI < 0 || NJ < 0 || NI >= NX || NJ >= NY)
+				{
+					continue;
+				}
+				const int32 Next = NI + NJ * NX;
+				if (Done[Next])
+				{
+					continue;
+				}
+				Done[Next] = true;
+				Level[Next] = FMath::Max(Heights[Next], Item.Level);
+				Heap.HeapPush({ Level[Next], Next }, Lower);
+			}
+		}
+		return Level;
+	}
+
+	/**
+	 * The deepest standing water a second height adds on a grid where the first left none: both depression-filled from
+	 * the grid's border; over the points whose fill of the first lies within 1 uu of the first, the greatest fill less
+	 * height of the second. MeasureRavineNewFlood's measure, on any two heights.
+	 * @param Box The grid's box: points at its minimum plus multiples of the step, up to its maximum
+	 * @param GridStep The step
+	 * @param Before, After The two heights at a world (X, Y)
+	 * @return The deepest new water, 0 when none
+	 */
+	double MeasureNewFlood(const FBox2D& Box, double GridStep, TFunctionRef<double(double, double)> Before, TFunctionRef<double(double, double)> After)
+	{
+		if (!Box.bIsValid || GridStep <= 0.0)
+		{
+			return 0.0;
+		}
+		const int32 NX = FMath::FloorToInt32((Box.Max.X - Box.Min.X) / GridStep) + 1;
+		const int32 NY = FMath::FloorToInt32((Box.Max.Y - Box.Min.Y) / GridStep) + 1;
+		if (NX < 3 || NY < 3)
+		{
+			return 0.0;
+		}
+		TArray<double> HeightBefore, HeightAfter;
+		HeightBefore.SetNumUninitialized(NX * NY);
+		HeightAfter.SetNumUninitialized(NX * NY);
+		for (int32 J = 0; J < NY; ++J)
+		{
+			for (int32 I = 0; I < NX; ++I)
+			{
+				const double X = Box.Min.X + I * GridStep, Y = Box.Min.Y + J * GridStep;
+				HeightBefore[I + J * NX] = Before(X, Y);
+				HeightAfter[I + J * NX] = After(X, Y);
+			}
+		}
+		const TArray<double> FillBefore = FillDepressions(NX, NY, HeightBefore);
+		const TArray<double> FillAfter = FillDepressions(NX, NY, HeightAfter);
+		double Most = 0.0;
+		for (int32 Index = 0; Index < NX * NY; ++Index)
+		{
+			if (FillBefore[Index] - HeightBefore[Index] <= 1.0)
+			{
+				Most = FMath::Max(Most, FillAfter[Index] - HeightAfter[Index]);
+			}
+		}
+		return Most;
+	}
+}
+
+double FVoxelValleyNetwork::MeasureRavineNewFlood(const FVoxelRavine& Ravine, double GridStep) const
+{
+	if (Ground.bRadial || !Ground.Height || !Ravine.Bounds.IsValid)
+	{
+		return 0.0;
+	}
+	const FBox2D Box = FBox2D(FVector2D(Ravine.Bounds.Min), FVector2D(Ravine.Bounds.Max)).ExpandBy(5000.0);
+	return VoxelRavinesPrivate::MeasureNewFlood(Box, GridStep,
+		[this](double X, double Y) { return ApplyValleysToHeight(X, Y, Ground.Height(X, Y)); },
+		[this](double X, double Y) { return ApplyToHeight(X, Y, Ground.Height(X, Y)); });
+}
+
 #if WITH_DEV_AUTOMATION_TESTS
 bool FVoxelValleyNetwork::BuildRavinePathForTests(const FIntPoint& Seed, TArray<FVector>& OutPoints, TArray<double>& OutGround, TArray<double>& OutFloor, int32* OutChordDrops) const
 {

@@ -426,23 +426,45 @@ public:
 	int32 GetNumTiles() const;
 
 	/**
-	 * The height with the valleys at a world (X, Y) of a heightmap world (section 6.2): the world modes' point query, the
-	 * same evaluation as the generators' (VoxelValleyCarve), from the segments that reach the point's tile. Any thread.
+	 * The height with the valleys and the ravines at a world (X, Y) of a heightmap world (section 6.2; D237): the world
+	 * modes' point query, the same evaluation as the generators' (VoxelValleyCarve), from the segments and the ravine
+	 * pieces that reach the point's tile. The ravines cut the valleys' height, and nothing where the valleys leave a
+	 * natural height under the sea as it is. Any thread.
 	 * @param X, Y The place
 	 * @param Natural The natural height there (after the island's falloff)
-	 * @return The height with the valleys
+	 * @return The height with the valleys and the ravines; with no ravine there, the valleys' height (ApplyValleysToHeight)
 	 */
 	double ApplyToHeight(double X, double Y, double Natural) const;
 
 	/**
-	 * The largest carve weight of the valleys at a world (X, Y) of a heightmap world: 1 on a floor (but for a head's
-	 * taper), falling across the side, 0 off any valley. The point form of FVoxelChunkValleyColumns' entries (their X),
-	 * from the same segments ApplyToHeight reads, whatever the natural height. A valley's floor keeps the 3D relief off
-	 * itself (FVoxelRelief3D::KeepAt). Any thread.
+	 * The height with the valleys alone at a world (X, Y) of a heightmap world: ApplyToHeight without the ravines' cut.
+	 * What the ravines are cut into, and what a reader of the valleys' own ground reads. Any thread.
+	 * @param X, Y The place
+	 * @param Natural The natural height there (after the island's falloff)
+	 * @return The height with the valleys
+	 */
+	double ApplyValleysToHeight(double X, double Y, double Natural) const;
+
+	/**
+	 * The largest carve weight of the valleys and the ravines at a world (X, Y) of a heightmap world: 1 on a floor (but
+	 * for a head's taper), falling across the side, 0 off any valley or ravine. The point form of
+	 * FVoxelChunkValleyColumns' entries (their X, both lists), from the same segments ApplyToHeight reads, whatever the
+	 * natural height. A floor keeps the 3D relief off itself (FVoxelRelief3D::KeepAt). Any thread.
 	 * @param X, Y The place
 	 * @return The weight in [0, 1]; 0 on a planet
 	 */
 	float GetCarveWeightAt(double X, double Y) const;
+
+	/**
+	 * The deepest standing water a ravine adds where there was none: two depression fills from the border of a grid over
+	 * the ravine's bounds widened by 5000 uu, of the valleys' height (ApplyValleysToHeight) and of the height with ravines
+	 * (ApplyToHeight). A diagnostic of the ravines' floor rule (a ravine is never a pit); any thread.
+	 * @param Ravine A kept ravine of this network
+	 * @param GridStep The grid's spacing, uu
+	 * @return The greatest fill less ground with ravines over the grid points that were dry before (their fill within 1 uu
+	 *         of their ground), 0 when none (and on a planet)
+	 */
+	double MeasureRavineNewFlood(const FVoxelRavine& Ravine, double GridStep) const;
 
 	/**
 	 * A planet's altitude with the valleys along a direction: ApplyToHeight's evaluation at the direction's point on the
@@ -454,11 +476,12 @@ public:
 	double ApplyToAltitude(const FVector& Direction, double Natural) const;
 
 	/**
-	 * The lowest and highest floor among the valley segments that reach a box of a heightmap world: what a column's slab
-	 * widens by, since its samples may miss a valley narrower than the column or a floor over the hills it fills.
+	 * The lowest and highest floor among the valley segments and the ravine pieces that reach a box of a heightmap world:
+	 * what a column's slab widens by, since its samples may miss a valley or a ravine narrower than the column or a floor
+	 * over the hills it fills.
 	 * @param Bounds The box (world X, Y)
 	 * @param OutMin, OutMax The floors' range
-	 * @return Whether any valley reaches the box
+	 * @return Whether any valley or ravine reaches the box
 	 */
 	bool GetFloorRange(const FBox2D& Bounds, double& OutMin, double& OutMax) const;
 
@@ -536,7 +559,9 @@ private:
 
 	/**
 	 * Every segment that reaches a tile, as rows in the tile's frame, bucketed for the point query: a heightmap world's
-	 * tile in 8 x 8 squares, a planet's by its cells.
+	 * tile in 8 x 8 squares, a planet's by its cells. With ravines, the ravine pieces that reach each bucket too, as rows
+	 * in the bucket's own frame (its corner): a tile is 8 cells across, and a ravine's wall is steep enough that the tile's
+	 * frame in float would move its cut by a tenth of a uu from the chunk's.
 	 */
 	struct FReach
 	{
@@ -549,6 +574,12 @@ private:
 		TArray<FVoxelValleySegment> Segments;
 		TArray<int32> First;
 		TArray<int32> Items;
+
+		/** The ravine pieces' rows, bucket after bucket, each in its bucket's frame (D237) */
+		TArray<FVector4f> RavineRows;
+
+		/** Per bucket the index of its first piece in RavineRows (in pieces) and one past the last; empty with no ravine piece */
+		TArray<int32> RavineFirst;
 	};
 
 	/** @return The segments that reach a tile, worked out on first use and kept */
@@ -568,8 +599,31 @@ private:
 	/** @return A planet's tiles a cap of the sphere may draw segments from (its cells' tiles within reach) */
 	void GetTilesNear(const FVector& Point, double Distance, TArray<FIntPoint>& OutTiles) const;
 
-	/** @return The point query's evaluation of a bucket's rows at a point of the reach's frame */
+	/** @return The point query's evaluation of a bucket's valley rows at a point of the reach's frame */
 	static double Evaluate(const FReach& Reach, int32 Bucket, const FVector3f& Local, double Natural);
+
+	/**
+	 * The ravines' cut (D237) folded into the valleys' height at a heightmap world's point: a bucket's ravine rows.
+	 * @param Reach A heightmap world's reach
+	 * @param Bucket The bucket that holds the point (HeightmapBucket)
+	 * @param X The point's world X
+	 * @param Y The point's world Y
+	 * @param Carved The valleys' height there (Evaluate)
+	 * @return The height with the ravines' cut; Carved itself where no ravine row reaches
+	 */
+	static double ApplyRavines(const FReach& Reach, int32 Bucket, double X, double Y, double Carved);
+
+	/** @return A heightmap world's bucket's corner, the frame of its ravine rows */
+	static FVector BucketCorner(const FReach& Reach, int32 Bucket);
+
+	/**
+	 * The greatest weight of a bucket's ravine rows at a heightmap world's point.
+	 * @return The weight, 0 where no ravine row reaches
+	 */
+	static float GreatestRavineWeight(const FReach& Reach, int32 Bucket, double X, double Y);
+
+	/** @return The bucket of a heightmap world's reach that holds a world (X, Y), and the point in the reach's frame */
+	static int32 HeightmapBucket(const FReach& Reach, double X, double Y, FVector3f& OutLocal);
 
 	FVoxelValleySettings Settings;
 	FVoxelValleyGround Ground;

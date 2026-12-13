@@ -9,6 +9,16 @@
 #include "VoxelValleyNetwork.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
+#include "InfinitePlaneWorldMode.h"
+#include "IslandBowlWorldMode.h"
+#include "VoxelChunkReliefColumns.h"
+#include "VoxelCPUNoiseGenerator.h"
+#include "VoxelData.h"
+#include "VoxelRelief3D.h"
+#include "VoxelSurfaceQuery.h"
+#include "VoxelTerrainShapeConfiguration.h"
+#include "VoxelWaterLevels.h"
+#include "VoxelGenerationTestRequests.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -38,6 +48,26 @@
 //   the last node's always kept, a kept sample close to the last node left out instead, each kept sample its own arc.
 // - Generation.Ravines.Seeds: the seeds are exactly the eligible nodes the seed's hash picks at the density, and each
 //   ravine's depth and floor half width are the lerps of their hashes.
+//
+// The carve (the ravines' cut in the valleys' height, in every CPU reader):
+// - Generation.Ravines.Carve: on the made hills, at six chunks over ravines (a floor's middle, a wall, a head in its
+//   taper, an end, a piece across a tile's border, a ravine in a valley's side) with voxels of 75 and of 300 uu: the
+//   point query, a chunk's segment list and its columns give one height at every column; a floor's middle past the
+//   taper is at the floor where the valleys' height stands over it; three outer half widths off a piece, where no
+//   ravine reaches, the height is the valleys'; nowhere is it over the valleys'.
+// - Generation.HeightParity.Ravines: on the valleys' noise plane (GPUvsCPUValleyParity's world) and on an island of
+//   the same noise, with ravines, the analytic height (GetTerrainHeightAt) sits on the surface the CPU generator makes,
+//   within a voxel, at the same six kinds of site.
+// - Generation.Ravines.Slab: on the noise plane, a footprint's surface range (GetSurfaceRange) never lies over the
+//   lowest height in it, over footprints on ravines; the valleys' floors alone would have left some of them out.
+// - Generation.Ravines.NoNewPit: for the 8 longest ravines of the made hills, a depression fill of the height with
+//   ravines puts at most 25 uu of water where the fill of the valleys' height left none (MeasureRavineNewFlood).
+// - Generation.Ravines.FloodMeasure: the measure's own fill on made grids whose answer is known: a pit in flat ground,
+//   the same pit drained by a channel, a pit where there was water already, a pit in a slope.
+// - Generation.Ravines.ReliefWeight: the carve weight is 1 on a ravine floor's middle and the valleys' own three outer
+//   half widths off; a chunk's relief keep table over a ravine is KeepAt at every column.
+// - Generation.Ravines.Off (extended): with ravines off the point query is the valleys' alone, bit for bit, and a
+//   chunk's list holds no ravine segment.
 // ---------------------------------------------------------------------------
 
 namespace VoxelValleyNetworkPrivate
@@ -50,6 +80,9 @@ namespace VoxelRavinesPrivate
 {
 	/** The ravine's samples thinned to a least chord (VoxelRavines.cpp) */
 	void ThinSamples(double LeastChord, TArray<FVector>& InOutPoints, TArray<double>& InOutArcs, int32& InOutDrops);
+
+	/** The deepest standing water a second height adds on a grid where the first had none (VoxelRavines.cpp) */
+	double MeasureNewFlood(const FBox2D& Box, double GridStep, TFunctionRef<double(double, double)> Before, TFunctionRef<double(double, double)> After);
 }
 
 namespace VoxelRavineTest
@@ -817,6 +850,45 @@ bool FVoxelRavineOffTest::RunTest(const FString& Parameters)
 	Gathered.Reset();
 	Planet.GatherRavineSegments(FBox2D(FVector2D(-2000000.0), FVector2D(2000000.0)), Gathered);
 	TestEqual(TEXT("a planet: no ravine, piece or path"), PlanetRavines + Gathered.Num(), 0);
+
+	// With ravines off the point query is the valleys' alone, bit for bit, over 64 x 64 points of the window (with them
+	// on, some of the same points are cut)
+	int32 Differ = 0, OnCut = 0;
+	for (int32 J = 0; J < 64; ++J)
+	{
+		for (int32 I = 0; I < 64; ++I)
+		{
+			const double X = -800000.0 + 25000.0 * I + 137.0, Y = -800000.0 + 25000.0 * J + 59.0;
+			const double Natural = Hills(X, Y);
+			const double Full = Off->ApplyToHeight(X, Y, Natural);
+			const double Valleys = Off->ApplyValleysToHeight(X, Y, Natural);
+			Differ += SameBits(Full, Valleys) ? 0 : 1;
+			OnCut += On->ApplyToHeight(X, Y, Natural) < On->ApplyValleysToHeight(X, Y, Natural) ? 1 : 0;
+		}
+	}
+	TestEqual(TEXT("ravines off: ApplyToHeight is ApplyValleysToHeight, bit for bit, at 4,096 points"), Differ, 0);
+	AddInfo(FString::Printf(TEXT("ravines on: %d of the 4,096 points cut"), OnCut));
+
+	// A chunk at a ravine's piece: no ravine segment in its list with ravines off, some with them on
+	const TSharedRef<const FVoxelRavineTile> OnTile = On->GetRavineTile(FIntPoint(0, 0));
+	if (TestTrue(TEXT("ravines on: tile (0, 0) has pieces"), OnTile->Segments.Num() > 0))
+	{
+		const FVector2D At = FVector2D(0.5 * (OnTile->Segments[0].A + OnTile->Segments[0].B));
+		FVoxelNoiseGenerationRequest Request;
+		Request.ChunkSize = 32;
+		Request.VoxelSize = 75.0f;
+		Request.WorldMode = EWorldMode::InfinitePlane;
+		Request.ChunkCoord = FIntVector(FMath::FloorToInt32(At.X / 2400.0), FMath::FloorToInt32(At.Y / 2400.0), 0);
+		Request.Valleys = Off;
+		FVoxelChunkValleySegments OffList;
+		FVoxelChunkValleySegments::Build(Request, OffList);
+		Request.Valleys = On;
+		FVoxelChunkValleySegments OnList;
+		FVoxelChunkValleySegments::Build(Request, OnList);
+		TestEqual(TEXT("ravines off: a chunk's RavineData is empty"), OffList.RavineData.Num(), 0);
+		TestTrue(TEXT("ravines on: the same chunk's list holds ravine segments"), OnList.NumRavines() > 0);
+		TestTrue(TEXT("... and the same valley rows"), OffList.Data == OnList.Data);
+	}
 	return true;
 }
 
@@ -1242,6 +1314,695 @@ bool FVoxelRavineChordTest::RunTest(const FString& Parameters)
 	Run(TEXT("the last node close to the last kept: that one left out"), { 0.0, 1000.0, 1300.0, 1400.0 }, { 0.0, 1000.0, 1400.0 }, 1);
 	Run(TEXT("the last node close to two kept: both left out"), { 0.0, 1000.0, 1250.0, 1450.0, 1400.0 }, { 0.0, 1000.0, 1400.0 }, 2);
 	Run(TEXT("the last node close to the seed: the seed kept"), { 0.0, 300.0, 150.0 }, { 0.0, 150.0 }, 1);
+	return true;
+}
+
+namespace VoxelRavineTest
+{
+	/** The carve tests' chunks: 32 voxels along an edge */
+	constexpr int32 CarveChunkSize = 32;
+
+	/** @return Whether a cell comes first, by Y then X: the order the tests walk ravines in */
+	bool SeedLess(const FIntPoint& A, const FIntPoint& B)
+	{
+		return A.Y != B.Y ? A.Y < B.Y : A.X < B.X;
+	}
+
+	/** A place the carve tests put a chunk at, and what kind of place it is */
+	struct FCarveSite
+	{
+		FString Name;
+		FVector2D At = FVector2D::ZeroVector;
+	};
+
+	/** @return Whether a ravine piece's outer half width reaches a point (XY), one uu of slack */
+	bool AnyRavineReaches(const FVoxelValleyNetwork& Network, const FVector2D& P)
+	{
+		TArray<FVoxelValleySegment> Pieces;
+		Network.GatherRavineSegments(FBox2D(P - FVector2D(1.0), P + FVector2D(1.0)), Pieces);
+		for (const FVoxelValleySegment& Piece : Pieces)
+		{
+			const FVector2D Closest = FMath::ClosestPointOnSegment2D(P, FVector2D(Piece.A), FVector2D(Piece.B));
+			if (FVector2D::Distance(P, Closest) < Piece.ValleyHalfWidth + 1.0)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** @return The kept ravines of tiles, with their pieces, in the order of the tiles and their seeds */
+	TArray<FKept> KeptIn(const FVoxelValleyNetwork& Network, const TArray<FIntPoint>& Tiles)
+	{
+		TArray<FKept> Out;
+		for (const FIntPoint& TileCoord : Tiles)
+		{
+			const TSharedRef<const FVoxelRavineTile> Tile = Network.GetRavineTile(TileCoord);
+			for (const FVoxelRavine& Ravine : Tile->Ravines)
+			{
+				FKept& Kept = Out.AddDefaulted_GetRef();
+				Kept.Ravine = Ravine;
+				for (int32 K = 0; K < Ravine.NumSegments; ++K)
+				{
+					Kept.Pieces.Add(Tile->Segments[Ravine.FirstSegment + K]);
+				}
+			}
+		}
+		return Out;
+	}
+
+	/** @return The tiles from a tile, Range on either side each way */
+	TArray<FIntPoint> TilesAround(const FIntPoint& Middle, int32 Range)
+	{
+		TArray<FIntPoint> Out;
+		for (int32 TY = -Range; TY <= Range; ++TY)
+		{
+			for (int32 TX = -Range; TX <= Range; ++TX)
+			{
+				Out.Add(Middle + FIntPoint(TX, TY));
+			}
+		}
+		return Out;
+	}
+
+	/**
+	 * The six kinds of place the carve tests read, the first of each over kept ravines: a floor's middle at full taper
+	 * where the valleys' height stands 6 m or more over the floor (on land), a wall (halfway across it, off that piece's
+	 * middle), a head inside its taper (the end of a first piece whose taper is under 1), an end (a last piece's end), a
+	 * piece across a tile's border (where it crosses), a piece in a valley's side (its middle's valley weight in
+	 * (0.05, 0.95)).
+	 * @param Network The network with ravines
+	 * @param Kept Its kept ravines
+	 * @param Natural The natural height
+	 * @param OutMissing The kinds not found
+	 * @return The places found
+	 */
+	TArray<FCarveSite> CarveSites(const FVoxelValleyNetwork& Network, const TArray<FKept>& Kept, TFunctionRef<double(double, double)> Natural, TArray<FString>& OutMissing)
+	{
+		TArray<FCarveSite> Out;
+		const FVoxelValleyGround& Ground = Network.GetGround();
+		auto Add = [&Out](const TCHAR* Name, const FVector2D& At) { Out.Add({ Name, At }); };
+		bool bFloor = false, bHead = false, bEnd = false, bBorder = false, bSide = false;
+		const double TileSide = Network.GetSettings().TileCells * Network.GetLattice().GetCellSize();
+		for (const FKept& Ravine : Kept)
+		{
+			for (int32 K = 0; K < Ravine.Pieces.Num(); ++K)
+			{
+				const FVoxelValleySegment& Piece = Ravine.Pieces[K];
+				const FVector2D A(Piece.A), B(Piece.B);
+				const FVector2D Middle = 0.5 * (A + B);
+				if (!bFloor && Piece.TaperA >= 1.0f && Piece.TaperB >= 1.0f)
+				{
+					const double N = Natural(Middle.X, Middle.Y);
+					const double Carved = Network.ApplyValleysToHeight(Middle.X, Middle.Y, N);
+					if ((!Ground.bSea || N >= Ground.SeaLevel) && Carved - 0.5 * (Piece.FloorA + Piece.FloorB) >= 600.0)
+					{
+						bFloor = true;
+						Add(TEXT("floor"), Middle);
+						const FVector2D Across = (B - A).GetSafeNormal().GetRotated(90.0);
+						Add(TEXT("wall"), Middle + Across * (0.5 * (Piece.FloorHalfWidth + Piece.ValleyHalfWidth)));
+					}
+				}
+				if (!bHead && K == 0 && Piece.TaperB > 0.0f && Piece.TaperB < 1.0f)
+				{
+					bHead = true;
+					Add(TEXT("head"), B);
+				}
+				if (!bEnd && K == Ravine.Pieces.Num() - 1)
+				{
+					bEnd = true;
+					Add(TEXT("end"), B);
+				}
+				if (!bBorder)
+				{
+					// A tile border between A and B along X or along Y: the point where the piece crosses it
+					for (int32 Axis = 0; Axis < 2 && !bBorder; ++Axis)
+					{
+						const double TA = FMath::FloorToDouble(A[Axis] / TileSide), TB = FMath::FloorToDouble(B[Axis] / TileSide);
+						if (TA != TB)
+						{
+							const double Line = FMath::Max(TA, TB) * TileSide;
+							const double F = (Line - A[Axis]) / (B[Axis] - A[Axis]);
+							bBorder = true;
+							Add(TEXT("border"), FMath::Lerp(A, B, F));
+						}
+					}
+				}
+				if (!bSide)
+				{
+					// The valleys' weight alone (the network's carve weight is the greater of the valleys' and the ravines')
+					TArray<FVoxelValleySegment> Valleys;
+					Network.GatherSegments(FBox2D(Middle - FVector2D(1.0), Middle + FVector2D(1.0)), Valleys);
+					float Best = 0.0f;
+					for (const FVoxelValleySegment& Valley : Valleys)
+					{
+						TArray<FVector4f> Rows;
+						VoxelValleyCarve::AppendRows(Valley, FVector(Middle, 0.0), Rows);
+						float Weight = 0.0f, Floor = 0.0f;
+						VoxelValleyCarve::SegmentAt(FVector3f::ZeroVector, Rows[0], Rows[1], Rows[2], Weight, Floor);
+						Best = FMath::Max(Best, Weight);
+					}
+					if (Best > 0.05f && Best < 0.95f)
+					{
+						bSide = true;
+						Add(TEXT("valley side"), Middle);
+					}
+				}
+			}
+		}
+		if (!bFloor) OutMissing.Add(TEXT("floor and wall"));
+		if (!bHead) OutMissing.Add(TEXT("head"));
+		if (!bEnd) OutMissing.Add(TEXT("end"));
+		if (!bBorder) OutMissing.Add(TEXT("border"));
+		if (!bSide) OutMissing.Add(TEXT("valley side"));
+		return Out;
+	}
+
+	/**
+	 * The CPU generator's surface in a column of a request's world: the three chunks about an expected height, read as
+	 * HeightParity.Valleys reads them.
+	 * @param Generator An initialised CPU generator
+	 * @param Base A request of the world (its chunk is replaced)
+	 * @param X, Y The column (on the request's voxel grid)
+	 * @param Expected The height expected there
+	 * @return The surface's height, or FLT_MAX when there is none
+	 */
+	float RealSurface(FVoxelCPUNoiseGenerator& Generator, const FVoxelNoiseGenerationRequest& Base, double X, double Y, float Expected)
+	{
+		const double Size = Base.ChunkSize * Base.VoxelSize;
+		const int32 CX = FMath::FloorToInt32((X - Base.WorldOrigin.X) / Size);
+		const int32 CY = FMath::FloorToInt32((Y - Base.WorldOrigin.Y) / Size);
+		const int32 CZ = FMath::FloorToInt32((Expected - Base.WorldOrigin.Z) / Size) - 1;
+		const int32 Lx = FMath::Clamp(FMath::RoundToInt32((X - Base.WorldOrigin.X - CX * Size) / Base.VoxelSize), 0, Base.ChunkSize - 1);
+		const int32 Ly = FMath::Clamp(FMath::RoundToInt32((Y - Base.WorldOrigin.Y - CY * Size) / Base.VoxelSize), 0, Base.ChunkSize - 1);
+		TArray<FVoxelData> Column;
+		for (int32 Z = 0; Z < 3; ++Z)
+		{
+			FVoxelNoiseGenerationRequest Request = Base;
+			Request.ChunkCoord = FIntVector(CX, CY, CZ + Z);
+			TArray<FVoxelData> Data;
+			if (!Generator.GenerateChunkCPU(Request, Data))
+			{
+				return FLT_MAX;
+			}
+			for (int32 Lz = 0; Lz < Base.ChunkSize; ++Lz)
+			{
+				Column.Add(Data[Lx + Ly * Base.ChunkSize + Lz * Base.ChunkSize * Base.ChunkSize]);
+			}
+		}
+		float Height = 0.0f;
+		uint8 Material = 0, Biome = 0;
+		return FVoxelSurfaceQuery::ExtractSurfaceFromColumn(Column, Base.WorldOrigin.Z + CZ * Size, Base.VoxelSize, Height, Material, Biome) ? Height : FLT_MAX;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineCarveTest,
+	"VoxelWorlds.Generation.Ravines.Carve",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineCarveTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+	TArray<FKept> Kept;
+	for (const TPair<FIntPoint, FKept>& Pair : RavinesBySeed(*Network))
+	{
+		Kept.Add(Pair.Value);
+	}
+	if (!TestTrue(FString::Printf(TEXT("the window holds 20 kept ravines or more (%d)"), Kept.Num()), Kept.Num() >= 20))
+	{
+		return false;
+	}
+	Kept.Sort([](const FKept& P, const FKept& Q) { return SeedLess(P.Ravine.Seed, Q.Ravine.Seed); });
+	TArray<FString> Missing;
+	const TArray<FCarveSite> Sites = CarveSites(*Network, Kept, &Hills, Missing);
+	TestEqual(FString::Printf(TEXT("the six kinds of site are found (missing: %s)"), *FString::Join(Missing, TEXT(", "))), Missing.Num(), 0);
+
+	// The point query, the chunk's segment list and its columns, at every column of the sites' chunks
+	double MostApart = 0.0, MostOver = 0.0, ChunkApart = 0.0, ValleysApart = 0.0;
+	FString WorstAt;
+	int32 Columns = 0, Cut = 0;
+	for (const FCarveSite& Site : Sites)
+	{
+		for (const int32 LOD : { 0, 2 })
+		{
+			FVoxelNoiseGenerationRequest Request;
+			Request.ChunkSize = CarveChunkSize;
+			Request.VoxelSize = 75.0f * static_cast<float>(1 << LOD);
+			Request.LODLevel = LOD;
+			Request.WorldMode = EWorldMode::InfinitePlane;
+			Request.Valleys = Network;
+			const double ChunkWorldSize = Request.ChunkSize * Request.VoxelSize;
+			Request.ChunkCoord = FIntVector(FMath::FloorToInt32(Site.At.X / ChunkWorldSize), FMath::FloorToInt32(Site.At.Y / ChunkWorldSize), 0);
+			FVoxelChunkValleySegments Segments;
+			FVoxelChunkValleySegments::Build(Request, Segments);
+			FVoxelChunkValleyColumns ValleyColumns;
+			Segments.EvaluateColumns(Request.ChunkSize, Request.VoxelSize, ValleyColumns);
+			TestTrue(FString::Printf(TEXT("%s, LOD %d: the chunk's list holds ravine segments"), *Site.Name, LOD), Segments.NumRavines() > 0);
+			FVoxelChunkValleySegments ValleysList = Segments;
+			ValleysList.RavineData.Reset();
+			const FVector Corner = Request.GetChunkWorldPosition();
+			int32 SiteCut = 0;
+			for (int32 Y = 0; Y < Request.ChunkSize; ++Y)
+			{
+				for (int32 X = 0; X < Request.ChunkSize; ++X)
+				{
+					const double WX = Corner.X + X * Request.VoxelSize, WY = Corner.Y + Y * Request.VoxelSize;
+					const float Natural = static_cast<float>(Hills(WX, WY));
+					const float FromColumns = ValleyColumns.IsEmpty() ? Natural : ValleyColumns.Apply(X + Y * Request.ChunkSize, Natural);
+					const float FromList = Segments.Apply(FVector3f(X * Request.VoxelSize, Y * Request.VoxelSize, 0.0f), Natural);
+					const double FromPoint = Network->ApplyToHeight(WX, WY, Natural);
+					const double Valleys = Network->ApplyValleysToHeight(WX, WY, Natural);
+					if (FMath::Abs(FromColumns - FromPoint) > MostApart)
+					{
+						WorstAt = FString::Printf(TEXT("(%.0f, %.0f): point %.4f, chunk %.4f, valleys %.4f, natural %.1f"), WX, WY, FromPoint, FromColumns, Valleys, Natural);
+					}
+					MostApart = FMath::Max(MostApart, FMath::Abs(FromColumns - FromPoint));
+					ChunkApart = FMath::Max(ChunkApart, static_cast<double>(FMath::Abs(FromColumns - FromList)));
+					ValleysApart = FMath::Max(ValleysApart, FMath::Abs(ValleysList.Apply(FVector3f(X * Request.VoxelSize, Y * Request.VoxelSize, 0.0f), Natural) - Valleys));
+					MostOver = FMath::Max(MostOver, FromPoint - Valleys);
+					++Columns;
+					SiteCut += FromPoint < Valleys - 1.0 ? 1 : 0;
+				}
+			}
+			AddInfo(FString::Printf(TEXT("%s, LOD %d: chunk (%d, %d), %d ravine segments, %d columns cut"), *Site.Name, LOD,
+				Request.ChunkCoord.X, Request.ChunkCoord.Y, Segments.NumRavines(), SiteCut));
+			Cut += SiteCut;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d columns, %d cut by a ravine, the point query and the chunk at most %.4f uu apart (worst %s); the list and the columns %.4f; the valleys alone, point and list, %.4f"),
+		Columns, Cut, MostApart, *WorstAt, ChunkApart, ValleysApart));
+	TestTrue(TEXT("the sites' chunks have columns the ravines cut"), Cut > Columns / 20);
+	TestTrue(TEXT("the point query, the chunk's list and its columns agree within 0.05 uu"), MostApart < 0.05 && ChunkApart < 0.05);
+
+	// A floor's middle past the taper: the floor, where the valleys' height stands over it (or deeper, where another
+	// ravine cuts deeper); and three outer half widths to either side, where no ravine reaches, the valleys' height
+	int32 OnFloor = 0, Deeper = 0, Unexplained = 0, Above = 0, Away = 0, AwayMoved = 0;
+	for (const FKept& Ravine : Kept)
+	{
+		for (const FVoxelValleySegment& Piece : Ravine.Pieces)
+		{
+			const FVector2D A(Piece.A), B(Piece.B);
+			const FVector2D Middle = 0.5 * (A + B);
+			const double Natural = Hills(Middle.X, Middle.Y);
+			const double Valleys = Network->ApplyValleysToHeight(Middle.X, Middle.Y, Natural);
+			const double Height = Network->ApplyToHeight(Middle.X, Middle.Y, Natural);
+			MostOver = FMath::Max(MostOver, Height - Valleys);
+			const double Floor = 0.5 * (Piece.FloorA + Piece.FloorB);
+			if (Piece.TaperA >= 1.0f && Piece.TaperB >= 1.0f && Natural >= 0.0 && Valleys > Floor + 1.0)
+			{
+				OnFloor += FMath::Abs(Height - Floor) < 1.0 ? 1 : 0;
+				Above += Height >= Floor + 1.0 ? 1 : 0;
+				if (Height <= Floor - 1.0)
+				{
+					// Deeper only where another piece (of another ravine, or of its own further down) reaches the point with a floor at or under the height there
+					++Deeper;
+					TArray<FVoxelValleySegment> Others;
+					Network->GatherRavineSegments(FBox2D(Middle - FVector2D(1.0), Middle + FVector2D(1.0)), Others);
+					bool bExplained = false;
+					for (const FVoxelValleySegment& Other : Others)
+					{
+						const FVector2D OA(Other.A), OB(Other.B);
+						const double Length2 = FVector2D::DistSquared(OA, OB);
+						const double T = Length2 > 0.0 ? FMath::Clamp(FVector2D::DotProduct(Middle - OA, OB - OA) / Length2, 0.0, 1.0) : 0.0;
+						const double Distance = FVector2D::Distance(Middle, OA + (OB - OA) * T);
+						bExplained |= !(Other.A == Piece.A && Other.B == Piece.B) && Distance < Other.ValleyHalfWidth && FMath::Lerp(Other.FloorA, Other.FloorB, T) <= Height + 1.0;
+					}
+					Unexplained += bExplained ? 0 : 1;
+				}
+			}
+			const FVector2D Across = (B - A).GetSafeNormal().GetRotated(90.0);
+			for (const double Side : { -1.0, 1.0 })
+			{
+				const FVector2D P = Middle + Across * (Side * 3.0 * Piece.ValleyHalfWidth);
+				if (AnyRavineReaches(*Network, P))
+				{
+					continue;
+				}
+				const double N = Hills(P.X, P.Y);
+				++Away;
+				AwayMoved += SameBits(Network->ApplyToHeight(P.X, P.Y, N), Network->ApplyValleysToHeight(P.X, P.Y, N)) ? 0 : 1;
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("floor middles: %d on the floor, %d cut deeper by another ravine, %d over it; %d points three outer half widths off"),
+		OnFloor, Deeper, Above, Away));
+	TestTrue(TEXT("floor middles hold their floor (20 or more)"), OnFloor >= 20);
+	TestEqual(TEXT("no floor middle stands over its floor"), Above, 0);
+	TestEqual(TEXT("a floor middle under its floor lies where another piece's floor is as low"), Unexplained, 0);
+	TestTrue(TEXT("points off the ravines were sampled (100 or more)"), Away >= 100);
+	TestEqual(TEXT("three outer half widths off, where no ravine reaches, the height is the valleys'"), AwayMoved, 0);
+	// The point query folds in float from a double natural height: 0.01 uu covers its rounding
+	AddInfo(FString::Printf(TEXT("the most the height stands over the valleys' height: %.5f uu"), MostOver));
+	TestTrue(TEXT("nowhere is the height over the valleys' height"), MostOver <= 0.01);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHeightRavineParityTest,
+	"VoxelWorlds.Generation.HeightParity.Ravines",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelHeightRavineParityTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using VoxelGenerationTestRequests::FValleyParityWorld;
+	FValleyParityWorld World(nullptr);
+	VoxelGenerationTestRequests::AddRavines(World);
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+
+	// The island: a circle of the plane's noise about the plane origin's tile, its falloff (250 to 400 km from the
+	// middle) down to 2,000 under a sea at 0; its network over that height with the sea, so its ravines meet the shore
+	const double TileSide = World.Network->GetSettings().TileCells * World.Network->GetLattice().GetCellSize();
+	const FIntPoint OriginTile = World.Network->TileOf(World.Network->CellOf(FVector2D(World.PlaneOrigin)));
+	FIslandBowlParams Island;
+	Island.Shape = EIslandShape::Circular;
+	Island.IslandRadius = 250000.0f;
+	Island.SizeY = 250000.0f;
+	Island.FalloffWidth = 150000.0f;
+	Island.FalloffType = EIslandFalloffType::Smooth;
+	Island.CenterX = static_cast<float>((OriginTile.X + 0.5) * TileSide);
+	Island.CenterY = static_cast<float>((OriginTile.Y + 0.5) * TileSide);
+	Island.EdgeHeight = -2000.0f;
+	FVoxelValleyGround IslandGround = World.Ground;
+	IslandGround.Height = [PlaneHeight = World.Ground.Height, Island](double X, double Y)
+	{
+		return static_cast<double>(FIslandBowlWorldMode::ComposeTerrainHeight(static_cast<float>(X), static_cast<float>(Y), static_cast<float>(PlaneHeight(X, Y)), Island));
+	};
+	IslandGround.bSea = true;
+	IslandGround.SeaLevel = 0.0;
+	const TSharedRef<FVoxelValleyNetwork> IslandNetwork = MakeShared<FVoxelValleyNetwork>(VoxelGenerationTestRequests::MakeRavineParitySettings(), IslandGround);
+
+	struct FWorld
+	{
+		const TCHAR* Name;
+		TSharedRef<FVoxelValleyNetwork> Network;
+		TSharedRef<IVoxelWorldMode> Mode;
+		FVoxelNoiseGenerationRequest Base;
+	};
+	TArray<FWorld> Worlds;
+	{
+		FVoxelNoiseGenerationRequest Base = World.MakeRequest(World.PlaneOrigin);
+		Base.bEnableBiomes = false;
+		Base.BiomeConfiguration = nullptr;
+		Base.bEnableCaves = false;
+		TSharedRef<FInfinitePlaneWorldMode> Mode = MakeShared<FInfinitePlaneWorldMode>(World.Terrain);
+		Mode->SetValleyNetwork(World.Network);
+		Worlds.Add({ TEXT("plane"), World.Network.ToSharedRef(), Mode, Base });
+	}
+	{
+		FVoxelNoiseGenerationRequest Base = World.MakeRequest(World.PlaneOrigin);
+		Base.bEnableBiomes = false;
+		Base.BiomeConfiguration = nullptr;
+		Base.bEnableCaves = false;
+		Base.WorldMode = EWorldMode::IslandBowl;
+		Base.IslandParams = Island;
+		Base.Valleys = IslandNetwork;
+		TSharedRef<FIslandBowlWorldMode> Mode = MakeShared<FIslandBowlWorldMode>(World.Terrain, Island);
+		Mode->SetValleyNetwork(IslandNetwork);
+		Worlds.Add({ TEXT("island"), IslandNetwork, Mode, Base });
+	}
+
+	for (const FWorld& Each : Worlds)
+	{
+		const TArray<FKept> Kept = KeptIn(*Each.Network, TilesAround(OriginTile, 1));
+		TestTrue(FString::Printf(TEXT("%s: 20 kept ravines or more about the origin's tile (%d)"), Each.Name, Kept.Num()), Kept.Num() >= 20);
+		TArray<FString> Missing;
+		const TArray<FCarveSite> Sites = CarveSites(*Each.Network, Kept, Each.Network->GetGround().Height, Missing);
+		TestEqual(FString::Printf(TEXT("%s: the six kinds of site are found (missing: %s)"), Each.Name, *FString::Join(Missing, TEXT(", "))), Missing.Num(), 0);
+
+		// Each site and four columns about it, on the chunks' voxel grid
+		const double VoxelSize = Each.Base.VoxelSize;
+		int32 Points = 0, Moved = 0;
+		double Worst = 0.0;
+		for (const FCarveSite& Site : Sites)
+		{
+			for (const FVector2D& Offset : { FVector2D(0, 0), FVector2D(-2, 0), FVector2D(2, 0), FVector2D(0, -2), FVector2D(0, 2) })
+			{
+				const FVector2D Raw = Site.At + Offset * VoxelSize;
+				const FVector2D P(Each.Base.WorldOrigin.X + FMath::RoundToDouble((Raw.X - Each.Base.WorldOrigin.X) / VoxelSize) * VoxelSize,
+					Each.Base.WorldOrigin.Y + FMath::RoundToDouble((Raw.Y - Each.Base.WorldOrigin.Y) / VoxelSize) * VoxelSize);
+				// A heightmap mode's surface on the up-line: (X, Y, GetTerrainHeightAt)
+				const float Analytic = static_cast<float>(Each.Mode->GetSurfaceOnUpLine(FVector(static_cast<float>(P.X), static_cast<float>(P.Y), 0.0), World.Noise).Position.Z);
+				const double Natural = Each.Network->GetGround().Height(P.X, P.Y);
+				Moved += Each.Network->ApplyValleysToHeight(P.X, P.Y, Natural) - Analytic >= VoxelSize ? 1 : 0;
+				const float Real = RealSurface(Generator, Each.Base, P.X, P.Y, Analytic);
+				++Points;
+				if (!TestTrue(FString::Printf(TEXT("%s, %s: a surface near (%.0f, %.0f)"), Each.Name, *Site.Name, P.X, P.Y), Real != FLT_MAX))
+				{
+					continue;
+				}
+				Worst = FMath::Max(Worst, static_cast<double>(FMath::Abs(Analytic - Real)));
+				TestTrue(FString::Printf(TEXT("%s, %s (%.0f, %.0f): analytic %.1f on the real surface %.1f within a voxel"), Each.Name, *Site.Name, P.X, P.Y, Analytic, Real),
+					FMath::Abs(Analytic - Real) < VoxelSize);
+			}
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d points, %d cut a voxel or more under the valleys' height by a ravine, the worst |analytic - real| %.2f voxels"),
+			Each.Name, Points, Moved, Worst / VoxelSize));
+		TestTrue(FString::Printf(TEXT("%s: the ravines cut the ground at 8 points or more (non-vacuous)"), Each.Name), Moved >= 8);
+	}
+	Generator.Shutdown();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineSlabTest,
+	"VoxelWorlds.Generation.Ravines.Slab",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineSlabTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using VoxelGenerationTestRequests::FValleyParityWorld;
+	FValleyParityWorld World(nullptr);
+	VoxelGenerationTestRequests::AddRavines(World);
+	FVoxelValleySettings OffSettings = VoxelGenerationTestRequests::MakeRavineParitySettings();
+	OffSettings.bEnableRavines = false;
+	FInfinitePlaneWorldMode Mode(World.Terrain);
+	Mode.SetValleyNetwork(World.Network);
+	FInfinitePlaneWorldMode ValleysMode(World.Terrain);
+	ValleysMode.SetValleyNetwork(MakeShared<FVoxelValleyNetwork>(OffSettings, World.Ground));
+
+	const FIntPoint OriginTile = World.Network->TileOf(World.Network->CellOf(FVector2D(World.PlaneOrigin)));
+	const TArray<FKept> Kept = KeptIn(*World.Network, TilesAround(OriginTile, 1));
+	TestTrue(FString::Printf(TEXT("20 kept ravines or more about the origin's tile (%d)"), Kept.Num()), Kept.Num() >= 20);
+	TArray<FString> Missing;
+	TArray<FVector2D> Places;
+	for (const FCarveSite& Site : CarveSites(*World.Network, Kept, World.Ground.Height, Missing))
+	{
+		Places.Add(Site.At);
+	}
+	TestEqual(FString::Printf(TEXT("the six kinds of site are found (missing: %s)"), *FString::Join(Missing, TEXT(", "))), Missing.Num(), 0);
+	// And a piece's middle of every ravine
+	for (const FKept& Ravine : Kept)
+	{
+		const FVoxelValleySegment& Piece = Ravine.Pieces[Ravine.Pieces.Num() / 2];
+		Places.Add(FVector2D(0.5 * (Piece.A + Piece.B)));
+	}
+
+	// Each place's footprint (a chunk's columns), its lowest height sampled every 75 uu, against its surface range
+	const double Column = 32 * 75.0;
+	int32 Footprints = 0, Under = 0, UnderValleysRange = 0;
+	for (const FVector2D& Place : Places)
+	{
+		const FVector2D Min(World.PlaneOrigin.X + FMath::FloorToDouble((Place.X - World.PlaneOrigin.X) / Column) * Column,
+			World.PlaneOrigin.Y + FMath::FloorToDouble((Place.Y - World.PlaneOrigin.Y) / Column) * Column);
+		const FVector2D Max = Min + FVector2D(Column);
+		const FFloatInterval Range = Mode.GetSurfaceRange(Min, Max, World.Noise);
+		const FFloatInterval ValleysRange = ValleysMode.GetSurfaceRange(Min, Max, World.Noise);
+		float Lowest = MAX_flt;
+		for (double Y = Min.Y; Y <= Max.Y; Y += 75.0)
+		{
+			for (double X = Min.X; X <= Max.X; X += 75.0)
+			{
+				Lowest = FMath::Min(Lowest, Mode.GetTerrainHeightAt(static_cast<float>(X), static_cast<float>(Y), World.Noise));
+			}
+		}
+		++Footprints;
+		Under += Lowest < Range.Min - 1.0f ? 1 : 0;
+		UnderValleysRange += Lowest < ValleysRange.Min - 1.0f ? 1 : 0;
+	}
+	AddInfo(FString::Printf(TEXT("%d footprints over ravines; %d would lie under the range the valleys' floors alone widen"), Footprints, UnderValleysRange));
+	TestTrue(TEXT("footprints over ravines were tried (20 or more)"), Footprints >= 20);
+	TestTrue(TEXT("the valleys' floors alone leave some footprint's ground under its range (non-vacuous)"), UnderValleysRange > 0);
+	TestEqual(TEXT("no footprint's ground lies under its surface range"), Under, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineNoNewPitTest,
+	"VoxelWorlds.Generation.Ravines.NoNewPit",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineNoNewPitTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+	TArray<FKept> Kept;
+	for (const TPair<FIntPoint, FKept>& Pair : RavinesBySeed(*Network))
+	{
+		Kept.Add(Pair.Value);
+	}
+	if (!TestTrue(FString::Printf(TEXT("the window holds 20 kept ravines or more (%d)"), Kept.Num()), Kept.Num() >= 20))
+	{
+		return false;
+	}
+	// The 8 longest, ties by the seed's cell
+	Kept.Sort([](const FKept& P, const FKept& Q)
+	{
+		return P.Ravine.Length != Q.Ravine.Length ? P.Ravine.Length > Q.Ravine.Length : SeedLess(P.Ravine.Seed, Q.Ravine.Seed);
+	});
+	for (int32 K = 0; K < 8; ++K)
+	{
+		const FVoxelRavine& Ravine = Kept[K].Ravine;
+		// The ravine cuts: some piece's middle lies 1 m or more under the valleys' height
+		double MostCut = 0.0;
+		for (const FVoxelValleySegment& Piece : Kept[K].Pieces)
+		{
+			const FVector2D Middle = FVector2D(0.5 * (Piece.A + Piece.B));
+			const double Natural = Hills(Middle.X, Middle.Y);
+			MostCut = FMath::Max(MostCut, Network->ApplyValleysToHeight(Middle.X, Middle.Y, Natural) - Network->ApplyToHeight(Middle.X, Middle.Y, Natural));
+		}
+		const double Flood = Network->MeasureRavineNewFlood(Ravine, 400.0);
+		AddInfo(FString::Printf(TEXT("ravine at (%d, %d): %.0f uu long, its end %d, cut %.0f uu at most; new standing water %.2f uu"),
+			Ravine.Seed.X, Ravine.Seed.Y, Ravine.Length, static_cast<int32>(Ravine.End), MostCut, Flood));
+		TestTrue(FString::Printf(TEXT("ravine at (%d, %d) cuts the ground (non-vacuous)"), Ravine.Seed.X, Ravine.Seed.Y), MostCut >= 100.0);
+		TestTrue(FString::Printf(TEXT("ravine at (%d, %d): at most 25 uu of standing water where there was none (%.2f)"), Ravine.Seed.X, Ravine.Seed.Y, Flood), Flood <= 25.0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineFloodMeasureTest,
+	"VoxelWorlds.Generation.Ravines.FloodMeasure",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineFloodMeasureTest::RunTest(const FString& Parameters)
+{
+	// A grid of 400 uu over [-6000, 6000]: 31 points each way, the disc of radius 2000 about the middle
+	const FBox2D Box(FVector2D(-6000.0), FVector2D(6000.0));
+	auto InDisc = [](double X, double Y) { return X * X + Y * Y < 2000.0 * 2000.0; };
+	using VoxelRavinesPrivate::MeasureNewFlood;
+
+	// A pit 100 deep in flat ground: water 100 deep where there was none
+	const double Pit = MeasureNewFlood(Box, 400.0, [](double, double) { return 0.0; },
+		[&InDisc](double X, double Y) { return InDisc(X, Y) ? -100.0 : 0.0; });
+	TestEqual(TEXT("a pit 100 deep in flat ground: 100"), Pit, 100.0, 1e-9);
+
+	// The same pit with a channel at its depth out to the grid's border: it drains
+	const double Drained = MeasureNewFlood(Box, 400.0, [](double, double) { return 0.0; },
+		[&InDisc](double X, double Y) { return InDisc(X, Y) || (X > 0.0 && FMath::Abs(Y) < 500.0) ? -100.0 : 0.0; });
+	TestEqual(TEXT("the pit drained by a channel: 0"), Drained, 0.0, 1e-9);
+
+	// A pit where there was one already: its water is not new, the dry ground about it gets none
+	const double Old = MeasureNewFlood(Box, 400.0, [&InDisc](double X, double Y) { return InDisc(X, Y) ? -100.0 : 0.0; },
+		[&InDisc](double X, double Y) { return InDisc(X, Y) ? -300.0 : 0.0; });
+	TestEqual(TEXT("a pit deepened where there was water: 0"), Old, 0.0, 1e-9);
+
+	// A pit 300 deep in ground falling 10 % toward -X: it fills to its lowest rim, the first point outside the disc on
+	// the low side (-2000, 0) at -200; its deepest point (-1600, 0) lies at -460, under 260 of water
+	const double Slope = MeasureNewFlood(Box, 400.0, [](double X, double) { return 0.1 * X; },
+		[&InDisc](double X, double Y) { return 0.1 * X - (InDisc(X, Y) ? 300.0 : 0.0); });
+	TestEqual(TEXT("a pit 300 deep in a slope: 260"), Slope, 260.0, 1e-6);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineReliefWeightTest,
+	"VoxelWorlds.Generation.Ravines.ReliefWeight",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineReliefWeightTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+
+	// The carve weight on the made hills: 1 on every floor's middle past the taper, the valleys' own (a network with
+	// ravines off) three outer half widths off, where no ravine reaches
+	{
+		const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+		FVoxelValleySettings OffSettings = MakeRavineSettings(8, 0.5f);
+		OffSettings.bEnableRavines = false;
+		const FVoxelValleyNetwork Off(OffSettings, MakeHillsGround());
+		int32 Middles = 0, NotWhole = 0, Away = 0, AwayDiffer = 0;
+		for (const TPair<FIntPoint, FKept>& Pair : RavinesBySeed(*Network))
+		{
+			for (const FVoxelValleySegment& Piece : Pair.Value.Pieces)
+			{
+				const FVector2D A(Piece.A), B(Piece.B);
+				const FVector2D Middle = 0.5 * (A + B);
+				if (Piece.TaperA >= 1.0f && Piece.TaperB >= 1.0f)
+				{
+					++Middles;
+					NotWhole += Network->GetCarveWeightAt(Middle.X, Middle.Y) == 1.0f ? 0 : 1;
+				}
+				const FVector2D Across = (B - A).GetSafeNormal().GetRotated(90.0);
+				for (const double Side : { -1.0, 1.0 })
+				{
+					const FVector2D P = Middle + Across * (Side * 3.0 * Piece.ValleyHalfWidth);
+					if (!AnyRavineReaches(*Network, P))
+					{
+						++Away;
+						AwayDiffer += Network->GetCarveWeightAt(P.X, P.Y) == Off.GetCarveWeightAt(P.X, P.Y) ? 0 : 1;
+					}
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("%d floor middles, %d points three outer half widths off"), Middles, Away));
+		TestTrue(TEXT("floor middles past the taper were tried (100 or more)"), Middles >= 100);
+		TestEqual(TEXT("the carve weight is 1 on every floor's middle past the taper"), NotWhole, 0);
+		TestTrue(TEXT("points off the ravines were tried (100 or more)"), Away >= 100);
+		TestEqual(TEXT("three outer half widths off, the carve weight is the valleys'"), AwayDiffer, 0);
+	}
+
+	// A chunk over a ravine's floor on the noise plane: its keep table is KeepAt at every column, 0 on the floor
+	VoxelGenerationTestRequests::FHeldRequest Held;
+	VoxelGenerationTestRequests::FValleyParityWorld World(Held.Hold(VoxelGenerationTestRequests::MakeDefaultParityBiomes()));
+	VoxelGenerationTestRequests::AddRavines(World);
+	FVoxelNoiseGenerationRequest Request;
+	if (!TestTrue(TEXT("a ravine floor's chunk is found"), VoxelGenerationTestRequests::MakeRavineParityFloorRequest(World, Request)))
+	{
+		return false;
+	}
+	UVoxelTerrainShapeConfiguration* Shape = NewObject<UVoxelTerrainShapeConfiguration>();
+	Shape->Settings.Relief3D.bEnabled = true;
+	Shape->Settings.Relief3D.bRegionMask = false;
+	Shape->Settings.Relief3D.bSlopeWeight = false;
+	UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+	Config->WorldMode = EWorldMode::InfinitePlane;
+	Config->MeshingMode = EMeshingMode::DualContouring;
+	Config->VoxelSize = 75.0f;
+	Config->WorldSeed = 1234;
+	Config->TerrainShapeConfiguration = Shape;
+	Request.Relief3D = FVoxelRelief3D::MakeParams(*Config);
+	TestTrue(TEXT("the relief is on"), Request.Relief3D.bEnabled);
+	FVoxelChunkReliefColumns Table;
+	FVoxelChunkReliefColumns::Build(Request, Table);
+	FVoxelNoiseGenerationRequest ValleysOnly = Request;
+	FVoxelValleySettings OffSettings = VoxelGenerationTestRequests::MakeRavineParitySettings();
+	OffSettings.bEnableRavines = false;
+	ValleysOnly.Valleys = MakeShared<FVoxelValleyNetwork>(OffSettings, World.Ground);
+	FVoxelChunkReliefColumns ValleysTable;
+	FVoxelChunkReliefColumns::Build(ValleysOnly, ValleysTable);
+
+	const TSharedRef<FInfinitePlaneWorldMode> Mode = MakeShared<FInfinitePlaneWorldMode>(FWorldModeTerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight));
+	Mode->SetRelief3D(Request.Relief3D);
+	Mode->SetValleyNetwork(Request.Valleys);
+	const FVoxelWaterLevels Water;
+	const int32 N = Request.ChunkSize;
+	float Worst = 0.0f;
+	int32 Gone = 0, ByRavine = 0;
+	for (int32 Y = 0; Y < N; ++Y)
+	{
+		for (int32 X = 0; X < N; ++X)
+		{
+			const FVector P = Request.GetChunkWorldPosition() + FVector(X * Request.VoxelSize, Y * Request.VoxelSize, 0.0f);
+			const float Keep = Table.Keep.Num() > 0 ? Table.Get(X + Y * N) : 1.0f;
+			const float ValleysKeep = ValleysTable.Keep.Num() > 0 ? ValleysTable.Get(X + Y * N) : 1.0f;
+			Worst = FMath::Max(Worst, FMath::Abs(Keep - FVoxelRelief3D::KeepAt(*Mode, P.X, P.Y, &Request.Conditioning, Water)));
+			Gone += Keep <= 1e-3f ? 1 : 0;
+			ByRavine += Keep < ValleysKeep - 1e-3f ? 1 : 0;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("the ravine's chunk: %d columns of keep 0, %d kept less than by the valleys alone; the table and KeepAt %g apart at most"), Gone, ByRavine, Worst));
+	TestTrue(TEXT("the ravine's floor keeps the relief off some columns"), Gone > 0);
+	TestTrue(TEXT("the ravine keeps the relief off columns the valleys alone do not (non-vacuous)"), ByRavine > 0);
+	TestTrue(FString::Printf(TEXT("the table is KeepAt at every column (worst %g)"), Worst), Worst <= 1e-4f);
 	return true;
 }
 

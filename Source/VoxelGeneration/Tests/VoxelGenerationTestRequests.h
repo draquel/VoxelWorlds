@@ -766,6 +766,79 @@ namespace VoxelGenerationTestRequests
 		return false;
 	}
 
+	// ---- Ravines (the terrain variety plan's T4b) ----
+
+	/**
+	 * The ravine tests' settings on a noise world: the valleys' defaults with ravines on at D237's set B (spelt out, so
+	 * a change of the defaults does not move these worlds) and a density of 0.5.
+	 * @return The settings
+	 */
+	inline FVoxelValleySettings MakeRavineParitySettings()
+	{
+		FVoxelValleySettings Settings;
+		Settings.bEnableRavines = true;
+		Settings.RavineDensity = 0.5f;
+		Settings.RavineDepthMin = 2000.0f;
+		Settings.RavineDepthMax = 4000.0f;
+		Settings.RavineFloorHalfWidthMin = 400.0f;
+		Settings.RavineFloorHalfWidthMax = 800.0f;
+		Settings.RavineWallWidth = 500.0f;
+		Settings.RavineMaxLinks = 4;
+		Settings.RavineRunMin = 0.5f;
+		Settings.RavineRunMax = 1.5f;
+		Settings.RavineMinCut = 300.0f;
+		Settings.RavineWander = 2000.0f;
+		Settings.RavineWanderLength = 15000.0f;
+		return Settings;
+	}
+
+	/**
+	 * Gives GPUvsCPUValleyParity's world ravines: a network over the same natural height with the same valleys and
+	 * MakeRavineParitySettings' ravines, in place of its own.
+	 * @param World The world
+	 */
+	inline void AddRavines(FValleyParityWorld& World)
+	{
+		World.Network = MakeShared<FVoxelValleyNetwork>(MakeRavineParitySettings(), World.Ground);
+	}
+
+	/**
+	 * The ravine world's floor site: the first ravine piece of the ravine tiles at and after the plane origin's (two by
+	 * two, as MakeValleyParityFloorRequest walks the valley tiles) at full taper whose middle's valley-carved ground
+	 * stands 6 m or more over its floor, the chunk at its floor.
+	 * @param World The world, with ravines (AddRavines)
+	 * @param OutRequest The request
+	 * @return Whether such a piece was found
+	 */
+	inline bool MakeRavineParityFloorRequest(const FValleyParityWorld& World, FVoxelNoiseGenerationRequest& OutRequest)
+	{
+		const FIntPoint OriginTile = World.Network->TileOf(World.Network->CellOf(FVector2D(World.PlaneOrigin)));
+		for (int32 TY = 0; TY < 2; ++TY)
+		{
+			for (int32 TX = 0; TX < 2; ++TX)
+			{
+				const TSharedRef<const FVoxelRavineTile> Tile = World.Network->GetRavineTile(OriginTile + FIntPoint(TX, TY));
+				for (const FVoxelValleySegment& Segment : Tile->Segments)
+				{
+					if (Segment.TaperA < 1.0f || Segment.TaperB < 1.0f)
+					{
+						continue;
+					}
+					const FVector2D Middle = FVector2D(0.5 * (Segment.A + Segment.B));
+					const double Carved = World.Network->ApplyValleysToHeight(Middle.X, Middle.Y, World.Ground.Height(Middle.X, Middle.Y));
+					const double Floor = 0.5 * (Segment.FloorA + Segment.FloorB);
+					if (Carved - Floor < 600.0)
+					{
+						continue;
+					}
+					OutRequest = World.MakeRequest(FVector(Middle, Floor));
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	// ---- The steep plane (the terrain variety plan) ----
 
 	/**
@@ -1458,6 +1531,21 @@ namespace VoxelGenerationTestRequests
 		FHeldRequest Held;
 		const FValleyParityWorld World(Held.Hold(MakeDefaultParityBiomes()));
 		bOutFound = MakeValleyParityFloorRequest(World, Held.Request);
+		return Held;
+	}
+
+	/**
+	 * "ravines": GPUvsCPUValleyParity's world with ravines (AddRavines), the chunk at a ravine floor's middle
+	 * (MakeRavineParityFloorRequest).
+	 * @param bOutFound Whether the site was found
+	 * @return The request and its biomes, rooted; the network is held by the request
+	 */
+	inline FHeldRequest MakeRavines(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		FValleyParityWorld World(Held.Hold(MakeDefaultParityBiomes()));
+		AddRavines(World);
+		bOutFound = MakeRavineParityFloorRequest(World, Held.Request);
 		return Held;
 	}
 

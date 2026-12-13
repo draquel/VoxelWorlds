@@ -6,6 +6,7 @@
 #include "VoxelNoiseTypes.h"
 #include "VoxelData.h"
 #include "VoxelGenerationTestRequests.h"
+#include "VoxelChunkValleySegments.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -18,11 +19,12 @@
 // as it was: `Scripts/qa/mesh_digest.py <a.log> <b.log> --tag=GenDigest` compares two suite logs. Then the four chunks
 // generated three more times, "[GenTiming] <case> ms=<mean milliseconds a chunk>". Pure CPU; headless.
 //
-// The supplementary digest, VoxelWorlds.Generation.DigestExtra (the terrain variety plan's T1): five more
+// The supplementary digest, VoxelWorlds.Generation.DigestExtra (the terrain variety plan's T1): six more
 // worlds in the same form under the tag "[GenDigestExtra]", with no timing: the biomes' static registry fallback (alone,
 // then with the caves and the water), and an island and a plane with the valleys, a line and a zone (the plane also with
 // the caves, a sea and a lake) in the same chunks; and "regions", a plane with the fine continentalness bake, the erosion
-// field and the noise shape (T3). The first four's base was recorded on the generator from before the heights were
+// field and the noise shape (T3); and "ravines", the valleys' plane with ravines on, the chunk at a ravine's floor
+// (T4b). The first four's base was recorded on the generator from before the heights were
 // worked out once per column: a suite run of a base build, compared with a change's run with `--tag=GenDigestExtra`.
 // ---------------------------------------------------------------------------
 
@@ -259,9 +261,22 @@ bool FVoxelGenerationDigestExtraTest::RunTest(const FString& Parameters)
 			D.Run(TEXT("regions"), Held.Request);
 		}
 	}
+	{
+		bool bFound = false;
+		const FHeldRequest Held = Requests::MakeRavines(bFound);
+		TestTrue(TEXT("ravines: a ravine floor's site is found"), bFound);
+		if (bFound)
+		{
+			FVoxelChunkValleySegments Segments;
+			FVoxelChunkValleySegments::Build(Held.Request, Segments);
+			TestTrue(TEXT("ravines: a plane with valleys whose chunk holds ravine segments"),
+				Held.Request.WorldMode == EWorldMode::InfinitePlane && Held.Request.Valleys.IsValid() && Segments.NumRavines() > 0);
+			D.Run(TEXT("ravines"), Held.Request);
+		}
+	}
 
 	D.LogTotal();
-	TestEqual(TEXT("cases"), D.NumCases, 5);
+	TestEqual(TEXT("cases"), D.NumCases, 6);
 	return true;
 }
 

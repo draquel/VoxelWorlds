@@ -190,7 +190,7 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 		float Erosion = 0.0f;
 		return Pipeline.Height(WorldPos, Continentalness, Erosion, [&](float TerrainHeight)
 		{
-			if (ValleySegments.Num() > 0)
+			if (!ValleySegments.IsEmpty())
 			{
 				TerrainHeight = ValleySegments.Apply(Point, TerrainHeight);
 			}

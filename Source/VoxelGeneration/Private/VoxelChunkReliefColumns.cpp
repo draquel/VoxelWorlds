@@ -84,14 +84,8 @@ void FVoxelChunkReliefColumns::Build(const FVoxelNoiseGenerationRequest& Request
 					LineProfile = FMath::Max(LineProfile, Sample.Profile);
 				});
 			}
-			float ValleyWeight = 0.0f;
-			if (bValleys)
-			{
-				for (int32 Index = ValleyColumns.First[Column]; Index < ValleyColumns.First[Column + 1]; ++Index)
-				{
-					ValleyWeight = FMath::Max(ValleyWeight, ValleyColumns.Entries[Index].X);
-				}
-			}
+			// The greatest of the column's valley and ravine weights: a ravine's floor keeps the relief off it as a valley's does
+			const float ValleyWeight = bValleys ? ValleyColumns.GetGreatestWeight(Column) : 0.0f;
 			const float WaterDistance = Water ? Water->GetDistanceToBodies(WorldPos, WaterMaxDistance) : WaterMaxDistance;
 
 			const float Keep = FVoxelRelief3D::KeepFromTerms(Relief, ZoneKeep, LineProfile, ValleyWeight, WaterDistance);

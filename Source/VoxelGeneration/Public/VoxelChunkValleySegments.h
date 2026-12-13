@@ -71,47 +71,108 @@ namespace VoxelValleyCarve
 		return (Natural + Cut) + Fill;
 	}
 
+	/**
+	 * The ravines' cut so far, folded with one ravine segment's change to a height the valleys have carved: only ever a
+	 * lowering (D237). A ravine's segment has the valleys' rows and SegmentAt gives its weight and floor; the ravines are
+	 * folded after the valleys, into their finished height, and the height is that plus the deepest cut.
+	 * @param Weight The ravine segment's weight at the point (SegmentAt)
+	 * @param Floor Its floor there (SegmentAt)
+	 * @param Carved The height with the valleys (Finish)
+	 * @param InOutCut The ravines' cut so far, 0 to begin with
+	 */
+	FORCEINLINE void FoldRavine(float Weight, float Floor, float Carved, float& InOutCut)
+	{
+		InOutCut = FMath::Min(InOutCut, Weight * FMath::Min(Floor - Carved, 0.0f));
+	}
+
 	/** Appends a network segment as its three rows, its positions less an origin (the reader's frame) */
 	VOXELGENERATION_API void AppendRows(const FVoxelValleySegment& Segment, const FVector& Origin, TArray<FVector4f>& Out);
 }
 
 /**
  * The valleys over each XY column of a chunk on a heightmap world: per column, the weight and the floor of every valley
- * segment that reaches it. The CPU generator works it out once per column before its voxel loop (EvaluateColumns), as
- * the conditioning lines' columns, and applies it to the column's natural height (Apply).
+ * segment that reaches it, and of every ravine segment (D237). The CPU generator works it out once per column before
+ * its voxel loop (EvaluateColumns), as the conditioning lines' columns, and applies it to the column's natural height
+ * (Apply).
  */
 struct VOXELGENERATION_API FVoxelChunkValleyColumns
 {
-	/** Per column (X + Y x ChunkSize) the index of its first entry, and one past the last column's end */
+	/** Per column (X + Y x ChunkSize) the index of its first valley entry, and one past the last column's end; empty when no column has one */
 	TArray<int32> First;
 
-	/** (weight, floor) per segment that reaches a column, column after column */
+	/** (weight, floor) per valley segment that reaches a column, column after column */
 	TArray<FVector2f> Entries;
+
+	/** Per column the index of its first ravine entry, and one past the last column's end; empty when no column has one */
+	TArray<int32> RavineFirst;
+
+	/** (weight, floor) per ravine segment that reaches a column, column after column */
+	TArray<FVector2f> RavineEntries;
 
 	/** The sea's level: a natural height under it is left as it is. -MAX_flt with no sea */
 	float SeaLevel = -MAX_flt;
 
-	/** @return Whether no column has a valley */
-	bool IsEmpty() const { return Entries.Num() == 0; }
+	/** @return Whether no column has a valley or a ravine */
+	bool IsEmpty() const { return Entries.Num() == 0 && RavineEntries.Num() == 0; }
 
 	/**
-	 * A column's height with the valleys applied.
+	 * A column's height with the valleys and then the ravines applied (the ravines cut the valleys' height, and nothing
+	 * where the valleys leave a natural height under the sea as it is). With no ravine entry, the valleys' height.
 	 * @param Column The column's index, X + Y x ChunkSize
 	 * @param Natural The natural height there
-	 * @return The height with the valleys
+	 * @return The height with the valleys and the ravines
 	 */
 	float Apply(int32 Column, float Natural) const
 	{
-		if (Natural < SeaLevel || First[Column] == First[Column + 1])
+		if (Natural < SeaLevel)
 		{
 			return Natural;
 		}
-		float Cut = 0.0f, Fill = 0.0f;
-		for (int32 Index = First[Column]; Index < First[Column + 1]; ++Index)
+		float Carved = Natural;
+		if (First.Num() > 0 && First[Column] != First[Column + 1])
 		{
-			VoxelValleyCarve::Fold(Entries[Index].X, Entries[Index].Y, Natural, Cut, Fill);
+			float Cut = 0.0f, Fill = 0.0f;
+			for (int32 Index = First[Column]; Index < First[Column + 1]; ++Index)
+			{
+				VoxelValleyCarve::Fold(Entries[Index].X, Entries[Index].Y, Natural, Cut, Fill);
+			}
+			Carved = VoxelValleyCarve::Finish(Natural, Cut, Fill);
 		}
-		return VoxelValleyCarve::Finish(Natural, Cut, Fill);
+		if (RavineFirst.Num() == 0 || RavineFirst[Column] == RavineFirst[Column + 1])
+		{
+			return Carved;
+		}
+		float RavineCut = 0.0f;
+		for (int32 Index = RavineFirst[Column]; Index < RavineFirst[Column + 1]; ++Index)
+		{
+			VoxelValleyCarve::FoldRavine(RavineEntries[Index].X, RavineEntries[Index].Y, Carved, RavineCut);
+		}
+		return Carved + RavineCut;
+	}
+
+	/**
+	 * A column's greatest carve weight, of its valleys and its ravines: what keeps the 3D relief off a floor.
+	 * @param Column The column's index, X + Y x ChunkSize
+	 * @return The weight in [0, 1]
+	 */
+	float GetGreatestWeight(int32 Column) const
+	{
+		float Weight = 0.0f;
+		if (First.Num() > 0)
+		{
+			for (int32 Index = First[Column]; Index < First[Column + 1]; ++Index)
+			{
+				Weight = FMath::Max(Weight, Entries[Index].X);
+			}
+		}
+		if (RavineFirst.Num() > 0)
+		{
+			for (int32 Index = RavineFirst[Column]; Index < RavineFirst[Column + 1]; ++Index)
+			{
+				Weight = FMath::Max(Weight, RavineEntries[Index].X);
+			}
+		}
+		return Weight;
 	}
 };
 
@@ -127,14 +188,29 @@ struct VOXELGENERATION_API FVoxelChunkValleySegments
 	/** The segments, VoxelValleyCarve::SegmentStride float4s each: what the GPU uploads as ValleyData */
 	TArray<FVector4f> Data;
 
+	/**
+	 * The ravine segments (D237), in the valleys' layout and frame: folded after the valleys, into their height
+	 * (VoxelValleyCarve::FoldRavine). Empty on a planet and on a world whose valleys have no ravines.
+	 */
+	TArray<FVector4f> RavineData;
+
 	/** The sea's level (a planet: its altitude), -MAX_flt with no sea */
 	float SeaLevel = -MAX_flt;
 
-	/** The segments' bounds in the chunk's frame, widened by their valleys' half widths (a planet's voxels test it first: MayReach) */
+	/**
+	 * Both lists' segments' bounds in the chunk's frame, widened by their half widths (a planet's voxels test it first:
+	 * MayReach); on a heightmap world set only when the list holds ravine segments
+	 */
 	FBox3f Bounds = FBox3f(ForceInit);
 
-	/** @return How many segments the list holds */
+	/** @return How many valley segments the list holds */
 	int32 Num() const { return Data.Num() / VoxelValleyCarve::SegmentStride; }
+
+	/** @return How many ravine segments the list holds */
+	int32 NumRavines() const { return RavineData.Num() / VoxelValleyCarve::SegmentStride; }
+
+	/** @return Whether the list holds no valley segment and no ravine segment */
+	bool IsEmpty() const { return Data.Num() == 0 && RavineData.Num() == 0; }
 
 	/**
 	 * Build a chunk's list from its request's valley network (a request with none gives an empty list).
@@ -154,9 +230,11 @@ struct VOXELGENERATION_API FVoxelChunkValleySegments
 	static void BuildOnSphere(const FVoxelValleyNetwork& Network, const FVector& AnchorDirection, double PlanetRadius, double CapChord, FVoxelChunkValleySegments& Out);
 
 	/**
-	 * The list at a point of the chunk's frame: the height with the valleys. The shader's loop, operation for operation.
+	 * The list at a point of the chunk's frame: the height with the valleys, then the ravines' cut in it (none where the
+	 * valleys leave a natural height under the sea as it is). The shader's loop, operation for operation.
 	 * @param P The point, in the chunk's frame (z 0 on a heightmap world)
 	 * @param Natural The natural height there
+	 * @return The height with the valleys and the ravines; with no ravine segment, the valleys' height
 	 */
 	float Apply(const FVector3f& P, float Natural) const;
 
@@ -164,7 +242,8 @@ struct VOXELGENERATION_API FVoxelChunkValleySegments
 	bool MayReach(const FVector3f& P) const { return Bounds.IsValid && Bounds.IsInsideOrOn(P); }
 
 	/**
-	 * Each column's (weight, floor) entries, at the columns' offsets as the shader forms them (X x VoxelSize, Y x VoxelSize).
+	 * Each column's (weight, floor) entries of both lists, at the columns' offsets as the shader forms them (X x VoxelSize,
+	 * Y x VoxelSize).
 	 * @param ChunkSize Voxels along the chunk's edge
 	 * @param VoxelSize The request's voxel size
 	 * @param Out Reset and filled
