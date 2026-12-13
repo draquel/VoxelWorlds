@@ -13,6 +13,7 @@
 #include "VoxelNoise.h"
 #include "VoxelChunkLineSegments.h"
 #include "VoxelChunkValleySegments.h"
+#include "VoxelValleyNetwork.h"
 #include "VoxelChunkReliefColumns.h"
 #include "VoxelRelief3D.h"
 #include "VoxelGenerationShared.ush"
