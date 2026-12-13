@@ -160,6 +160,25 @@ the CPU). Per voxel, in the CPU generator's order:
    operation). A world with none uploads a count of 0. `VoxelWorlds.Generation.GPUvsCPUValleyParity` and
    `.GPUvsCPUValleyPlanetParity` hold the two sides to each other.
 
+   **Ravines** (`Ravines.ush`; `WORLD_MODES.md`, "Ravines"). The same chunk list carries the ravine pieces that reach
+   the chunk (`FVoxelChunkValleySegments::RavineData`), uploaded as `RavineSegmentCount` and `RavineData`, 3 float4s a
+   piece in the valleys' frame: `[A.xy, predecessor's direction x, floor at A] [B.xy, predecessor's direction y, floor
+   at B] [floor half width, outer half width, taper at A, taper at B]` (`VoxelValleyCarve::AppendRavineRows`; ravines
+   exist only on heightmap worlds, so the z slots hold the unit direction of the piece before, (0, 0) on a ravine's
+   first piece). `GpuApplyRavines` folds them into the valleys' height after `GpuApplyValleys`, except where the natural
+   height lies under the valleys' sea level: each piece's weight and floor by the CPU's `RavineSegmentAt`, the deepest
+   cut, only ever a lowering. Its segment step is a hand-kept copy of the CPU's, which is the valleys' step with the
+   ravines' wedge rule (a piece's cap before its start counts only past the previous piece's end), not a function shared
+   with `Valleys.ush` (G381).
+   - **The variant.** The cut is a permutation of the density shader of its own, `FGenerateVoxelDensityCS::FRavines`
+     (`VOXELGEN_RAVINES`), beside `FTerrainRegions`: four variants. The dispatch takes the true variant for every chunk
+     of a world whose network has ravines (`UsesGpuRavines`: `HasRavines`), whether a ravine reaches the chunk or not, so
+     two chunks of one world never differ by a variant's rounding; a world without ravines takes the false variant, which
+     declares neither buffer nor the cut, so its output is the one it had before the ravines existed (G379). The two
+     parameters are bound in every variant (a count of 0 and one zero row when the list holds none). In the gate editor
+     the two variants compiled at the first launch with `Ravines.ush` took 0.80 to 0.88 s each, 0.84 s on average (the
+     other two came from the cache; all four together were not timed).
+
    The same walk leaves the surface under the lines at the voxel's column (`ConditioningLineSurface`, the CPU's
    `FVoxelChunkLineSurface`; `WORLD_MODES.md`, "The surface under a line"): the band's material and depth where the
    voxel's column lies on a line's band (the later line's where two overlap) and the largest of the lines' minimum
@@ -270,7 +289,7 @@ server process"). `-VoxelForceCPU` and
 
 Generation on the GPU must equal the CPU's within float rounding. The `VoxelWorlds.Generation.GPUvsCPU*Parity` tests
 (`Material`, `BlendDither`, `IslandBowl`, `Caves`, `NoiseType`, `Water`, `OreVariant`, `Spherical`, `ClimateShaping`,
-`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, `Relief3D`, `TerrainRegions`, and `GPUvsCPUValleyPlanetParity`) and
+`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, `Relief3D`, `TerrainRegions`, `Ravine`, and `GPUvsCPUValleyPlanetParity`) and
 `Generation.GPUNoiseGeneratorAsync` compare whole chunks and log a CRC per case. They need a real RHI: under
 `-nullrhi` they skip themselves, so run them in the editor (the project `CLAUDE.md`, "Running correctness tests").
 `GPUvsCPUSlopeDensityParity` holds the steep-face density to the CPU's at LOD 0, 1 and 2: the steep plane at voxel
@@ -297,6 +316,14 @@ without biomes). Six cases, `off_demo_a` to `_f`, check the off path: VoxelDemo'
 setting off, at the six chunks whose density moved with the terms' code on that path. Their GPU CRC lines are the
 base's, so a change of the off path's code generation shows in the record. Its 60 lines joined the record
 (`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-12_t3.txt`).
+`GPUvsCPURavineParity` holds the ravines' cut to the CPU's at LOD 0, 1 and 2 on 16 cases: ten over ravines of
+`GPUvsCPUValleyParity`'s plane with set B's ravines at a density of 0.5 (a floor's middle, a wall, a head in its taper,
+an end, a piece across a tile's border, a ravine in a valley's side, the island, the 3D relief, relief per region, and
+a chunk far from the origin), each also generated on the CPU with the same valleys and no ravines to show the ravines
+change at least 50 of its voxels, and held to at most 32 voxels differing in density and none by more than 2 steps;
+and six, `off_demo_a` to `_f`, VoxelDemo's terrain with no ravines at `GPUvsCPUTerrainRegionsParity`'s six chunks
+(the variant without ravines), whose lines equal that test's in the record. Its 48 lines joined the record
+(`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-13_t4b.txt`, 408 lines).
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;

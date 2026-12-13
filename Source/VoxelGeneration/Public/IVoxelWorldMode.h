@@ -276,8 +276,9 @@ public:
 	}
 
 	/**
-	 * Widen a footprint's surface range by the floors of every valley that reaches it (the valleys plan, section 6.3):
-	 * the five samples can miss a valley narrower than the footprint, and a floor can lie over the hills it fills.
+	 * Widen a footprint's surface range by the floors of every valley and every ravine that reaches it (the valleys
+	 * plan, section 6.3; D237): the five samples can miss a valley or a ravine narrower than the footprint, and a floor can
+	 * lie over the hills it fills.
 	 * Nothing for a mode with no valley network.
 	 */
 	void AddValleyFloorsToRange(const FVector2D& MinXY, const FVector2D& MaxXY, FFloatInterval& InOutRange) const;

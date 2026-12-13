@@ -134,7 +134,7 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * @param Relief The parameters (WaterMargin)
 	 * @param ZoneKeep The product of 1 - FVoxelConditioningZone::GetProfileAt over the zones
 	 * @param LineProfile The lines' largest profile (FVoxelConditioning::GetLineProfileAt)
-	 * @param ValleyWeight The valleys' largest carve weight (FVoxelValleyNetwork::GetCarveWeightAt)
+	 * @param ValleyWeight The valleys' and the ravines' largest carve weight (FVoxelValleyNetwork::GetCarveWeightAt)
 	 * @param WaterDistance The distance to the nearest water body (FVoxelWaterLevels::GetDistanceToBodies)
 	 * @return 0 where the relief is suppressed, 1 where nothing stands
 	 */

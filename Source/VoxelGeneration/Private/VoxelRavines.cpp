@@ -374,7 +374,7 @@ bool FVoxelValleyNetwork::BuildRavinePath(const FIntPoint& SeedCell, FRavinePath
 void FVoxelValleyNetwork::SampleRavineGround(const TArray<FVector>& Points, const FVector& Origin, TArray<double>& OutGround, TArray<float>& OutWeight) const
 {
 	// The valley segments about the whole path, gathered once, as rows in the seed's frame; each sample folded in float,
-	// as the point query folds them (ApplyToHeight), the sea rule its own
+	// as the point query folds the valleys' (ApplyValleysToHeight), the sea rule its own
 	FBox2D Box(ForceInit);
 	for (const FVector& Point : Points)
 	{

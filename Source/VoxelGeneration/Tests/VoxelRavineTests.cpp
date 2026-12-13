@@ -109,17 +109,6 @@ namespace VoxelRavineTest
 {
 	/** The text of a valley world's default settings as the base build describes them: pinned, so a change of the format fails here */
 	static const TCHAR* DefaultValleyDescription = TEXT("lattice=35000.000,0.7000,200.000;breach=6;drainage=4,3,40;shape=0.2000,300.000,4000.000,12000.000,12000.000,30000.000;river=450.000,1500.000,0.8000,2");
-
-	/** @return The ravine term's text of the settings on a plane world */
-	static FString RavineTermOf(const FVoxelValleySettings& Settings)
-	{
-		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
-		Config->WorldMode = EWorldMode::InfinitePlane;
-		UVoxelValleyConfiguration* Valleys = NewObject<UVoxelValleyConfiguration>();
-		Valleys->Settings = Settings;
-		Config->ValleyConfiguration = Valleys;
-		return FVoxelValleyNetwork::GetRavineFingerprintTerm(*Config);
-	}
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineFingerprintTest,

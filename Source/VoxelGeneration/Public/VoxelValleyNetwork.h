@@ -627,6 +627,10 @@ private:
 
 	/**
 	 * The greatest weight of a bucket's ravine rows at a heightmap world's point.
+	 * @param Reach A heightmap world's reach
+	 * @param Bucket The bucket that holds the point (HeightmapBucket)
+	 * @param X The point's world X
+	 * @param Y The point's world Y
 	 * @return The weight, 0 where no ravine row reaches
 	 */
 	static float GreatestRavineWeight(const FReach& Reach, int32 Bucket, double X, double Y);

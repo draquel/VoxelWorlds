@@ -572,7 +572,8 @@ namespace VoxelHydrologyConsole
 	/**
 	 * What one ground read costs alone and with every worker reading (G318): the whole read (the world mode's height:
 	 * the noise, the continentalness, the valleys' carve) and the valleys' carve alone, over the same places, on the
-	 * game thread and then over the task workers.
+	 * game thread and then over the task workers. The carve is the point query's (ApplyToHeight): on a world with
+	 * ravines (D237) it times their cut too.
 	 */
 	void ProbeReads(const UWorld& PlayWorld, const FVoxelHydrologyGround& Ground, const FVector2D& Centre)
 	{
