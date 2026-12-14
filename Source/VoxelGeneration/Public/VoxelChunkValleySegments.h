@@ -365,8 +365,8 @@ struct VOXELGENERATION_API FVoxelChunkValleySegments
 	float SeaLevel = -MAX_flt;
 
 	/**
-	 * Both lists' segments' bounds in the chunk's frame, widened by their half widths (a planet's voxels test it first:
-	 * MayReach); on a heightmap world set only when the list holds ravine segments
+	 * The segments' bounds in the chunk's frame, widened by their half widths (a planet's voxels test it first: MayReach);
+	 * set only on a planet, never on a heightmap world, which nothing tests it on
 	 */
 	FBox3f Bounds = FBox3f(ForceInit);
 

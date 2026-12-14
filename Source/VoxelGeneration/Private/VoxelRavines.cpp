@@ -8,10 +8,6 @@
 // through GetNode (its path's nodes) and GatherSegments (the valleys' carve under its samples), never a reach and never
 // another ravine tile, so the same ravine comes out from any tile size, thread or order of asking.
 
-// A ravine piece's predecessor (RavinePreviousX and Y) sits in the tail a segment's alignment leaves: a valley segment
-// is no larger for it
-static_assert(sizeof(FVoxelValleySegment) == 104, "FVoxelValleySegment grew: a ravine piece's predecessor must not cost the valleys' segments memory");
-
 namespace VoxelValleyNetworkPrivate
 {
 	/** The network's hash of a cell and a seed (VoxelValleyNetwork.cpp): where a node lies, and here a ravine's values */
@@ -495,8 +491,8 @@ TSharedRef<const FVoxelRavineTile> FVoxelValleyNetwork::GetRavineTile(const FInt
 {
 	if (!HasRavines())
 	{
-		TSharedRef<FVoxelRavineTile> Empty = MakeShared<FVoxelRavineTile>();
-		Empty->Tile = TileCoord;
+		// One empty tile for every coordinate and every network, made once and never changed
+		static const TSharedRef<const FVoxelRavineTile> Empty = MakeShared<FVoxelRavineTile>();
 		return Empty;
 	}
 	{

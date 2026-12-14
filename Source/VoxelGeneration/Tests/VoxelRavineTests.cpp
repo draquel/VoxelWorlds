@@ -810,6 +810,8 @@ bool FVoxelRavineOffTest::RunTest(const FString& Parameters)
 		}
 	}
 	TestEqual(TEXT("ravines off: the 9 tiles are empty"), OffRavines, 0);
+	TestTrue(TEXT("ravines off: two tiles asked for are one shared empty tile"),
+		&Off->GetRavineTile(FIntPoint(0, 0)).Get() == &Off->GetRavineTile(FIntPoint(5, -3)).Get());
 	TArray<FVoxelValleySegment> Gathered;
 	Off->GatherRavineSegments(FBox2D(FVector2D(-1000000.0), FVector2D(1000000.0)), Gathered);
 	TestEqual(TEXT("ravines off: the gather returns nothing"), Gathered.Num(), 0);

@@ -211,6 +211,10 @@ struct FVoxelValleySegment
 	int16 RavinePreviousY = 0;
 };
 
+// A ravine piece's predecessor (RavinePreviousX and Y) sits in the tail a segment's alignment leaves: a valley segment
+// is no larger for it
+static_assert(sizeof(FVoxelValleySegment) == 104, "FVoxelValleySegment grew: a ravine piece's predecessor must not cost the valleys' segments memory");
+
 /** The network over one tile: the nodes of its cells, and the segments of the valley links out of them. */
 struct FVoxelValleyTile
 {
@@ -567,7 +571,7 @@ public:
 	 * is built twice and the first kept). Each is built from the valley layer's nodes (GetNode) and its carve
 	 * (GatherSegments) only, so it is the same from any tile size and any order of asking.
 	 * @param Tile The tile (the valley network's tiling)
-	 * @return The tile's ravines; an empty tile, built and kept nowhere, when the world has no ravines
+	 * @return The tile's ravines; when the world has no ravines, one empty tile shared by every coordinate (its Tile (0, 0))
 	 */
 	TSharedRef<const FVoxelRavineTile> GetRavineTile(const FIntPoint& Tile) const;
 

@@ -85,28 +85,14 @@ void FVoxelChunkValleySegments::Build(const FVoxelNoiseGenerationRequest& Reques
 		VoxelValleyCarve::AppendRows(Segment, Origin, Out.Data);
 	}
 	// The ravine pieces over the same box (D237; none when the world has no ravines), in the same frame, each with its
-	// predecessor's direction (AppendRavineRows)
+	// predecessor's direction (AppendRavineRows). No bounds: only a planet's voxels test them (MayReach), and a planet has
+	// no ravines.
 	TArray<FVoxelValleySegment> Pieces;
 	Request.Valleys->GatherRavineSegments(Box, Pieces);
-	if (Pieces.Num() == 0)
-	{
-		return;
-	}
 	Out.RavineData.Reserve(Pieces.Num() * VoxelValleyCarve::SegmentStride);
 	for (const FVoxelValleySegment& Piece : Pieces)
 	{
 		VoxelValleyCarve::AppendRavineRows(Piece, Origin, Out.RavineData);
-	}
-	// Both lists' bounds in the chunk's frame (MayReach)
-	for (const TArray<FVoxelValleySegment>* List : { &Segments, &Pieces })
-	{
-		for (const FVoxelValleySegment& Segment : *List)
-		{
-			const FVector3f A(Segment.A - Origin), B(Segment.B - Origin);
-			const FVector3f Extent(Segment.ValleyHalfWidth);
-			Out.Bounds += A.ComponentMin(B) - Extent;
-			Out.Bounds += A.ComponentMax(B) + Extent;
-		}
 	}
 }
 
