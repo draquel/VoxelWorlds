@@ -11,6 +11,7 @@
 
 class IVoxelWorldMode;
 class FSphericalPlanetWorldMode;
+class FVoxelValleyNetwork;
 class UVoxelWorldConfiguration;
 
 /**
@@ -564,6 +565,13 @@ struct VOXELSTREAMING_API FVoxelFarFieldSurface
 	FVector WorldOrigin = FVector::ZeroVector;
 
 	/**
+	 * Heightmap worlds with ravines: the valley network whose ravine walls read the ground's layers (D240,
+	 * FVoxelSurfaceQuery::GetRavineNetwork); the material reads add its depth (GetRavineLayerShiftVoxels). Null on a planet
+	 * and a world without ravines: the reads then pass no depth of their own.
+	 */
+	TSharedPtr<const FVoxelValleyNetwork> Ravines;
+
+	/**
 	 * The surface of a world configuration's planet or heightmap world.
 	 *
 	 * @param Config World configuration
@@ -680,6 +688,14 @@ private:
 		const FVoxelWaterLevels& Over, float MaterialDepthVoxels = 0.0f) const;
 	FVoxelSurfaceMaterialMix SampleMaterialMixXY(double WorldX, double WorldY, float Height, const FVoxelConditioning* Conditioning,
 		const FVoxelWaterLevels& Over) const;
+	/**
+	 * The depth, in voxels, a ravine's wall adds at a heightmap column to the depth its layers are read at (D240).
+	 * @param WorldX World X of the column
+	 * @param WorldY World Y of the column
+	 * @param Height The column's height (the far field's altitude there)
+	 * @return FVoxelSurfaceQuery::GetRavineLayerShiftVoxels with Ravines; 0 where Ravines is null
+	 */
+	float RavineLayerShiftVoxels(double WorldX, double WorldY, float Height) const;
 	float SampleAltitude(const FVector& Direction, const FVoxelConditioning& Conditioning, float* OutContinentalness) const;
 	void SampleConditions(const FVector& Direction, float Altitude, float Continentalness, uint8& OutMaterial, uint8& OutBiome,
 		const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Over) const;

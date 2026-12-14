@@ -167,6 +167,8 @@ TSharedPtr<const FVoxelFarFieldSurface> FVoxelFarFieldSurface::Make(const UVoxel
 	Surface->WorldSeed = Config.GetNoiseParams().Seed;
 	Surface->bBlockSurface = Surface->bHeightmap && FVoxelBlockSurface::UsesBlockSurface(Config);
 	Surface->WorldOrigin = Config.WorldOrigin;
+	// A ravine's wall reads the depth under the ground it was cut from (D240)
+	Surface->Ravines = Surface->bHeightmap ? FVoxelSurfaceQuery::GetRavineNetwork(*InWorldMode) : nullptr;
 	return Surface;
 }
 
@@ -192,21 +194,31 @@ float FVoxelFarFieldSurface::SampleHeight(double WorldX, double WorldY, const FV
 	return Height;
 }
 
+float FVoxelFarFieldSurface::RavineLayerShiftVoxels(double WorldX, double WorldY, float Height) const
+{
+	return Ravines.IsValid()
+		? FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Ravines, static_cast<float>(WorldX), static_cast<float>(WorldY), Height, VoxelSize)
+		: 0.0f;
+}
+
 void FVoxelFarFieldSurface::SampleConditionsXY(double WorldX, double WorldY, float Height, uint8& OutMaterial, uint8& OutBiome,
 	const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Over, float MaterialDepthVoxels) const
 {
+	// A ravine's wall reads its layers at the depth under the ground it was cut from, as generation does (D240)
+	const float LayerShiftVoxels = RavineLayerShiftVoxels(WorldX, WorldY, Height);
 	if (Biomes.bIsValid)
 	{
 		// The water over this column (a heightmap world's level is a world Z).
 		FVoxelWaterSample Column;
 		const bool bWater = Over.Sample(FVector(WorldX, WorldY, Height), Column);
 		FVoxelSurfaceQuery::QuerySurfaceConditions(static_cast<float>(WorldX), static_cast<float>(WorldY), Height, VoxelSize, Biomes, WorldSeed,
-			bWater, static_cast<float>(Column.SurfaceLevel), OutMaterial, OutBiome, Conditioning, MaterialDepthVoxels);
+			bWater, static_cast<float>(Column.SurfaceLevel), OutMaterial, OutBiome, Conditioning, MaterialDepthVoxels, LayerShiftVoxels);
 		return;
 	}
 	// No biomes: generation's material by depth (the surface's at depth 0; the world mode takes its depth in uu), a
 	// conditioning line's band over it.
-	OutMaterial = WorldMode->GetMaterialAtDepth(FVector(WorldX, WorldY, Height), Height, MaterialDepthVoxels * VoxelSize);
+	const float LayerDepthVoxels = LayerShiftVoxels != 0.0f ? MaterialDepthVoxels + LayerShiftVoxels : MaterialDepthVoxels;
+	OutMaterial = WorldMode->GetMaterialAtDepth(FVector(WorldX, WorldY, Height), Height, LayerDepthVoxels * VoxelSize);
 	OutBiome = 0;
 	if (Conditioning && Conditioning->Lines.Num() > 0)
 	{
@@ -222,7 +234,7 @@ FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleMaterialMixXY(double World
 		FVoxelWaterSample Column;
 		const bool bWater = Over.Sample(FVector(WorldX, WorldY, Height), Column);
 		return FVoxelSurfaceQuery::QuerySurfaceMaterialMix(static_cast<float>(WorldX), static_cast<float>(WorldY), Height, Biomes, WorldSeed,
-			bWater, static_cast<float>(Column.SurfaceLevel), Conditioning);
+			bWater, static_cast<float>(Column.SurfaceLevel), Conditioning, nullptr, 0.0f, 0.0f, RavineLayerShiftVoxels(WorldX, WorldY, Height));
 	}
 	FVoxelSurfaceMaterialMix Mix;
 	uint8 Biome = 0;
@@ -392,7 +404,8 @@ FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleTerrainMaterialMix(const F
 		FVoxelWaterSample Column;
 		const bool bWater = Over.Sample(FVector(Sample.XY.X, Sample.XY.Y, Altitude), Column);
 		Mix = FVoxelSurfaceQuery::QuerySurfaceMaterialMix(static_cast<float>(Sample.XY.X), static_cast<float>(Sample.XY.Y), Altitude, Biomes, WorldSeed,
-			bWater, static_cast<float>(Column.SurfaceLevel), Conditioning, &Rock, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS, VoxelSize);
+			bWater, static_cast<float>(Column.SurfaceLevel), Conditioning, &Rock, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS, VoxelSize,
+			RavineLayerShiftVoxels(Sample.XY.X, Sample.XY.Y, Altitude));
 	}
 	else
 	{
