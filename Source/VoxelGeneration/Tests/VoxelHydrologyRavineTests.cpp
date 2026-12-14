@@ -607,7 +607,7 @@ bool FVoxelHydrologyRavineDescentTest::RunTest(const FString& Parameters)
 	int32 NumTraces = 0, WithRavine = 0, NumRuns = 0, RunCells = 0, EndedInRun = 0, BadLength = 0, Twice = 0, Falls = 0, Short = 0, Far = 0;
 	double Farthest = 0.0;
 	TSet<FIntPoint> UnderTwo;
-	int32 AlreadyFollowed = 0;
+	int32 AlreadyFollowed = 0, OntoLower = 0, StayedOnLine = 0;
 	FString FirstFault;
 	const auto Fault = [&FirstFault](const FString& Text) { if (FirstFault.IsEmpty()) { FirstFault = Text; } };
 	for (const FIntPoint& Square : Springs)
@@ -665,10 +665,33 @@ bool FVoxelHydrologyRavineDescentTest::RunTest(const FString& Parameters)
 			const bool bEnded = Run.Last == Trace->Cells.Num() - 1 && (Trace->End == EVoxelHydrologyEnd::Sea || Trace->End == EVoxelHydrologyEnd::ValleyRiver
 				|| Trace->End == EVoxelHydrologyEnd::TooLong);
 			EndedInRun += bEnded ? 1 : 0;
-			// The ravine's last cell may start a run on another ravine that the descent comes onto there
+			// The ravine's last cell may start a run on another ravine that the descent comes onto there; or the descent came
+			// onto a lower ravine across the line at the next cell (on its line, or on its wall a cell before its line)
 			const bool bHandedOn = Trace->Cells.IsValidIndex(Run.Last + 1) && Trace->Cells[Run.Last + 1] == Grid.CellAt(Line.Last())
 				&& Trace->RavineOf[Run.Last + 1] != INDEX_NONE && Trace->RavineOf[Run.Last + 1] != Run.Ravine;
-			if (!bEnded && !bHandedOn && Trace->Cells[Run.Last] != Grid.CellAt(Line.Last()))
+			const auto StartsOther = [&](int32 Index) { return Trace->RavineOf.IsValidIndex(Index) && Trace->RavineOf[Index] != INDEX_NONE && Trace->RavineOf[Index] != Run.Ravine; };
+			const bool bCameOnto = StartsOther(Run.Last + 1)
+				|| (Trace->RavineOf.IsValidIndex(Run.Last + 1) && Trace->RavineOf[Run.Last + 1] == INDEX_NONE && StartsOther(Run.Last + 2));
+			OntoLower += bCameOnto && !bHandedOn ? 1 : 0;
+			// The cells of the run where the read at the cell's place on the line answers a ravine the descent followed
+			// before: it stays on the line (the overlap rule)
+			{
+				VoxelHydrologyRavines::FRavineCells RunLine;
+				if (VoxelHydrologyRavines::MakeRavineCells(*World.Valleys, Seed, CellSize, [&Grid](const FVector& Place) { return Grid.CellAt(Place); }, RunLine))
+				{
+					for (int32 Index = Run.First + 1; Index <= Run.Last; ++Index)
+					{
+						const int32 K = RunLine.Cells.Find(Trace->Cells[Index]);
+						FVoxelRavineAt Read;
+						if (K != INDEX_NONE && World.Valleys->FindRavineAt(RunLine.Places[K], Read) && Read.Seed != Seed)
+						{
+							const int32 Before = Trace->Ravines.Find(Read.Seed);
+							StayedOnLine += Before != INDEX_NONE && Before < Run.Ravine ? 1 : 0;
+						}
+					}
+				}
+			}
+			if (!bEnded && !bHandedOn && !bCameOnto && Trace->Cells[Run.Last] != Grid.CellAt(Line.Last()))
 			{
 				++Short;
 				Fault(FString::Printf(TEXT("square (%d, %d): the run on (%d, %d) ends at cell (%d, %d) (%d of %d), not at its last vertex's (%d, %d) (the descent ends %d; the next cell's lake %d)"),
@@ -712,6 +735,8 @@ bool FVoxelHydrologyRavineDescentTest::RunTest(const FString& Parameters)
 	AddInfo(FString::Printf(TEXT("%d springs (a spring every %d cells), %d descents with a ravine, %d runs of %d cells (%d ended in the run); the farthest run cell %.0f uu from its line (a diagonal is %.0f)"),
 		NumTraces, World.Settings.SpringSpacingCells, WithRavine, NumRuns, RunCells, EndedInRun, Farthest, UE_DOUBLE_SQRT_2 * CellSize));
 	AddInfo(FString::Printf(TEXT("%d cells of descents under two ravines; %d cells on a ravine the descent had followed before"), UnderTwo.Num(), AlreadyFollowed));
+	AddInfo(FString::Printf(TEXT("the overlap rule: %d runs ended where the descent came onto a lower ravine across the line; %d run cells where the read on the line answers a ravine followed before (the descent stays on the line)"),
+		OntoLower, StayedOnLine));
 	if (!FirstFault.IsEmpty())
 	{
 		AddInfo(FirstFault);
@@ -720,7 +745,7 @@ bool FVoxelHydrologyRavineDescentTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("the ravine records are as long as the cells"), BadLength, 0);
 	TestEqual(TEXT("no ravine is followed twice in a descent"), Twice, 0);
 	TestEqual(TEXT("within a run the arcs never fall"), Falls, 0);
-	TestEqual(TEXT("a run ends at its ravine's last vertex's cell, or where the descent ends"), Short, 0);
+	TestEqual(TEXT("a run ends at its ravine's last vertex's cell, where the descent ends, or where it came onto another ravine at the next cell"), Short, 0);
 	TestEqual(TEXT("every cell of a run lies within a cell's diagonal of its ravine's line"), Far, 0);
 	return true;
 }
@@ -843,11 +868,12 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 					}
 				}
 
-				// It ends in water: the sea, a lake, another reach
-				if (!Reach.bEndsAtJoin)
+				// It ends in water: the sea, a lake, another reach. The survey's rule (voxel.Water.Hydrology.Survey): the last
+				// vertex of every reach, a join's too, lies in another body, unless it lies outside the window, where the body
+				// it ends in may lie too.
 				{
 					const FVoxelWaterReachVertex& Last = Vertices.Last();
-					if (FMath::IsNaN(FVoxelRiverCourse::GetBodyLevelAt(Water, Last.Position, World.Ground.HeightAt(Last.Position))))
+					if (Window().IsInside(FVector2D(Last.Position)) && FMath::IsNaN(FVoxelRiverCourse::GetBodyLevelAt(Water, Last.Position, World.Ground.HeightAt(Last.Position))))
 					{
 						// A system off the ravines that ends on land is the generator's as it was before them: counted apart
 						++(bOnRavine ? OnLand : OnLandOff);

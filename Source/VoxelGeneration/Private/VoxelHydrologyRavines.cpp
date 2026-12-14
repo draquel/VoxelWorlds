@@ -129,44 +129,68 @@ namespace VoxelHydrologyRavinesPrivate
 {
 	/**
 	 * A line that joins a reach on a ravine's floor from over its wall: straight on a heading from the last place off the
-	 * ravine, down the wall and on over the floor to where it first comes within a distance of the centre line (to its
-	 * nearest approach when it never does), a vertex a spacing apart (the first place left out). No vertex turns: the
-	 * water it brings meets the joined reach's, whatever their headings.
-	 * @return False when the heading never reaches the floor within four outer half widths past the line's distance
+	 * ravine, down the wall and on over the floor to where it first comes within a distance of the joined water: the
+	 * centre line (to its nearest approach on the floor when it never does), or, given, the joined reach's own line; or,
+	 * aimed, straight to the joined line's first vertex, the join itself, where a chain that joins off a ravine ends. A
+	 * vertex a spacing apart (the first place left out). No vertex turns: the water it brings meets the joined reach's,
+	 * whatever their headings.
+	 * @param From Where the line starts (the last place off the ravine)
+	 * @param In The unit heading (unused when aimed)
+	 * @param Centre The ravine's centre line, which sets each vertex's zone
+	 * @param Joined The joined reach's line from its first vertex, or empty for the centre line
+	 * @param Floor The floor's half width
+	 * @param Within How near the joined water the line ends (the joined reach's half width)
+	 * @param Spacing The vertex spacing
+	 * @param bAim Whether to go straight to the joined line's first vertex
+	 * @param OutPoints Receives the vertices after From
+	 * @param OutZones Receives each vertex's zone
+	 * @return False when the heading never comes within the distance of the joined reach's line, or, on the centre line,
+	 *         never reaches the floor within four outer half widths past the line's distance
 	 */
-	bool MakeJoinDescent(const FVector2D& From, const FVector2D& In, const FFlatLine& Centre, double Floor, double Outer, double Within,
-		double Spacing, TArray<FVector>& OutPoints, TArray<EZone>& OutZones)
+	bool MakeJoinDescent(const FVector2D& From, FVector2D In, const FFlatLine& Centre, const FFlatLine& Joined, double Floor, double Outer, double Within,
+		double Spacing, bool bAim, TArray<FVector>& OutPoints, TArray<EZone>& OutZones)
 	{
 		OutPoints.Reset();
 		OutZones.Reset();
-		if (In.IsNearlyZero() || Centre.Points.Num() < 2 || Spacing <= UE_DOUBLE_SMALL_NUMBER)
+		const bool bOnJoined = Joined.Points.Num() >= 2;
+		if (Centre.Points.Num() < 2 || Spacing <= UE_DOUBLE_SMALL_NUMBER || (bAim && !bOnJoined))
 		{
 			return false;
 		}
-		constexpr double March = 10.0;
-		const double Farthest = Centre.DistanceTo(From) + 4.0 * Outer;
-		double EndT = -1.0, NearestT = 0.0, Nearest = TNumericLimits<double>::Max();
-		for (double T = March; T <= Farthest; T += March)
+		double EndT = -1.0;
+		if (bAim)
 		{
-			const double Distance = Centre.DistanceTo(From + In * T);
-			if (Distance <= Within)
+			EndT = FVector2D::Distance(From, Joined.Points[0]);
+			In = (Joined.Points[0] - From).GetSafeNormal();
+		}
+		else if (!In.IsNearlyZero())
+		{
+			const FFlatLine& Target = bOnJoined ? Joined : Centre;
+			constexpr double March = 10.0;
+			const double Farthest = Target.DistanceTo(From) + 4.0 * Outer;
+			double NearestT = 0.0, Nearest = TNumericLimits<double>::Max();
+			for (double T = March; T <= Farthest; T += March)
 			{
-				EndT = T;
-				break;
+				const double Distance = Target.DistanceTo(From + In * T);
+				if (Distance <= Within)
+				{
+					EndT = T;
+					break;
+				}
+				if (Distance < Nearest)
+				{
+					Nearest = Distance;
+					NearestT = T;
+				}
 			}
-			if (Distance < Nearest)
+			if (EndT < 0.0 && !bOnJoined && Nearest <= Floor)
 			{
-				Nearest = Distance;
-				NearestT = T;
+				EndT = NearestT;
 			}
 		}
-		if (EndT < 0.0)
+		if (EndT <= 0.0 || In.IsNearlyZero())
 		{
-			if (Nearest > Floor)
-			{
-				return false;
-			}
-			EndT = NearestT;
+			return false;
 		}
 		const TArray<FVector> Flat = { FVector(From, 0.0), FVector(From + In * EndT, 0.0) };
 		TArray<FVector> Sampled;
@@ -265,7 +289,9 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 	// A straight lead over the floor from the wall's foot (two spacings, less where the floor is too narrow for it, so the
 	// first vertex that turns has the floor on both sides), then a circular arc of the bend bound's radius onto the
 	// centre line's direction where the arc ends. The arc stays on the floor and ends a quarter spacing inside its edge.
-	const double Radius = FShape::GetCornerRadius(Spacing, MaxTurn);
+	// Its radius turns by 0.95 of the bound per spacing of arc: an arc at the bound's own radius, sampled a spacing apart
+	// along its quarter-spacing chords, turns by up to a tenth of a degree past the bound at some vertices.
+	const double Radius = FShape::GetCornerRadius(Spacing, MaxTurn) / 0.95;
 	const double Inside = 0.25 * Spacing;
 	TArray<FVector2D> Turn;
 	FVector2D TurnEnd = Foot;
@@ -388,11 +414,13 @@ bool VoxelHydrologyRavines::MakeRavineCells(const FVoxelValleyNetwork& Network, 
 			Out.Cells.SetNum(Seen + 1);
 			Out.Arcs.SetNum(Seen + 1);
 			Out.Along.SetNum(Seen + 1);
+			Out.Places.SetNum(Seen + 1);
 			continue;
 		}
 		Out.Cells.Add(Cell);
 		Out.Arcs.Add(Arcs[Index]);
 		Out.Along.Add(Along);
+		Out.Places.Add(FVector(Points[Index].X, Points[Index].Y, 0.0));
 	}
 	return Out.Cells.Num() > 0;
 }
@@ -419,8 +447,8 @@ int32 VoxelHydrologyRavines::FindRavineEntry(const FRavineCells& Cells, const FI
 }
 
 void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn,
-	double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
-	TFunctionRef<bool(TConstArrayView<FVector> Raw, TArray<FVector>& OutRounded)> Round, FChainLine& Out)
+	double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TConstArrayView<FVector> JoinLine, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
+	TFunctionRef<bool(TConstArrayView<FVector> Raw, const FVector2D& StartHeading, TArray<FVector>& OutRounded)> Round, FChainLine& Out)
 {
 	using namespace VoxelHydrologyRavinesPrivate;
 	Out = FChainLine();
@@ -476,13 +504,13 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 			FromStretch.Add(bStretch);
 		}
 	};
-	const auto RoundPiece = [&](TConstArrayView<FVector> Piece, TArray<FVector>& OutRounded)
+	const auto RoundPiece = [&](TConstArrayView<FVector> Piece, const FVector2D& StartHeading, TArray<FVector>& OutRounded)
 	{
 		if (Piece.Num() < 2)
 		{
 			OutRounded = TArray<FVector>(Piece);
 		}
-		else if (!Round(Piece, OutRounded))
+		else if (!Round(Piece, StartHeading, OutRounded))
 		{
 			Out.bWithinBound = false;
 			if (RoundFault.IsEmpty())
@@ -501,44 +529,15 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 	bool bLeaving = false;
 	FVector2D LeaveFrom = FVector2D::ZeroVector;
 	double LeaveLength = 0.0;
-	// Leaving a run: the rounded places' first vertices eased from the run's last direction onto the rounded line, as a
-	// stretch eases onto a ravine's line, so the turn off the run is spread along the ease and not made at its end.
-	bool bEaseOff = false;
-	FVector2D EaseFrom = FVector2D::ZeroVector;
-	FVector2D EaseDirection = FVector2D::ZeroVector;
-	const auto EaseOff = [&](TArray<FVector>& Rounded)
-	{
-		if (!bEaseOff || Rounded.Num() < 3)
-		{
-			return;
-		}
-		double Total = 0.0;
-		for (int32 Index = 1; Index < Rounded.Num(); ++Index)
-		{
-			Total += FVector2D::Distance(FVector2D(Rounded[Index - 1]), FVector2D(Rounded[Index]));
-		}
-		const double Off = FMath::Acos(FMath::Clamp(FVector2D::DotProduct(EaseDirection, (FVector2D(Rounded[1]) - FVector2D(Rounded[0])).GetSafeNormal()), -1.0, 1.0));
-		// A smoothstep blend over L turns by about 1.5 Off Spacing / L per vertex: under half the bound's margin of it
-		const double Length = FMath::Min(0.5 * Total, FMath::Max(2.0 * Spacing, 1.5 * Off * Spacing / (0.45 * FMath::Max(MaxTurn, UE_DOUBLE_SMALL_NUMBER))));
-		double Along = 0.0;
-		for (int32 Index = 1; Index + 1 < Rounded.Num(); ++Index)
-		{
-			Along += FVector2D::Distance(FVector2D(Rounded[Index - 1]), FVector2D(Rounded[Index]));
-			if (Along >= Length)
-			{
-				break;
-			}
-			const double Share = Along / Length;
-			const double Weight = Share * Share * (3.0 - 2.0 * Share);
-			Rounded[Index] = FVector(FMath::Lerp(EaseFrom + EaseDirection * Along, FVector2D(Rounded[Index]), Weight), 0.0);
-		}
-	};
+	// Leaving a run: the run's last direction, which the rounded places after it hold at their start, so the turn off the
+	// run is the rounding's, past the run's end, and none is made at it
+	bool bHoldHeading = false;
+	FVector2D HoldHeading = FVector2D::ZeroVector;
 	const auto Flush = [&]()
 	{
 		TArray<FVector> Rounded;
-		RoundPiece(Raw, Rounded);
-		EaseOff(Rounded);
-		bEaseOff = false;
+		RoundPiece(Raw, bHoldHeading ? HoldHeading : FVector2D::ZeroVector, Rounded);
+		bHoldHeading = false;
 		Append(Rounded, TConstArrayView<EZone>(), false);
 		Raw.Reset();
 		RawFixed = 0;
@@ -614,7 +613,7 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 		const bool bSavedBound = Out.bWithinBound;
 		const FString SavedRoundFault = RoundFault;
 		const bool bSavedLeaving = bLeaving;
-		const bool bSavedEaseOff = bEaseOff;
+		const bool bSavedHoldHeading = bHoldHeading;
 		TArray<FVector> Stretch;
 		TArray<EZone> StretchZones;
 		bool bLined = false;
@@ -635,14 +634,17 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 				}
 				Raw.Pop();
 			}
-			bool bHeading = bOwnHeading;
+			// Straight on from another ravine's run (a lower ravine across its line, with no open ground between): onto
+			// this one on that run's own heading, never square from its floor
+			const bool bFromRun = FromStretch.Num() > 0 && FromStretch.Last() && Raw.Num() <= RawFixed;
+			bool bHeading = bOwnHeading || bFromRun;
 			const FVector2D Off = Raw.Num() > 0 ? FVector2D(Raw.Last()) : FVector2D::ZeroVector;
 			double OffArc = 0.0, OffDistance = 0.0;
 			if (Raw.Num() > 0 && Centre.Points.Num() >= 2)
 			{
 				Centre.Project(Off, OffArc, OffDistance);
 			}
-			if (!bOwnHeading && Raw.Num() > 0 && OffDistance > OuterHalf + 1.0)
+			if (!bHeading && Raw.Num() > 0 && OffDistance > OuterHalf + 1.0)
 			{
 				// Square to the line: the rim's place on the square heading, and the heading on past it into the ravine,
 				// enter the rounding; the rounded line is cut where it crosses the rim. The turn square is the rounding's,
@@ -658,9 +660,8 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 					Piece.Add(FVector(Rim + Into * (Step * Spacing), 0.0));
 				}
 				TArray<FVector> Rounded;
-				RoundPiece(Piece, Rounded);
-				EaseOff(Rounded);
-				bEaseOff = false;
+				RoundPiece(Piece, bHoldHeading ? HoldHeading : FVector2D::ZeroVector, Rounded);
+				bHoldHeading = false;
 				int32 Cut = 0;
 				while (Cut < Rounded.Num() && Centre.DistanceTo(FVector2D(Rounded[Cut])) > OuterHalf)
 				{
@@ -705,21 +706,24 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 				const FVector2D In = Distance > 1.0 ? (Centre.At(Arc) - From).GetSafeNormal() : Centre.TangentAt(Arc);
 				Before = { FVector(From - In * Spacing, 0.0), Out.Points[0] };
 			}
+			const FFlatLine Joined(JoinLine);
+			const FVector2D From = Before.Num() > 0 ? FVector2D(Before.Last()) : FVector2D::ZeroVector;
 			if (bJoinOn && Before.Num() >= 2)
 			{
 				// Joining a reach on the floor: straight down the wall on the heading (square to the line, or the
 				// approach's own), ending in the joined reach's water
-				const FVector2D From(Before.Last());
 				double FromArc = 0.0, FromDistance = 0.0;
 				Centre.Project(From, FromArc, FromDistance);
 				const FVector2D In = bHeading ? (From - FVector2D(Before[Before.Num() - 2])).GetSafeNormal()
 					: (FromDistance > 1.0 ? (Centre.At(FromArc) - From).GetSafeNormal() : Centre.TangentAt(FromArc));
-				bLined = MakeJoinDescent(From, In, Centre, FloorHalf, OuterHalf, JoinWithin, Spacing, Stretch, StretchZones);
+				bLined = MakeJoinDescent(From, In, Centre, Joined, FloorHalf, OuterHalf, JoinWithin, Spacing, false, Stretch, StretchZones);
 			}
-			else
+			if (!bLined && (!bJoinOn || Joined.Points.Num() >= 2))
 			{
-				// The line from where the approach comes square to it, when that lies before the run's first cell's arc (the
-				// cell's first vertex lies up to a cell's diagonal down the line from where the descent came over the rim)
+				// A run onto the line, or a join whose heading meets no water of the reach it joins, laid as a run ending at
+				// its last cell (a join's own cell, where the joined reach's line starts). The line from where the approach
+				// comes square to it, when that lies before the run's first cell's arc (the cell's first vertex lies up to a
+				// cell's diagonal down the line from where the descent came over the rim)
 				if (Before.Num() > 0 && Centre.Points.Num() >= 2)
 				{
 					double BeforeArc = 0.0, BeforeDistance = 0.0;
@@ -729,7 +733,36 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 						LineFrom(BeforeArc, Line);
 					}
 				}
-				bLined = MakeStretch(Before, Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bHeading, Stretch, StretchZones);
+				if (bJoinOn)
+				{
+					// A join: onto the line to the join and on along the joined reach's line, cut where it first lies on that
+					// line, past the ease, in the joined reach's water
+					for (int32 Vertex = 1; Vertex < JoinLine.Num(); ++Vertex)
+					{
+						Line.Add(JoinLine[Vertex]);
+					}
+					bLined = MakeStretch(Before, Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bHeading, Stretch, StretchZones);
+					int32 OnJoined = 0;
+					while (bLined && OnJoined < Stretch.Num() && Joined.DistanceTo(FVector2D(Stretch[OnJoined])) > 1.0)
+					{
+						++OnJoined;
+					}
+					bLined = bLined && OnJoined < Stretch.Num();
+					if (bLined)
+					{
+						Stretch.SetNum(OnJoined + 1);
+						StretchZones.SetNum(OnJoined + 1);
+					}
+				}
+				else
+				{
+					bLined = MakeStretch(Before, Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bHeading, Stretch, StretchZones);
+				}
+			}
+			if (!bLined && bJoinOn && Before.Num() >= 2 && Joined.Points.Num() >= 2)
+			{
+				// Else straight from the rim to the join
+				bLined = MakeJoinDescent(From, FVector2D::ZeroVector, Centre, Joined, FloorHalf, OuterHalf, JoinWithin, Spacing, true, Stretch, StretchZones);
 			}
 		}
 
@@ -750,7 +783,7 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 			Out.bWithinBound = bSavedBound;
 			RoundFault = SavedRoundFault;
 			bLeaving = bSavedLeaving;
-			bEaseOff = bSavedEaseOff;
+			bHoldHeading = bSavedHoldHeading;
 			++Out.NumUnlined;
 			for (int32 Cell = Index; Cell <= Last; ++Cell)
 			{
@@ -775,9 +808,8 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 			const FVector2D Direction = (End - FVector2D(Out.Points[Back])).GetSafeNormal();
 			const double Lead = FMath::Min(2.0 * ExitLead, 0.5 * FVector2D::Distance(End, FVector2D(PlaceOn(Cells[Num - 1]))));
 			Raw.Add(Out.Points.Last());
-			bEaseOff = !Direction.IsNearlyZero();
-			EaseFrom = End;
-			EaseDirection = Direction;
+			bHoldHeading = !Direction.IsNearlyZero();
+			HoldHeading = Direction;
 			if (Lead > 1.0 && !Direction.IsNearlyZero())
 			{
 				Raw.Add(FVector(End + Direction * Lead, 0.0));

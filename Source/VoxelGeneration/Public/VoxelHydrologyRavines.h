@@ -66,6 +66,9 @@ namespace VoxelHydrologyRavines
 
 		/** Each cell's distance along the line in X and Y to that vertex, uu from the seed */
 		TArray<double> Along;
+
+		/** Each cell's place on the line: that vertex */
+		TArray<FVector> Places;
 	};
 
 	/**
@@ -138,9 +141,11 @@ namespace VoxelHydrologyRavines
 	 * square to the line, the places off the ravine are rounded with the rim's place on that heading and a straight tail
 	 * on into the ravine, the rounded line is cut at the rim and the stretch goes on on its heading there, so the turn
 	 * square is made on open ground, never at the rim. Leaving a run, the line goes on in the run's last direction for a
-	 * lead (the places within it left out) and eases from that direction onto the rounded places after it. A cell on a ravine's line alone is the place of its arc on the line, but for a chain's last cell when the
+	 * lead (the places within it left out), and the places after it are rounded holding that direction at their start, so the
+	 * turn off the run is the rounding's, past the run's end. A cell on a ravine's line alone is the place of its arc on the line, but for a chain's last cell when the
 	 * chain ends at a join there (JoinWithin over 0): the line comes over the rim as onto a run, runs straight on down the
-	 * wall and ends where it first comes within JoinWithin of the centre line, in the water of the reach it joins. A chain
+	 * wall and ends where it first comes within JoinWithin of the joined reach's line (JoinLine), in that reach's water; a
+	 * heading that never comes so near goes straight from the rim to the joined line's first vertex instead. A chain
 	 * that starts on a run starts on the line itself.
 	 * @param Network The valley network
 	 * @param Cells The chain's cells
@@ -150,11 +155,13 @@ namespace VoxelHydrologyRavines
 	 * @param bOwnHeading Onto a ravine on the approach's own heading (true) or square to the line (false)
 	 * @param bFallback Whether a run whose stretch is refused is laid as rounded cells (else the line is not made: Fault)
 	 * @param JoinWithin The half width of the reach the chain joins at its last cell, or 0 when it ends at no join
+	 * @param JoinLine The line of the reach the chain joins, from its first vertex (the join); empty when it ends at no join
 	 * @param CellAt The hydrology cell a place lies in
-	 * @param Round Rounds a piece of raw places into vertices a spacing apart: false when not within the bend bound
+	 * @param Round Rounds a piece of raw places into vertices a spacing apart, holding the heading it is given at the piece's
+	 *              start (a zero heading: the start's direction is free): false when not within the bend bound
 	 * @param Out Receives the line
 	 */
 	VOXELGENERATION_API void MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn,
-		double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
-		TFunctionRef<bool(TConstArrayView<FVector> Raw, TArray<FVector>& OutRounded)> Round, FChainLine& Out);
+		double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TConstArrayView<FVector> JoinLine, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
+		TFunctionRef<bool(TConstArrayView<FVector> Raw, const FVector2D& StartHeading, TArray<FVector>& OutRounded)> Round, FChainLine& Out);
 }

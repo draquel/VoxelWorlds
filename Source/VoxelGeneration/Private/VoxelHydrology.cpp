@@ -1977,10 +1977,15 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 	// A descent that comes onto a ravine follows the ravine's line to its lower end (D238): from the cell it came to, to
 	// the ravine's cell at or past that cell's arc, then cell by cell down the line (VoxelHydrologyRavines::FRavineCells),
 	// its length the line's. It ends on the way where a descent ends (the sea, a valley river, the longest river, a cell
-	// it has been on); else it goes on from the ravine's last cell by the usual rules. Smooth heightmap worlds alone: a
-	// block world's or a planet's descents never follow one.
+	// it has been on); else it goes on from the ravine's last cell by the usual rules. Where a lower ravine lies across the
+	// line (the read at a cell's place on the line answers another ravine, not followed yet), the run ends at the cell
+	// before and the descent comes onto that ravine at the cell, as onto any; a ravine followed before never takes it
+	// again. Smooth heightmap worlds alone: a block world's or a planet's descents never follow one.
 	const FVoxelValleyNetwork* RavineNetwork = TraceGround.Valleys.IsValid() && !TraceGround.bBlocks && !TraceGround.bRadial && TraceGround.Valleys->HasRavines()
 		? TraceGround.Valleys.Get() : nullptr;
+	// A lower ravine the line of the one followed comes onto, to follow next from the cell in hand
+	bool bOntoNext = false;
+	FVoxelRavineAt NextRavine;
 	const auto FollowRavine = [&](const FVoxelRavineAt& At, bool& bOutEnded) -> bool
 	{
 		bOutEnded = false;
@@ -2052,6 +2057,17 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 				bOutEnded = true;
 				return true;
 			}
+			FVoxelRavineAt Under;
+			if (K > Start && RavineNetwork->FindRavineAt(Line.Places[K], Under) && Under.Seed != At.Seed && !Trace->Ravines.Contains(Under.Seed))
+			{
+				// A lower ravine across the line: the run ends at the cell before, and the descent comes onto it here
+				PendingStep = Step;
+				Cell = On;
+				DescentStart = Cells.Num();
+				NextRavine = Under;
+				bOntoNext = true;
+				return true;
+			}
 			if (K + 1 == Line.Cells.Num())
 			{
 				// The ravine's last cell: the descent goes on from it by the usual rules, and no lake takes it back
@@ -2069,6 +2085,21 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 
 	for (;;)
 	{
+		if (bOntoNext)
+		{
+			// Onto a lower ravine across the line of the one followed, at once: within a run the line is the way on, and
+			// the sea and the valley rivers are met cell by cell along it
+			bOntoNext = false;
+			bool bEnded = false;
+			if (FollowRavine(NextRavine, bEnded))
+			{
+				if (bEnded)
+				{
+					break;
+				}
+				continue;
+			}
+		}
 		if (Heights.IsSea(Cell))
 		{
 			Push(Cell, INDEX_NONE);
@@ -2290,6 +2321,9 @@ namespace VoxelHydrologyPrivate
 		TArray<FVoxelConditioningLineShape::ERiverProfileZone> Zones;
 		/** Why the chain's line onto a ravine could not be made on this attempt; empty when made */
 		FString RavineFault;
+		/** The runs on ravines of the chain's line, and those laid as rounded cells */
+		int32 NumRavineRuns = 0;
+		int32 NumRavineRunsUnlined = 0;
 
 		// The first profile: the surface it arrives with at its end. NaN until made
 		double Arrival = std::numeric_limits<double>::quiet_NaN();
@@ -2302,6 +2336,93 @@ namespace VoxelHydrologyPrivate
 
 namespace VoxelHydrologyPrivate
 {
+	/** The worst turn of a line, the turn at its start from the heading it must leave on included (radians) */
+	double GetWorstTurnFrom(TConstArrayView<FVector> Points, const FVector2D& StartHeading)
+	{
+		double Worst = FVoxelConditioningLineShape::GetWorstTurn(Points);
+		if (Points.Num() >= 2)
+		{
+			const FVector2D First = (FVector2D(Points[1]) - FVector2D(Points[0])).GetSafeNormal();
+			Worst = FMath::Max(Worst, FMath::Acos(FMath::Clamp(FVector2D::DotProduct(First, StartHeading), -1.0, 1.0)));
+		}
+		return Worst;
+	}
+
+	/**
+	 * RoundChain's corners spread on a heightmap world when the line must leave its start on a given heading. The line
+	 * before the start is its own image mirrored across the start's normal to the heading (where RoundChain mirrors it
+	 * through the start point, which leaves the start on the chord of the window ahead): an average of a line so mirrored
+	 * leaves the start on the heading itself, set beside it by a distance square to the heading. That offset is taken
+	 * back out over twice the spread's distance, eased (no turn at the start), and the start stays where it was.
+	 * @param Dense The line sampled evenly, a spacing apart
+	 * @param Spacing The vertices' spacing
+	 * @param MaxTurn The bound on a vertex's turn
+	 * @param Distance The distance the first try spreads over
+	 * @param Heading The unit heading at the start
+	 * @param Out Receives the vertices
+	 * @return Whether the line, the turn from the heading at its start included, is within the bound (with the shape's margin)
+	 */
+	bool RoundChainHolding(TConstArrayView<FVector> Dense, double Spacing, double MaxTurn, double Distance, const FVector2D& Heading, TArray<FVector>& Out)
+	{
+		using FShape = FVoxelConditioningLineShape;
+		const double Bound = FShape::BoundMargin * MaxTurn;
+		const int32 Num = Dense.Num();
+		Out = TArray<FVector>(Dense);
+		if (Num < 2 || GetWorstTurnFrom(Out, Heading) <= Bound)
+		{
+			return Num >= 2;
+		}
+		const FVector2D Start(Dense[0]);
+		const auto Mirror = [&](const FVector& Point)
+		{
+			const FVector2D Flat(Point);
+			return FVector(Flat - 2.0 * FVector2D::DotProduct(Flat - Start, Heading) * Heading, Point.Z);
+		};
+		double Total = 0.0;
+		for (int32 Index = 1; Index < Num; ++Index)
+		{
+			Total += FVector2D::Distance(FVector2D(Dense[Index - 1]), FVector2D(Dense[Index]));
+		}
+		TArray<FVector> Padded;
+		TArray<FVector> Spread;
+		TArray<FVector> Cut;
+		for (int32 Try = 0; Try < 5; ++Try, Distance *= 1.5)
+		{
+			const int32 Pad = FMath::Min(Num - 1, 2 * FMath::RoundToInt32(Distance / FMath::Max(Spacing, 1.0)) + 1);
+			Padded.Reset(Num + 2 * Pad);
+			for (int32 Index = Pad; Index >= 1; --Index)
+			{
+				Padded.Add(Mirror(Dense[Index]));
+			}
+			Padded.Append(Dense.GetData(), Num);
+			for (int32 Index = 1; Index <= Pad; ++Index)
+			{
+				Padded.Add(2.0 * Dense[Num - 1] - Dense[Num - 1 - Index]);
+			}
+			FShape::SpreadCorners(Padded, Spacing, Distance, Spread);
+			// The spread start's offset from the start, square to the heading by the mirror's symmetry, eased out
+			const FVector2D Offset = Start - FVector2D(Spread[Pad]);
+			const double EaseLength = FMath::Min(2.0 * Distance, 0.5 * Total);
+			Cut.Reset(Num);
+			double Along = 0.0;
+			for (int32 Index = 0; Index < Num; ++Index)
+			{
+				Along += Index > 0 ? FVector2D::Distance(FVector2D(Dense[Index - 1]), FVector2D(Dense[Index])) : 0.0;
+				const double Share = FMath::Clamp(Along / FMath::Max(EaseLength, UE_DOUBLE_SMALL_NUMBER), 0.0, 1.0);
+				const double Keep = 1.0 - Share * Share * (3.0 - 2.0 * Share);
+				Cut.Add(Spread[Pad + Index] + FVector(Offset * Keep, 0.0));
+			}
+			Cut[0] = Dense[0];
+			Cut[Num - 1] = Dense[Num - 1];
+			FShape::ResampleEvenly(Cut, Spacing, Out);
+			if (GetWorstTurnFrom(Out, Heading) <= Bound)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/**
 	 * A chain's cells as a line: sampled evenly, its corners spread along it until no vertex turns by more than the
 	 * bound, its two ends where they were. FVoxelConditioningLineShape::RoundCorners narrows its window toward the
@@ -2314,10 +2435,14 @@ namespace VoxelHydrologyPrivate
 	 * @param Distance The distance the first try spreads over
 	 * @param SphereRadius A planet: the datum radius, to whose sphere every sampled and spread point is brought back (a
 	 *                     mean of points on a sphere lies under it); 0 on a heightmap world
+	 * @param StartHeading A heightmap world: the unit heading the line must leave its start on (the line before it goes on
+	 *                     so, as where a reach leaves a ravine's line), with the turn from it bound as every vertex's;
+	 *                     zero when the start's direction is free
 	 * @param Out Receives the vertices
 	 * @return Whether the line is within the bound (with the shape's margin)
 	 */
-	bool RoundChain(TConstArrayView<FVector> Raw, double Spacing, double MaxTurn, double Distance, double SphereRadius, TArray<FVector>& Out)
+	bool RoundChain(TConstArrayView<FVector> Raw, double Spacing, double MaxTurn, double Distance, double SphereRadius, const FVector2D& StartHeading,
+		TArray<FVector>& Out)
 	{
 		using FShape = FVoxelConditioningLineShape;
 		const auto OntoSphere = [SphereRadius](TArray<FVector>& Points)
@@ -2335,6 +2460,10 @@ namespace VoxelHydrologyPrivate
 		OntoSphere(Dense);
 		Out = Dense;
 		const int32 Num = Dense.Num();
+		if (!StartHeading.IsNearlyZero())
+		{
+			return RoundChainHolding(Dense, Spacing, MaxTurn, Distance, StartHeading.GetSafeNormal(), Out);
+		}
 		if (Num < 3 || FShape::GetWorstTurn(Out) <= FShape::BoundMargin * MaxTurn)
 		{
 			return Num >= 2;
@@ -2706,8 +2835,9 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 	FString BendFault;
 
 	// Each chain's line: the cells' places with their corners rounded, a vertex every two voxels, and the ground and
-	// the bodies read along it.
-	for (FChain& Chain : Chains)
+	// the bodies read along it. A chain that joins another on a ravine is given the joined chain's line (JoinLine) when
+	// its own, made without it, ends in no water there (below).
+	const auto MakeLine = [&](FChain& Chain, TConstArrayView<FVector> JoinLine)
 	{
 		Chain.Points.Reset();
 		Chain.Ground.Reset();
@@ -2718,6 +2848,8 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			Settings.HalfWidthVoxels * (1.0 + Settings.HalfWidthGrowth * FMath::Log2(static_cast<double>(Chain.Flow))));
 		Chain.Zones.Reset();
 		Chain.RavineFault.Reset();
+		Chain.NumRavineRuns = 0;
+		Chain.NumRavineRunsUnlined = 0;
 		TArray<FVector> Raw;
 		Raw.Reserve(Chain.Cells.Num());
 		for (const FIntPoint& Cell : Chain.Cells)
@@ -2747,20 +2879,23 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			// A chain that joins another on a ravine ends in the joined reach's water: within its half width of the line
 			const double JoinWithin = Chain.bEndsAtJoin && Chains.IsValidIndex(Chain.Downstream) ? Voxel * FMath::Min(static_cast<double>(Settings.MaxHalfWidthVoxels),
 				Settings.HalfWidthVoxels * (1.0 + Settings.HalfWidthGrowth * FMath::Log2(static_cast<double>(Chains[Chain.Downstream].Flow)))) : 0.0;
-			VoxelHydrologyRavines::MakeChainLine(*RavineNetwork, RavineChain, Spacing, MaxTurn, CellSize * CornerCells[Attempt], Attempt > 0, Attempt + 1 == NumAttempts, JoinWithin,
+			VoxelHydrologyRavines::MakeChainLine(*RavineNetwork, RavineChain, Spacing, MaxTurn, CellSize * CornerCells[Attempt], Attempt > 0, Attempt + 1 == NumAttempts, JoinWithin, JoinLine,
 				[&Grid](const FVector& Place) { return Grid.CellAt(Place); },
-				[&](TConstArrayView<FVector> Piece, TArray<FVector>& OutRounded) { return RoundChain(Piece, Spacing, MaxTurn, CellSize * CornerCells[Attempt], 0.0, OutRounded); },
+				[&](TConstArrayView<FVector> Piece, const FVector2D& StartHeading, TArray<FVector>& OutRounded)
+				{
+					return RoundChain(Piece, Spacing, MaxTurn, CellSize * CornerCells[Attempt], 0.0, StartHeading, OutRounded);
+				},
 				Line);
 			Chain.Points = MoveTemp(Line.Points);
 			Chain.Zones = MoveTemp(Line.Zones);
 			Chain.bRounded = Line.bWithinBound;
 			Chain.RavineFault = MoveTemp(Line.Fault);
-			System->NumRavineRuns += Line.NumRuns;
-			System->NumRavineRunsUnlined += Line.NumUnlined;
+			Chain.NumRavineRuns = Line.NumRuns;
+			Chain.NumRavineRunsUnlined = Line.NumUnlined;
 		}
 		else
 		{
-			Chain.bRounded = RoundChain(Raw, Spacing, MaxTurn, CellSize * CornerCells[Attempt], bRadial ? Ground.PlanetRadius : 0.0, Chain.Points);
+			Chain.bRounded = RoundChain(Raw, Spacing, MaxTurn, CellSize * CornerCells[Attempt], bRadial ? Ground.PlanetRadius : 0.0, FVector2D::ZeroVector, Chain.Points);
 		}
 		Chain.Ground.Reserve(Chain.Points.Num());
 		Chain.BodyLevels.Reserve(Chain.Points.Num());
@@ -2775,6 +2910,53 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			{
 				Chain.Ups.Add(Place);
 			}
+		}
+	};
+	for (FChain& Chain : Chains)
+	{
+		MakeLine(Chain, TConstArrayView<FVector>());
+	}
+	if (RavineNetwork)
+	{
+		// A join on a ravine whose line came down the wall onto the line where no reach's water lies (upstream of the
+		// joined reach's start with no other reach down the line there, or past where the joined reach leaves the
+		// ravine) is made again ending in the joined reach's water.
+		const auto NearLine = [](TConstArrayView<FVector> Line, const FVector2D& Point, double Within)
+		{
+			for (int32 Index = 1; Index < Line.Num(); ++Index)
+			{
+				const FVector2D A(Line[Index - 1]), B(Line[Index]);
+				const FVector2D Closest = FMath::ClosestPointOnSegment2D(Point, A, B);
+				if (FVector2D::Distance(Closest, Point) <= Within)
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		for (int32 Index = 0; Index < Chains.Num(); ++Index)
+		{
+			FChain& Chain = Chains[Index];
+			if (Chain.Zones.Num() == 0 || !Chain.bEndsAtJoin || !Chains.IsValidIndex(Chain.Downstream) || Chain.Points.Num() < 2 || !RavineCells.Contains(Chain.Cells.Last()))
+			{
+				continue;
+			}
+			const FChain& Down = Chains[Chain.Downstream];
+			const FVector2D End(Chain.Points.Last());
+			bool bInWater = NearLine(Down.Points, End, Down.HalfWidth + BankWidth);
+			for (int32 Other = 0; Other < Chains.Num() && !bInWater; ++Other)
+			{
+				bInWater = Other != Index && Chains[Other].Downstream == Chain.Downstream && NearLine(Chains[Other].Points, End, Chains[Other].HalfWidth + BankWidth);
+			}
+			if (!bInWater)
+			{
+				MakeLine(Chain, Down.Points);
+			}
+		}
+		for (const FChain& Chain : Chains)
+		{
+			System->NumRavineRuns += Chain.NumRavineRuns;
+			System->NumRavineRunsUnlined += Chain.NumRavineRunsUnlined;
 		}
 	}
 
