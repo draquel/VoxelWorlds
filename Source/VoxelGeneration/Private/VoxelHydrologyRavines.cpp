@@ -98,15 +98,21 @@ namespace VoxelHydrologyRavinesPrivate
 	/**
 	 * The circular arc from a heading onto another, from a start: sampled a quarter spacing apart, the start left out.
 	 * Nothing when the two headings agree.
+	 * @return False when the headings are so nearly opposite that no side to turn to can be chosen (nothing added)
 	 */
-	void AddArc(const FVector2D& Start, const FVector2D& In, const FVector2D& Onto, double Radius, double Spacing, TArray<FVector2D>& Out)
+	bool AddArc(const FVector2D& Start, const FVector2D& In, const FVector2D& Onto, double Radius, double Spacing, TArray<FVector2D>& Out)
 	{
+		constexpr double Least = 1.0e-3;
 		const double Cos = FMath::Clamp(FVector2D::DotProduct(In, Onto), -1.0, 1.0);
 		const double Turn = FMath::Acos(Cos);
-		const FVector2D Side = (Onto - In * Cos).GetSafeNormal();
-		if (Turn < 1.0e-3 || Side.IsNearlyZero())
+		if (Turn > UE_DOUBLE_PI - Least)
 		{
-			return;
+			return false;
+		}
+		const FVector2D Side = (Onto - In * Cos).GetSafeNormal();
+		if (Turn < Least || Side.IsNearlyZero())
+		{
+			return true;
 		}
 		const int32 Steps = FMath::Max(4, FMath::CeilToInt32(Turn * Radius / (0.25 * Spacing)));
 		for (int32 Step = 1; Step <= Steps; ++Step)
@@ -114,6 +120,7 @@ namespace VoxelHydrologyRavinesPrivate
 			const double Theta = Turn * Step / Steps;
 			Out.Add(Start + Radius * (FMath::Sin(Theta) * In + (1.0 - FMath::Cos(Theta)) * Side));
 		}
+		return true;
 	}
 }
 
@@ -123,8 +130,9 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 	using namespace VoxelHydrologyRavinesPrivate;
 	OutPoints.Reset();
 	OutZones.Reset();
-	if (Line.Num() < 2 || Spacing <= UE_DOUBLE_SMALL_NUMBER)
+	if (Line.Num() < 2 || Spacing <= UE_DOUBLE_SMALL_NUMBER || MaxTurn <= UE_DOUBLE_SMALL_NUMBER)
 	{
+		// No spacing or no turn allowed: no arc can be laid (its radius would have no bound).
 		return false;
 	}
 	if (Before.Num() < 2)
@@ -157,7 +165,8 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 	}
 
 	// Straight down the wall on that heading: where it crosses the rim and where it reaches the wall's foot (to within a
-	// hundredth of a uu), or nothing when the last vertex off the ravine already lies on its floor.
+	// hundredth of a uu), marched no farther than the entry's distance and four outer half widths; nothing when the last
+	// vertex off the ravine already lies on its floor.
 	TArray<FVector2D> Path;
 	Path.Add(From);
 	FVector2D Foot = From;
@@ -187,7 +196,7 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 		double RimT = 0.0, FootT = 0.0;
 		if (!FirstWithin(Floor, FootT))
 		{
-			return false; // the heading never reaches the floor
+			return false; // the heading does not reach the floor within the march's cap
 		}
 		if (FirstWithin(Outer, RimT) && RimT > 1.0)
 		{
@@ -217,7 +226,10 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 			{
 				Turn.Add(LeadEnd);
 			}
-			AddArc(LeadEnd, In, Onto, Radius, Spacing, Turn);
+			if (!AddArc(LeadEnd, In, Onto, Radius, Spacing, Turn))
+			{
+				return false; // the heading runs exactly against the line: no side to turn to
+			}
 			TurnEnd = Turn.Num() > 0 ? Turn.Last() : LeadEnd;
 			double EndArc = 0.0, EndDistance = 0.0;
 			Centre.Project(TurnEnd, EndArc, EndDistance);

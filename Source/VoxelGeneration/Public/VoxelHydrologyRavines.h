@@ -30,12 +30,17 @@ namespace VoxelHydrologyRavines
 	 * @param Spacing The reach's vertex spacing
 	 * @param MaxTurn The most a reach of this width may turn at a vertex, radians (GetMaxTurnForReach)
 	 * @param bOwnHeading False: down the wall square to the centre line; true: on Before's own last heading
-	 * @param OutPoints Receives the stretch: from the rim, down the wall, a straight lead on the floor, an arc onto the
-	 *        line's direction, an ease onto the line, then Line's vertices to its last (emptied first)
+	 * @param OutPoints Receives the stretch, sampled a spacing apart along it from Before's last vertex (which is left
+	 *        out, so the first vertex lies a spacing or a little less past it, before the rim when that vertex is more
+	 *        than a spacing off it): down the wall, a straight lead on the floor, an arc onto the line's direction, an
+	 *        ease onto the line, then Line's vertices to its last (emptied first)
 	 * @param OutZones Receives each vertex's zone: Wall while past the floor's half width, else Floor (emptied first)
-	 * @return False, with OutPoints and OutZones left empty, when the heading never reaches the floor, when no lead lets
-	 *         the arc fit on the floor at the entry's heading (no vertex turns on a wall), or when the line ends before the
-	 *         ease does; the caller then takes its next attempt or lays the run another way
+	 * @return False, with OutPoints and OutZones left empty, when Line has fewer than two vertices or Spacing or MaxTurn
+	 *         is not positive; when the heading does not reach the floor within the entry's distance and four outer half
+	 *         widths (a heading shallower than about 7 degrees to the line is refused); when no lead lets the arc fit on
+	 *         the floor at the entry's heading (no vertex turns on a wall); when the heading runs so nearly against the
+	 *         line's direction that no side to turn to can be chosen; or when the line ends before the ease does. The
+	 *         caller then takes its next attempt or lays the run another way
 	 */
 	VOXELGENERATION_API bool MakeStretch(TConstArrayView<FVector> Before, TConstArrayView<FVector> Line, float FloorHalfWidth, float OuterHalfWidth,
 		double Spacing, double MaxTurn, bool bOwnHeading, TArray<FVector>& OutPoints, TArray<FVoxelConditioningLineShape::ERiverProfileZone>& OutZones);

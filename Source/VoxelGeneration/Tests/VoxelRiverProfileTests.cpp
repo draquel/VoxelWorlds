@@ -31,7 +31,8 @@
 //   average across the wall); with every zone Open the profile is the one with no zones, array for array.
 // - Generation.RiverProfile.ZonedBanks: FVoxelRiverCourse::ReadBanks by zone beside a trench on a ravine: an Open vertex
 //   leaves the trench out, a Wall vertex's bank is its own ground, a Floor vertex reads as the first overload; with every
-//   zone Open and nothing on a ravine the result is the first overload's, element for element.
+//   zone Open and nothing on a ravine the result is the first overload's, element for element; with every sample on a
+//   ravine an Open vertex's bank is its own ground.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRiverProfileTest
@@ -517,6 +518,16 @@ bool FVoxelRiverProfileZonedBanksTest::RunTest(const FString& Parameters)
 	TArray<double> Same;
 	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return false; }, GroundAt, NoBody, Same);
 	TestTrue(TEXT("ZonedBanks: every zone Open and nothing on a ravine: the first overload's, element for element"), Same == First);
+
+	// Every zone Open and every sample on a ravine: each vertex's bank is its own ground.
+	TArray<double> AllOn;
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return true; }, GroundAt, NoBody, AllOn);
+	int32 NotOwn = AllOn.Num() == Count ? 0 : Count;
+	for (int32 Index = 0; Index < AllOn.Num(); ++Index)
+	{
+		NotOwn += FMath::IsNearlyEqual(AllOn[Index], GroundAt(Points[Index]), 1.0e-6) ? 0 : 1;
+	}
+	TestEqual(TEXT("ZonedBanks: at an Open vertex whose every sample lies on a ravine the bank is the vertex's own ground"), NotOwn, 0);
 	return true;
 }
 
