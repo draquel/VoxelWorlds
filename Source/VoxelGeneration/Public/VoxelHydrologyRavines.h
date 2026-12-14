@@ -66,7 +66,8 @@ namespace VoxelHydrologyRavines
 	 *        out, so the first vertex lies a spacing or a little less past it, before the rim when that vertex is more
 	 *        than a spacing off it): down the wall, a straight lead on the floor, an arc onto the line's direction, an
 	 *        ease onto the line, then Line's vertices to its last (emptied first)
-	 * @param OutZones Receives each vertex's zone: Wall while past the floor's half width, else Floor (emptied first)
+	 * @param OutZones Receives each vertex's zone: Open beyond the outer half width (the approach from a Before's last
+	 *        vertex farther out than the rim), Wall between it and the floor's half width, else Floor (emptied first)
 	 * @param VoxelSize The world's voxel size, for the arc's radius on a falling floor (Line's Z is the floor's height);
 	 *        0: the arc keeps the bound's radius where it fits, whatever the floor's grade
 	 * @param OutArcFrom Receives the index in OutPoints of the first vertex of the arc and the ease (past the wall and

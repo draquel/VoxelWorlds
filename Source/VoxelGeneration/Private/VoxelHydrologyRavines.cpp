@@ -136,7 +136,8 @@ namespace VoxelHydrologyRavinesPrivate
 	 * whatever their headings.
 	 * @param From Where the line starts (the last place off the ravine)
 	 * @param In The unit heading (unused when aimed)
-	 * @param Centre The ravine's centre line, which sets each vertex's zone
+	 * @param Centre The ravine's centre line, which sets each vertex's zone: Open beyond the outer half width, Wall between
+	 *        it and the floor's half width, Floor within
 	 * @param Joined The joined reach's line from its first vertex, or empty for the centre line
 	 * @param Floor The floor's half width
 	 * @param Within How near the joined water the line ends (the joined reach's half width)
@@ -147,7 +148,7 @@ namespace VoxelHydrologyRavinesPrivate
 	 * @return False when the heading never comes within the distance of the joined reach's line, or, on the centre line,
 	 *         never reaches the floor within four outer half widths past the line's distance
 	 */
-	bool MakeJoinDescent(const FVector2D& From, FVector2D In, const FFlatLine& Centre, const FFlatLine& Joined, double Floor, double Outer, double Within,
+	static bool MakeJoinDescent(const FVector2D& From, FVector2D In, const FFlatLine& Centre, const FFlatLine& Joined, double Floor, double Outer, double Within,
 		double Spacing, bool bAim, TArray<FVector>& OutPoints, TArray<EZone>& OutZones)
 	{
 		OutPoints.Reset();
@@ -198,7 +199,8 @@ namespace VoxelHydrologyRavinesPrivate
 		for (int32 Index = 1; Index < Sampled.Num(); ++Index)
 		{
 			OutPoints.Add(Sampled[Index]);
-			OutZones.Add(Centre.DistanceTo(FVector2D(Sampled[Index])) > Floor ? EZone::Wall : EZone::Floor);
+			const double Distance = Centre.DistanceTo(FVector2D(Sampled[Index]));
+			OutZones.Add(Distance > Outer ? EZone::Open : (Distance > Floor ? EZone::Wall : EZone::Floor));
 		}
 		return OutPoints.Num() > 0;
 	}
@@ -445,14 +447,15 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 	const double RimZ = Before.Last().Z;
 	for (int32 Index = 1; Index + 1 < Sampled.Num(); ++Index)
 	{
-		// The floor's height on the floor; down the wall, from the rim's height to the floor's.
+		// The floor's height on the floor; down the wall, from the rim's height to the floor's; beyond the rim (the approach
+		// from a last place off the ravine farther out than the rim) open ground, at the rim's height.
 		const FVector2D Point(Sampled[Index]);
 		double Arc = 0.0, Distance = 0.0;
 		Centre.Project(Point, Arc, Distance);
 		const double FloorZ = Centre.HeightAt(Arc);
 		const double Up = Outer > Floor ? FMath::Clamp((Distance - Floor) / (Outer - Floor), 0.0, 1.0) : 0.0;
 		OutPoints.Add(FVector(Point, FMath::Lerp(FloorZ, RimZ, Up)));
-		OutZones.Add(Distance > Floor ? EZone::Wall : EZone::Floor);
+		OutZones.Add(Distance > Outer ? EZone::Open : (Distance > Floor ? EZone::Wall : EZone::Floor));
 	}
 	const int32 LineFrom = OutPoints.Num();
 	for (int32 Index = Join; Index < Line.Num(); ++Index)
@@ -828,9 +831,12 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 				{
 					// A join: onto the line to the join and on along the joined reach's line, cut where it first lies on that
 					// line, past the ease, in the joined reach's water
+					// The joined reach's line is flat (a chain's places carry no height): it takes the ravine's last floor
+					// height, so the floor's grade, which sets the arc's radius, is read over the ravine's own vertices
+					const double LastFloor = Line.Num() > 0 ? Line.Last().Z : 0.0;
 					for (int32 Vertex = 1; Vertex < JoinLine.Num(); ++Vertex)
 					{
-						Line.Add(JoinLine[Vertex]);
+						Line.Add(FVector(JoinLine[Vertex].X, JoinLine[Vertex].Y, LastFloor));
 					}
 					bLined = MakeStretch(Before, Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bHeading, Stretch, StretchZones, VoxelSize, &StretchArcFrom, &StretchLineFrom);
 					int32 OnJoined = 0;

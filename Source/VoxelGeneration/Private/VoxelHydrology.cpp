@@ -1989,12 +1989,13 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 	const auto FollowRavine = [&](const FVoxelRavineAt& At, bool& bOutEnded) -> bool
 	{
 		bOutEnded = false;
-		const int32 RavineIndex = Trace->Ravines.Add(At.Seed);
 		VoxelHydrologyRavines::FRavineCells Line;
 		if (!VoxelHydrologyRavines::MakeRavineCells(*RavineNetwork, At.Seed, Heights.GetCellSize(), [&Grid](const FVector& Place) { return Grid.CellAt(Place); }, Line))
 		{
 			return false;
 		}
+		// The ravine is recorded as followed only once its cells are made
+		const int32 RavineIndex = Trace->Ravines.Add(At.Seed);
 		const int32 Start = VoxelHydrologyRavines::FindRavineEntry(Line, Cell, At.Arc);
 		if (!bFollowed)
 		{
@@ -2339,7 +2340,7 @@ namespace VoxelHydrologyPrivate
 namespace VoxelHydrologyPrivate
 {
 	/** The worst turn of a line, the turn at its start from the heading it must leave on included (radians) */
-	double GetWorstTurnFrom(TConstArrayView<FVector> Points, const FVector2D& StartHeading)
+	static double GetWorstTurnFrom(TConstArrayView<FVector> Points, const FVector2D& StartHeading)
 	{
 		double Worst = FVoxelConditioningLineShape::GetWorstTurn(Points);
 		if (Points.Num() >= 2)
@@ -2364,7 +2365,7 @@ namespace VoxelHydrologyPrivate
 	 * @param Out Receives the vertices
 	 * @return Whether the line, the turn from the heading at its start included, is within the bound (with the shape's margin)
 	 */
-	bool RoundChainHolding(TConstArrayView<FVector> Dense, double Spacing, double MaxTurn, double Distance, const FVector2D& Heading, TArray<FVector>& Out)
+	static bool RoundChainHolding(TConstArrayView<FVector> Dense, double Spacing, double MaxTurn, double Distance, const FVector2D& Heading, TArray<FVector>& Out)
 	{
 		using FShape = FVoxelConditioningLineShape;
 		const double Bound = FShape::BoundMargin * MaxTurn;

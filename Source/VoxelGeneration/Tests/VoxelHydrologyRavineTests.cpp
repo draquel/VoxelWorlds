@@ -18,11 +18,14 @@
 //   +X, 6000 uu long, a vertex every 150 uu, its floor 450 uu to each side, its rim 950). Five entries, each square to
 //   the centre line and on the descent's own heading: from the side at arc 2000, at the head, from the side at arc
 //   5700 (the mouth: 300 uu of line left), and onto the rim at arc 2000 on a heading 45 degrees against the line and
-//   45 degrees with it. Where a stretch is made, no vertex turns more than the bend bound (the junction with the line
-//   before it too, on the descent's own heading, whose wall part then runs on that heading), consecutive vertices lie
-//   at most one and a half spacings apart, the zones run Wall then Floor, every vertex more than 2500 uu of arc past
-//   the entry lies on the centre line, and the last vertex is the line's last; no vertex is off the ravine, and the
-//   heights stand at the floor's on the floor and between the floor's and the rim's on the wall, never rising. The
+//   45 degrees with it, and from the side at arc 2000 from a last vertex 600 uu beyond the rim. Where a stretch is
+//   made, no vertex turns more than the bend bound (the junction with the line before it too, on the descent's own
+//   heading, whose wall part then runs on that heading), consecutive vertices lie at most one and a half spacings apart,
+//   each vertex's zone is its distance's (Open beyond the rim, Wall between the rim and the floor's edge, Floor within)
+//   and the zones run Open, Wall, Floor in that order (Open only where the last vertex lies more than a spacing beyond
+//   the rim, where there is some), every vertex more than 2500 uu of arc past the entry lies on the centre line, and
+//   the last vertex is the line's last; the heights stand at the floor's on the floor and between the floor's and the
+//   rim's on the wall, never rising. The
 //   mouth, and the entry against the line on its own heading, are refused (the turn is made on the floor only), with
 //   nothing out. The same bounds hold on a curved line (a circular arc of radius 3000) for a side entry from the
 //   outside of the curve and from the inside. A heading exactly against the line, and no spacing or no turn allowed,
@@ -34,13 +37,21 @@
 //   holding the ravine's last vertex (unless the descent ended in it, in the sea, a valley river or too long, or that cell
 //   starts a run on another ravine), and every
 //   cell of a run lies within a cell's diagonal of the ravine's line.
-// - Generation.Hydrology.Ravines.Reaches: for three seeds, no system with a reach on a ravine is refused; past the
-//   first 2500 uu of each stretch on a ravine (short of its end) a reach's vertices lie on the centre line; no reach's
-//   surface stands over the ground outside other water; no reach ends on land; no cut is deeper than the cap.
+// - Generation.Hydrology.Ravines.Reaches: for three seeds, the systems with a ravine run refused are at most the
+//   ceiling (G388), each printed with its cause. Per lined run of a kept reach (runs laid as rounded cells and joins
+//   counted and exempt): the vertices its stretch lays on the centre line by construction (past the entry's ease, before
+//   the exit's lead) lie within 1 uu of the line, and a run longer than its entry and exit bounds has some; the entry
+//   (from the run's first vertex to that range) is no longer than a bound computed from the stretch's construction, its
+//   way down the wall stays within the rim from its first vertex inside it (the vertices before are the approach over
+//   open ground) and its arc and ease on the floor; the exit, from the range's last vertex to where the reach leaves the
+//   rim (or reaches the next run, or ends), is no longer than its lead and the rounding's spread. No region cell has
+//   two ways on; no reach's surface stands over the ground outside other water; no reach of a system on a ravine ends
+//   on land; no cut is deeper than the cap.
 // - Generation.Hydrology.Ravines.Regions: the window as one region, as four quarters and traced in reverse order gives
 //   the same systems, reaches and lakes.
 // - Generation.Hydrology.Ravines.Off: with ravines off no descent carries a ravine record and the systems are those of
-//   a second network built the same way, with no ravine run; with ravines on, a block world's descents carry none.
+//   a second network built the same way, with no ravine run; with ravines on, a block world's descents carry none,
+//   while the same world's smooth descents do (else that check is vacuous).
 // ---------------------------------------------------------------------------
 
 namespace VoxelHydrologyRavineTest
@@ -154,12 +165,19 @@ namespace VoxelHydrologyRavineTest
 			}
 
 			// The zones, and the heights: on the floor the floor's, on the wall between the floor's and the rim's, never rising.
-			int32 WallAfterFloor = 0, NumWall = 0, NumOpen = 0, FloorOff = 0, WallOff = 0, Rises = 0;
+			int32 WallAfterFloor = 0, OpenAfter = 0, NumWall = 0, NumOpen = 0, ZoneOff = 0, FloorOff = 0, WallOff = 0, Rises = 0;
 			for (int32 Index = 0; Index < Zones.Num(); ++Index)
 			{
 				NumWall += Zones[Index] == EZone::Wall ? 1 : 0;
 				NumOpen += Zones[Index] == EZone::Open ? 1 : 0;
 				WallAfterFloor += Index > 0 && Zones[Index] == EZone::Wall && Zones[Index - 1] == EZone::Floor ? 1 : 0;
+				OpenAfter += Index > 0 && Zones[Index] == EZone::Open && Zones[Index - 1] != EZone::Open ? 1 : 0;
+				// The zone by the vertex's distance from the centre line (a hundredth of a uu either way at an edge)
+				double Arc = 0.0, Distance = 0.0;
+				ProjectOn(Line, Points[Index], Arc, Distance);
+				const bool bOpen = Distance > OuterHalfWidth + 0.01, bWall = Distance > FloorHalfWidth + 0.01 && Distance <= OuterHalfWidth - 0.01;
+				const bool bFloor = Distance <= FloorHalfWidth - 0.01;
+				ZoneOff += (bOpen && Zones[Index] != EZone::Open) || (bWall && Zones[Index] != EZone::Wall) || (bFloor && Zones[Index] != EZone::Floor) ? 1 : 0;
 				FloorOff += Zones[Index] == EZone::Floor && !FMath::IsNearlyEqual(Points[Index].Z, FloorZ, 1.0) ? 1 : 0;
 				WallOff += Zones[Index] == EZone::Wall && (Points[Index].Z < FloorZ - 1.0e-6 || Points[Index].Z > RimZ + 1.0e-6) ? 1 : 0;
 				Rises += Index > 0 && Points[Index].Z > Points[Index - 1].Z + 1.0e-6 ? 1 : 0;
@@ -185,8 +203,15 @@ namespace VoxelHydrologyRavineTest
 				*Name, Points.Num(), NumWall, FMath::RadiansToDegrees(Worst), WorstAt, FMath::RadiansToDegrees(MaxTurn), FMath::RadiansToDegrees(Junction), Reached - Entry.EntryArc, Farthest));
 			Test.TestTrue(*FString::Printf(TEXT("%s: no vertex turns more than the bend bound"), *Name), Worst <= MaxTurn);
 			Test.TestTrue(*FString::Printf(TEXT("%s: consecutive vertices at most one and a half spacings apart"), *Name), Farthest <= 1.5 * Spacing);
-			Test.TestEqual(*FString::Printf(TEXT("%s: no vertex of the stretch is off the ravine"), *Name), NumOpen, 0);
-			Test.TestEqual(*FString::Printf(TEXT("%s: the zones run Wall then Floor, no Wall after a Floor"), *Name), WallAfterFloor, 0);
+			Test.TestEqual(*FString::Printf(TEXT("%s: each vertex's zone is its distance's (Open beyond the rim, Wall to the floor's edge, Floor within)"), *Name), ZoneOff, 0);
+			Test.TestEqual(*FString::Printf(TEXT("%s: the zones run Open, Wall, Floor: no Wall after a Floor"), *Name), WallAfterFloor, 0);
+			Test.TestEqual(*FString::Printf(TEXT("%s: ... and no Open after another zone"), *Name), OpenAfter, 0);
+			double LastArc = 0.0, LastDistance = 0.0;
+			ProjectOn(Line, Entry.Before.Last(), LastArc, LastDistance);
+			if (LastDistance > OuterHalfWidth + Spacing)
+			{
+				Test.TestTrue(*FString::Printf(TEXT("%s: a last vertex more than a spacing beyond the rim gives Open vertices (non-vacuous)"), *Name), NumOpen > 0);
+			}
 			Test.TestEqual(*FString::Printf(TEXT("%s: a vertex on the floor stands at the floor's height"), *Name), FloorOff, 0);
 			Test.TestEqual(*FString::Printf(TEXT("%s: a vertex on the wall stands between the floor's height and the rim's"), *Name), WallOff, 0);
 			Test.TestEqual(*FString::Printf(TEXT("%s: the heights never rise along the stretch"), *Name), Rises, 0);
@@ -246,6 +271,8 @@ bool FVoxelHydrologyRavinesStretchTest::RunTest(const FString& Parameters)
 	// bound's radius (555), on a floor 900 wide; square to the line it turns 90 degrees and fits.
 	Entries.Add({ TEXT("Against"), Arriving(FVector(2000.0, OuterHalfWidth, 0.0) - Against * 100.0, Against), 2000.0, true, false, true });
 	Entries.Add({ TEXT("With"), Arriving(FVector(2000.0, OuterHalfWidth, 0.0) - With * 100.0, With), 2000.0, true, true, true });
+	// From the side, the last vertex off the ravine 600 uu beyond the rim: the approach over open ground is zoned Open
+	Entries.Add({ TEXT("Far side"), Arriving(FVector(2000.0, OuterHalfWidth + 600.0, 0.0), FVector(0.0, -1.0, 0.0)), 2000.0, true, true, true });
 
 	for (const FEntry& Entry : Entries)
 	{
@@ -827,7 +854,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHydrologyRavineReachesTest,
 bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelHydrologyRavineWorldTest;
-	int32 WithRun = 0, RefusedWithRun = 0, InAir = 0, OnLand = 0, OnLandOff = 0, TooDeep = 0;
+	int32 WithRun = 0, RefusedWithRun = 0, InAir = 0, OnLand = 0, OnLandOff = 0, TooDeep = 0, Conflicts = 0;
 	int32 TotalRuns = 0, TotalUnlined = 0, Retried = 0;
 	double WorstTurnShare = 0.0, DeepestCut = 0.0;
 	// The centre line per lined run: the runs checked, those exempt, those with a range on the line, the vertices of the
@@ -882,6 +909,11 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 		}
 		for (const TSharedRef<const FVoxelHydrologySystem>& System : Region.Systems)
 		{
+			Conflicts += System->NumConflicts;
+			if (!System->ConflictNote.IsEmpty())
+			{
+				AddInfo(FString::Printf(TEXT("seed %d: %s"), Seed, *System->ConflictNote));
+			}
 			if (System->bValleyRiver)
 			{
 				continue;
@@ -961,8 +993,10 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 				}
 				// The arc at its largest radius (half a turn at most)
 				const double ArcRadius = VoxelHydrologyRavines::GetStretchRadius(Spacing, MaxTurn) * VoxelHydrologyRavines::StretchRadiusLadder[0];
-				// The exit: the lead out of the run (two corner widths at the widest corners), then the rounding of its held
-				// heading, which spreads the corner at the lead's end by two windows of the last try's distance, and a spacing
+				// The exit's length within the rim, from the range's last vertex to the first vertex beyond the rim (or the next
+				// run's first, or the reach's end), against the lead out of the run (two corner widths at the widest corners),
+				// the rounding of its held heading, which spreads the corner at the lead's end by two windows of the last try's
+				// distance, and a spacing
 				const double ExitBound = 2.0 * WidestCornerCells * CellSize + 2.0 * WidestCornerCells * CellSize * FMath::Pow(RoundingGrowth, RoundingTries - 1) + Spacing;
 				for (int32 RunIndex = 0; RunIndex < Reach.RavineRuns.Num(); ++RunIndex)
 				{
@@ -1092,6 +1126,7 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 	AddInfo(FString::Printf(TEXT("the centre line: %d lined runs checked (%d unlined and %d joins exempt), %d with a range on the line; %d vertices of the ranges off the line (the farthest %.2f uu), %d runs without a range though long enough; entries: %d vertices of an approach over open ground before the rim, %d past the rim after it, %d of an arc or an ease past the floor (the farthest past its bound %.1f uu); the longest entry %.0f uu (bound up to %.0f), the longest exit %.0f uu (bound %.0f), %d and %d past their bounds"),
 		RunsChecked, ExemptUnlined, ExemptJoins, RangesChecked, OffRange, WorstOnRange, EmptyRanges, Approach, OffRim, OffFloor, WorstEntryOut, LongestEntry, EntryBoundSeen, LongestExit, ExitBoundSeen, LongEntries, LongExits));
 	AddInfo(FString::Printf(TEXT("reaches that end on land: %d in systems on a ravine, %d in systems off them"), OnLand, OnLandOff));
+	AddInfo(FString::Printf(TEXT("cells with two ways on: %d"), Conflicts));
 	if (!FirstFault.IsEmpty())
 	{
 		AddInfo(FirstFault);
@@ -1099,6 +1134,7 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("10 systems with a ravine run or more over the three seeds (else the test is vacuous)"), WithRun >= 10);
 	TestTrue(TEXT("10 lined runs or more checked on the centre line (else the test is vacuous)"), RunsChecked >= 10);
 	TestTrue(TEXT("10 ranges on the line or more checked (else the test is vacuous)"), RangesChecked >= 10);
+	TestEqual(TEXT("no cell of a region has two ways on"), Conflicts, 0);
 	TestTrue(*FString::Printf(TEXT("at most %d systems with a ravine run are refused (G388: the stress fixture's residual)"), RefusalCeiling), RefusedWithRun <= RefusalCeiling);
 	TestEqual(TEXT("every vertex of a lined run's range on the line lies within 1 uu of its ravine's line"), OffRange, 0);
 	TestEqual(TEXT("a lined run longer than its entry and exit bounds has a range on the line"), EmptyRanges, 0);
@@ -1124,10 +1160,11 @@ bool FVoxelHydrologyRavineRegionsTest::RunTest(const FString& Parameters)
 	FVoxelHydrology::BuildRegion(World.Settings, World.Ground, Window(), nullptr, Whole);
 	const TMap<FIntVector, TSharedRef<const FVoxelHydrologySystem>> WholeSystems = SystemsOf(Whole);
 	const TMap<uint32, TSharedRef<const FVoxelHydrologyLake>> WholeLakes = LakesOf(Whole);
-	int32 WithRun = 0;
+	int32 WithRun = 0, Conflicts = 0;
 	for (const TPair<FIntVector, TSharedRef<const FVoxelHydrologySystem>>& Entry : WholeSystems)
 	{
 		WithRun += Entry.Value->NumRavineRuns > 0 ? 1 : 0;
+		Conflicts += Entry.Value->NumConflicts;
 	}
 
 	// Four quarters: every system and lake of the whole is in one of them, the same, and none more
@@ -1176,8 +1213,8 @@ bool FVoxelHydrologyRavineRegionsTest::RunTest(const FString& Parameters)
 	FString ReverseFault;
 	const int32 ReverseDiffer = CompareRegions(WholeSystems, WholeLakes, SystemsOf(Reversed), LakesOf(Reversed), ReverseFault);
 
-	AddInfo(FString::Printf(TEXT("the whole window: %d systems (%d with a ravine run), %d lakes; the quarters %d systems, %d lakes"), WholeSystems.Num(), WithRun, WholeLakes.Num(),
-		QuarterSystems.Num(), QuarterLakes.Num()));
+	AddInfo(FString::Printf(TEXT("the whole window: %d systems (%d with a ravine run), %d lakes, %d cells with two ways on; the quarters %d systems, %d lakes"), WholeSystems.Num(), WithRun,
+		WholeLakes.Num(), Conflicts, QuarterSystems.Num(), QuarterLakes.Num()));
 	if (!FirstFault.IsEmpty())
 	{
 		AddInfo(FirstFault);
@@ -1221,12 +1258,13 @@ bool FVoxelHydrologyRavineOffTest::RunTest(const FString& Parameters)
 	FVoxelHydrology::BuildRegion(Again.Settings, Again.Ground, Window(), nullptr, B);
 	FString FirstFault;
 	const int32 Differ = CompareRegions(SystemsOf(A), LakesOf(A), SystemsOf(B), LakesOf(B), FirstFault);
-	int32 WithRun = 0;
+	int32 WithRun = 0, Conflicts = 0;
 	for (const TPair<FIntVector, TSharedRef<const FVoxelHydrologySystem>>& Entry : SystemsOf(A))
 	{
 		WithRun += (Entry.Value->NumRavineRuns > 0 || Entry.Value->NumRavineRunsUnlined > 0) ? 1 : 0;
+		Conflicts += Entry.Value->NumConflicts;
 	}
-	AddInfo(FString::Printf(TEXT("ravines off: %d systems, %d refused, %d lakes"), A.Systems.Num(), A.Refused.Num(), A.Lakes.Num()));
+	AddInfo(FString::Printf(TEXT("ravines off: %d systems, %d refused, %d lakes, %d cells with two ways on"), A.Systems.Num(), A.Refused.Num(), A.Lakes.Num(), Conflicts));
 	if (!FirstFault.IsEmpty())
 	{
 		AddInfo(FirstFault);
@@ -1255,6 +1293,7 @@ bool FVoxelHydrologyRavineOffTest::RunTest(const FString& Parameters)
 		}
 	}
 	AddInfo(FString::Printf(TEXT("ravines on: %d descents with a ravine on the smooth world, %d on the block world"), SmoothWith, BlocksWith));
+	TestTrue(TEXT("the smooth world's descents carry ravine records (else the block world's check is vacuous)"), SmoothWith > 0);
 	TestEqual(TEXT("a block world's descents carry no ravine record"), BlocksWith, 0);
 	return true;
 }
