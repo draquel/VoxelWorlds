@@ -20,7 +20,8 @@ namespace VoxelHydrologyRavines
 	 * The radii a stretch's arc may take, as multiples of GetStretchRadius, the largest first. A floor that falls steeply
 	 * needs a wider arc than the bend bound's for the bed's target to hold a tenth of a voxel across each bend's
 	 * bisector: the arc takes the smallest of these that holds it at the floor's grade (the largest when none does),
-	 * and a smaller one where the floor is too narrow for it or too little line is left for the ease.
+	 * and a smaller one where the floor is too narrow for it or too little line is left for the ease. A radius wider than
+	 * the bound's is taken only with a lead of a spacing at least, so the vertex where the arc begins to turn lies on the floor.
 	 */
 	inline constexpr double StretchRadiusLadder[] = { 2.0, 1.5, 1.25, 1.0 };
 

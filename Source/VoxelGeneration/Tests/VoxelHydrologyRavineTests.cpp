@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
+#include "VoxelConditioningLine.h"
 #include "VoxelConditioningLineShape.h"
 #include "VoxelHydrologyRavines.h"
 #include "VoxelHydrology.h"
@@ -29,7 +30,10 @@
 //   mouth, and the entry against the line on its own heading, are refused (the turn is made on the floor only), with
 //   nothing out. The same bounds hold on a curved line (a circular arc of radius 3000) for a side entry from the
 //   outside of the curve and from the inside. A heading exactly against the line, and no spacing or no turn allowed,
-//   are refused with nothing out. A reach that begins on the ravine is the line itself, every vertex on the floor.
+//   are refused with nothing out. A reach that begins on the ravine is the line itself, every vertex on the floor. On a
+//   floor too steep and too narrow for the ladder's widest arc with a lead (a line falling 0.15, its floor 437 uu to each
+//   side, its rim 937), a square entry with the world's voxel size: no vertex on the wall turns, and the stretch laid as
+//   a lower-only bed on its own heights holds the bend bound (FVoxelConditioningLine::GetWarnings).
 //
 // On made hills with the valley network carved and ravines at set B's values (density 0.5), over a 12 by 12 km window:
 // - Generation.Hydrology.Ravines.Descent: every descent that comes onto a ravine follows its line: the ravine records
@@ -320,6 +324,77 @@ bool FVoxelHydrologyRavinesStretchTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("No turn allowed: refused, nothing out"), !bNoTurn && Points.Num() == 0 && Zones.Num() == 0);
 		const bool bNoSpacing = VoxelHydrologyRavines::MakeStretch(Before, Line, FloorHalfWidth, OuterHalfWidth, 0.0, MaxTurn, false, Points, Zones);
 		TestTrue(TEXT("No spacing: refused, nothing out"), !bNoSpacing && Points.Num() == 0 && Zones.Num() == 0);
+	}
+
+	// A floor too steep and too narrow for the widest arc with its lead (a brook of VoxelDemo's settings on a ravine of
+	// set B): a straight line falling 0.15 uu a uu, its floor 437 uu to each side and its rim 937, entered square from the
+	// side at arc 2000 with the rim 1400 uu over the floor, for a reach of half width 112.5 and banks 225 at a voxel of 75
+	// (the hydrology's defaults). The floor's grade asks for the ladder's widest arc, which fits on this floor only with no
+	// lead. Laid as the hydrology lays a bed (a lower-only line, the stretch's own heights as its targets), the stretch
+	// holds the bend bound: no vertex on the wall turns, where the target falls at the wall's grade.
+	{
+		constexpr double Voxel = 75.0;
+		constexpr double Grade = 0.15;
+		constexpr double RimOver = 1400.0;
+		constexpr double EntryArc = 2000.0;
+		constexpr float SteepFloor = 437.0f;
+		constexpr float SteepOuter = 937.0f;
+		const double HalfWidth = 1.5 * Voxel;
+		const double Bank = 3.0 * Voxel;
+		const double SteepTurn = FShape::GetMaxTurnForReach(Spacing, HalfWidth + Bank);
+		TArray<FVector> Steep;
+		for (int32 Index = 0; Index * Spacing <= LineLength + 1.0; ++Index)
+		{
+			Steep.Add(FVector(Index * Spacing, 0.0, FloorZ - Grade * Index * Spacing));
+		}
+		const TArray<FVector> Before = Arriving(FVector(EntryArc, SteepOuter + 100.0, FloorZ - Grade * EntryArc + RimOver), FVector(0.0, -1.0, 0.0));
+		for (const bool bOwnHeading : { false, true })
+		{
+			const TCHAR* Name = bOwnHeading ? TEXT("Steep narrow floor, own heading") : TEXT("Steep narrow floor, square");
+			TArray<FVector> Points;
+			TArray<EZone> Zones;
+			const bool bMade = VoxelHydrologyRavines::MakeStretch(Before, Steep, SteepFloor, SteepOuter, Spacing, SteepTurn, bOwnHeading, Points, Zones, Voxel);
+			if (!TestTrue(*FString::Printf(TEXT("%s: the stretch is made"), Name), bMade && Points.Num() >= 2 && Zones.Num() == Points.Num()))
+			{
+				continue;
+			}
+			TArray<FVector> Whole;
+			FVoxelConditioningLineParams Bed;
+			Bed.FalloffWidth = static_cast<float>(Bank);
+			Bed.Strength = 1.0f;
+			Bed.Blend = EVoxelConditioningLineBlend::LowerOnly;
+			for (const TConstArrayView<FVector> Part : { TConstArrayView<FVector>(Before), TConstArrayView<FVector>(Points) })
+			{
+				for (const FVector& Point : Part)
+				{
+					Whole.Add(Flat(Point));
+					Bed.Vertices.Add(FVoxelConditioningLineVertex(Flat(Point), static_cast<float>(Point.Z), static_cast<float>(HalfWidth)));
+				}
+			}
+			int32 WallTurns = 0;
+			double WorstWallTurn = 0.0;
+			for (int32 Index = 0; Index < Points.Num() && Before.Num() + Index + 1 < Whole.Num(); ++Index)
+			{
+				const double Turn = FShape::GetTurnAt(Whole, Before.Num() + Index);
+				if (Zones[Index] == EZone::Wall && Turn > FMath::DegreesToRadians(0.01))
+				{
+					++WallTurns;
+					WorstWallTurn = FMath::Max(WorstWallTurn, Turn);
+				}
+			}
+			FVoxelConditioningLineLimits Limits;
+			Limits.VoxelSize = static_cast<float>(Voxel);
+			const TArray<FString> Warnings = FVoxelConditioningLine::Make(Bed)->GetWarnings(Limits);
+			FString Bound;
+			for (const FString& Warning : Warnings)
+			{
+				Bound = Warning.Contains(TEXT("break the bend bound")) ? Warning : Bound;
+			}
+			AddInfo(FString::Printf(TEXT("%s: %d vertices, %d wall vertices turn (the most %.2f deg); the bed's warnings: %s"), Name, Points.Num(), WallTurns,
+				FMath::RadiansToDegrees(WorstWallTurn), Warnings.Num() > 0 ? *FString::Join(Warnings, TEXT("; ")) : TEXT("none")));
+			TestEqual(*FString::Printf(TEXT("%s: no vertex on the wall turns"), Name), WallTurns, 0);
+			TestTrue(*FString::Printf(TEXT("%s: the bed laid on the stretch holds the bend bound (%s)"), Name, *Bound), Bound.IsEmpty());
+		}
 	}
 
 	// A reach that begins on the ravine (a spring that lies on one): the line itself, every vertex on the floor.

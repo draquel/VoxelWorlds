@@ -361,7 +361,12 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 		const double Radius = BoundRadius * Scale;
 		bFits = false;
 		Onto = Centre.TangentAt(EntryArc);
-		for (double Lead = bWall ? 2.0 * Spacing : 0.0; Lead >= -UE_DOUBLE_KINDA_SMALL_NUMBER && !bFits; Lead -= 0.25 * Spacing)
+		// A radius wider than the bound's keeps a lead of a spacing at least: with less its arc starts within a spacing of
+		// the wall's foot, the vertex where the turn begins lies on the wall, and there the bed's target falls at the wall's
+		// grade, so any turn steps it past the bend bound. The next smaller radius is taken instead; the bound's own radius
+		// may still shorten the lead to nothing (D238).
+		const double LeastLead = bWall && Scale > StretchRadiusLadder[UE_ARRAY_COUNT(StretchRadiusLadder) - 1] ? Spacing : 0.0;
+		for (double Lead = bWall ? 2.0 * Spacing : 0.0; Lead >= LeastLead - UE_DOUBLE_KINDA_SMALL_NUMBER && !bFits; Lead -= 0.25 * Spacing)
 		{
 			const FVector2D LeadEnd = Foot + In * FMath::Max(Lead, 0.0);
 			for (int32 Pass = 0; Pass < 3; ++Pass)
