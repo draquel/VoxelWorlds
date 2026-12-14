@@ -424,7 +424,11 @@ struct VOXELGENERATION_API FVoxelHydrologyTrace
 
 	EVoxelHydrologyEnd End = EVoxelHydrologyEnd::NoSpring;
 
-	/** The cells, spring first. Each is one of the eight neighbours of the one before */
+	/**
+	 * The cells, spring first. Each is one of the eight neighbours of the one before, but where the descent comes onto a
+	 * ravine: the first cell of the ravine's line may lie a few cells from the cell the descent came onto it at (within
+	 * the ravine's outer half width of its centre line; D238)
+	 */
 	TArray<FIntPoint> Cells;
 
 	/** Per cell: the lake whose hollow it lies in (an index into Lakes), or -1 */
@@ -432,6 +436,22 @@ struct VOXELGENERATION_API FVoxelHydrologyTrace
 
 	/** The lakes the descent came to, in order */
 	TArray<TSharedPtr<const FVoxelHydrologyLake>> Lakes;
+
+	/**
+	 * Per cell, parallel to Cells (D238): the index in Ravines of the ravine whose line the descent follows there, or
+	 * INDEX_NONE. Empty when the descent met no ravine (always on a world without ravines, a block world or a planet)
+	 */
+	TArray<int32> RavineOf;
+
+	/**
+	 * Per cell, parallel to Cells: the arc on that ravine's line the cell stands for, uu from the ravine's seed as
+	 * FVoxelValleyNetwork::FindRavineAt measures it (the arc of the first vertex of the line that falls in the cell); 0
+	 * where RavineOf is INDEX_NONE. Empty when RavineOf is
+	 */
+	TArray<double> RavineArc;
+
+	/** The seeds of the ravines the descent followed, in order: a descent comes onto a ravine once */
+	TArray<FIntPoint> Ravines;
 
 	/** The descent's length along its cells, and its fall, spring to end */
 	double Length = 0.0;
@@ -444,9 +464,41 @@ struct VOXELGENERATION_API FVoxelHydrologyTrace
 	FIntPoint Mouth = FIntPoint::ZeroValue;
 };
 
+/** A run of a reach's chain on a ravine's line (D238): the ravine and how its stretch was laid */
+struct FVoxelHydrologyRavineRun
+{
+	/** The ravine's seed */
+	FIntPoint Seed = FIntPoint::ZeroValue;
+
+	/** Whether the run was laid on the ravine's centre line (else as the rounded places of its cells) */
+	bool bLined = false;
+
+	/** Whether the run is the chain's last cell alone on the ravine, where it joins another reach */
+	bool bJoin = false;
+
+	/**
+	 * A lined run: the first and the last of the reach's vertices its stretch laid (from where it leaves the line before
+	 * it, down the wall, onto the centre line, to the run's end on it); INDEX_NONE when unlined. The last may lie past
+	 * the reach's last vertex where a join's reach is cut short
+	 */
+	int32 FirstVertex = INDEX_NONE;
+	int32 LastVertex = INDEX_NONE;
+
+	/**
+	 * A lined run: the first of the reach's vertices on its arc or its ease (on the ravine's floor), and the first on the
+	 * centre line by construction (past the ease: the vertices from it to LastVertex lie on the line, before the exit's
+	 * lead); INDEX_NONE when unlined or when none was kept
+	 */
+	int32 ArcVertex = INDEX_NONE;
+	int32 LineVertex = INDEX_NONE;
+};
+
 /** One river reach of a system: a chain of the tree between a spring, a join, a lake and the mouth, with its bed. */
 struct VOXELGENERATION_API FVoxelHydrologyReach
 {
+	/** Its chain's runs on ravines' lines, in order down the reach (empty off the ravines) */
+	TArray<FVoxelHydrologyRavineRun> RavineRuns;
+
 	/** The chain's first cell: the reach's identity (its body id and its bed's line id come from it) */
 	FIntPoint StartCell = FIntPoint::ZeroValue;
 
@@ -495,6 +547,21 @@ struct VOXELGENERATION_API FVoxelHydrologySystem
 
 	/** How many times the system was made: again, with its corners spread wider, while a bed broke the bend bound */
 	int32 NumAttempts = 1;
+
+	/**
+	 * How many stretches of its reaches lie on a ravine (D238): runs of two cells or more of a chain on one ravine's line,
+	 * and a chain's last cell alone on a ravine where it joins another chain (a join's last cell counts as one run),
+	 * counted on the last attempt made (a refused system keeps its count)
+	 */
+	int32 NumRavineRuns = 0;
+
+	/**
+	 * Of NumRavineRuns, those laid as the rounded cells with each vertex's zone read from the ravines, not on the
+	 * ravine's centre line: on the last attempt, a run whose stretch onto the line could not be made, and a run after
+	 * which the chain's places could not be rounded holding the run's last heading (the line then laid again, once per
+	 * run)
+	 */
+	int32 NumRavineRunsUnlined = 0;
 
 	/** The first such cell, for a diagnostic: the cell and the two ways on */
 	FString ConflictNote;

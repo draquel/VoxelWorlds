@@ -1097,6 +1097,30 @@ double FVoxelValleyNetwork::ApplyRavines(const FReach& Reach, int32 Bucket, doub
 	return RavineCut == 0.0f ? Carved : static_cast<double>(C + RavineCut);
 }
 
+float FVoxelValleyNetwork::FoldRavinesAt(const FReach& Reach, int32 Bucket, double X, double Y, float Carved, float& OutWeight)
+{
+	OutWeight = 0.0f;
+	if (Reach.RavineFirst.Num() == 0 || Reach.RavineFirst[Bucket] == Reach.RavineFirst[Bucket + 1])
+	{
+		return 0.0f;
+	}
+	// ApplyRavines' frame and fold (D237), the deepest piece's weight kept (D240)
+	const FVector Corner = BucketCorner(Reach, Bucket);
+	const FVector2f Local(static_cast<float>(X - Corner.X), static_cast<float>(Y - Corner.Y));
+	float RavineCut = 0.0f;
+	for (int32 Piece = Reach.RavineFirst[Bucket]; Piece < Reach.RavineFirst[Bucket + 1]; ++Piece)
+	{
+		const FVector4f* Rows = &Reach.RavineRows[Piece * VoxelValleyCarve::SegmentStride];
+		float Weight = 0.0f, Floor = 0.0f;
+		VoxelValleyCarve::RavineSegmentAt(Local, Rows[0], Rows[1], Rows[2], Weight, Floor);
+		if (Weight > 0.0f)
+		{
+			VoxelValleyCarve::FoldRavine(Weight, Floor, Carved, RavineCut, OutWeight);
+		}
+	}
+	return RavineCut;
+}
+
 float FVoxelValleyNetwork::GreatestRavineWeight(const FReach& Reach, int32 Bucket, double X, double Y)
 {
 	if (Reach.RavineFirst.Num() == 0)
@@ -1189,6 +1213,22 @@ float FVoxelValleyNetwork::GetCarveWeightAt(double X, double Y) const
 		Best = FMath::Max(Best, Weight);
 	}
 	return FMath::Max(Best, GreatestRavineWeight(Reach, Bucket, X, Y));
+}
+
+float FVoxelValleyNetwork::GetRavineMaterialShiftAt(double X, double Y, double Natural, double FinalHeight) const
+{
+	if (!HasRavines() || (Ground.bSea && Natural < Ground.SeaLevel))
+	{
+		return 0.0f;
+	}
+	// ApplyToHeight's bucket, valleys' height and ravines' fold, in float as the chunk's columns
+	const FReach& Reach = FindReach(TileOf(CellOf(FVector2D(X, Y))));
+	FVector3f Local;
+	const int32 Bucket = HeightmapBucket(Reach, X, Y, Local);
+	const float Carved = static_cast<float>(Evaluate(Reach, Bucket, Local, Natural));
+	float Weight = 0.0f;
+	const float RavineCut = FoldRavinesAt(Reach, Bucket, X, Y, Carved, Weight);
+	return RavineCut < 0.0f ? VoxelValleyCarve::RavineMaterialShift(Weight, RavineCut, Carved, static_cast<float>(FinalHeight)) : 0.0f;
 }
 
 double FVoxelValleyNetwork::ApplyToAltitude(const FVector& Direction, double Natural) const

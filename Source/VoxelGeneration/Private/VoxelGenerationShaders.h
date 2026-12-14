@@ -158,7 +158,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, ValleyData)
 		// The chunk's ravine pieces (FVoxelChunkValleySegments::RavineData): 3 float4s a piece in the valleys' frame, their z
 		// slots the predecessor's direction (VoxelValleyCarve::AppendRavineRows); a count of 0 and one zero row for a chunk
-		// none reaches. Read only by the variant with ravines (FRavines)
+		// none reaches. Declared and read only by the variant with ravines (FRavines): null in the variant without
 		SHADER_PARAMETER(int32, RavineSegmentCount)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, RavineData)
 		// The steep-face density (FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity), 1 or 0: on a heightmap world,

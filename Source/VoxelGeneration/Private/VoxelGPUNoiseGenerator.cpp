@@ -938,9 +938,11 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	Parameters->ValleySeaLevel = ValleySegments.SeaLevel;
 	Parameters->ValleyData = CreateFloat4StructuredSRV(GraphBuilder, ValleySegments.Data, TEXT("VoxelValleyData"));
 	// The ravines: the same list's ravine pieces (D237), folded by GpuApplyRavines (Ravines.ush) into the valleys' height in
-	// the variant with ravines. Bound in every variant (the one zero row when the list has none): only that variant reads them.
+	// the variant with ravines, which alone declares them: there they are bound (the one zero row when the chunk's list has
+	// none); the variant without ravines declares no ravine buffer, so a world without ravines binds none and makes and
+	// uploads none per chunk.
 	Parameters->RavineSegmentCount = ValleySegments.NumRavines();
-	Parameters->RavineData = CreateFloat4StructuredSRV(GraphBuilder, ValleySegments.RavineData, TEXT("VoxelRavineData"));
+	Parameters->RavineData = UsesGpuRavines(Request) ? CreateFloat4StructuredSRV(GraphBuilder, ValleySegments.RavineData, TEXT("VoxelRavineData")) : nullptr;
 
 	// The steep-face density, as the CPU generator reads it (FVoxelColumnHeights::Build): with the flag the line and valley
 	// segment lists above were gathered one voxel wider, so a column one voxel outside the chunk sees what reaches it.

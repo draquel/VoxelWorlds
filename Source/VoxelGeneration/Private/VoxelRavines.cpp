@@ -8,10 +8,6 @@
 // through GetNode (its path's nodes) and GatherSegments (the valleys' carve under its samples), never a reach and never
 // another ravine tile, so the same ravine comes out from any tile size, thread or order of asking.
 
-// A ravine piece's predecessor (RavinePreviousX and Y) sits in the tail a segment's alignment leaves: a valley segment
-// is no larger for it
-static_assert(sizeof(FVoxelValleySegment) == 104, "FVoxelValleySegment grew: a ravine piece's predecessor must not cost the valleys' segments memory");
-
 namespace VoxelValleyNetworkPrivate
 {
 	/** The network's hash of a cell and a seed (VoxelValleyNetwork.cpp): where a node lies, and here a ravine's values */
@@ -495,8 +491,8 @@ TSharedRef<const FVoxelRavineTile> FVoxelValleyNetwork::GetRavineTile(const FInt
 {
 	if (!HasRavines())
 	{
-		TSharedRef<FVoxelRavineTile> Empty = MakeShared<FVoxelRavineTile>();
-		Empty->Tile = TileCoord;
+		// One empty tile for every coordinate and every network, made once and never changed
+		static const TSharedRef<const FVoxelRavineTile> Empty = MakeShared<FVoxelRavineTile>();
 		return Empty;
 	}
 	{
@@ -557,6 +553,196 @@ void FVoxelValleyNetwork::GatherRavineSegments(const FBox2D& Bounds, TArray<FVox
 			}
 		}
 	}
+}
+
+namespace VoxelRavinesPrivate
+{
+	/**
+	 * Calls a function on every ravine of the ravine tiles within the ravine reach of a box, with the tile that holds it.
+	 * A ravine lies in exactly one tile (its seed's), so none is visited twice.
+	 * @param Network The network
+	 * @param Bounds The box (world X, Y)
+	 * @param Visit Called with the tile and a ravine of it
+	 */
+	static void ForEachRavineNear(const FVoxelValleyNetwork& Network, const FBox2D& Bounds,
+		TFunctionRef<void(const FVoxelRavineTile&, const FVoxelRavine&)> Visit)
+	{
+		const double Reach = Network.GetRavineReachCells() * Network.GetLattice().GetCellSize();
+		const FIntPoint Low = Network.TileOf(Network.CellOf(Bounds.Min - FVector2D(Reach)));
+		const FIntPoint High = Network.TileOf(Network.CellOf(Bounds.Max + FVector2D(Reach)));
+		for (int32 TY = Low.Y; TY <= High.Y; ++TY)
+		{
+			for (int32 TX = Low.X; TX <= High.X; ++TX)
+			{
+				const TSharedRef<const FVoxelRavineTile> Tile = Network.GetRavineTile(FIntPoint(TX, TY));
+				// A tile none of whose ravines reaches the box (or that has none) is passed over whole, as GatherRavineSegments does
+				if (!Tile->Bounds.IsValid || !FBox2D(FVector2D(Tile->Bounds.Min), FVector2D(Tile->Bounds.Max)).Intersect(Bounds))
+				{
+					continue;
+				}
+				for (const FVoxelRavine& Ravine : Tile->Ravines)
+				{
+					if (FBox2D(FVector2D(Ravine.Bounds.Min), FVector2D(Ravine.Bounds.Max)).Intersect(Bounds))
+					{
+						Visit(*Tile, Ravine);
+					}
+				}
+			}
+		}
+	}
+
+	/** @return Whether a seed's cell comes before another's: Y, then X */
+	static bool SeedBefore(const FIntPoint& A, const FIntPoint& B)
+	{
+		return A.Y != B.Y ? A.Y < B.Y : A.X < B.X;
+	}
+}
+
+bool FVoxelValleyNetwork::FindRavineAt(const FVector& Point, FVoxelRavineAt& OutAt) const
+{
+	if (!HasRavines())
+	{
+		return false;
+	}
+	using namespace VoxelRavinesPrivate;
+	const FVector2D At(Point.X, Point.Y);
+	bool bFound = false;
+	ForEachRavineNear(*this, FBox2D(At, At), [&](const FVoxelRavineTile& Tile, const FVoxelRavine& Ravine)
+	{
+		// The nearest place on the ravine's line: the nearest point of its nearest piece, in XY
+		double Offset = TNumericLimits<double>::Max();
+		double Arc = 0.0, Floor = 0.0;
+		for (int32 K = 0; K < Ravine.NumSegments; ++K)
+		{
+			const FVoxelValleySegment& Piece = Tile.Segments[Ravine.FirstSegment + K];
+			const FVector2D A(Piece.A.X, Piece.A.Y), B(Piece.B.X, Piece.B.Y);
+			const FVector2D AB = B - A;
+			const double Length2 = AB.SizeSquared();
+			const double T = Length2 > 0.0 ? FMath::Clamp(FVector2D::DotProduct(At - A, AB) / Length2, 0.0, 1.0) : 0.0;
+			const double Distance = FVector2D::Distance(At, A + AB * T);
+			if (Distance < Offset)
+			{
+				Offset = Distance;
+				Arc = (Piece.LinkA + (Piece.LinkB - Piece.LinkA) * T) * Ravine.Length;
+				Floor = Piece.FloorA + (Piece.FloorB - Piece.FloorA) * T;
+			}
+		}
+		if (Offset >= Ravine.OuterHalfWidth)
+		{
+			return;
+		}
+		// Of several the lowest floor there, then the seed's cell
+		if (bFound && (Floor > OutAt.Floor || (Floor == OutAt.Floor && !SeedBefore(Ravine.Seed, OutAt.Seed))))
+		{
+			return;
+		}
+		bFound = true;
+		OutAt.Seed = Ravine.Seed;
+		OutAt.Arc = Arc;
+		OutAt.Offset = Offset;
+		OutAt.Place = Offset <= Ravine.FloorHalfWidth ? EVoxelRavinePlace::Floor : EVoxelRavinePlace::Wall;
+		OutAt.Floor = Floor;
+		OutAt.Length = Ravine.Length;
+		OutAt.FloorHalfWidth = Ravine.FloorHalfWidth;
+		OutAt.OuterHalfWidth = Ravine.OuterHalfWidth;
+		OutAt.End = Ravine.End;
+	});
+	return bFound;
+}
+
+bool FVoxelValleyNetwork::GetRavineLine(const FIntPoint& Seed, double FromArc, double Spacing, TArray<FVector>& OutPoints, TArray<double>* OutArcs) const
+{
+	OutPoints.Reset();
+	if (OutArcs)
+	{
+		OutArcs->Reset();
+	}
+	if (!HasRavines() || Spacing <= 0.0)
+	{
+		return false;
+	}
+	const TSharedRef<const FVoxelRavineTile> Tile = GetRavineTile(TileOf(Seed));
+	const FVoxelRavine* Found = Tile->Ravines.FindByPredicate([&Seed](const FVoxelRavine& Ravine) { return Ravine.Seed == Seed; });
+	if (!Found || Found->NumSegments <= 0)
+	{
+		return false;
+	}
+	const FVoxelRavine& Ravine = *Found;
+	const FVoxelValleySegment* Pieces = &Tile->Segments[Ravine.FirstSegment];
+	auto PointAt = [&Pieces](int32 Piece, double T)
+	{
+		const FVoxelValleySegment& P = Pieces[Piece];
+		return FVector(FMath::Lerp(P.A.X, P.B.X, T), FMath::Lerp(P.A.Y, P.B.Y, T), P.FloorA + (P.FloorB - P.FloorA) * T);
+	};
+	auto LengthOf = [&Pieces](int32 Piece) { return FVector2D::Distance(FVector2D(Pieces[Piece].A), FVector2D(Pieces[Piece].B)); };
+	// A vertex's arc, as FindRavineAt places one on a piece
+	auto AddArc = [&Pieces, &Ravine, OutArcs](int32 Piece, double T)
+	{
+		if (OutArcs)
+		{
+			OutArcs->Add((Pieces[Piece].LinkA + (Pieces[Piece].LinkB - Pieces[Piece].LinkA) * T) * Ravine.Length);
+		}
+	};
+
+	// The start: the place of FromArc, on the piece whose arc range holds it, as FindRavineAt places an arc
+	const double Start = FMath::Clamp(FromArc, 0.0, Ravine.Length);
+	int32 K = 0;
+	while (K < Ravine.NumSegments - 1 && Start > Pieces[K].LinkB * Ravine.Length)
+	{
+		++K;
+	}
+	const double ArcA = Pieces[K].LinkA * Ravine.Length, ArcB = Pieces[K].LinkB * Ravine.Length;
+	double T = ArcB > ArcA ? FMath::Clamp((Start - ArcA) / (ArcB - ArcA), 0.0, 1.0) : 0.0;
+	OutPoints.Add(PointAt(K, T));
+	AddArc(K, T);
+
+	// Then a vertex every Spacing along the pieces' own XY length (the samples sit off the smooth line by its wander, so
+	// a step along the arc could reach further than Spacing in XY), and the end's
+	double Left = Spacing;
+	while (K < Ravine.NumSegments)
+	{
+		const double Length = LengthOf(K);
+		const double InPiece = (1.0 - T) * Length;
+		if (Length <= 0.0 || Left > InPiece)
+		{
+			Left -= InPiece;
+			++K;
+			T = 0.0;
+			continue;
+		}
+		T += Left / Length;
+		OutPoints.Add(PointAt(K, T));
+		AddArc(K, T);
+		Left = Spacing;
+	}
+	const FVector End = PointAt(Ravine.NumSegments - 1, 1.0);
+	if (!OutPoints.Last().Equals(End, 1e-6))
+	{
+		OutPoints.Add(End);
+		AddArc(Ravine.NumSegments - 1, 1.0);
+	}
+	return true;
+}
+
+bool FVoxelValleyNetwork::MeetsRavine(const FVector2D& Centre, double Radius) const
+{
+	if (!HasRavines())
+	{
+		return false;
+	}
+	bool bMeets = false;
+	VoxelRavinesPrivate::ForEachRavineNear(*this, FBox2D(Centre - FVector2D(Radius), Centre + FVector2D(Radius)),
+		[&](const FVoxelRavineTile& Tile, const FVoxelRavine& Ravine)
+	{
+		const double Reach = Radius + Ravine.OuterHalfWidth;
+		for (int32 K = 0; K < Ravine.NumSegments && !bMeets; ++K)
+		{
+			const FVoxelValleySegment& Piece = Tile.Segments[Ravine.FirstSegment + K];
+			const FVector2D Closest = FMath::ClosestPointOnSegment2D(Centre, FVector2D(Piece.A.X, Piece.A.Y), FVector2D(Piece.B.X, Piece.B.Y));
+			bMeets = FVector2D::DistSquared(Centre, Closest) < Reach * Reach;
+		}
+	});
+	return bMeets;
 }
 
 namespace VoxelRavinesPrivate

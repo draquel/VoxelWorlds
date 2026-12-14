@@ -131,10 +131,12 @@ FVoxelWaterFrame FVoxelWaterFrame::FromConfig(const UVoxelWorldConfiguration& Co
 
 // ==================== A river reach ====================
 
-TSharedRef<const FVoxelWaterReach> FVoxelWaterReach::Make(TArray<FVoxelWaterReachVertex> InVertices, bool bInRadial, float InFlowSpeed)
+TSharedRef<const FVoxelWaterReach> FVoxelWaterReach::Make(TArray<FVoxelWaterReachVertex> InVertices, bool bInRadial, float InFlowSpeed,
+	bool bInSteepMarked)
 {
 	TSharedRef<FVoxelWaterReach> Reach = MakeShared<FVoxelWaterReach>();
 	Reach->FlowSpeed = FMath::Max(InFlowSpeed, 0.0f);
+	Reach->bSteepMarked = bInSteepMarked;
 
 	// Two vertices at one place make a segment of no length: merged by the conditioning line's rule
 	// (FVoxelConditioningLine::Make), so a reach and its bed made from the same vertices have the same segments.
@@ -944,6 +946,9 @@ bool FVoxelWaterLevels::SampleBodies(const FVector& WorldPos, FVoxelWaterSample&
 		// Level across the river, sloped along it: the up tilted against the slope, the current along the surface.
 		Out.SurfaceNormal = (Up - At.Reach.Downstream * At.Reach.Slope).GetSafeNormal(UE_SMALL_NUMBER, Up);
 		Out.Flow = (At.Reach.Downstream + Up * At.Reach.Slope).GetSafeNormal() * At.Body->Reach->GetFlowSpeed();
+		// A surface falling more steeply than the bound on a reach that marks it (a brook down a ravine's wall, D238): the
+		// game layer's no water. Any other reach is never steep.
+		Out.bSteep = At.Body->Reach->IsSteepMarked() && At.Reach.Slope < -FVoxelWaterReach::SteepSlope;
 	}
 	return true;
 }

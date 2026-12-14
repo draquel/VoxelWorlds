@@ -185,6 +185,9 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 	// Hoisted biome snapshot for the per-tree surface queries below (plain data; same lifetime
 	// contract as the generator's own use of the config — it outlives generation).
 	const FVoxelBiomeSnapshot BiomeSnapshot = FVoxelBiomeSnapshot::FromConfig(BiomeConfig);
+	// A ravine's wall reads its layers at the depth under the ground it was cut from, as generation does (D240): the
+	// network where the world has ravines, null elsewhere (no depth of its own is passed)
+	const TSharedPtr<const FVoxelValleyNetwork> Ravines = FVoxelSurfaceQuery::GetRavineNetwork(WorldMode);
 
 	for (int32 TreeIdx = 0; TreeIdx < NumTrees; ++TreeIdx)
 	{
@@ -250,7 +253,8 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 		uint8 BiomeID = 0;
 		FVoxelSurfaceQuery::QuerySurfaceConditions(WorldX, WorldY, TerrainHeight, VoxelSize,
 			BiomeSnapshot, WorldSeed, bTreeWater, TreeWaterLevel,
-			SurfaceMaterial, BiomeID);
+			SurfaceMaterial, BiomeID, nullptr, 0.0f,
+			Ravines.IsValid() ? FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Ravines, WorldX, WorldY, TerrainHeight, VoxelSize) : 0.0f);
 
 		// Check per-template placement rules
 		if (!Tmpl.CanSpawnAt(TerrainHeight, SlopeAngle, SurfaceMaterial, BiomeID))

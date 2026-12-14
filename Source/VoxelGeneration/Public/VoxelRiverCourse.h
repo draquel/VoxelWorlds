@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "VoxelConditioningLineShape.h"
 #include "VoxelWaterLevels.h"
 
 /**
@@ -46,5 +47,28 @@ struct VOXELGENERATION_API FVoxelRiverCourse
 	 */
 	static void ReadBanks(TConstArrayView<FVector> Points, TConstArrayView<FVector> Ups, TConstArrayView<double> Floors, double BankWidth, double VoxelSize,
 		double BankMargin, TFunctionRef<double(const FVector& Place)> Ground, TFunctionRef<double(const FVector& Place, double GroundHeight)> BodyLevel,
+		TArray<double>& OutBankGround);
+
+	/**
+	 * ReadBanks for a reach that runs on a ravine, by the zone of each vertex (D238): at an Open vertex (off the ravine) a
+	 * bank sample that lies on a ravine is left out, so a ravine beside the reach is not its low bank (and where every
+	 * sample is left out the bank is the vertex's own ground); at a Wall vertex no bank is read and the bank ground is the
+	 * vertex's own ground; at a Floor vertex the banks are read as the first overload reads them. With every zone Open and
+	 * nothing on a ravine the result is the first overload's, element for element.
+	 * @param Points The line's vertices where distances are measured: world X and Y, or the points on the datum sphere
+	 * @param Ups A planet: the unit direction at each vertex (the vertex's own position). Empty on a heightmap world
+	 * @param Floors Half the floor's width at each vertex (the bed's half width times the taper there)
+	 * @param BankWidth The bank's width, past the floor's edge
+	 * @param VoxelSize The world's voxel size (the banks are read a voxel apart)
+	 * @param BankMargin How far over another body's level its bank counts as standing
+	 * @param Zones What each vertex lies on (FVoxelConditioningLineShape::FRiverProfileParams::Zones); a vertex past its end is Open
+	 * @param OnRavine Whether a place lies on a ravine (within a ravine's outer half width of its centre line)
+	 * @param Ground The natural ground's height at a place
+	 * @param BodyLevel The level of the body a place lies in given its ground, or NaN (GetBodyLevelAt)
+	 * @param OutBankGround Receives the lowest bank ground per vertex (emptied first)
+	 */
+	static void ReadBanks(TConstArrayView<FVector> Points, TConstArrayView<FVector> Ups, TConstArrayView<double> Floors, double BankWidth, double VoxelSize,
+		double BankMargin, TConstArrayView<FVoxelConditioningLineShape::ERiverProfileZone> Zones, TFunctionRef<bool(const FVector& Place)> OnRavine,
+		TFunctionRef<double(const FVector& Place)> Ground, TFunctionRef<double(const FVector& Place, double GroundHeight)> BodyLevel,
 		TArray<double>& OutBankGround);
 };

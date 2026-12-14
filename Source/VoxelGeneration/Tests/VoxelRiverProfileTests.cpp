@@ -4,6 +4,7 @@
 #include "Misc/AutomationTest.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelConditioningLineShape.h"
+#include "VoxelRiverCourse.h"
 #include <limits>
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -24,6 +25,14 @@
 //   within what the bend bound leaves there, by a deeper bed and an unchanged surface; with no voxel size given the
 //   bed is left as it was; a line made from the profile passes the engine's own bend check; a bed is deepened by no
 //   more than the share of its depth allowed, so a head still starts from nothing.
+// - Generation.RiverProfile.Zones: a reach that comes off a plain down a ravine's wall onto its floor (D238). With its
+//   zones the surface over the plain is not pulled down by the floor, the surface on the wall lies its margin under the
+//   wall's own ground, and the deepest cut is the margin and the depth; with no zones the same input cuts far deeper (the
+//   average across the wall); with every zone Open the profile is the one with no zones, array for array.
+// - Generation.RiverProfile.ZonedBanks: FVoxelRiverCourse::ReadBanks by zone beside a trench on a ravine: an Open vertex
+//   leaves the trench out, a Wall vertex's bank is its own ground, a Floor vertex reads as the first overload; with every
+//   zone Open and nothing on a ravine the result is the first overload's, element for element; with every sample on a
+//   ravine an Open vertex's bank is its own ground.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRiverProfileTest
@@ -367,6 +376,158 @@ bool FVoxelRiverProfileBendsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Capped: the line keeps its bend warning"), BreaksBound(Capped));
 	TestTrue(TEXT("Capped: the head still starts from nothing"), Capped.Taper[0] == 0.0 && FMath::IsNearlyEqual(Capped.Bed[0], Capped.Surface[0], 1.0e-6));
 	TestTrue(TEXT("Bends: the held bed's head starts from nothing too"), FMath::IsNearlyEqual(Held.Bed[0], Held.Surface[0], 1.0e-6));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRiverProfileZonesTest,
+	"VoxelWorlds.Generation.RiverProfile.Zones",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRiverProfileZonesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRiverProfileTest;
+	using EZone = FShape::ERiverProfileZone;
+
+	// A straight line of 60 vertices 150 uu apart: a plain at 1000 (vertices 0 to 29), a ravine's wall falling to 0 over
+	// vertices 30 to 33, its floor at 0 from vertex 34. The banks at the line's own ground.
+	constexpr int32 Count = 60;
+	TArray<FVector> Points;
+	TArray<double> Ground;
+	TArray<EZone> Zones;
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		Points.Add(FVector(Index * Spacing, 0.0, 0.0));
+		Ground.Add(Index < 30 ? 1000.0 : (Index < 34 ? 1000.0 * (34 - Index) / 5.0 : 0.0));
+		Zones.Add(Index < 30 ? EZone::Open : (Index < 34 ? EZone::Wall : EZone::Floor));
+	}
+	FShape::FRiverProfileParams Params;
+	Params.Zones = Zones;
+	const FShape::FRiverProfile Zoned = FShape::MakeRiverProfile(Points, Ground, Ground, TConstArrayView<double>(), TConstArrayView<double>(), Params);
+	if (!TestEqual(TEXT("Zones: a value per vertex"), Zoned.Surface.Num(), Count))
+	{
+		return false;
+	}
+
+	int32 Pulled = 0;
+	for (int32 Index = 20; Index < 30; ++Index)
+	{
+		Pulled += FMath::IsNearlyEqual(Zoned.Surface[Index], 1000.0 - Params.SurfaceUnderGround, 1.0) ? 0 : 1;
+	}
+	TestEqual(TEXT("Zones: over the plain the surface is its margin under the plain, with no pull from the floor (vertices 20 to 29)"), Pulled, 0);
+	int32 WallOff = 0;
+	for (int32 Index = 30; Index < 34; ++Index)
+	{
+		const double Expected = FMath::Min(Ground[Index] - Params.SurfaceUnderGround, Zoned.Surface[Index - 1]);
+		WallOff += FMath::IsNearlyEqual(Zoned.Surface[Index], Expected, 1.0) ? 0 : 1;
+		AddInfo(FString::Printf(TEXT("Zones: wall vertex %d: ground %.1f, surface %.1f"), Index, Ground[Index], Zoned.Surface[Index]));
+	}
+	TestEqual(TEXT("Zones: on the wall the surface is the vertex's own ground less the margin, or the surface so far if lower"), WallOff, 0);
+	int32 Rises = 0;
+	for (int32 Index = 1; Index < Count; ++Index)
+	{
+		Rises += Zoned.Surface[Index] > Zoned.Surface[Index - 1] + 1.0e-6 ? 1 : 0;
+	}
+	TestEqual(TEXT("Zones: the surface never rises"), Rises, 0);
+	TestTrue(*FString::Printf(TEXT("Zones: the deepest cut (%.1f) is at most the margin and the depth"), Zoned.DeepestCut),
+		Zoned.DeepestCut <= Params.SurfaceUnderGround + Params.Depth + 1.0);
+
+	// The teeth: with no zones the floor's ground is averaged into the plain's and the wall's, and the cut is far deeper.
+	FShape::FRiverProfileParams Plain;
+	const FShape::FRiverProfile Unzoned = FShape::MakeRiverProfile(Points, Ground, Ground, TConstArrayView<double>(), TConstArrayView<double>(), Plain);
+	AddInfo(FString::Printf(TEXT("Zones: the deepest cut %.1f with the zones, %.1f with none"), Zoned.DeepestCut, Unzoned.DeepestCut));
+	TestTrue(TEXT("Zones: with no zones the same input cuts over 400 (the average across the wall)"), Unzoned.DeepestCut > 400.0);
+
+	// A gently rolling ground with every zone Open: the profile with no zones, array for array.
+	TArray<double> Rolling;
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		Rolling.Add(800.0 - 3.0 * Index + 60.0 * FMath::Sin(0.3 * Index));
+	}
+	FShape::FRiverProfileParams Open;
+	Open.Zones.Init(EZone::Open, Count);
+	const FShape::FRiverProfile WithOpen = FShape::MakeRiverProfile(Points, Rolling, Rolling, TConstArrayView<double>(), TConstArrayView<double>(), Open);
+	const FShape::FRiverProfile WithNone = FShape::MakeRiverProfile(Points, Rolling, Rolling, TConstArrayView<double>(), TConstArrayView<double>(), Plain);
+	TestTrue(TEXT("Open: the surface is the one with no zones, value for value"), WithOpen.Surface == WithNone.Surface);
+	TestTrue(TEXT("Open: the bed is the one with no zones, value for value"), WithOpen.Bed == WithNone.Bed);
+	TestTrue(TEXT("Open: the taper is the one with no zones, value for value"), WithOpen.Taper == WithNone.Taper);
+	TestTrue(TEXT("Open: the vertices kept, the cut, the fall and the low banks are the ones with no zones"), WithOpen.First == WithNone.First && WithOpen.Num == WithNone.Num
+		&& WithOpen.DeepestCut == WithNone.DeepestCut && WithOpen.Fall == WithNone.Fall && WithOpen.NumLowBanks == WithNone.NumLowBanks && WithOpen.MostLowBank == WithNone.MostLowBank);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRiverProfileZonedBanksTest,
+	"VoxelWorlds.Generation.RiverProfile.ZonedBanks",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRiverProfileZonedBanksTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRiverProfileTest;
+	using EZone = FShape::ERiverProfileZone;
+
+	// A line of 40 vertices along +X at Y 0; the plain falls away from the line (1000 less a fifth of the distance from it)
+	// but for a trench on a ravine 300 uu to its +Y side (Y 250 to 350), at 200. Vertices 0 to 14 Open, 15 to 19 on a
+	// wall, 20 to 39 on a floor. The banks are read from 100 uu out to 400, every 50.
+	constexpr int32 Count = 40;
+	TArray<FVector> Points;
+	TArray<double> Floors;
+	TArray<EZone> Zones;
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		Points.Add(FVector(Index * Spacing, 0.0, 0.0));
+		Floors.Add(100.0);
+		Zones.Add(Index < 15 ? EZone::Open : (Index < 20 ? EZone::Wall : EZone::Floor));
+	}
+	const auto InTrench = [](const FVector& Place) { return FMath::Abs(Place.Y - 300.0) <= 50.0; };
+	const auto GroundAt = [&InTrench](const FVector& Place) { return InTrench(Place) ? 200.0 : 1000.0 - 0.2 * FMath::Abs(Place.Y); };
+	const auto NoBody = [](const FVector&, double) { return NaN; };
+	constexpr double BankWidth = 300.0, Voxel = 50.0, Margin = 37.5;
+
+	TArray<double> First;
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, GroundAt, NoBody, First);
+	TArray<double> ByZone;
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, Zones, InTrench, GroundAt, NoBody, ByZone);
+	if (!TestEqual(TEXT("ZonedBanks: a bank per vertex"), ByZone.Num(), Count) || !TestEqual(TEXT("ZonedBanks: the first overload's, a bank per vertex"), First.Num(), Count))
+	{
+		return false;
+	}
+	TestTrue(TEXT("ZonedBanks: the first overload takes the trench for the bank (non-vacuous)"), FMath::IsNearlyEqual(First[5], 200.0, 1.0e-6));
+	int32 OpenOff = 0, WallOff = 0, FloorOff = 0;
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		if (Zones[Index] == EZone::Open)
+		{
+			// The lowest sample off the ravine: 400 uu out, on either side.
+			OpenOff += FMath::IsNearlyEqual(ByZone[Index], 1000.0 - 0.2 * 400.0, 1.0e-6) ? 0 : 1;
+		}
+		else if (Zones[Index] == EZone::Wall)
+		{
+			WallOff += FMath::IsNearlyEqual(ByZone[Index], GroundAt(Points[Index]), 1.0e-6) ? 0 : 1;
+		}
+		else
+		{
+			FloorOff += ByZone[Index] == First[Index] ? 0 : 1;
+		}
+	}
+	TestEqual(TEXT("ZonedBanks: at an Open vertex the trench on the ravine is left out: the bank is the plain's"), OpenOff, 0);
+	TestEqual(TEXT("ZonedBanks: at a Wall vertex the bank is the vertex's own ground"), WallOff, 0);
+	TestEqual(TEXT("ZonedBanks: at a Floor vertex the banks are read as the first overload reads them"), FloorOff, 0);
+
+	// Every zone Open and nothing on a ravine: the first overload's, element for element.
+	TArray<EZone> AllOpen;
+	AllOpen.Init(EZone::Open, Count);
+	TArray<double> Same;
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return false; }, GroundAt, NoBody, Same);
+	TestTrue(TEXT("ZonedBanks: every zone Open and nothing on a ravine: the first overload's, element for element"), Same == First);
+
+	// Every zone Open and every sample on a ravine: each vertex's bank is its own ground.
+	TArray<double> AllOn;
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return true; }, GroundAt, NoBody, AllOn);
+	int32 NotOwn = AllOn.Num() == Count ? 0 : Count;
+	for (int32 Index = 0; Index < AllOn.Num(); ++Index)
+	{
+		NotOwn += FMath::IsNearlyEqual(AllOn[Index], GroundAt(Points[Index]), 1.0e-6) ? 0 : 1;
+	}
+	TestEqual(TEXT("ZonedBanks: at an Open vertex whose every sample lies on a ravine the bank is the vertex's own ground"), NotOwn, 0);
 	return true;
 }
 

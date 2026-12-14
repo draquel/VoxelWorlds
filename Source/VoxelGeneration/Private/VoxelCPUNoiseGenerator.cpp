@@ -338,6 +338,9 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	// band and under it (FVoxelRelief3D::CaveDepthVoxels): the column's amplitude alone, no noise, so a chunk the band
 	// does not reach takes it too.
 	const bool bReliefCaves = Relief.bEnabled && Columns.ReliefAmplitudes.Num() == ChunkSize * ChunkSize;
+	// A ravine's wall reads the depth under the ground it was cut from (D240): a column's shift is added to the depth the
+	// biome's layers (and the world mode's) are chosen by, and to nothing else. Empty when no ravine piece reaches the chunk.
+	const bool bRavineShift = Columns.RavineMaterialShift.Num() == ChunkSize * ChunkSize;
 
 	// The water over each column: the request's one level, or with a lake or a river reach near the column's own row
 	// (FVoxelChunkWaterColumns: the level its terrain is compared with, a lake's minimum cave depth).
@@ -485,6 +488,13 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 						bSlopeDivisors ? SignedDistance / Columns.SlopeDivisors[X + Y * ChunkSize] : SignedDistance, VoxelSize);
 				}
 
+				// The depth the biome's layers and the world mode's material are chosen by: the material depth, plus on a ravine
+				// the part of its cut still open over the column, scaled by the wall's share (D240). The caves, the ores and the
+				// height rules keep the material depth.
+				const float LayerDepth = bRavineShift
+					? MaterialDepth + Columns.RavineMaterialShift[X + Y * ChunkSize] / VoxelSize
+					: MaterialDepth;
+
 				// Save pre-cave density to detect cave carving (solid → air transition)
 				const uint8 PreCaveDensity = Density;
 
@@ -515,11 +525,11 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					if (bColumnWater)
 					{
 						MaterialID = BiomeConfig->GetBlendedMaterialWithWater(
-							Blend, MaterialDepth, TerrainHeight, ColumnWaterLevel, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
+							Blend, LayerDepth, TerrainHeight, ColumnWaterLevel, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
 					}
 					else
 					{
-						MaterialID = BiomeConfig->GetBlendedMaterial(Blend, MaterialDepth, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
+						MaterialID = BiomeConfig->GetBlendedMaterial(Blend, LayerDepth, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
 					}
 
 					// Apply height-based material overrides (snow at peaks, rock at altitude, etc.)
@@ -563,7 +573,7 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					// Fallback to static registry if no BiomeConfiguration provided: the column's blend from the pass
 					const FBiomeBlend& Blend = ColumnBlends[X + Y * ChunkSize];
 					BiomeID = ColumnBiomeIDs[X + Y * ChunkSize];
-					MaterialID = FVoxelBiomeRegistry::GetBlendedMaterial(Blend, MaterialDepth, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
+					MaterialID = FVoxelBiomeRegistry::GetBlendedMaterial(Blend, LayerDepth, FVoxelBlendDitherKey(DitherBase + FIntVector(X, Y, Z), DitherSeed));
 					if (LineSurface.HasBandAt(DepthBelowSurface))
 					{
 						MaterialID = static_cast<uint8>(LineSurface.BandMaterial);
@@ -585,7 +595,7 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 				{
 					// Legacy behavior: use world mode's material assignment
 					// The world mode takes its depth in uu
-					MaterialID = WorldMode.GetMaterialAtDepth(WorldPos, TerrainHeight, MaterialDepth * VoxelSize);
+					MaterialID = WorldMode.GetMaterialAtDepth(WorldPos, TerrainHeight, LayerDepth * VoxelSize);
 					if (LineSurface.HasBandAt(DepthBelowSurface))
 					{
 						MaterialID = static_cast<uint8>(LineSurface.BandMaterial);

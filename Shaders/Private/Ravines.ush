@@ -4,7 +4,8 @@
 // the height the valleys have carved (GpuApplyValleys, Valleys.ush), in the heightmap branch (GenerateVoxelDensity.usf).
 // Mirrors FVoxelChunkValleySegments::Apply's ravine fold (VoxelValleyCarve::RavineSegmentAt and FoldRavine,
 // VoxelChunkValleySegments.h) operation for operation: the CPU generator evaluates the same float4s, so GPU and CPU match
-// (VoxelWorlds.Generation.GPUvsCPURavineParity). Any change here must be mirrored there.
+// (VoxelWorlds.Generation.GPUvsCPURavineParity). Any change here must be mirrored there. The material a wall reads (D240)
+// mirrors VoxelValleyCarve::RavineWallShare and RavineMaterialShift the same way (GpuRavineMaterialShift).
 //
 // The loop's segment step (a piece's weight and floor) is a copy of the CPU's VoxelValleyCarve::RavineSegmentAt: the
 // valleys' segment step (GpuApplyValleys' in Valleys.ush, the CPU's SegmentAt) in XY, with one rule of the ravines' own:
@@ -35,13 +36,19 @@
  * the pieces' cuts, each its weight times how far the floor lies under the valleys' height (none where the floor is over
  * it), added to the valleys' height. Only ever a lowering. The caller leaves ground the valleys' sea rule kept as it is.
  *
+ * Also gives what a ravine column's material reads (D240): the ravines' cut and the weight of the piece whose cut is the
+ * deepest (VoxelValleyCarve::FoldRavine's five-argument form); the height is the same with or without them.
+ *
  * @param Offset The point in the list's frame: from the chunk's origin corner (its z is not read)
  * @param Carved The height with the valleys there (GpuApplyValleys)
+ * @param OutCut The ravines' cut, 0 or less (0 where no piece cuts)
+ * @param OutWeight The weight of the piece whose cut OutCut is, 0 with none
  * @return The height with the ravines
  */
-float GpuApplyRavines(float3 Offset, float Carved)
+float GpuApplyRavines(float3 Offset, float Carved, out float OutCut, out float OutWeight)
 {
     float RavineCut = 0.0f;
+    float RavineWeight = 0.0f;
     for (int Segment = 0; Segment < RavineSegmentCount; ++Segment)
     {
         // The piece's weight and floor: a copy of the CPU's VoxelValleyCarve::RavineSegmentAt; the two change together
@@ -72,8 +79,43 @@ float GpuApplyRavines(float3 Offset, float Carved)
         const float Weight = (1.0f - U * U * (3.0f - 2.0f * U)) * (r2.z + (r2.w - r2.z) * T);
         if (Weight > 0.0f)
         {
-            RavineCut = min(RavineCut, Weight * min(Floor - Carved, 0.0f));
+            const float Change = Weight * min(Floor - Carved, 0.0f);
+            // The weight of the piece whose cut is the deepest so far: a select, before the cut's own min, which stays as it was
+            RavineWeight = (Change < RavineCut) ? Weight : RavineWeight;
+            RavineCut = min(RavineCut, Change);
         }
     }
+    OutCut = RavineCut;
+    OutWeight = RavineWeight;
     return Carved + RavineCut;
+}
+
+/**
+ * The share of a ravine's open cut a wall's material depth takes (D240): 1 up to a weight of 0.75 (the wall), 0 at a
+ * weight of 1 (the floor), a smoothstep between (the wall's foot). A copy of the CPU's VoxelValleyCarve::RavineWallShare,
+ * operation for operation; the two change together.
+ *
+ * @param Weight The weight of the ravine piece whose cut is the deepest at the point (GpuApplyRavines' OutWeight)
+ * @return The share in [0, 1]
+ */
+float GpuRavineWallShare(float Weight)
+{
+    const float U = clamp((Weight - 0.75f) / 0.25f, 0.0f, 1.0f);
+    return 1.0f - U * U * (3.0f - 2.0f * U);
+}
+
+/**
+ * The depth, uu, a ravine column adds to the depth its material's layer is chosen by (D240): the part of the ravine's
+ * cut still open at the column's final height, times the wall's share. A copy of the CPU's
+ * VoxelValleyCarve::RavineMaterialShift, operation for operation; the two change together. Straight-line: no branch.
+ *
+ * @param Weight The weight of the piece whose cut is the deepest (GpuApplyRavines' OutWeight)
+ * @param RavineCut The ravines' cut, 0 or less (GpuApplyRavines' OutCut)
+ * @param Carved The height with the valleys, before the ravines
+ * @param FinalHeight The column's height after the ravines, the lines and the zones
+ * @return The depth to add, uu, 0 or more
+ */
+float GpuRavineMaterialShift(float Weight, float RavineCut, float Carved, float FinalHeight)
+{
+    return GpuRavineWallShare(Weight) * clamp(Carved - FinalHeight, 0.0f, -RavineCut);
 }

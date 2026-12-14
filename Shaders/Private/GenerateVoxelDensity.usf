@@ -531,7 +531,15 @@ static const int3 ReliefNoiseNeighbourOffsets[6] = { int3(1, 0, 0), int3(-1, 0, 
  *        minimum depth
  * @return The column's generated height (world Z)
  */
+#if VOXELGEN_RAVINES
+// The variant with ravines gives one more output:
+// @param OutRavineMaterialShift The depth, uu, the column's material layer adds on a ravine's wall (D240;
+//        GpuRavineMaterialShift from the column's height after the lines and the zones), 0 off a ravine and on its floor
+float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float OutErosion, out ConditioningLineSurface OutLineSurface,
+    out float OutRavineMaterialShift)
+#else
 float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float OutErosion, out ConditioningLineSurface OutLineSurface)
+#endif
 {
     // The column's world position (X and Y) and its offset from the chunk's origin corner, as MainCS forms a voxel's
     // (VoxelSize here is MainCS's EffectiveVoxelSize: MainCS sets that to VoxelSize on every path, generating at the base
@@ -643,10 +651,15 @@ float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float 
     }
 #if VOXELGEN_RAVINES
     // The ravines (the chunk's ravine pieces), cut into the valleys' height; not where the valleys' sea rule left the
-    // natural height under the sea as it is (FVoxelChunkValleyColumns::Apply returns it before either list).
+    // natural height under the sea as it is (FVoxelChunkValleyColumns::Apply returns it before either list). The valleys'
+    // height, the ravines' cut and the deepest piece's weight are kept for the wall's material (D240; the CPU's
+    // FVoxelChunkValleyColumns::ApplyKeepingRavine): a column no piece cuts keeps a cut of 0, so no shift.
+    const float RavineCarved = TerrainHeight;
+    float RavineCut = 0.0f;
+    float RavineWeight = 0.0f;
     if (RavineSegmentCount > 0 && !(NaturalHeight < ValleySeaLevel))
     {
-        TerrainHeight = GpuApplyRavines(Offset2D, TerrainHeight);
+        TerrainHeight = GpuApplyRavines(Offset2D, TerrainHeight, RavineCut, RavineWeight);
     }
 #endif
     // Terrain conditioning: the lines (the chunk's segment list, in the chunk's frame), then the zones. The lines also
@@ -662,6 +675,11 @@ float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float 
     {
         TerrainHeight = GpuApplyConditioning(ColumnPos.x, ColumnPos.y, TerrainHeight);
     }
+#if VOXELGEN_RAVINES
+    // After the lines and the zones: the part of the ravine's cut still open at the column's final height (D240; the
+    // CPU's FVoxelColumnHeights::RavineMaterialShift)
+    OutRavineMaterialShift = GpuRavineMaterialShift(RavineWeight, RavineCut, RavineCarved, TerrainHeight);
+#endif
     return TerrainHeight;
 }
 
@@ -720,7 +738,13 @@ void MainCS(
         float ContinentalnessValue;
         float ErosionValue;
         ConditioningLineSurface LineSurface;
+#if VOXELGEN_RAVINES
+        // With the depth a ravine's wall adds to the column's material layer (D240)
+        float RavineMaterialShift;
+        const float TerrainHeight = GpuHeightmapHeightAt(Column, ContinentalnessValue, ErosionValue, LineSurface, RavineMaterialShift);
+#else
         const float TerrainHeight = GpuHeightmapHeightAt(Column, ContinentalnessValue, ErosionValue, LineSurface);
+#endif
 
         // The density from the signed distance. With the steep-face density, near the surface, the distance over the
         // slope divisor of the column's four neighbours' heights (FVoxelColumnHeights' divisors), so across a steep face
@@ -790,8 +814,15 @@ void MainCS(
                 float NeighbourContinentalness;
                 float NeighbourErosion;
                 ConditioningLineSurface NeighbourLineSurface;
+#if VOXELGEN_RAVINES
+                // A neighbour's shift is not read
+                float NeighbourRavineMaterialShift;
+                NeighbourHeights[Neighbour] = GpuHeightmapHeightAt(Column + SlopeNeighbourOffsets[Neighbour], NeighbourContinentalness,
+                    NeighbourErosion, NeighbourLineSurface, NeighbourRavineMaterialShift);
+#else
                 NeighbourHeights[Neighbour] = GpuHeightmapHeightAt(Column + SlopeNeighbourOffsets[Neighbour], NeighbourContinentalness,
                     NeighbourErosion, NeighbourLineSurface);
+#endif
             }
         }
         // The height's gradient, the unclamped central difference (FVoxelColumnHeights::HeightGradients)
@@ -861,6 +892,12 @@ void MainCS(
             }
             Density = SignedDistanceToDensity(DensityDistance, EffectiveVoxelSize);
         }
+#if VOXELGEN_RAVINES
+        // The depth the biome's layers and the world mode's material are chosen by: the material depth, plus on a ravine
+        // the part of its cut still open over the column, scaled by the wall's share (D240; the CPU generator's LayerDepth).
+        // The caves, the ores and the height rules keep the material depth.
+        const float LayerDepth = MaterialDepth + RavineMaterialShift / EffectiveVoxelSize;
+#endif
 
         // The biome blend comes before the caves, as on the CPU: the caves read the dominant biome's cave scale and
         // minimum-depth override (the cave configuration's BiomeOverrides).
@@ -916,7 +953,11 @@ void MainCS(
         {
             // Underwater materials when the column's terrain is under the sea (GetBlendedMaterialWithWater)
             const bool bUnderwaterMaterial = bUnderwaterColumn && (EnableUnderwaterMaterials != 0);
+#if VOXELGEN_RAVINES
+            MaterialID = GpuBlendedMaterial(Blend, LayerDepth, bUnderwaterMaterial, BlendDitherBase + int3(VoxelCoord));
+#else
             MaterialID = GpuBlendedMaterial(Blend, MaterialDepth, bUnderwaterMaterial, BlendDitherBase + int3(VoxelCoord));
+#endif
 
             // Height-based material overrides (snow at peaks, rock at altitude, etc.)
             MaterialID = ApplyGpuHeightRules(MaterialID, WorldPos.z, MaterialDepth);
@@ -953,8 +994,15 @@ void MainCS(
         {
             // The world mode's depth, in uu: in the relief's band the depth under the relief's surface (the CPU's
             // GetMaterialAtDepth(MaterialDepth x VoxelSize))
+#if VOXELGEN_RAVINES
+            // ... and on a ravine's wall the layer depth's (the CPU's GetMaterialAtDepth(LayerDepth x VoxelSize)); a column
+            // with no shift keeps the vertical depth's form
+            MaterialID = (bInReliefBand || RavineMaterialShift > 0.0f) ? GetMaterialForInfinitePlaneAtDepth(LayerDepth * EffectiveVoxelSize, EffectiveVoxelSize)
+                : GetMaterialForInfinitePlane(WorldPos.z, TerrainHeight, EffectiveVoxelSize);
+#else
             MaterialID = bInReliefBand ? GetMaterialForInfinitePlaneAtDepth(MaterialDepth * EffectiveVoxelSize, EffectiveVoxelSize)
                 : GetMaterialForInfinitePlane(WorldPos.z, TerrainHeight, EffectiveVoxelSize);
+#endif
             if (LineSurface.BandMaterial >= 0 && DepthBelowSurface < LineSurface.BandDepth)
             {
                 MaterialID = (uint)LineSurface.BandMaterial;

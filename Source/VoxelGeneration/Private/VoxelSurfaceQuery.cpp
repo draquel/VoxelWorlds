@@ -15,10 +15,29 @@
 #include "VoxelBiomeBlendDither.h"
 #include "VoxelTerrainShape.h"
 #include "VoxelRelief3D.h"
+#include "VoxelValleyNetwork.h"
+#include "VoxelGeneration.h"
+#include "Misc/ScopeLock.h"
 #include "VoxelGenerationShared.ush"
 
 namespace
 {
+	/**
+	 * The depth, in voxels, a ravine's wall adds at a heightmap surface to the depth its material layer is chosen by
+	 * (D240): the network's GetRavineMaterialShiftAt from the natural height it carves (its ground's) and the generated
+	 * height there, over the voxel size, as the chunk's columns add it. 0 on a world without ravines.
+	 * @param WorldMode A heightmap world mode
+	 * @param WorldX, WorldY The column
+	 * @param SurfaceHeight The column's generated height (the conditioning applied)
+	 * @param VoxelSize The voxel size
+	 * @return The depth to add, in voxels: 0 off a ravine, on its floor and on a world without ravines
+	 */
+	float RavineLayerShiftVoxels(const IVoxelWorldMode& WorldMode, float WorldX, float WorldY, float SurfaceHeight, float VoxelSize)
+	{
+		const TSharedPtr<const FVoxelValleyNetwork> Ravines = FVoxelSurfaceQuery::GetRavineNetwork(WorldMode);
+		return Ravines.IsValid() ? FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Ravines, WorldX, WorldY, SurfaceHeight, VoxelSize) : 0.0f;
+	}
+
 	/** The natural height at a heightmap (X, Y), as the modes sample it (the X and Y floats). */
 	FORCEINLINE float NaturalHeight(const IVoxelWorldMode& WorldMode, float WorldX, float WorldY, const FVoxelNoiseParams& NoiseParams)
 	{
@@ -153,6 +172,46 @@ namespace
 		}
 		return FInfinitePlaneWorldMode::SignedDistanceToDensity(Field, VoxelSize);
 	}
+}
+
+TSharedPtr<const FVoxelValleyNetwork> FVoxelSurfaceQuery::GetRavineNetwork(const IVoxelWorldMode& WorldMode)
+{
+	if (WorldMode.GetWorldModeType() == EWorldMode::SphericalPlanet)
+	{
+		return nullptr;
+	}
+	TSharedPtr<const FVoxelValleyNetwork> Valleys = WorldMode.GetValleyNetwork();
+	if (!Valleys.IsValid() || !Valleys->HasRavines())
+	{
+		return nullptr;
+	}
+	if (!Valleys->GetGround().Height)
+	{
+		// The shift reads the natural height the network carves (its ground's): without one the readers' walls read the
+		// surface's layers while the chunks' read the ground's. Said once per network, not once per sample.
+		static FCriticalSection WarnedLock;
+		static TArray<TWeakPtr<const FVoxelValleyNetwork>> Warned;
+		FScopeLock Lock(&WarnedLock);
+		Warned.RemoveAll([](const TWeakPtr<const FVoxelValleyNetwork>& Network) { return !Network.IsValid(); });
+		if (!Warned.ContainsByPredicate([&Valleys](const TWeakPtr<const FVoxelValleyNetwork>& Network) { return Network.Pin() == Valleys; }))
+		{
+			Warned.Add(Valleys);
+			UE_LOG(LogVoxelGeneration, Warning,
+				TEXT("A valley network with ravines has no ground height function: the surface query's readers (the map, the far field, the trees) read a ravine wall's material at the surface's layers, not the ground's (D240)"));
+		}
+		return nullptr;
+	}
+	return Valleys;
+}
+
+float FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(const FVoxelValleyNetwork& Ravines, float WorldX, float WorldY, float SurfaceHeight, float VoxelSize)
+{
+	if (VoxelSize <= 0.0f || !Ravines.GetGround().Height)
+	{
+		return 0.0f;
+	}
+	const double Natural = Ravines.GetGround().Height(WorldX, WorldY);
+	return Ravines.GetRavineMaterialShiftAt(WorldX, WorldY, Natural, SurfaceHeight) / VoxelSize;
 }
 
 void FVoxelSurfaceQuery::SampleHeightmapClimate(
@@ -319,9 +378,10 @@ void FVoxelSurfaceQuery::QuerySurfaceConditionsAt(
 	if (WorldMode.GetWorldModeType() != EWorldMode::SphericalPlanet)
 	{
 		const FColumnWater Over = WaterOver(Water, Surface.Position);
-		QuerySurfaceConditions(static_cast<float>(Surface.Position.X), static_cast<float>(Surface.Position.Y),
-			static_cast<float>(Surface.Position.Z), VoxelSize, BiomeSnapshot, NoiseParams.Seed,
-			Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level), OutSurfaceMaterial, OutBiomeID, Conditioning);
+		const float X = static_cast<float>(Surface.Position.X), Y = static_cast<float>(Surface.Position.Y), Z = static_cast<float>(Surface.Position.Z);
+		QuerySurfaceConditions(X, Y, Z, VoxelSize, BiomeSnapshot, NoiseParams.Seed,
+			Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level), OutSurfaceMaterial, OutBiomeID, Conditioning,
+			0.0f, RavineLayerShiftVoxels(WorldMode, X, Y, Z, VoxelSize));
 		return;
 	}
 	const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(WorldMode);
@@ -334,6 +394,7 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMixAt(
 	const IVoxelWorldMode& WorldMode,
 	const FVoxelTerrainSurfacePoint& Surface,
 	float Continentalness,
+	float VoxelSize,
 	const FVoxelNoiseParams& NoiseParams,
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
 	const FVoxelWaterLevels& Water,
@@ -342,9 +403,10 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMixAt(
 	if (WorldMode.GetWorldModeType() != EWorldMode::SphericalPlanet)
 	{
 		const FColumnWater Over = WaterOver(Water, Surface.Position);
-		return QuerySurfaceMaterialMix(static_cast<float>(Surface.Position.X), static_cast<float>(Surface.Position.Y),
-			static_cast<float>(Surface.Position.Z), BiomeSnapshot, NoiseParams.Seed, Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level),
-			Conditioning);
+		const float X = static_cast<float>(Surface.Position.X), Y = static_cast<float>(Surface.Position.Y), Z = static_cast<float>(Surface.Position.Z);
+		// A ravine's wall reads the depth under the ground it was cut from, as QuerySurfaceConditionsAt's material (D240)
+		return QuerySurfaceMaterialMix(X, Y, Z, BiomeSnapshot, NoiseParams.Seed, Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level),
+			Conditioning, nullptr, 0.0f, 0.0f, RavineLayerShiftVoxels(WorldMode, X, Y, Z, VoxelSize));
 	}
 	const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(WorldMode);
 	const FVector Direction = FSphericalPlanetWorldMode::GetDirectionFromCenter(Surface.Position, Planet.GetPlanetParams().PlanetCenter);
@@ -366,6 +428,10 @@ uint8 FVoxelSurfaceQuery::QueryMapSurfaceMaterial(
 	const FVoxelNoiseParams& FallbackMoistureNoise)
 {
 	const bool bPlanet = WorldMode.GetWorldModeType() == EWorldMode::SphericalPlanet;
+	// A ravine's wall on a heightmap world: the depth its material layer is chosen by, as generation's (D240), from the
+	// surface's world Z (a heightmap's altitude is measured from the sea level)
+	const float LayerShiftVoxels = bPlanet ? 0.0f
+		: RavineLayerShiftVoxels(WorldMode, static_cast<float>(Position.X), static_cast<float>(Position.Y), static_cast<float>(Position.Z), VoxelSize);
 	uint8 MaterialID = 0;
 	if (bUseBiomes && BiomeSnapshot.bIsValid)
 	{
@@ -383,7 +449,7 @@ uint8 FVoxelSurfaceQuery::QueryMapSurfaceMaterial(
 			QuerySurfaceConditions(
 				static_cast<float>(Position.X), static_cast<float>(Position.Y), SurfaceAltitude, VoxelSize,
 				BiomeSnapshot, NoiseParams.Seed, Over.bWater, static_cast<float>(Over.Level),
-				MaterialID, BiomeID, Conditioning);
+				MaterialID, BiomeID, Conditioning, 0.0f, LayerShiftVoxels);
 		}
 		return MaterialID;
 	}
@@ -405,15 +471,15 @@ uint8 FVoxelSurfaceQuery::QueryMapSurfaceMaterial(
 			Moisture = FVoxelCPUNoiseGenerator::FBM3D(BiomeSamplePos, FallbackMoistureNoise);
 		}
 		const FBiomeBlend Blend = FVoxelBiomeRegistry::GetBiomeBlend(Temperature, Moisture, 0.15f);
-		MaterialID = FVoxelBiomeRegistry::GetBlendedMaterial(Blend, 0.0f,
+		MaterialID = FVoxelBiomeRegistry::GetBlendedMaterial(Blend, LayerShiftVoxels,
 			FVoxelBlendDitherKey(FVoxelBiomeBlendDither::KeyAt(Position, VoxelSize), NoiseParams.Seed));
 	}
 	else
 	{
-		// Legacy: the world mode's hardcoded material by depth (the surface's at depth 0).
+		// Legacy: the world mode's hardcoded material by depth (the surface's at depth 0, a ravine wall's shifted), in uu.
 		MaterialID = WorldMode.GetMaterialAtDepth(Position,
 			bPlanet ? static_cast<float>(static_cast<const FSphericalPlanetWorldMode&>(WorldMode).GetPlanetParams().PlanetRadius + SurfaceAltitude) : SurfaceAltitude,
-			0.0f);
+			LayerShiftVoxels * VoxelSize);
 	}
 	// A conditioning line's band, as the generators' fallback and legacy pipelines write it over their material.
 	if (HasLines(Conditioning))
@@ -839,16 +905,19 @@ namespace
 	 * dithered at the surface's voxel (G39), the height rules applied; a conditioning line's band is the caller's.
 	 * Generation reads a relief voxel's material at the depth under the relief's surface, deep on an underside, with the
 	 * voxel's own Z for the height rules: the depth at the surface's Z is that voxel. One body for QuerySurfaceConditions
-	 * and QuerySurfaceMaterialMix's material at a depth, so the two read the same bits from one blend.
+	 * and QuerySurfaceMaterialMix's material at a depth, so the two read the same bits from one blend. A ravine's wall
+	 * adds LayerShiftVoxels to the depth the layers are chosen by, not to the height rules' (D240), as generation does.
 	 */
 	uint8 BlendMaterialAtDepth(const FVoxelBiomeSnapshot& BiomeSnapshot, const FBiomeBlend& Blend, float WorldX, float WorldY,
-		float TerrainHeight, float VoxelSize, int32 WorldSeed, bool bEnableWaterLevel, float WaterLevel, float MaterialDepthVoxels)
+		float TerrainHeight, float VoxelSize, int32 WorldSeed, bool bEnableWaterLevel, float WaterLevel, float MaterialDepthVoxels,
+		float LayerShiftVoxels)
 	{
 		const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(FVector(WorldX, WorldY, TerrainHeight), VoxelSize), WorldSeed);
 		const bool bIsUnderwater = bEnableWaterLevel && TerrainHeight < WaterLevel;
+		const float LayerDepth = LayerShiftVoxels != 0.0f ? MaterialDepthVoxels + LayerShiftVoxels : MaterialDepthVoxels;
 		const uint8 Material = bIsUnderwater
-			? BiomeSnapshot.GetBlendedMaterialWithWater(Blend, MaterialDepthVoxels, TerrainHeight, WaterLevel, Dither)
-			: BiomeSnapshot.GetBlendedMaterial(Blend, MaterialDepthVoxels, Dither);
+			? BiomeSnapshot.GetBlendedMaterialWithWater(Blend, LayerDepth, TerrainHeight, WaterLevel, Dither)
+			: BiomeSnapshot.GetBlendedMaterial(Blend, LayerDepth, Dither);
 		// Height material rules (snow on peaks, etc.)
 		return BiomeSnapshot.ApplyHeightMaterialRules(Material, TerrainHeight, MaterialDepthVoxels);
 	}
@@ -861,7 +930,8 @@ void FVoxelSurfaceQuery::QuerySurfaceConditions(
 	bool bEnableWaterLevel, float WaterLevel,
 	uint8& OutSurfaceMaterial, uint8& OutBiomeID,
 	const FVoxelConditioning* Conditioning,
-	float MaterialDepthVoxels)
+	float MaterialDepthVoxels,
+	float LayerShiftVoxels)
 {
 	OutSurfaceMaterial = 0;
 	OutBiomeID = 0;
@@ -887,7 +957,7 @@ void FVoxelSurfaceQuery::QuerySurfaceConditions(
 
 	// The surface voxel's material at its material depth (0: the surface's own), the height rules applied
 	OutSurfaceMaterial = BlendMaterialAtDepth(BiomeSnapshot, Blend, WorldX, WorldY, TerrainHeight, VoxelSize, WorldSeed, bEnableWaterLevel,
-		WaterLevel, MaterialDepthVoxels);
+		WaterLevel, MaterialDepthVoxels, LayerShiftVoxels);
 
 	// A conditioning line's band, after the height rules, as generation writes it.
 	if (HasLines(Conditioning))
@@ -926,7 +996,7 @@ FVoxelSurfaceSample FVoxelSurfaceQuery::SampleSurface(
 			Sample.Normal = FVector(Top.Normal).GetSafeNormal();
 			Sample.SlopeDegrees = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Top.Normal.Z, -1.0f, 1.0f)));
 			QuerySurfaceConditions(WorldX, WorldY, Top.Z, VoxelSize, BiomeSnapshot, WorldSeed, bEnableWaterLevel, WaterLevel,
-				Sample.MaterialID, Sample.BiomeID, Conditioning);
+				Sample.MaterialID, Sample.BiomeID, Conditioning, 0.0f, RavineLayerShiftVoxels(WorldMode, WorldX, WorldY, Top.Height, VoxelSize));
 			Sample.Altitude = WorldMode.GetAltitude(Sample.Position);
 			return Sample;
 		}
@@ -956,10 +1026,11 @@ FVoxelSurfaceSample FVoxelSurfaceQuery::SampleSurface(
 	Sample.SlopeDegrees = FMath::RadiansToDegrees(FMath::Atan(GradientMag));
 	Sample.Normal = FVector(-DX, -DY, 1.0f).GetSafeNormal();
 
+	// A ravine's wall reads the depth under the ground it was cut from, as generation does (D240)
 	QuerySurfaceConditions(
 		WorldX, WorldY, CentreHeight, VoxelSize,
 		BiomeSnapshot, WorldSeed, bEnableWaterLevel, WaterLevel,
-		Sample.MaterialID, Sample.BiomeID, Conditioning);
+		Sample.MaterialID, Sample.BiomeID, Conditioning, 0.0f, RavineLayerShiftVoxels(WorldMode, WorldX, WorldY, CentreHeight, VoxelSize));
 
 	Sample.Position = FVector(WorldX, WorldY, CentreHeight);
 	Sample.Altitude = WorldMode.GetAltitude(Sample.Position);
@@ -1156,7 +1227,8 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 	int32 WorldSeed,
 	bool bEnableWaterLevel, float WaterLevel,
 	const FVoxelConditioning* Conditioning,
-	uint8* OutMaterialAtDepth, float MaterialDepthVoxels, float VoxelSize)
+	uint8* OutMaterialAtDepth, float MaterialDepthVoxels, float VoxelSize,
+	float LayerShiftVoxels)
 {
 	FVoxelSurfaceMaterialMix Mix;
 	if (!BiomeSnapshot.bIsValid)
@@ -1209,7 +1281,7 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 		// QuerySurfaceConditions' material at the depth, from this blend (the same climate, so the same blend): the band
 		// over it where one lies, as there
 		*OutMaterialAtDepth = bBand ? Band : BlendMaterialAtDepth(BiomeSnapshot, Blend, WorldX, WorldY, TerrainHeight, VoxelSize, WorldSeed,
-			bEnableWaterLevel, WaterLevel, MaterialDepthVoxels);
+			bEnableWaterLevel, WaterLevel, MaterialDepthVoxels, LayerShiftVoxels);
 	}
 	if (bBand)
 	{
@@ -1218,9 +1290,11 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 	}
 
 	// The blend's surface materials and shares, height rules applied to each, merged per material (as the planet's mix).
+	// The layers are read at the surface's depth, 0, or a ravine wall's under the ground it was cut from (D240); the
+	// height rules at the surface's.
 	uint8 Materials[MAX_BIOME_BLEND];
 	float Shares[MAX_BIOME_BLEND];
-	const int32 Num = BiomeSnapshot.GetBlendedMaterialShares(Blend, 0.0f, bEnableWaterLevel, TerrainHeight, WaterLevel, Materials, Shares);
+	const int32 Num = BiomeSnapshot.GetBlendedMaterialShares(Blend, LayerShiftVoxels, bEnableWaterLevel, TerrainHeight, WaterLevel, Materials, Shares);
 	uint8 Merged[MAX_BIOME_BLEND];
 	float MergedShares[MAX_BIOME_BLEND];
 	int32 MergedNum = 0;

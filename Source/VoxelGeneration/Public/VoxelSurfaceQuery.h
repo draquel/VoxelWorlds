@@ -11,6 +11,7 @@ struct FVoxelBiomeSnapshot;
 struct FVoxelNoiseParams;
 class IVoxelWorldMode;
 class FSphericalPlanetWorldMode;
+class FVoxelValleyNetwork;
 class UVoxelCaveConfiguration;
 
 /**
@@ -198,9 +199,13 @@ public:
 	 * on average, for the far field). Heightmap modes: QuerySurfaceMaterialMix at the point's (X, Y, Z); a planet:
 	 * QueryPlanetSurfaceMaterialMixAt along its direction.
 	 *
+	 * A ravine's wall on a heightmap world reads its layers at the depth under the ground it was cut from, as
+	 * QuerySurfaceConditionsAt's material does (D240).
+	 *
 	 * @param WorldMode World mode
 	 * @param Surface The surface point
 	 * @param Continentalness On a planet, what GetGeneratedSurface returned for it; ignored elsewhere
+	 * @param VoxelSize Voxel size (the biomes' layers are measured in voxels: a ravine wall's depth is divided by it)
 	 * @param NoiseParams Terrain noise
 	 * @param BiomeSnapshot Value-captured biome data
 	 * @param Water The world's water levels, sampled at the position
@@ -211,6 +216,7 @@ public:
 		const IVoxelWorldMode& WorldMode,
 		const FVoxelTerrainSurfacePoint& Surface,
 		float Continentalness,
+		float VoxelSize,
 		const FVoxelNoiseParams& NoiseParams,
 		const FVoxelBiomeSnapshot& BiomeSnapshot,
 		const FVoxelWaterLevels& Water,
@@ -439,6 +445,32 @@ public:
 		const FVoxelWaterLevels& Water,
 		double GridOriginZ);
 
+	// ==================== A ravine's wall (D240) ====================
+
+	/**
+	 * The valley network whose ravines a heightmap world's surface material reads (a ravine's wall shows the ground's
+	 * layers, D240): the world mode's network where it has ravines. A reader that takes its own depth (the far field, the
+	 * tree injector) asks once and passes GetRavineLayerShiftVoxels' value where it is set, nothing where it is null.
+	 *
+	 * @param WorldMode World mode
+	 * @return The network; null on a planet and on a world without valleys or without ravines
+	 */
+	static TSharedPtr<const FVoxelValleyNetwork> GetRavineNetwork(const IVoxelWorldMode& WorldMode);
+
+	/**
+	 * The depth, in voxels, a ravine's wall adds at a heightmap surface to the depth its material layer is chosen by
+	 * (D240): FVoxelValleyNetwork::GetRavineMaterialShiftAt from the natural height it carves (its ground's) and the
+	 * surface's height, over the voxel size, as a chunk's columns add it (FVoxelColumnHeights::RavineMaterialShift).
+	 *
+	 * @param Ravines The network (GetRavineNetwork)
+	 * @param WorldX World X of the column
+	 * @param WorldY World Y of the column
+	 * @param SurfaceHeight The column's generated height (the conditioning applied)
+	 * @param VoxelSize Voxel size
+	 * @return The depth to add, in voxels: 0 off a ravine, on its floor and under the sea
+	 */
+	static float GetRavineLayerShiftVoxels(const FVoxelValleyNetwork& Ravines, float WorldX, float WorldY, float SurfaceHeight, float VoxelSize);
+
 	// ==================== Heightmap (Z-up) forms ====================
 
 	/** Terrain surface Z at a world X,Y: the natural surface (IVoxelWorldMode::GetSurfaceOnUpLine) in a heightmap mode. */
@@ -484,6 +516,8 @@ public:
 	 *        voxel at the surface: 0, the surface's own material; the relief's underside depth
 	 *        (VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS) gives what generation writes on a relief's underside or a rock face
 	 *        there (FVoxelRelief3D::MaterialDepthVoxels). The line's band reads the vertical depth, 0, as generation's does
+	 * @param LayerShiftVoxels The depth, in voxels, added to MaterialDepthVoxels for the biomes' layers alone (not the
+	 *        height rules): a ravine's wall's (D240; FVoxelValleyNetwork::GetRavineMaterialShiftAt over the voxel size), 0 elsewhere
 	 */
 	static void QuerySurfaceConditions(
 		float WorldX, float WorldY, float TerrainHeight, float VoxelSize,
@@ -492,7 +526,8 @@ public:
 		bool bEnableWaterLevel, float WaterLevel,
 		uint8& OutSurfaceMaterial, uint8& OutBiomeID,
 		const struct FVoxelConditioning* Conditioning = nullptr,
-		float MaterialDepthVoxels = 0.0f);
+		float MaterialDepthVoxels = 0.0f,
+		float LayerShiftVoxels = 0.0f);
 
 	/**
 	 * Convenience: sample everything (height, normal, slope, material, biome) at a world X,Y.
@@ -629,6 +664,8 @@ public:
 	 *        climate sampled once)
 	 * @param MaterialDepthVoxels The depth OutMaterialAtDepth reads, in voxels (QuerySurfaceConditions' MaterialDepthVoxels)
 	 * @param VoxelSize Voxel size, for OutMaterialAtDepth's dither key (QuerySurfaceConditions' VoxelSize)
+	 * @param LayerShiftVoxels The depth, in voxels, added for the biomes' layers alone (not the height rules), to the mix's
+	 *        depth 0 and to OutMaterialAtDepth's: a ravine's wall's (D240; GetRavineLayerShiftVoxels), 0 elsewhere
 	 * @return The mix (material 0 and weight 0 when the snapshot is invalid)
 	 */
 	static FVoxelSurfaceMaterialMix QuerySurfaceMaterialMix(
@@ -637,7 +674,8 @@ public:
 		int32 WorldSeed,
 		bool bEnableWaterLevel, float WaterLevel,
 		const struct FVoxelConditioning* Conditioning = nullptr,
-		uint8* OutMaterialAtDepth = nullptr, float MaterialDepthVoxels = 0.0f, float VoxelSize = 0.0f);
+		uint8* OutMaterialAtDepth = nullptr, float MaterialDepthVoxels = 0.0f, float VoxelSize = 0.0f,
+		float LayerShiftVoxels = 0.0f);
 
 	/**
 	 * Everything at the analytic surface on the local up-line through a position, in any world mode (spherical SP-A3):

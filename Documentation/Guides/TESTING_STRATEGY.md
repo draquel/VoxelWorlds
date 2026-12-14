@@ -82,7 +82,8 @@ without running them:
 | `VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity` | GPU generation (the steep-face density: the density shader's neighbour heights and slope divisor against the CPU's) | yes |
 | `VoxelWorlds.Generation.GPUvsCPURelief3DParity` | GPU generation (the 3D relief: the density shader's relief field, its gradient, the keep table and the two depths against the CPU's, on nine cases: the plain relief, the region mask, a zone and a line, a valley, a lake, caves under water, the same with the slope weight, the island, the shaped field) | yes |
 | `VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity` | GPU generation (relief per region: the fine bake, the erosion field's terms, the shape curve and its weight, a biome's erosion range in the density shader against the CPU's, on 20 cases, a planet's that ignores them among them, and six of VoxelDemo's terrain with every setting off, whose lines are the base's) | yes |
-| `VoxelWorlds.Generation.GPUvsCPURavineParity` | GPU generation (the ravines' cut in the density shader's variant with ravines against the CPU's, on ten ravine cases: a floor, a wall, a head in its taper, an end, a tile's border, a valley's side, the island, the 3D relief, relief per region, far from the origin; and six of VoxelDemo's terrain without ravines, whose lines are `GPUvsCPUTerrainRegionsParity`'s) | yes |
+| `VoxelWorlds.Generation.GPUvsCPURavineParity` | GPU generation (the ravines' cut in the density shader's variant with ravines against the CPU's, on ten ravine cases: a floor, a wall, a head in its taper, an end, a tile's border, a valley's side, the island, the 3D relief, relief per region, far from the origin; since T4c a wall's material with three biome layers, `wall_layers`; and six of VoxelDemo's terrain without ravines, whose lines are `GPUvsCPUTerrainRegionsParity`'s) | yes |
+| `VoxelWorlds.Generation.GPUvsCPURavineBrookParity` | GPU generation (a brook the hydrology lays down a ravine's wall and onto its floor, its bed among the chunk's lines and its body among its water levels, in the density shader's variant with ravines against the CPU's: a chunk across the wall and one on the floor, at LOD 0/1/2) | yes |
 | `VoxelWorlds.Rendering.Crossfade.SwapReachesProxy` | a scene proxy | yes |
 | `VoxelWorlds.Rendering.RayTracing.ChunkGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not allowed) | yes |
 | `VoxelWorlds.Rendering.RayTracing.FarFieldGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not enabled) | yes |
@@ -140,16 +141,18 @@ GPU against the CPU:
    `Rendering.ChunkPrimitives.FittedCards` that also run headless, and the game module's two replication tests (a
    dedicated server and a client in PIE: `Replication.Framework`, the framework plugins' flows, and
    `Replication.TerrainBase`, a pawn on voxel terrain on `VoxelDemo`, G215), **30 results** at the hydrology plan's
-   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **47**
-   since the terrain variety plan's T4b added `Generation.GPUvsCPURavineParity` (46 since its T3 added
-   `Generation.GPUvsCPUTerrainRegionsParity`)
+   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **48**
+   since the terrain variety plan's T4c added `Generation.GPUvsCPURavineBrookParity` (47 since its T4b added
+   `Generation.GPUvsCPURavineParity`, 46 since its T3 added `Generation.GPUvsCPUTerrainRegionsParity`)
    (29 before the water bodies' parity test, 28 before `Replication.TerrainBase`, 27 before the conditioning lines' parity test, 19 before F3.3's `Rendering.RayTracing.ChunkGeometry`, 20 before G121's `Rendering.RayTracing.FarFieldGeometry`, 21 before G116's three `Rendering.ChunkPrimitives` tests, 24 before step 4's, 25 before the fitted cards', 26 before the climate shaping's),
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's T4b `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-13_t4b.txt` in the parent repository
-   (408 lines: T3's 360 and `GPUvsCPURavineParity`'s 48, 16 cases at three LODs, which today give one result per case,
-   the same crc at each: G382). The lines cover their own
+   variety plan's T4c `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-14_t4c.txt` in the parent repository
+   (417 lines: T3's 360, `GPUvsCPURavineParity`'s 51, 17 cases at three LODs, which today give one result per case,
+   the same crc at each: G382, and `GPUvsCPURavineBrookParity`'s 6; T4b's record,
+   `gpu_parity_lines_2026-12-13_t4b.txt`, had 408, and T4c's wall material moved the GPU crc of its 30 ravine lines
+   alone). The lines cover their own
    cases only. In T3 the code of the region terms moved VoxelDemo's GPU density by one step in a few voxels with every
    setting off. The parity lines passed, and VoxelDemo's scatter digest (`digest_gate.py`) caught it. That test's
    `off_demo` cases now hold the chunks that moved. At the hydrology plan's H2
@@ -220,7 +223,19 @@ threads (`Ravines.Regions`), the seeds, the line's shape and its least chord, th
 (`Ravines.Slab`), no new standing water (`Ravines.NoNewPit`, with the flood measure's own test), the relief's weight,
 and the floor along the line (`Ravines.FloorFollowsLine`, `Ravines.StraightChain`, `Ravines.RowsNotValleys`). A test
 that walks ravines fails as vacuous when its window holds fewer than 20 kept ravines. The extra digest's case
-`ravines` (`VoxelWorlds.Generation.DigestExtra`) holds a ravine world's chunks.
+`ravines` (`VoxelWorlds.Generation.DigestExtra`) holds a ravine world's chunks (T4c's wall material changed its
+digest, the only case that moved).
+
+The readers at a ravine (the terrain variety plan's T4c) are tested headless by the network's reads
+(`Generation.Ravines.FindAt`, `.Line`, `.Meets`, over a made world's kept ravines and two tilings), the wall's material
+(`Generation.Ravines.WallShift`: the share and the shift; `.WallMaterial`: a deep ravine's wall voxels read stone and its
+floor and a filled zone grass on the CPU, a chunk no piece reaches unchanged; `.WallMaterialQuery`: the surface
+query's material is the chunk's top voxel's over the ravine; `VoxelStreaming`'s `.WallMaterialReaders`: the far field's
+and the tree injector's too), the brooks (`Generation.Hydrology.Ravines.*`, `Generation.RiverProfile.Zones` and
+`.ZonedBanks`, `Core.WaterLevels.ReachSteep`, `Streaming.Hydrology.RavineSurvey`; `WATER_SYSTEM.md`, "Brooks at a
+ravine"), the POIs (`POI.Placement.Ravines`, in `VoxelWorldPOI`) and the swimmer at a steep stretch
+(`VoxelCharacter.Water.Steep.Rule`, `.Plane`). `Generation.Hydrology.Ravines.Reaches` takes about 22 s of the suite
+(three seeds over 12 by 12 km).
 
 Relief per region (the terrain variety plan's T3) is tested headless by `VoxelWorlds.Generation.TerrainRegions.*` (the
 height's terms, the bounds, the copies of the height agreeing, a planet ignoring the settings, the fingerprint),

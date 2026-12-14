@@ -137,7 +137,7 @@ bool FVoxelRavineFingerprintTest::RunTest(const FString& Parameters)
 	// Ravines on: a term of their own after the valleys', and the valleys' term does not move
 	Valleys->Settings.bEnableRavines = true;
 	const FString RavineTerm = FVoxelValleyNetwork::GetRavineFingerprintTerm(*Config);
-	TestTrue(TEXT("the ravine term starts Ravines=1:"), RavineTerm.StartsWith(TEXT("Ravines=1:")));
+	TestTrue(TEXT("the ravine term starts Ravines=2:"), RavineTerm.StartsWith(TEXT("Ravines=2:")));
 	TestEqual(TEXT("the valleys' term is unchanged"), FVoxelValleyNetwork::GetFingerprintTerm(*Config), ValleyTerm);
 	const FVoxelWorldFingerprint On = FVoxelWorldModeFactory::MakeFingerprint(*Config);
 	TestTrue(TEXT("the shape holds the ravine term"), On.Shape.Contains(RavineTerm));
@@ -810,6 +810,8 @@ bool FVoxelRavineOffTest::RunTest(const FString& Parameters)
 		}
 	}
 	TestEqual(TEXT("ravines off: the 9 tiles are empty"), OffRavines, 0);
+	TestTrue(TEXT("ravines off: two tiles asked for are one shared empty tile"),
+		&Off->GetRavineTile(FIntPoint(0, 0)).Get() == &Off->GetRavineTile(FIntPoint(5, -3)).Get());
 	TArray<FVoxelValleySegment> Gathered;
 	Off->GatherRavineSegments(FBox2D(FVector2D(-1000000.0), FVector2D(1000000.0)), Gathered);
 	TestEqual(TEXT("ravines off: the gather returns nothing"), Gathered.Num(), 0);
@@ -2707,6 +2709,776 @@ bool FVoxelRavineTimingTest::RunTest(const FString& Parameters)
 	UE_LOG(LogTemp, Display, TEXT("%s"), *Line);
 	AddInfo(Line);
 	TestTrue(TEXT("the ravines change the chunks' voxels"), Changed > 0);
+	return true;
+}
+
+namespace VoxelRavineReadTest
+{
+	using namespace VoxelRavineTest;
+
+	/** @return The distance in XY from a point to a ravine's pieces (the nearest place on the pieces) */
+	double DistanceToRavine(const FKept& Kept, const FVector2D& P)
+	{
+		double Nearest = TNumericLimits<double>::Max();
+		for (const FVoxelValleySegment& Piece : Kept.Pieces)
+		{
+			const FVector2D Closest = FMath::ClosestPointOnSegment2D(P, FVector2D(Piece.A), FVector2D(Piece.B));
+			Nearest = FMath::Min(Nearest, FVector2D::Distance(P, Closest));
+		}
+		return Nearest;
+	}
+
+	/** @return The point a distance to the left of a piece's middle, in XY (left of A to B); zero vector for a piece with no length */
+	FVector SideOfMiddle(const FVoxelValleySegment& Piece, double Distance)
+	{
+		const FVector2D Along = FVector2D(Piece.B - Piece.A).GetSafeNormal();
+		const FVector2D Middle = 0.5 * FVector2D(Piece.A + Piece.B);
+		const FVector2D Side = Middle + FVector2D(-Along.Y, Along.X) * Distance;
+		return Along.IsNearlyZero() ? FVector::ZeroVector : FVector(Side.X, Side.Y, 0.0);
+	}
+
+	/** @return Whether a point lies in the window's inner part, clear of the ravines seeded outside the window that could reach it */
+	bool InInterior(const FVoxelValleyNetwork& Network, const FVector& P)
+	{
+		const double Limit = (WindowCells - 8) * Network.GetLattice().GetCellSize();
+		return FMath::Abs(P.X) < Limit && FMath::Abs(P.Y) < Limit;
+	}
+
+	/** @return Whether two answers are the same ravine and place, to a micro-unit */
+	bool SameAnswer(const FVoxelRavineAt& A, const FVoxelRavineAt& B)
+	{
+		return A.Seed == B.Seed && A.Place == B.Place && FMath::IsNearlyEqual(A.Arc, B.Arc, 1e-6) && FMath::IsNearlyEqual(A.Offset, B.Offset, 1e-6)
+			&& FMath::IsNearlyEqual(A.Floor, B.Floor, 1e-6) && FMath::IsNearlyEqual(A.Length, B.Length, 1e-6);
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineFindAtTest,
+	"VoxelWorlds.Generation.Ravines.FindAt",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineFindAtTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using namespace VoxelRavineReadTest;
+	const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+	const TSharedRef<FVoxelValleyNetwork> Four = MakeRavineNetwork(4);
+	FVoxelValleySettings OffSettings = MakeRavineSettings(8, 0.5f);
+	OffSettings.bEnableRavines = false;
+	const TSharedRef<FVoxelValleyNetwork> Off = MakeShared<FVoxelValleyNetwork>(OffSettings, MakeHillsGround());
+	const TMap<FIntPoint, FKept> All = RavinesBySeed(*Network);
+	if (!TestTrue(FString::Printf(TEXT("the window holds 20 kept ravines or more (%d)"), All.Num()), All.Num() >= 20))
+	{
+		return false;
+	}
+	TArray<const FKept*> Ordered;
+	for (const TPair<FIntPoint, FKept>& Pair : All)
+	{
+		Ordered.Add(&Pair.Value);
+	}
+	Ordered.Sort([](const FKept& P, const FKept& Q) { return SeedLess(P.Ravine.Seed, Q.Ravine.Seed); });
+
+	int32 Middles = 0, Walls = 0, Outside = 0, Tilings = 0, Wrong = 0;
+	auto Report = [&](const FString& What)
+	{
+		if (++Wrong <= 5)
+		{
+			AddError(What);
+		}
+	};
+	for (const FKept* Kept : Ordered)
+	{
+		const FVoxelRavine& Ravine = Kept->Ravine;
+		for (int32 K = 0; K < Kept->Pieces.Num(); K += 10)
+		{
+			const FVoxelValleySegment& Piece = Kept->Pieces[K];
+			const FVector Middle = 0.5 * (Piece.A + Piece.B);
+			const double MiddleArc = 0.5 * (Piece.LinkA + Piece.LinkB) * Ravine.Length;
+			const double PieceLength = (Piece.LinkB - Piece.LinkA) * Ravine.Length;
+			const double MiddleFloor = 0.5 * (Piece.FloorA + Piece.FloorB);
+			const FString Name = FString::Printf(TEXT("ravine [%d, %d] piece %d"), Ravine.Seed.X, Ravine.Seed.Y, K);
+
+			FVoxelRavineAt At;
+			if (!Network->FindRavineAt(Middle, At))
+			{
+				Report(Name + TEXT(": its middle is not found"));
+				continue;
+			}
+			if (At.Seed != Ravine.Seed)
+			{
+				// Another ravine lies over this one there: it must have the lower floor
+				if (At.Floor > MiddleFloor)
+				{
+					Report(Name + TEXT(": its middle answers a ravine with a higher floor"));
+				}
+			}
+			else
+			{
+				++Middles;
+				if (At.Place != EVoxelRavinePlace::Floor || At.Offset >= 1.0 || FMath::Abs(At.Arc - MiddleArc) >= 1.0 || FMath::Abs(At.Floor - MiddleFloor) >= 0.5
+					|| At.Length != Ravine.Length || At.FloorHalfWidth != Ravine.FloorHalfWidth || At.OuterHalfWidth != Ravine.OuterHalfWidth || At.End != Ravine.End)
+				{
+					Report(FString::Printf(TEXT("%s: middle place=%d offset=%.3f arc=%.3f (want %.3f) floor=%.3f (want %.3f)"), *Name, static_cast<int32>(At.Place), At.Offset, At.Arc, MiddleArc, At.Floor, MiddleFloor));
+				}
+			}
+			FVoxelRavineAt AtFour;
+			if (!Four->FindRavineAt(Middle, AtFour) || !SameAnswer(At, AtFour))
+			{
+				Report(Name + TEXT(": tiles of 4 and of 8 answer differently at its middle"));
+			}
+			++Tilings;
+
+			// The wall: half a wall width past the floor
+			const FVector OnWall = SideOfMiddle(Piece, Ravine.FloorHalfWidth + 0.5 * 500.0);
+			if (!OnWall.IsZero() && InInterior(*Network, OnWall))
+			{
+				FVoxelRavineAt WallAt;
+				const bool bFound = Network->FindRavineAt(OnWall, WallAt);
+				if (!bFound)
+				{
+					Report(Name + TEXT(": its wall is not found"));
+				}
+				else if (WallAt.Seed == Ravine.Seed && FMath::Abs(DistanceToRavine(*Kept, FVector2D(OnWall)) - (Ravine.FloorHalfWidth + 250.0)) < 1.0)
+				{
+					++Walls;
+					if (WallAt.Place != EVoxelRavinePlace::Wall || WallAt.Offset <= Ravine.FloorHalfWidth || WallAt.Offset >= Ravine.OuterHalfWidth || FMath::Abs(WallAt.Arc - MiddleArc) > PieceLength)
+					{
+						Report(FString::Printf(TEXT("%s: wall place=%d offset=%.3f arc=%.3f (middle %.3f)"), *Name, static_cast<int32>(WallAt.Place), WallAt.Offset, WallAt.Arc, MiddleArc));
+					}
+				}
+				FVoxelRavineAt WallFour;
+				if (!Four->FindRavineAt(OnWall, WallFour) || !SameAnswer(WallAt, WallFour))
+				{
+					Report(Name + TEXT(": tiles of 4 and of 8 answer differently on its wall"));
+				}
+				++Tilings;
+			}
+
+			// Past the wall: not found when no ravine at all covers the point
+			const FVector Past = SideOfMiddle(Piece, Ravine.OuterHalfWidth + 200.0);
+			if (!Past.IsZero() && InInterior(*Network, Past))
+			{
+				bool bCovered = false;
+				for (const FKept* Other : Ordered)
+				{
+					bCovered |= DistanceToRavine(*Other, FVector2D(Past)) < Other->Ravine.OuterHalfWidth + 1.0;
+				}
+				FVoxelRavineAt PastAt;
+				const bool bFound = Network->FindRavineAt(Past, PastAt);
+				if (!bCovered)
+				{
+					++Outside;
+					if (bFound)
+					{
+						Report(Name + TEXT(": a point past its wall is found"));
+					}
+				}
+				if (bFound != Four->FindRavineAt(Past, AtFour) || (bFound && !SameAnswer(PastAt, AtFour)))
+				{
+					Report(Name + TEXT(": tiles of 4 and of 8 answer differently past its wall"));
+				}
+				++Tilings;
+			}
+
+			// With ravines off: never found
+			FVoxelRavineAt OffAt;
+			if (Off->FindRavineAt(Middle, OffAt))
+			{
+				Report(Name + TEXT(": found with ravines off"));
+			}
+		}
+	}
+	TestEqual(TEXT("no wrong answer"), Wrong, 0);
+	TestTrue(FString::Printf(TEXT("20 middles checked in full (%d)"), Middles), Middles >= 20);
+	TestTrue(FString::Printf(TEXT("20 walls checked in full (%d)"), Walls), Walls >= 20);
+	TestTrue(FString::Printf(TEXT("5 points past a wall checked (%d)"), Outside), Outside >= 5);
+	AddInfo(FString::Printf(TEXT("[RavineFindAt] ravines=%d middles=%d walls=%d outside=%d tilings=%d"), All.Num(), Middles, Walls, Outside, Tilings));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineLineTest,
+	"VoxelWorlds.Generation.Ravines.Line",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineLineTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using namespace VoxelRavineReadTest;
+	constexpr double Spacing = 150.0;
+	const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+	const TMap<FIntPoint, FKept> All = RavinesBySeed(*Network);
+	if (!TestTrue(FString::Printf(TEXT("the window holds 20 kept ravines or more (%d)"), All.Num()), All.Num() >= 20))
+	{
+		return false;
+	}
+	int32 Lines = 0, Halves = 0, Wrong = 0;
+	auto Report = [&](const FString& What)
+	{
+		if (++Wrong <= 5)
+		{
+			AddError(What);
+		}
+	};
+	for (const TPair<FIntPoint, FKept>& Pair : All)
+	{
+		const FVoxelRavine& Ravine = Pair.Value.Ravine;
+		const FString Name = FString::Printf(TEXT("ravine [%d, %d]"), Ravine.Seed.X, Ravine.Seed.Y);
+		TArray<FVector> Line;
+		if (!Network->GetRavineLine(Ravine.Seed, 0.0, Spacing, Line) || Line.Num() < 2)
+		{
+			Report(Name + TEXT(": no line"));
+			continue;
+		}
+		++Lines;
+		const FVoxelValleySegment& First = Pair.Value.Pieces[0];
+		const FVoxelValleySegment& Last = Pair.Value.Pieces.Last();
+		if (!FMath::IsNearlyEqual(Line[0].X, First.A.X, 1e-6) || !FMath::IsNearlyEqual(Line[0].Y, First.A.Y, 1e-6) || !FMath::IsNearlyEqual(Line[0].Z, First.FloorA, 1e-6))
+		{
+			Report(Name + TEXT(": the line does not start at the seed's place"));
+		}
+		if (!FMath::IsNearlyEqual(Line.Last().X, Last.B.X, 1e-6) || !FMath::IsNearlyEqual(Line.Last().Y, Last.B.Y, 1e-6) || !FMath::IsNearlyEqual(Line.Last().Z, Last.FloorB, 1e-6))
+		{
+			Report(Name + TEXT(": the line does not end at the last piece's end"));
+		}
+		for (int32 K = 1; K < Line.Num(); ++K)
+		{
+			if (FVector2D::Distance(FVector2D(Line[K]), FVector2D(Line[K - 1])) > Spacing + 1e-6)
+			{
+				Report(FString::Printf(TEXT("%s: vertices %d and %d lie more than %.0f apart"), *Name, K - 1, K, Spacing));
+			}
+			if (Line[K].Z > Line[K - 1].Z + 1e-6)
+			{
+				Report(FString::Printf(TEXT("%s: the line rises at vertex %d"), *Name, K));
+			}
+		}
+
+		// From half its length: the first vertex is the point FindRavineAt places at that arc
+		TArray<FVector> Half;
+		if (!Network->GetRavineLine(Ravine.Seed, 0.5 * Ravine.Length, Spacing, Half) || Half.IsEmpty())
+		{
+			Report(Name + TEXT(": no line from half its length"));
+			continue;
+		}
+		FVoxelRavineAt At;
+		if (Network->FindRavineAt(Half[0], At) && At.Seed == Ravine.Seed)
+		{
+			++Halves;
+			if (FMath::Abs(At.Arc - 0.5 * Ravine.Length) >= 1.0 || FMath::Abs(At.Floor - Half[0].Z) >= 0.5 || At.Offset >= 1.0)
+			{
+				Report(FString::Printf(TEXT("%s: from half its length the first vertex is at arc %.3f, floor %.3f (line z %.3f)"), *Name, At.Arc, At.Floor, Half[0].Z));
+			}
+		}
+	}
+	TArray<FVector> None;
+	None.Add(FVector::OneVector);
+	TestFalse(TEXT("an unknown seed has no line"), Network->GetRavineLine(FIntPoint(100000, 100000), 0.0, Spacing, None));
+	TestEqual(TEXT("... and the points are left empty"), None.Num(), 0);
+	FVoxelValleySettings OffSettings = MakeRavineSettings(8, 0.5f);
+	OffSettings.bEnableRavines = false;
+	const TSharedRef<FVoxelValleyNetwork> Off = MakeShared<FVoxelValleyNetwork>(OffSettings, MakeHillsGround());
+	TestFalse(TEXT("with ravines off a seed has no line"), Off->GetRavineLine(All.begin()->Key, 0.0, Spacing, None));
+	TestEqual(TEXT("no wrong answer"), Wrong, 0);
+	TestEqual(TEXT("every ravine's line was read"), Lines, All.Num());
+	TestTrue(FString::Printf(TEXT("20 half lines checked (%d)"), Halves), Halves >= 20);
+	AddInfo(FString::Printf(TEXT("[RavineLine] ravines=%d lines=%d halves=%d"), All.Num(), Lines, Halves));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineMeetsTest,
+	"VoxelWorlds.Generation.Ravines.Meets",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineMeetsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using namespace VoxelRavineReadTest;
+	const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+	FVoxelValleySettings OffSettings = MakeRavineSettings(8, 0.5f);
+	OffSettings.bEnableRavines = false;
+	const TSharedRef<FVoxelValleyNetwork> Off = MakeShared<FVoxelValleyNetwork>(OffSettings, MakeHillsGround());
+	const TMap<FIntPoint, FKept> All = RavinesBySeed(*Network);
+	if (!TestTrue(FString::Printf(TEXT("the window holds 20 kept ravines or more (%d)"), All.Num()), All.Num() >= 20))
+	{
+		return false;
+	}
+	int32 Middles = 0, Apart = 0, Near = 0, Wrong = 0;
+	auto Report = [&](const FString& What)
+	{
+		if (++Wrong <= 5)
+		{
+			AddError(What);
+		}
+	};
+	for (const TPair<FIntPoint, FKept>& Pair : All)
+	{
+		const FKept& Kept = Pair.Value;
+		const FVoxelRavine& Ravine = Kept.Ravine;
+		const FVoxelValleySegment& Piece = Kept.Pieces[Kept.Pieces.Num() / 2];
+		const FString Name = FString::Printf(TEXT("ravine [%d, %d]"), Ravine.Seed.X, Ravine.Seed.Y);
+		const FVector2D Middle = 0.5 * FVector2D(Piece.A + Piece.B);
+		++Middles;
+		if (!Network->MeetsRavine(Middle, 100.0))
+		{
+			Report(Name + TEXT(": a disc on its middle does not meet it"));
+		}
+		if (Off->MeetsRavine(Middle, 100.0))
+		{
+			Report(Name + TEXT(": a disc meets a ravine with ravines off"));
+		}
+		const FVector Side = SideOfMiddle(Piece, Ravine.OuterHalfWidth + 150.0);
+		if (Side.IsZero())
+		{
+			continue;
+		}
+		const FVector2D SideAt(Side.X, Side.Y);
+		if (!Network->MeetsRavine(SideAt, 300.0))
+		{
+			Report(Name + TEXT(": a disc of 300 centred 150 past its wall does not meet it"));
+		}
+		if (InInterior(*Network, Side))
+		{
+			bool bCovered = false;
+			for (const TPair<FIntPoint, FKept>& Other : All)
+			{
+				bCovered |= DistanceToRavine(Other.Value, SideAt) < 100.0 + Other.Value.Ravine.OuterHalfWidth + 1.0;
+			}
+			if (!bCovered)
+			{
+				++Apart;
+				if (Network->MeetsRavine(SideAt, 100.0))
+				{
+					Report(Name + TEXT(": a disc of 100 centred 150 past its wall meets a ravine"));
+				}
+			}
+			else
+			{
+				++Near;
+			}
+		}
+	}
+	TestEqual(TEXT("no wrong answer"), Wrong, 0);
+	TestTrue(FString::Printf(TEXT("5 discs apart from every ravine (%d)"), Apart), Apart >= 5);
+	AddInfo(FString::Printf(TEXT("[RavineMeets] ravines=%d middles=%d apart=%d near=%d"), All.Num(), Middles, Apart, Near));
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// The wall's material (D240): a ravine's wall reads the depth under the ground it was cut from.
+//
+// - Generation.Ravines.WallShift: the wall's share is 1 on the wall, 0 on the floor and between at the foot; the shift is
+//   the cut still open at the final height, none where a pad filled it, no more than the ravine's own cut where a bed
+//   cut further.
+// - Generation.Ravines.WallMaterial: on the noise plane with ravines and one biome (grass to 1 voxel, dirt to 4, stone
+//   under), at a ravine cut more than 1500 uu deep, the CPU chunks' wall voxels 5 voxels or more under the ground before
+//   the ravine read stone, the floor's top voxels grass, the top voxels under a zone that fills the ravine back to the
+//   ground grass; a chunk no ravine piece reaches keeps no shift and the voxels it has with ravines off.
+// - Generation.Ravines.WallMaterialQuery: at 200 surface points over the same ravine (walls and floor) the surface query's
+//   material (SampleSurfacePoint, QuerySurfaceConditionsAt, QueryMapSurfaceMaterial) is the chunk's top voxel's.
+// ---------------------------------------------------------------------------
+
+namespace VoxelRavineTest
+{
+	// The wall material tests' biome, piece and stacks of chunks, shared with the readers' test (VoxelGenerationTestRequests.h)
+	using VoxelGenerationTestRequests::WallSurfaceDepth;
+	using VoxelGenerationTestRequests::WallSubsurfaceDepth;
+	using VoxelGenerationTestRequests::MakeLayeredBiomes;
+	using VoxelGenerationTestRequests::FindDeepRavinePiece;
+	using VoxelGenerationTestRequests::FChunkStack;
+	using VoxelGenerationTestRequests::GenerateStack;
+	using VoxelGenerationTestRequests::ChunkOf;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineWallShiftTest,
+	"VoxelWorlds.Generation.Ravines.WallShift",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineWallShiftTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelValleyCarve;
+	TestEqual(TEXT("the share on the wall (weight 0.5): 1"), RavineWallShare(0.5f), 1.0f);
+	TestEqual(TEXT("the share at the wall's foot's top (weight 0.75): 1"), RavineWallShare(0.75f), 1.0f);
+	TestEqual(TEXT("the share on the floor (weight 1): 0"), RavineWallShare(1.0f), 0.0f);
+	const float Foot = RavineWallShare(0.9f);
+	TestTrue(FString::Printf(TEXT("the share on the foot (weight 0.9) lies between (%g)"), Foot), Foot > 0.0f && Foot < 1.0f);
+	TestEqual(TEXT("a wall cut 2000 uu, open to 1000 uu under the ground: 2000"), RavineMaterialShift(0.5f, -2000.0f, 1000.0f, -1000.0f), 2000.0f);
+	TestEqual(TEXT("a pad that filled it to the ground: 0"), RavineMaterialShift(0.5f, -2000.0f, 1000.0f, 1000.0f), 0.0f);
+	TestEqual(TEXT("a pad that filled it over the ground: 0"), RavineMaterialShift(0.5f, -2000.0f, 1000.0f, 1200.0f), 0.0f);
+	TestEqual(TEXT("a bed cut further: no more than the ravine's cut, 2000"), RavineMaterialShift(0.5f, -2000.0f, 1000.0f, -1500.0f), 2000.0f);
+	TestEqual(TEXT("on the floor (weight 1): 0"), RavineMaterialShift(1.0f, -2000.0f, 1000.0f, -1000.0f), 0.0f);
+
+	// The fold with the weight: the cut is FoldRavine's, the weight the deepest piece's
+	float Cut = 0.0f, Weight = 0.0f, PlainCut = 0.0f;
+	const float Pieces[3][2] = { { 0.4f, 500.0f }, { 0.9f, 200.0f }, { 1.0f, 800.0f } };
+	for (const auto& Piece : Pieces)
+	{
+		FoldRavine(Piece[0], Piece[1], 1000.0f, Cut, Weight);
+		FoldRavine(Piece[0], Piece[1], 1000.0f, PlainCut);
+	}
+	TestEqual(TEXT("the fold with the weight cuts as FoldRavine"), Cut, PlainCut);
+	TestEqual(TEXT("the fold keeps the deepest piece's weight (0.9: 720 uu against 200 and 200)"), Weight, 0.9f);
+	float NoCut = 0.0f, NoWeight = 0.0f;
+	FoldRavine(0.6f, 1200.0f, 1000.0f, NoCut, NoWeight);
+	TestTrue(TEXT("a piece whose floor stands over the ground cuts nothing and keeps weight 0"), NoCut == 0.0f && NoWeight == 0.0f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineWallMaterialTest,
+	"VoxelWorlds.Generation.Ravines.WallMaterial",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineWallMaterialTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using VoxelGenerationTestRequests::FValleyParityWorld;
+	VoxelGenerationTestRequests::FHeldRequest Held;
+	FValleyParityWorld World(Held.Hold(MakeLayeredBiomes()));
+	VoxelGenerationTestRequests::AddRavines(World);
+	FVoxelValleySegment Piece;
+	if (!TestTrue(TEXT("a ravine cut more than 1500 uu deep is found"), FindDeepRavinePiece(World, 1500.0, Piece)))
+	{
+		return false;
+	}
+	const FVector2D Middle = FVector2D(0.5 * (Piece.A + Piece.B));
+	AddInfo(FString::Printf(TEXT("the piece at (%.0f, %.0f): floor %.0f, floor half width %.0f, outer %.0f"), Middle.X, Middle.Y,
+		0.5 * (Piece.FloorA + Piece.FloorB), Piece.FloorHalfWidth, Piece.ValleyHalfWidth));
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	const FInfinitePlaneWorldMode Mode(World.Terrain);
+	const FVoxelNoiseGenerationRequest Base = World.MakeRequest(FVector(Middle, 0.0));
+	const int32 N = Base.ChunkSize;
+	const float VoxelSize = Base.VoxelSize;
+	const FIntPoint MiddleChunk = ChunkOf(World, Middle);
+
+	// The wall and the floor, over the 3 x 3 chunks about the piece's middle
+	int32 WallVoxels = 0, WallWrong = 0, FloorColumns = 0, FloorWrong = 0;
+	TArray<FString> Wrong;
+	for (int32 DY = -1; DY <= 1; ++DY)
+	{
+		for (int32 DX = -1; DX <= 1; ++DX)
+		{
+			FChunkStack Stack;
+			if (!TestTrue(TEXT("a stack of chunks generates"), GenerateStack(Generator, Base, Mode, MiddleChunk + FIntPoint(DX, DY), Stack)))
+			{
+				continue;
+			}
+			for (int32 Y = 1; Y < N - 1; ++Y)
+			{
+				for (int32 X = 1; X < N - 1; ++X)
+				{
+					const int32 Column = X + Y * N;
+					const float Weight = Stack.RavineWeight(Column);
+					const float Height = Stack.Columns.Heights[Column];
+					const FVector P = Stack.PositionOf(X, Y, 0);
+					if (Weight >= 1.0f)
+					{
+						// The floor: the top voxel reads the surface material
+						const int32 Top = Stack.TopOf(X, Y);
+						if (Top < 0)
+						{
+							continue;
+						}
+						++FloorColumns;
+						if (Stack.At(X, Y, Top).MaterialID != EVoxelMaterial::Grass)
+						{
+							++FloorWrong;
+							Wrong.Add(FString::Printf(TEXT("floor (%.0f, %.0f) top material %d"), P.X, P.Y, Stack.At(X, Y, Top).MaterialID));
+						}
+						continue;
+					}
+					const double Carved = World.Network->ApplyValleysToHeight(P.X, P.Y, World.Ground.Height(P.X, P.Y));
+					if (Weight < 0.05f || Weight > 0.75f || Carved - Height <= 5.0 * VoxelSize)
+					{
+						continue;
+					}
+					// The wall: every solid voxel with air beside it reads the deep material
+					for (int32 Z = 0; Z < Stack.Height; ++Z)
+					{
+						if (!Stack.At(X, Y, Z).IsSolid())
+						{
+							continue;
+						}
+						if (!(Stack.IsAirAt(X - 1, Y, Z) || Stack.IsAirAt(X + 1, Y, Z) || Stack.IsAirAt(X, Y - 1, Z) || Stack.IsAirAt(X, Y + 1, Z)
+							|| Stack.IsAirAt(X, Y, Z - 1) || Stack.IsAirAt(X, Y, Z + 1)))
+						{
+							continue;
+						}
+						++WallVoxels;
+						if (Stack.At(X, Y, Z).MaterialID != EVoxelMaterial::Stone)
+						{
+							++WallWrong;
+							Wrong.Add(FString::Printf(TEXT("wall (%.0f, %.0f, %.0f) weight %.3f, %.1f voxels under the ground before the ravine: material %d"),
+								P.X, P.Y, Stack.PositionOf(X, Y, Z).Z, Weight, (Carved - Stack.PositionOf(X, Y, Z).Z) / VoxelSize, Stack.At(X, Y, Z).MaterialID));
+						}
+					}
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("[WallMaterial] %d wall voxels checked (%d not stone), %d floor columns (%d top voxels not grass)"),
+		WallVoxels, WallWrong, FloorColumns, FloorWrong));
+	for (int32 K = 0; K < FMath::Min(Wrong.Num(), 8); ++K)
+	{
+		AddInfo(Wrong[K]);
+	}
+	TestTrue(FString::Printf(TEXT("200 wall voxels or more are checked (%d)"), WallVoxels), WallVoxels >= 200);
+	TestEqual(TEXT("every wall voxel more than 5 voxels under the ground before the ravine reads the deep material"), WallWrong, 0);
+	TestTrue(FString::Printf(TEXT("floor columns are checked (%d)"), FloorColumns), FloorColumns >= 20);
+	TestEqual(TEXT("every floor column's top voxel reads the surface material"), FloorWrong, 0);
+
+	// A zone that fills the ravine back over the ground's level on a disc as wide as the ravine, over both its walls: the
+	// wall's shift is worked out from the column's height after the zones, so inside the disc the wall columns' top voxels
+	// read the surface material; without the zone the same columns' top voxels read the deep material
+	{
+		const double Inner = Piece.ValleyHalfWidth;
+		const FVector2D Centre = Middle;
+		float Target = -MAX_flt;
+		for (double Y = -Inner; Y <= Inner; Y += 25.0)
+		{
+			for (double X = -Inner; X <= Inner; X += 25.0)
+			{
+				if (X * X + Y * Y <= Inner * Inner)
+				{
+					const FVector2D P = Centre + FVector2D(X, Y);
+					Target = FMath::Max(Target, static_cast<float>(World.Network->ApplyValleysToHeight(P.X, P.Y, World.Ground.Height(P.X, P.Y))));
+				}
+			}
+		}
+		Target += 1.0f;
+		FVoxelNoiseGenerationRequest Zoned = Base;
+		Zoned.Conditioning = FVoxelConditioning::OfZones({ FVoxelConditioningZone(Centre, static_cast<float>(Inner), 300.0f, Target) });
+		int32 WallColumns = 0, FilledWrong = 0, OpenWrong = 0;
+		for (int32 DY = -1; DY <= 1; ++DY)
+		{
+			for (int32 DX = -1; DX <= 1; ++DX)
+			{
+				const FIntPoint Chunk = MiddleChunk + FIntPoint(DX, DY);
+				const FVector2D Corner(World.PlaneOrigin.X + Chunk.X * World.ChunkWorldSize, World.PlaneOrigin.Y + Chunk.Y * World.ChunkWorldSize);
+				if (!FBox2D(Corner, Corner + FVector2D(World.ChunkWorldSize)).Intersect(FBox2D(Centre - FVector2D(Inner), Centre + FVector2D(Inner))))
+				{
+					continue;
+				}
+				FChunkStack Open, Filled;
+				if (!TestTrue(TEXT("a stack of chunks generates with the zone and without"), GenerateStack(Generator, Base, Mode, Chunk, Open)
+					&& GenerateStack(Generator, Zoned, Mode, Chunk, Filled)))
+				{
+					continue;
+				}
+				for (int32 Y = 0; Y < N; ++Y)
+				{
+					for (int32 X = 0; X < N; ++X)
+					{
+						const int32 Column = X + Y * N;
+						const FVector P = Open.PositionOf(X, Y, 0);
+						if (FVector2D::DistSquared(FVector2D(P), Centre) >= FMath::Square(Inner - 1.0))
+						{
+							continue;
+						}
+						// A wall column, as the wall's check above takes one, in the ravine without the zone
+						const float Weight = Open.RavineWeight(Column);
+						const double Carved = World.Network->ApplyValleysToHeight(P.X, P.Y, World.Ground.Height(P.X, P.Y));
+						if (Weight < 0.05f || Weight > 0.75f || Carved - Open.Columns.Heights[Column] <= 5.0 * VoxelSize)
+						{
+							continue;
+						}
+						const int32 OpenTop = Open.TopOf(X, Y);
+						const int32 FilledTop = Filled.TopOf(X, Y);
+						if (OpenTop < 0 || FilledTop < 0)
+						{
+							continue;
+						}
+						++WallColumns;
+						const uint8 FilledMaterial = Filled.At(X, Y, FilledTop).MaterialID;
+						const uint8 OpenMaterial = Open.At(X, Y, OpenTop).MaterialID;
+						FilledWrong += FilledMaterial != EVoxelMaterial::Grass ? 1 : 0;
+						OpenWrong += OpenMaterial != EVoxelMaterial::Stone ? 1 : 0;
+						if ((FilledMaterial != EVoxelMaterial::Grass || OpenMaterial != EVoxelMaterial::Stone) && FilledWrong + OpenWrong <= 8)
+						{
+							AddInfo(FString::Printf(TEXT("wall (%.0f, %.0f) weight %.3f: filled to %.1f, top material %d; open at %.1f (%.1f voxels under the ground before the ravine), top material %d"),
+								P.X, P.Y, Weight, Filled.Columns.Heights[Column], FilledMaterial, Open.Columns.Heights[Column],
+								(Carved - Open.Columns.Heights[Column]) / VoxelSize, OpenMaterial));
+						}
+					}
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[WallMaterial] a zone fills a wall to %.0f over a disc of %.0f uu at (%.0f, %.0f): %d wall columns, %d top voxels not grass with it, %d not stone without it"),
+			Target, Inner, Centre.X, Centre.Y, WallColumns, FilledWrong, OpenWrong));
+		TestTrue(FString::Printf(TEXT("50 wall columns or more lie in the filled disc (%d)"), WallColumns), WallColumns >= 50);
+		TestEqual(TEXT("the top voxels the zone filled over the ground read the surface material"), FilledWrong, 0);
+		TestEqual(TEXT("the same columns' top voxels without the zone read the deep material"), OpenWrong, 0);
+	}
+
+	// A chunk no ravine piece reaches: no shift, and the voxels it has with ravines off; the ravine's own chunk keeps a
+	// shift with ravines on and none with them off
+	{
+		FVoxelValleySettings OffSettings = VoxelGenerationTestRequests::MakeRavineParitySettings();
+		OffSettings.bEnableRavines = false;
+		const TSharedPtr<FVoxelValleyNetwork> Off = MakeShared<FVoxelValleyNetwork>(OffSettings, World.Ground);
+		FVoxelColumnHeights MiddleColumns;
+		FVoxelNoiseGenerationRequest MiddleRequest = Base;
+		MiddleRequest.ChunkCoord = FIntVector(MiddleChunk.X, MiddleChunk.Y, 0);
+		FVoxelColumnHeights::Build(MiddleRequest, Mode, FVoxelBiomeSnapshot::FromConfig(MiddleRequest.BiomeConfiguration), MiddleColumns);
+		TestEqual(TEXT("the ravine's chunk keeps a shift a column"), MiddleColumns.RavineMaterialShift.Num(), N * N);
+		MiddleRequest.Valleys = Off;
+		FVoxelColumnHeights::Build(MiddleRequest, Mode, FVoxelBiomeSnapshot::FromConfig(MiddleRequest.BiomeConfiguration), MiddleColumns);
+		TestEqual(TEXT("the ravine's chunk with ravines off keeps no shift"), MiddleColumns.RavineMaterialShift.Num(), 0);
+
+		bool bFound = false;
+		FVoxelNoiseGenerationRequest Away = Base;
+		for (int32 K = 2; K < 64 && !bFound; ++K)
+		{
+			for (const FIntPoint& Step : { FIntPoint(1, 0), FIntPoint(0, 1), FIntPoint(-1, 0), FIntPoint(0, -1) })
+			{
+				Away.ChunkCoord = FIntVector(MiddleChunk.X + Step.X * K, MiddleChunk.Y + Step.Y * K, 0);
+				FVoxelChunkValleySegments Segments;
+				FVoxelChunkValleySegments::Build(Away, Segments);
+				if (Segments.NumRavines() == 0)
+				{
+					bFound = true;
+					break;
+				}
+			}
+		}
+		if (TestTrue(TEXT("a chunk no ravine piece reaches is found"), bFound))
+		{
+			FVoxelColumnHeights AwayColumns;
+			FVoxelColumnHeights::Build(Away, Mode, FVoxelBiomeSnapshot::FromConfig(Away.BiomeConfiguration), AwayColumns);
+			TestEqual(TEXT("a chunk no ravine piece reaches keeps no shift"), AwayColumns.RavineMaterialShift.Num(), 0);
+			Away.ChunkCoord.Z = FMath::FloorToInt32((AwayColumns.Heights[N / 2 + (N / 2) * N] - Away.WorldOrigin.Z) / World.ChunkWorldSize);
+			FVoxelNoiseGenerationRequest AwayOff = Away;
+			AwayOff.Valleys = Off;
+			TArray<FVoxelData> OnData, OffData;
+			if (TestTrue(TEXT("the chunk generates with ravines on and off"), Generator.GenerateChunkCPU(Away, OnData) && Generator.GenerateChunkCPU(AwayOff, OffData))
+				&& TestEqual(TEXT("... with as many voxels"), OnData.Num(), OffData.Num()))
+			{
+				int32 Differ = 0, Solid = 0, Air = 0;
+				for (int32 I = 0; I < OnData.Num(); ++I)
+				{
+					Differ += OnData[I].Density != OffData[I].Density || OnData[I].MaterialID != OffData[I].MaterialID || OnData[I].BiomeID != OffData[I].BiomeID ? 1 : 0;
+					Solid += OnData[I].IsSolid() ? 1 : 0;
+					Air += OnData[I].IsAir() ? 1 : 0;
+				}
+				AddInfo(FString::Printf(TEXT("[WallMaterial] the chunk with no ravine piece (%d, %d, %d): %d solid voxels, %d air, %d differ from ravines off"),
+					Away.ChunkCoord.X, Away.ChunkCoord.Y, Away.ChunkCoord.Z, Solid, Air, Differ));
+				TestTrue(TEXT("the chunk holds the surface (solid and air voxels)"), Solid > 0 && Air > 0);
+				TestEqual(TEXT("its voxels (density, material, biome) are the ones with ravines off"), Differ, 0);
+			}
+		}
+	}
+	Generator.Shutdown();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineWallMaterialQueryTest,
+	"VoxelWorlds.Generation.Ravines.WallMaterialQuery",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineWallMaterialQueryTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using VoxelGenerationTestRequests::FValleyParityWorld;
+	VoxelGenerationTestRequests::FHeldRequest Held;
+	FValleyParityWorld World(Held.Hold(MakeLayeredBiomes()));
+	VoxelGenerationTestRequests::AddRavines(World);
+	FVoxelValleySegment Piece;
+	if (!TestTrue(TEXT("a ravine cut more than 1500 uu deep is found"), FindDeepRavinePiece(World, 1500.0, Piece)))
+	{
+		return false;
+	}
+	const FVector2D Middle = FVector2D(0.5 * (Piece.A + Piece.B));
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	FInfinitePlaneWorldMode Mode(World.Terrain);
+	Mode.SetValleyNetwork(World.Network);
+	const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(World.BiomeConfig);
+	const FVoxelWaterLevels Water;
+	const FVoxelNoiseGenerationRequest Base = World.MakeRequest(FVector(Middle, 0.0));
+	const int32 N = Base.ChunkSize;
+	const float VoxelSize = Base.VoxelSize;
+	const FIntPoint MiddleChunk = ChunkOf(World, Middle);
+
+	// Every column a ravine reaches over the 3 x 3 chunks about the piece's middle, with its stack
+	TArray<FChunkStack> Stacks;
+	TArray<FIntVector> Candidates; // (stack, X, Y)
+	for (int32 DY = -1; DY <= 1; ++DY)
+	{
+		for (int32 DX = -1; DX <= 1; ++DX)
+		{
+			FChunkStack& Stack = Stacks.AddDefaulted_GetRef();
+			if (!TestTrue(TEXT("a stack of chunks generates"), GenerateStack(Generator, Base, Mode, MiddleChunk + FIntPoint(DX, DY), Stack)))
+			{
+				Stacks.Pop();
+				continue;
+			}
+			for (int32 Y = 0; Y < N; ++Y)
+			{
+				for (int32 X = 0; X < N; ++X)
+				{
+					if (Stack.RavineWeight(X + Y * N) > 0.0f)
+					{
+						Candidates.Add(FIntVector(Stacks.Num() - 1, X, Y));
+					}
+				}
+			}
+		}
+	}
+	Generator.Shutdown();
+
+	// 200 of them, evenly through the list. The query reads its surface's material at depth 0 and the top voxel at its own
+	// depth under the surface (under a voxel): a point where a layer's boundary falls between the two, after the wall's
+	// shift, is left out.
+	constexpr int32 Wanted = 200;
+	const int32 Stride = FMath::Max(1, Candidates.Num() / (2 * Wanted));
+	int32 Compared = 0, Differ = 0, Under = 0, Straddle = 0, OnWall = 0;
+	for (int32 Index = 0; Index < Candidates.Num() && Compared < Wanted; Index += Stride)
+	{
+		const FChunkStack& Stack = Stacks[Candidates[Index].X];
+		const int32 X = Candidates[Index].Y, Y = Candidates[Index].Z;
+		const int32 Top = Stack.TopOf(X, Y);
+		if (Top < 0)
+		{
+			continue;
+		}
+		const FVector P = Stack.PositionOf(X, Y, Top);
+		const FVoxelSurfaceSample Sample = FVoxelSurfaceQuery::SampleSurfacePoint(Mode, FVector(P.X, P.Y, 0.0), VoxelSize, World.Noise, Snapshot, Water);
+		const float Depth = (Stack.Columns.Heights[X + Y * N] - static_cast<float>(P.Z)) / VoxelSize;
+		const float Shift = World.Network->GetRavineMaterialShiftAt(P.X, P.Y, World.Ground.Height(P.X, P.Y), Sample.Position.Z) / VoxelSize;
+		bool bStraddles = false;
+		for (const float Boundary : { WallSurfaceDepth, WallSubsurfaceDepth })
+		{
+			bStraddles |= (Shift <= Boundary) != (Shift + Depth <= Boundary);
+		}
+		if (bStraddles)
+		{
+			++Straddle;
+			continue;
+		}
+		++Compared;
+		const uint8 Voxel = Stack.At(X, Y, Top).MaterialID;
+		Under += Voxel != EVoxelMaterial::Grass ? 1 : 0;
+		OnWall += Stack.RavineWeight(X + Y * N) < 1.0f ? 1 : 0;
+		// The same surface through the conditions' query and the map's
+		FVoxelTerrainSurfacePoint Surface;
+		Surface.Position = Sample.Position;
+		Surface.Altitude = Mode.GetAltitude(Sample.Position);
+		uint8 AtMaterial = 0, AtBiome = 0;
+		FVoxelSurfaceQuery::QuerySurfaceConditionsAt(Mode, Surface, 0.0f, VoxelSize, World.Noise, Snapshot, Water, AtMaterial, AtBiome);
+		const uint8 MapMaterial = FVoxelSurfaceQuery::QueryMapSurfaceMaterial(Mode, Sample.Position, FVector::UpVector, Surface.Altitude, VoxelSize,
+			World.Noise, Snapshot, true, Water, nullptr, FVoxelNoiseParams(), FVoxelNoiseParams());
+		if (Sample.MaterialID != Voxel || AtMaterial != Voxel || MapMaterial != Voxel)
+		{
+			++Differ;
+			if (Differ <= 8)
+			{
+				AddInfo(FString::Printf(TEXT("(%.0f, %.0f): sample %d, conditions %d, map %d, voxel %d (shift %.2f voxels, the voxel %.2f under the surface)"), P.X, P.Y,
+					Sample.MaterialID, AtMaterial, MapMaterial, Voxel, Shift, Depth));
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("[WallMaterialQuery] %d columns a ravine reaches; %d points compared (%d on a wall, %d read under the surface material), %d differ; %d left out across a layer's boundary"),
+		Candidates.Num(), Compared, OnWall, Under, Differ, Straddle));
+	TestEqual(FString::Printf(TEXT("%d surface points are compared"), Wanted), Compared, Wanted);
+	TestTrue(FString::Printf(TEXT("points on a wall read a layer under the surface material (40 or more: %d)"), Under), Under >= 40);
+	TestEqual(TEXT("the surface query's material (the sample, the conditions, the map) is the chunk's voxel's at that surface"), Differ, 0);
 	return true;
 }
 

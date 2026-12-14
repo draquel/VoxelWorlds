@@ -143,6 +143,53 @@ namespace VoxelValleyCarve
 		InOutCut = FMath::Min(InOutCut, Weight * FMath::Min(Floor - Carved, 0.0f));
 	}
 
+	/**
+	 * FoldRavine, keeping the weight of the piece whose cut is the deepest so far (0 with none): what a ravine column's
+	 * material reads (RavineMaterialShift). The cut is FoldRavine's, bit for bit.
+	 * @param Weight The ravine piece's weight at the point (RavineSegmentAt)
+	 * @param Floor Its floor there (RavineSegmentAt)
+	 * @param Carved The height with the valleys (Finish)
+	 * @param InOutCut The ravines' cut so far, 0 to begin with
+	 * @param InOutWeight The weight of the piece whose cut InOutCut is, 0 to begin with
+	 */
+	FORCEINLINE void FoldRavine(float Weight, float Floor, float Carved, float& InOutCut, float& InOutWeight)
+	{
+		const float Change = Weight * FMath::Min(Floor - Carved, 0.0f);
+		if (Change < InOutCut)
+		{
+			InOutCut = Change;
+			InOutWeight = Weight;
+		}
+	}
+
+	/**
+	 * The share of a ravine's open cut a wall's material depth takes (D240): 1 up to a weight of 0.75 (the wall), 0 at a
+	 * weight of 1 (the floor), a smoothstep between (the wall's foot).
+	 * @param Weight The weight of the ravine piece whose cut is the deepest at the point (FoldRavine's five-argument form)
+	 * @return The share in [0, 1]
+	 */
+	FORCEINLINE float RavineWallShare(float Weight)
+	{
+		const float U = FMath::Clamp((Weight - 0.75f) / 0.25f, 0.0f, 1.0f);
+		return 1.0f - U * U * (3.0f - 2.0f * U);
+	}
+
+	/**
+	 * The depth, uu, a ravine column adds to the depth its material's layer is chosen by (D240): the part of the ravine's
+	 * cut still open at the column's final height, times the wall's share. A wall's voxels so read the depth under the
+	 * ground the ravine was cut from; a floor, a column a zone filled back to the ground and one a bed or a road cut
+	 * further read what they read without the ravine's cut.
+	 * @param Weight The weight of the piece whose cut is the deepest (FoldRavine's five-argument form)
+	 * @param RavineCut The ravines' cut (0 or less)
+	 * @param Carved The height with the valleys, before the ravines
+	 * @param FinalHeight The column's height after the ravines, the lines and the zones
+	 * @return The depth to add, uu, 0 or more
+	 */
+	FORCEINLINE float RavineMaterialShift(float Weight, float RavineCut, float Carved, float FinalHeight)
+	{
+		return RavineWallShare(Weight) * FMath::Clamp(Carved - FinalHeight, 0.0f, -RavineCut);
+	}
+
 	/** Appends a network segment as its three rows, its positions less an origin (the reader's frame) */
 	VOXELGENERATION_API void AppendRows(const FVoxelValleySegment& Segment, const FVector& Origin, TArray<FVector4f>& Out);
 
@@ -204,16 +251,7 @@ struct VOXELGENERATION_API FVoxelChunkValleyColumns
 		{
 			return Natural;
 		}
-		float Carved = Natural;
-		if (First.Num() > 0 && First[Column] != First[Column + 1])
-		{
-			float Cut = 0.0f, Fill = 0.0f;
-			for (int32 Index = First[Column]; Index < First[Column + 1]; ++Index)
-			{
-				VoxelValleyCarve::Fold(Entries[Index].X, Entries[Index].Y, Natural, Cut, Fill);
-			}
-			Carved = VoxelValleyCarve::Finish(Natural, Cut, Fill);
-		}
+		const float Carved = ApplyValleys(Column, Natural);
 		if (RavineFirst.Num() == 0 || RavineFirst[Column] == RavineFirst[Column + 1])
 		{
 			return Carved;
@@ -224,6 +262,58 @@ struct VOXELGENERATION_API FVoxelChunkValleyColumns
 			VoxelValleyCarve::FoldRavine(RavineEntries[Index].X, RavineEntries[Index].Y, Carved, RavineCut);
 		}
 		return Carved + RavineCut;
+	}
+
+	/**
+	 * Apply's height, with what a ravine column's material reads (D240; VoxelValleyCarve::RavineMaterialShift): the height
+	 * with the valleys before the ravines, the ravines' cut and the weight of the piece whose cut is the deepest. The
+	 * height is Apply's, bit for bit.
+	 * @param Column The column's index, X + Y x ChunkSize
+	 * @param Natural The natural height there
+	 * @param OutCarved The height with the valleys (the natural height where it lies under the sea)
+	 * @param OutRavineCut The ravines' cut, 0 or less (0 with no ravine entry, and under the sea)
+	 * @param OutRavineWeight The weight of the piece whose cut OutRavineCut is, 0 with none
+	 * @return The height with the valleys and the ravines
+	 */
+	float ApplyKeepingRavine(int32 Column, float Natural, float& OutCarved, float& OutRavineCut, float& OutRavineWeight) const
+	{
+		OutRavineCut = 0.0f;
+		OutRavineWeight = 0.0f;
+		if (Natural < SeaLevel)
+		{
+			OutCarved = Natural;
+			return Natural;
+		}
+		OutCarved = ApplyValleys(Column, Natural);
+		if (RavineFirst.Num() == 0 || RavineFirst[Column] == RavineFirst[Column + 1])
+		{
+			return OutCarved;
+		}
+		for (int32 Index = RavineFirst[Column]; Index < RavineFirst[Column + 1]; ++Index)
+		{
+			VoxelValleyCarve::FoldRavine(RavineEntries[Index].X, RavineEntries[Index].Y, OutCarved, OutRavineCut, OutRavineWeight);
+		}
+		return OutCarved + OutRavineCut;
+	}
+
+	/**
+	 * A column's height with the valleys alone (the sea's test is the caller's).
+	 * @param Column The column's index, X + Y x ChunkSize
+	 * @param Natural The natural height there
+	 * @return The height with the valleys; the natural height where no valley entry reaches the column
+	 */
+	float ApplyValleys(int32 Column, float Natural) const
+	{
+		if (First.Num() == 0 || First[Column] == First[Column + 1])
+		{
+			return Natural;
+		}
+		float Cut = 0.0f, Fill = 0.0f;
+		for (int32 Index = First[Column]; Index < First[Column + 1]; ++Index)
+		{
+			VoxelValleyCarve::Fold(Entries[Index].X, Entries[Index].Y, Natural, Cut, Fill);
+		}
+		return VoxelValleyCarve::Finish(Natural, Cut, Fill);
 	}
 
 	/**
@@ -275,8 +365,8 @@ struct VOXELGENERATION_API FVoxelChunkValleySegments
 	float SeaLevel = -MAX_flt;
 
 	/**
-	 * Both lists' segments' bounds in the chunk's frame, widened by their half widths (a planet's voxels test it first:
-	 * MayReach); on a heightmap world set only when the list holds ravine segments
+	 * The segments' bounds in the chunk's frame, widened by their half widths (a planet's voxels test it first: MayReach);
+	 * set only on a planet, never on a heightmap world, which nothing tests it on
 	 */
 	FBox3f Bounds = FBox3f(ForceInit);
 

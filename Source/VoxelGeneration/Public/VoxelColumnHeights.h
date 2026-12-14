@@ -39,6 +39,12 @@ struct VOXELGENERATION_API FVoxelColumnHeights
 	 * weight there (FVoxelChunkReliefColumns: its zones, lines, valleys and water bodies); empty unless Request.Relief3D.bEnabled.
 	 */
 	TArray<float> ReliefAmplitudes;
+	/**
+	 * The depth, uu, a column a ravine cuts adds to the depth its material's layer is chosen by (D240;
+	 * VoxelValleyCarve::RavineMaterialShift, from the column's height after the zones): 0 off a ravine and on its floor.
+	 * Empty when no ravine piece reaches the chunk's columns.
+	 */
+	TArray<float> RavineMaterialShift;
 
 	/** The sides of MarginHeights, in its order */
 	enum class EMargin : int32

@@ -835,7 +835,36 @@ FVoxelConditioningLineShape::FRiverProfile FVoxelConditioningLineShape::MakeRive
 				Effective[Index] = BodyLevels[Index] + Params.SurfaceUnderGround;
 			}
 		}
-		VoxelConditioningLineShapePrivate::AverageAlong<double>(Effective, FMath::RoundToInt32(Params.SmoothingDistance / FMath::Max(Step, 1.0)), Asked);
+		const int32 AverageReach = FMath::RoundToInt32(Params.SmoothingDistance / FMath::Max(Step, 1.0));
+		if (Params.Zones.Num() > 0)
+		{
+			// A reach on a ravine (D238): the average runs within each run of vertices of one zone (off the ravine, its
+			// wall, its floor), its window narrowing at the run's ends as at the line's, and not at all on a wall, so the
+			// floor does not pull the surface down over the rim and the rim does not hold it up over the floor.
+			const auto ZoneOf = [&Params](int32 Index) { return Params.Zones.IsValidIndex(Index) ? Params.Zones[Index] : ERiverProfileZone::Open; };
+			Asked.SetNum(Num);
+			TArray<double> Averaged;
+			for (int32 RunStart = 0; RunStart < Num;)
+			{
+				const ERiverProfileZone Zone = ZoneOf(RunStart);
+				int32 RunEnd = RunStart;
+				while (RunEnd + 1 < Num && ZoneOf(RunEnd + 1) == Zone)
+				{
+					++RunEnd;
+				}
+				VoxelConditioningLineShapePrivate::AverageAlong<double>(TConstArrayView<double>(Effective).Slice(RunStart, RunEnd - RunStart + 1),
+					Zone == ERiverProfileZone::Wall ? 0 : AverageReach, Averaged);
+				for (int32 Index = RunStart; Index <= RunEnd; ++Index)
+				{
+					Asked[Index] = Averaged[Index - RunStart];
+				}
+				RunStart = RunEnd + 1;
+			}
+		}
+		else
+		{
+			VoxelConditioningLineShapePrivate::AverageAlong<double>(Effective, AverageReach, Asked);
+		}
 		for (int32 Index = 0; Index < Num; ++Index)
 		{
 			Asked[Index] = FMath::Min(Asked[Index], Ground[Index]) - Params.SurfaceUnderGround;
