@@ -25,6 +25,7 @@
 #include "VoxelChunkReliefColumns.h"
 #include "VoxelColumnHeights.h"
 #include "VoxelBiomeSnapshot.h"
+#include "VoxelHydrology.h"
 #include "VoxelRelief3D.h"
 #include "VoxelCurveBake.h"
 #include "VoxelGenerationTestRequests.h"
@@ -2777,12 +2778,14 @@ namespace VoxelRavineParity
 // of whose columns a tapered row of weight between 0.05 and 0.95 decides), end (a ravine's last piece, where the ground
 // comes to its floor), border (a piece whose ends lie in two of the network's tiles), valley_side (a piece over a valley's
 // side, both carves in one column), island (the floor chunk made an island whose falloff crosses it), relief (the wall
-// chunk with MakeReliefPlane()'s 3D relief and the steep-face density: the neighbours' heights), regions (the floor site
+// chunk with MakeReliefPlane()'s 3D relief and the steep-face density: the neighbours' heights), wall_layers (a chunk
+// across a wall with three layers of three materials: the wall's material reads the depth under the ground it was cut
+// from, D240, its grass watched), regions (the floor site
 // of the same plane with the erosion field and the noise shape on, its network over that height: both variants' bits)
 // and far (the floor site with the plane's grid origin at (1,000,037.5, -1,999,887.5)). A CPU run with the same valleys
 // and no ravines shows the ravines change at least 50 voxels of each chunk (non-vacuous). off_demo_a to _f:
 // GPUvsCPUTerrainRegionsParity's six chunks of VoxelDemo's terrain (VoxelGenerationTestRequests::MakeDemoTerrainWorld,
-// no ravines): the variant without ravines, whose lines are that test's recorded lines for the same chunks. The ten
+// no ravines): the variant without ravines, whose lines are that test's recorded lines for the same chunks. The eleven
 // ravine chunks are held tighter than the thresholds: at each LOD no voxel's density differs by more than 2 steps and at
 // most 32 voxels' density differs at all.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPURavineParityTest, "VoxelWorlds.Generation.GPUvsCPURavineParity",
@@ -2796,12 +2799,16 @@ bool FVoxelGPUvsCPURavineParityTest::RunTest(const FString& Parameters)
 	using namespace VoxelRavineParity;
 	TArray<UObject*> Rooted;
 
-	/** A case: its label, its request, and the same valleys without ravines (the non-vacuous check's) */
+	/**
+	 * A case: its label, its request, the same valleys without ravines (the non-vacuous check's), and whether its grass
+	 * is watched (wall_layers: the voxels either side gives the surface material agree)
+	 */
 	struct FSite
 	{
 		FString Name;
 		FVoxelNoiseGenerationRequest Request;
 		TSharedPtr<FVoxelValleyNetwork> ValleysOnly;
+		bool bWatchSurfaceMaterial = false;
 	};
 	TArray<FSite> Sites;
 
@@ -3042,6 +3049,109 @@ bool FVoxelGPUvsCPURavineParityTest::RunTest(const FString& Parameters)
 		Sites.Add({ TEXT("Ravines relief"), Request, ValleysOnly });
 	}
 
+	// wall_layers: a chunk across a ravine's wall with MakeLayeredBiomes' three layers (grass to 1 voxel, dirt to 4, stone
+	// under), where the wall reads the depth under the ground it was cut from (D240). Of the chunks across both walls at
+	// the middles of the first eight pieces at full taper cut 15 m or more under the valleys' ground, each at the wall's
+	// height there and one chunk over and under it, the one where the CPU gives stone to the most solid voxels within 3.5
+	// voxels of their column's height (a layer only the wall's shift gives so near the surface), with 20 or more voxels of
+	// each layer on the ravine's columns (its cut over 0); it must have 50 such voxels or more. Its grass is watched: the
+	// voxels either side gives grass agree at 99 % or more (without the shift the wall's top voxels read grass).
+	{
+		UVoxelBiomeConfiguration* Layered = Requests::MakeLayeredBiomes();
+		Rooted.Add(Layered);
+		FVoxelCPUNoiseGenerator Scorer;
+		Scorer.Initialize();
+		const float VoxelSize = World.VoxelSize;
+		const int32 N = World.ChunkSize;
+		TSet<FIntVector> Seen;
+		FVoxelNoiseGenerationRequest Best;
+		int32 BestNear = -1, Candidates = 0, Pieces = 0;
+		int32 BestLayers[3] = { 0, 0, 0 };
+		for (const FFoundRavine& Found : Ravines)
+		{
+			for (const FVoxelValleySegment& Piece : Found.Pieces)
+			{
+				if (Pieces >= 8 || Piece.TaperA < 1.0f || Piece.TaperB < 1.0f || ValleysAt(World, Middle(Piece)) - MiddleFloor(Piece) < 1500.0)
+				{
+					continue;
+				}
+				++Pieces;
+				const FVector2D Across = FVector2D(Piece.B - Piece.A).GetSafeNormal().GetRotated(90.0);
+				for (const double Side : { -1.0, 1.0 })
+				{
+					const FVector2D P = Middle(Piece) + Across * (Side * 0.5 * (Piece.FloorHalfWidth + Piece.ValleyHalfWidth));
+					const FVoxelNoiseGenerationRequest AtWall = World.MakeRequest(FVector(P, HeightAt(World, P)));
+					for (int32 DZ = -1; DZ <= 1; ++DZ)
+					{
+						FVoxelNoiseGenerationRequest Request = AtWall;
+						Request.ChunkCoord.Z += DZ;
+						Request.BiomeConfiguration = Layered;
+						bool bAlreadySeen = false;
+						Seen.Add(Request.ChunkCoord, &bAlreadySeen);
+						if (bAlreadySeen)
+						{
+							continue;
+						}
+						++Candidates;
+						TArray<FVoxelData> Voxels;
+						Scorer.GenerateChunkCPU(Request, Voxels);
+						if (Voxels.Num() != N * N * N)
+						{
+							continue;
+						}
+						const FVector Corner = Request.GetChunkWorldPosition();
+						int32 Near = 0;
+						int32 Layers[3] = { 0, 0, 0 };
+						for (int32 Y = 0; Y < N; ++Y)
+						{
+							for (int32 X = 0; X < N; ++X)
+							{
+								const double CX = Corner.X + X * VoxelSize;
+								const double CY = Corner.Y + Y * VoxelSize;
+								const double Natural = World.Ground.Height(CX, CY);
+								const double Height = World.Network->ApplyToHeight(CX, CY, Natural);
+								if (World.Network->ApplyValleysToHeight(CX, CY, Natural) - Height <= 0.0)
+								{
+									continue;
+								}
+								for (int32 Z = 0; Z < N; ++Z)
+								{
+									const FVoxelData& Voxel = Voxels[X + Y * N + Z * N * N];
+									if (!Voxel.IsSolid())
+									{
+										continue;
+									}
+									const int32 Layer = Voxel.MaterialID == EVoxelMaterial::Grass ? 0 : Voxel.MaterialID == EVoxelMaterial::Dirt ? 1
+										: Voxel.MaterialID == EVoxelMaterial::Stone ? 2 : INDEX_NONE;
+									if (Layer != INDEX_NONE)
+									{
+										++Layers[Layer];
+									}
+									const double Depth = (Height - (Corner.Z + Z * VoxelSize)) / VoxelSize;
+									Near += (Layer == 2 && Depth >= 0.0 && Depth < 3.5) ? 1 : 0;
+								}
+							}
+						}
+						if (Layers[0] >= 20 && Layers[1] >= 20 && Layers[2] >= 20 && Near > BestNear)
+						{
+							BestNear = Near;
+							Best = Request;
+							FMemory::Memcpy(BestLayers, Layers, sizeof(Layers));
+						}
+					}
+				}
+			}
+		}
+		Scorer.Shutdown();
+		AddInfo(FString::Printf(TEXT("wall_layers: %d pieces, %d candidate chunks; the chosen chunk (%d, %d, %d): %d stone voxels within 3.5 voxels of their column's height, on the ravine's columns %d grass, %d dirt, %d stone"),
+			Pieces, Candidates, Best.ChunkCoord.X, Best.ChunkCoord.Y, Best.ChunkCoord.Z, BestNear, BestLayers[0], BestLayers[1], BestLayers[2]));
+		TestTrue(TEXT("wall_layers: a chunk across a wall with the three layers, 50 stone voxels or more within 3.5 voxels of their column's height"), BestNear >= 50);
+		if (BestNear >= 0)
+		{
+			Sites.Add({ TEXT("Ravines wall_layers"), Best, ValleysOnly, true });
+		}
+	}
+
 	// regions: the near plane with the erosion field and the noise shape on (Requests::MakeRegionsBiomes' settings), its
 	// network over that natural height
 	{
@@ -3121,7 +3231,13 @@ bool FVoxelGPUvsCPURavineParityTest::RunTest(const FString& Parameters)
 	for (const FSite& Site : Sites)
 	{
 		TArray<FIntPoint> Differ;
-		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Site.Request, *Site.Name, Thresholds, { 0, 1, 2 }, nullptr, &Differ);
+		VoxelParityHarness::FParityThresholds SiteThresholds = Thresholds;
+		if (Site.bWatchSurfaceMaterial)
+		{
+			SiteThresholds.WatchMaterialID = EVoxelMaterial::Grass;
+			SiteThresholds.WatchMaterialMatch = 99.0f;
+		}
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Site.Request, *Site.Name, SiteThresholds, { 0, 1, 2 }, nullptr, &Differ);
 		for (int32 LOD = 0; LOD < Differ.Num(); ++LOD)
 		{
 			AddInfo(FString::Printf(TEXT("%s LOD%d: %d voxels' density differs, by at most %d"), *Site.Name, LOD, Differ[LOD].X, Differ[LOD].Y));
@@ -3158,6 +3274,215 @@ bool FVoxelGPUvsCPURavineParityTest::RunTest(const FString& Parameters)
 	}
 	TestTrue(TEXT("The ravines change every ravine test chunk"), bAllCut);
 	TestTrue(TEXT("GPU==CPU parity with ravines and on VoxelDemo's terrain without them, across LOD 0/1/2"), bAllPass);
+	return true;
+}
+
+// A brook on a ravine's wall on the GPU (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.5.1; D238): a river reach
+// FVoxelHydrology builds down a ravine's wall and onto its floor, its bed line among a chunk's conditioning lines and its
+// water body among the chunk's water levels, generated by the density shader's variant with ravines as the CPU generator
+// generates it, at LOD 0/1/2. GPUvsCPURavineParity's near world (its plane and ravine network about its grid origin) with
+// a sea at the plane's sea level, hydrology at its defaults over the 12 by 12 km about the grid origin, the springs'
+// spacing lowered until 150 springs or more lie in it. Of the window's systems with a run on a ravine (NumRavineRuns over
+// 0), the lined run, not a join's, with an arc onto the floor, whose entry falls the most from its first vertex to its
+// first on the centre line, 300 uu or more (vacuous without one); two chunks: across the wall at the entry (at the
+// entry's vertex halfway down its fall) and on the floor below (at the first vertex on the line whose chunk is not the
+// wall's). A CPU run without the reach's body and bed shows each chunk changed by 50 voxels or more and holding 20 water
+// voxels or more (non-vacuous). The thresholds are GPUvsCPUWaterBodiesParity's.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPURavineBrookParityTest, "VoxelWorlds.Generation.GPUvsCPURavineBrookParity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelGPUvsCPURavineBrookParityTest::RunTest(const FString& Parameters)
+{
+	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
+
+	namespace Requests = VoxelGenerationTestRequests;
+	using namespace VoxelSphericalParity;
+
+	// The water bodies test's biomes: underwater materials no biome gives on dry land, so the brook's bed shows in the
+	// material channel
+	UVoxelBiomeConfiguration* BiomeConfig = Requests::MakeWaterBodiesParityBiomes(false);
+	const FVector NearOrigin(37.5, 112.5, 0.0);
+	Requests::FValleyParityWorld World(BiomeConfig, NearOrigin);
+	Requests::AddRavines(World);
+	TestTrue(TEXT("The ravine world has ravines"), World.Network->HasRavines());
+
+	// The hydrology's ground: the plane's natural height with the valleys and the ravines carved, a sea at its sea level
+	FVoxelHydrologyGround Ground;
+	Ground.Height = [Network = World.Network, Natural = World.Ground.Height](double X, double Y) { return Network->ApplyToHeight(X, Y, Natural(X, Y)); };
+	Ground.bSea = true;
+	Ground.SeaLevel = World.Terrain.SeaLevel;
+	Ground.VoxelSize = World.VoxelSize;
+	Ground.ChunkWorldSize = World.ChunkWorldSize;
+	Ground.Seed = World.Noise.Seed;
+	Ground.Valleys = World.Network;
+	const double WindowHalf = 600000.0;
+	const FBox2D Window(FVector2D(NearOrigin) - FVector2D(WindowHalf), FVector2D(NearOrigin) + FVector2D(WindowHalf));
+	FVoxelHydrologySettings Base;
+	FVoxelHydrologySettings Settings;
+	int32 WindowSprings = 0;
+	for (;;)
+	{
+		Settings = FVoxelHydrology::Sanitize(Base, Ground);
+		FVoxelHydrologyHeights Heights(Ground, Settings);
+		const double Square = Settings.SpringSpacingCells * Heights.GetCellSize();
+		WindowSprings = 0;
+		for (int32 Y = FMath::FloorToInt32(Window.Min.Y / Square); Y <= FMath::FloorToInt32(Window.Max.Y / Square); ++Y)
+		{
+			for (int32 X = FMath::FloorToInt32(Window.Min.X / Square); X <= FMath::FloorToInt32(Window.Max.X / Square); ++X)
+			{
+				FIntPoint Cell;
+				WindowSprings += FVoxelHydrology::GetSpring(Settings, Heights, FIntPoint(X, Y), Cell) && Window.IsInside(FVector2D(Heights.PlaceOf(Cell))) ? 1 : 0;
+			}
+		}
+		if (Base.SpringSpacingCells <= 8 || WindowSprings >= 150)
+		{
+			break;
+		}
+		Base.SpringSpacingCells -= 8;
+	}
+	FVoxelHydrologyRegion Region;
+	FVoxelHydrology::BuildRegion(Settings, Ground, Window, nullptr, Region);
+
+	// The reach: of the systems' lined runs (not a join's) with an arc onto the floor, the one whose entry falls the most
+	const FVoxelHydrologyReach* Brook = nullptr;
+	const FVoxelHydrologyRavineRun* BrookRun = nullptr;
+	double BrookFall = 0.0;
+	int32 WithRun = 0, LinedRuns = 0;
+	for (const TSharedRef<const FVoxelHydrologySystem>& System : Region.Systems)
+	{
+		if (System->bValleyRiver || System->NumRavineRuns == 0)
+		{
+			continue;
+		}
+		++WithRun;
+		for (const FVoxelHydrologyReach& Reach : System->Reaches)
+		{
+			const TArray<FVoxelWaterReachVertex>& Vertices = Reach.Body.Reach->GetVertices();
+			for (const FVoxelHydrologyRavineRun& Run : Reach.RavineRuns)
+			{
+				if (!Run.bLined || Run.bJoin || Run.FirstVertex == INDEX_NONE || Run.ArcVertex == INDEX_NONE || Run.LineVertex == INDEX_NONE
+					|| Run.LineVertex >= Vertices.Num() || !Reach.Bed.IsValid())
+				{
+					continue;
+				}
+				++LinedRuns;
+				const double Fall = Vertices[Run.FirstVertex].SurfaceLevel - Vertices[Run.LineVertex].SurfaceLevel;
+				if (Fall > BrookFall)
+				{
+					BrookFall = Fall;
+					Brook = &Reach;
+					BrookRun = &Run;
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("Brook: %d springs in the window (spacing %d cells), %d systems kept (%d refused), %d with a run on a ravine, %d lined runs with an arc onto the floor; the chosen entry falls %.1f uu"),
+		WindowSprings, Settings.SpringSpacingCells, Region.Systems.Num(), Region.Refused.Num(), WithRun, LinedRuns, BrookFall));
+	if (!TestTrue(TEXT("a reach comes down a ravine's wall, its entry falling 300 uu or more (else the test is vacuous)"), Brook && BrookFall >= 300.0))
+	{
+		BiomeConfig->RemoveFromRoot();
+		return false;
+	}
+
+	// The two chunks: across the wall at the entry's vertex halfway down its fall, and on the floor at the first vertex on
+	// the line whose chunk is not the wall's
+	const TArray<FVoxelWaterReachVertex>& Vertices = Brook->Body.Reach->GetVertices();
+	const double Halfway = 0.5 * (Vertices[BrookRun->FirstVertex].SurfaceLevel + Vertices[BrookRun->LineVertex].SurfaceLevel);
+	int32 WallVertex = BrookRun->FirstVertex;
+	for (int32 K = BrookRun->FirstVertex; K <= BrookRun->LineVertex; ++K)
+	{
+		if (FMath::Abs(Vertices[K].SurfaceLevel - Halfway) < FMath::Abs(Vertices[WallVertex].SurfaceLevel - Halfway))
+		{
+			WallVertex = K;
+		}
+	}
+	auto At = [&Vertices](int32 K) { return FVector(Vertices[K].Position.X, Vertices[K].Position.Y, Vertices[K].SurfaceLevel); };
+	const FIntVector WallChunk = World.MakeRequest(At(WallVertex)).ChunkCoord;
+	int32 FloorVertex = INDEX_NONE;
+	for (int32 K = BrookRun->LineVertex; K < Vertices.Num() && K <= BrookRun->LastVertex; ++K)
+	{
+		if (World.MakeRequest(At(K)).ChunkCoord != WallChunk)
+		{
+			FloorVertex = K;
+			break;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("Brook: the reach from cell (%d, %d), %d vertices, on the ravine (%d, %d): its entry from vertex %d (surface %.1f) to the line at vertex %d (surface %.1f); the wall's chunk at vertex %d (%.0f, %.0f, surface %.1f), the floor's at vertex %d"),
+		Brook->StartCell.X, Brook->StartCell.Y, Vertices.Num(), BrookRun->Seed.X, BrookRun->Seed.Y, BrookRun->FirstVertex, Vertices[BrookRun->FirstVertex].SurfaceLevel,
+		BrookRun->LineVertex, Vertices[BrookRun->LineVertex].SurfaceLevel, WallVertex, Vertices[WallVertex].Position.X, Vertices[WallVertex].Position.Y,
+		Vertices[WallVertex].SurfaceLevel, FloorVertex));
+	TestTrue(TEXT("a vertex on the ravine's line lies in a chunk other than the wall's"), FloorVertex != INDEX_NONE);
+
+	// A chunk's request as a world gives it: the sea, the reach's bed among the lines and its body among the water levels
+	const FVoxelSeaSurface Sea = FVoxelSeaSurface::MakePlane(World.Terrain.SeaLevel);
+	auto MakeBrookRequest = [&](int32 K)
+	{
+		FVoxelNoiseGenerationRequest Request = World.MakeRequest(At(K));
+		Request.bEnableWaterLevel = true;
+		Request.WaterLevel = World.Terrain.SeaLevel;
+		Request.Conditioning.Lines.Add(Brook->Bed.ToSharedRef());
+		Requests::CarryWaterLevels(Request, Sea, FVoxelWaterFrame(), { Brook->Body });
+		return Request;
+	};
+	struct FSite { FString Name; FVoxelNoiseGenerationRequest Request; };
+	TArray<FSite> Sites;
+	Sites.Add({ TEXT("Ravine brook down the wall"), MakeBrookRequest(WallVertex) });
+	if (FloorVertex != INDEX_NONE)
+	{
+		Sites.Add({ TEXT("Ravine brook on the floor"), MakeBrookRequest(FloorVertex) });
+	}
+
+	// Non-vacuous: the reach changes each chunk's voxels on the CPU and puts water in it
+	FVoxelCPUNoiseGenerator CPUGenerator;
+	CPUGenerator.Initialize();
+	bool bAllChanged = true;
+	for (const FSite& Site : Sites)
+	{
+		FVoxelNoiseGenerationRequest Without = Site.Request;
+		Without.Conditioning.Lines.Reset();
+		Requests::CarryWaterLevels(Without, Sea, FVoxelWaterFrame(), {});
+		TArray<FVoxelData> With, Bare;
+		CPUGenerator.GenerateChunkCPU(Site.Request, With);
+		CPUGenerator.GenerateChunkCPU(Without, Bare);
+		int32 Differ = 0;
+		for (int32 Index = 0; Index < With.Num() && Index < Bare.Num(); ++Index)
+		{
+			Differ += (With[Index].Density != Bare[Index].Density || With[Index].MaterialID != Bare[Index].MaterialID
+				|| With[Index].Metadata != Bare[Index].Metadata) ? 1 : 0;
+		}
+		FVoxelChunkValleySegments Segments;
+		FVoxelChunkValleySegments::Build(Site.Request, Segments);
+		const FCounts WithCounts = Count(With);
+		AddInfo(FString::Printf(TEXT("%s: chunk (%d, %d, %d), %d ravine pieces, %d voxels changed by the reach, water %d against %d without, underwater materials %d"),
+			*Site.Name, Site.Request.ChunkCoord.X, Site.Request.ChunkCoord.Y, Site.Request.ChunkCoord.Z, Segments.NumRavines(), Differ,
+			WithCounts.Water, Count(Bare).Water, WithCounts.UnderwaterMaterial));
+		if (Segments.NumRavines() == 0 || Differ < 50 || WithCounts.Water < 20)
+		{
+			AddError(FString::Printf(TEXT("%s: the reach does not change the chunk as meant (%d ravine pieces, %d voxels changed, %d water)"),
+				*Site.Name, Segments.NumRavines(), Differ, WithCounts.Water));
+			bAllChanged = false;
+		}
+	}
+	CPUGenerator.Shutdown();
+
+	FVoxelGPUNoiseGenerator GPUGenerator;
+	GPUGenerator.Initialize();
+	VoxelParityHarness::FParityThresholds Thresholds;
+	Thresholds.DensityClose = 99.5f;
+	Thresholds.Mat = 99.0f;
+	Thresholds.Biome = 99.9f;
+	Thresholds.Meta = 99.9f;
+	Thresholds.MatWhenDensEq = 99.5f;
+	bool bAllPass = true;
+	for (const FSite& Site : Sites)
+	{
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Site.Request, *Site.Name, Thresholds);
+	}
+	GPUGenerator.Shutdown();
+	BiomeConfig->RemoveFromRoot();
+	TestEqual(TEXT("Two chunks: the wall's and the floor's"), Sites.Num(), 2);
+	TestTrue(TEXT("The reach changes both chunks"), bAllChanged);
+	TestTrue(TEXT("GPU==CPU parity with a brook down a ravine's wall and on its floor, across LOD 0/1/2"), bAllPass);
 	return true;
 }
 
