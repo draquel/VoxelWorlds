@@ -16,6 +16,8 @@
 #include "VoxelTerrainShape.h"
 #include "VoxelRelief3D.h"
 #include "VoxelValleyNetwork.h"
+#include "VoxelGeneration.h"
+#include "Misc/ScopeLock.h"
 #include "VoxelGenerationShared.ush"
 
 namespace
@@ -179,8 +181,27 @@ TSharedPtr<const FVoxelValleyNetwork> FVoxelSurfaceQuery::GetRavineNetwork(const
 		return nullptr;
 	}
 	TSharedPtr<const FVoxelValleyNetwork> Valleys = WorldMode.GetValleyNetwork();
-	// The shift reads the natural height the network carves (its ground's): a network without one has no shift to give
-	return Valleys.IsValid() && Valleys->HasRavines() && Valleys->GetGround().Height ? Valleys : nullptr;
+	if (!Valleys.IsValid() || !Valleys->HasRavines())
+	{
+		return nullptr;
+	}
+	if (!Valleys->GetGround().Height)
+	{
+		// The shift reads the natural height the network carves (its ground's): without one the readers' walls read the
+		// surface's layers while the chunks' read the ground's. Said once per network, not once per sample.
+		static FCriticalSection WarnedLock;
+		static TArray<TWeakPtr<const FVoxelValleyNetwork>> Warned;
+		FScopeLock Lock(&WarnedLock);
+		Warned.RemoveAll([](const TWeakPtr<const FVoxelValleyNetwork>& Network) { return !Network.IsValid(); });
+		if (!Warned.ContainsByPredicate([&Valleys](const TWeakPtr<const FVoxelValleyNetwork>& Network) { return Network.Pin() == Valleys; }))
+		{
+			Warned.Add(Valleys);
+			UE_LOG(LogVoxelGeneration, Warning,
+				TEXT("A valley network with ravines has no ground height function: the surface query's readers (the map, the far field, the trees) read a ravine wall's material at the surface's layers, not the ground's (D240)"));
+		}
+		return nullptr;
+	}
+	return Valleys;
 }
 
 float FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(const FVoxelValleyNetwork& Ravines, float WorldX, float WorldY, float SurfaceHeight, float VoxelSize)

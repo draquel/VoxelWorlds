@@ -3222,10 +3222,12 @@ bool FVoxelRavineWallMaterialTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("floor columns are checked (%d)"), FloorColumns), FloorColumns >= 20);
 	TestEqual(TEXT("every floor column's top voxel reads the surface material"), FloorWrong, 0);
 
-	// A zone that fills the ravine back to the ground's level over a disc on its floor: the top voxels inside the disc read
-	// the surface material
+	// A zone that fills the ravine back over the ground's level on a disc as wide as the ravine, over both its walls: the
+	// wall's shift is worked out from the column's height after the zones, so inside the disc the wall columns' top voxels
+	// read the surface material; without the zone the same columns' top voxels read the deep material
 	{
-		constexpr double Inner = 300.0;
+		const double Inner = Piece.ValleyHalfWidth;
+		const FVector2D Centre = Middle;
 		float Target = -MAX_flt;
 		for (double Y = -Inner; Y <= Inner; Y += 25.0)
 		{
@@ -3233,27 +3235,28 @@ bool FVoxelRavineWallMaterialTest::RunTest(const FString& Parameters)
 			{
 				if (X * X + Y * Y <= Inner * Inner)
 				{
-					const FVector2D P = Middle + FVector2D(X, Y);
+					const FVector2D P = Centre + FVector2D(X, Y);
 					Target = FMath::Max(Target, static_cast<float>(World.Network->ApplyValleysToHeight(P.X, P.Y, World.Ground.Height(P.X, P.Y))));
 				}
 			}
 		}
 		Target += 1.0f;
 		FVoxelNoiseGenerationRequest Zoned = Base;
-		Zoned.Conditioning = FVoxelConditioning::OfZones({ FVoxelConditioningZone(Middle, static_cast<float>(Inner), 300.0f, Target) });
-		int32 DiscColumns = 0, DiscWrong = 0;
+		Zoned.Conditioning = FVoxelConditioning::OfZones({ FVoxelConditioningZone(Centre, static_cast<float>(Inner), 300.0f, Target) });
+		int32 WallColumns = 0, FilledWrong = 0, OpenWrong = 0;
 		for (int32 DY = -1; DY <= 1; ++DY)
 		{
 			for (int32 DX = -1; DX <= 1; ++DX)
 			{
 				const FIntPoint Chunk = MiddleChunk + FIntPoint(DX, DY);
 				const FVector2D Corner(World.PlaneOrigin.X + Chunk.X * World.ChunkWorldSize, World.PlaneOrigin.Y + Chunk.Y * World.ChunkWorldSize);
-				if (!FBox2D(Corner, Corner + FVector2D(World.ChunkWorldSize)).Intersect(FBox2D(Middle - FVector2D(Inner), Middle + FVector2D(Inner))))
+				if (!FBox2D(Corner, Corner + FVector2D(World.ChunkWorldSize)).Intersect(FBox2D(Centre - FVector2D(Inner), Centre + FVector2D(Inner))))
 				{
 					continue;
 				}
-				FChunkStack Stack;
-				if (!TestTrue(TEXT("a zoned stack of chunks generates"), GenerateStack(Generator, Zoned, Mode, Chunk, Stack)))
+				FChunkStack Open, Filled;
+				if (!TestTrue(TEXT("a stack of chunks generates with the zone and without"), GenerateStack(Generator, Base, Mode, Chunk, Open)
+					&& GenerateStack(Generator, Zoned, Mode, Chunk, Filled)))
 				{
 					continue;
 				}
@@ -3261,31 +3264,45 @@ bool FVoxelRavineWallMaterialTest::RunTest(const FString& Parameters)
 				{
 					for (int32 X = 0; X < N; ++X)
 					{
-						const FVector P = Stack.PositionOf(X, Y, 0);
-						if (FVector2D::DistSquared(FVector2D(P), Middle) >= FMath::Square(Inner - 1.0))
+						const int32 Column = X + Y * N;
+						const FVector P = Open.PositionOf(X, Y, 0);
+						if (FVector2D::DistSquared(FVector2D(P), Centre) >= FMath::Square(Inner - 1.0))
 						{
 							continue;
 						}
-						const int32 Top = Stack.TopOf(X, Y);
-						if (Top < 0)
+						// A wall column, as the wall's check above takes one, in the ravine without the zone
+						const float Weight = Open.RavineWeight(Column);
+						const double Carved = World.Network->ApplyValleysToHeight(P.X, P.Y, World.Ground.Height(P.X, P.Y));
+						if (Weight < 0.05f || Weight > 0.75f || Carved - Open.Columns.Heights[Column] <= 5.0 * VoxelSize)
 						{
 							continue;
 						}
-						++DiscColumns;
-						if (Stack.At(X, Y, Top).MaterialID != EVoxelMaterial::Grass)
+						const int32 OpenTop = Open.TopOf(X, Y);
+						const int32 FilledTop = Filled.TopOf(X, Y);
+						if (OpenTop < 0 || FilledTop < 0)
 						{
-							++DiscWrong;
-							AddInfo(FString::Printf(TEXT("filled (%.0f, %.0f): top material %d, height %.1f, target %.1f"), P.X, P.Y,
-								Stack.At(X, Y, Top).MaterialID, Stack.Columns.Heights[X + Y * N], Target));
+							continue;
+						}
+						++WallColumns;
+						const uint8 FilledMaterial = Filled.At(X, Y, FilledTop).MaterialID;
+						const uint8 OpenMaterial = Open.At(X, Y, OpenTop).MaterialID;
+						FilledWrong += FilledMaterial != EVoxelMaterial::Grass ? 1 : 0;
+						OpenWrong += OpenMaterial != EVoxelMaterial::Stone ? 1 : 0;
+						if ((FilledMaterial != EVoxelMaterial::Grass || OpenMaterial != EVoxelMaterial::Stone) && FilledWrong + OpenWrong <= 8)
+						{
+							AddInfo(FString::Printf(TEXT("wall (%.0f, %.0f) weight %.3f: filled to %.1f, top material %d; open at %.1f (%.1f voxels under the ground before the ravine), top material %d"),
+								P.X, P.Y, Weight, Filled.Columns.Heights[Column], FilledMaterial, Open.Columns.Heights[Column],
+								(Carved - Open.Columns.Heights[Column]) / VoxelSize, OpenMaterial));
 						}
 					}
 				}
 			}
 		}
-		AddInfo(FString::Printf(TEXT("[WallMaterial] a zone fills the ravine to %.0f over a disc of %.0f uu: %d columns, %d top voxels not grass"),
-			Target, Inner, DiscColumns, DiscWrong));
-		TestTrue(FString::Printf(TEXT("the filled disc's columns are checked (%d)"), DiscColumns), DiscColumns >= 20);
-		TestEqual(TEXT("the top voxels the zone filled to the ground read the surface material"), DiscWrong, 0);
+		AddInfo(FString::Printf(TEXT("[WallMaterial] a zone fills a wall to %.0f over a disc of %.0f uu at (%.0f, %.0f): %d wall columns, %d top voxels not grass with it, %d not stone without it"),
+			Target, Inner, Centre.X, Centre.Y, WallColumns, FilledWrong, OpenWrong));
+		TestTrue(FString::Printf(TEXT("50 wall columns or more lie in the filled disc (%d)"), WallColumns), WallColumns >= 50);
+		TestEqual(TEXT("the top voxels the zone filled over the ground read the surface material"), FilledWrong, 0);
+		TestEqual(TEXT("the same columns' top voxels without the zone read the deep material"), OpenWrong, 0);
 	}
 
 	// A chunk no ravine piece reaches: no shift, and the voxels it has with ravines off; the ravine's own chunk keeps a
