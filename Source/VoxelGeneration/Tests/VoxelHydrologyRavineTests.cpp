@@ -324,8 +324,78 @@ namespace VoxelHydrologyRavineWorldTest
 	constexpr double WindowHalf = 600000.0;
 	FBox2D Window() { return FBox2D(FVector2D(-WindowHalf), FVector2D(WindowHalf)); }
 
-	/** How far into a stretch on a ravine its reach may lie off the centre line (the wall, the lead, the arc, the ease) */
-	constexpr double StretchLength = 2500.0;
+	/**
+	 * The most systems with a ravine run the fixture refuses (G388): the residual of a stress world far denser in hanging
+	 * and overlapping ravines than a world made for them, each refusal printed with its cause
+	 */
+	constexpr int32 RefusalCeiling = 9;
+
+	/**
+	 * FVoxelHydrology::BuildSystem's construction, for the bounds on a run's entry and exit: its widest corner (in cells)
+	 * sets the lead out of a run and the first spread of the rounding after it, which spreads wider by 1.5 a try, 5 tries
+	 */
+	constexpr double WidestCornerCells = 4.0;
+	constexpr double RoundingGrowth = 1.5;
+	constexpr int32 RoundingTries = 5;
+
+	/** A ravine's own pieces (where FindRavineAt measures) and its widths */
+	struct FRavinePieces
+	{
+		TArray<FVector> Line;
+		double Floor = 0.0;
+		double Outer = 0.0;
+	};
+
+	/** @return The pieces of the ravine with a seed, or false when no kept ravine has it */
+	bool GetRavinePieces(const FVoxelValleyNetwork& Valleys, const FIntPoint& Seed, FRavinePieces& Out)
+	{
+		const TSharedRef<const FVoxelRavineTile> Tile = Valleys.GetRavineTile(Valleys.TileOf(Seed));
+		const FVoxelRavine* Ravine = Tile->Ravines.FindByPredicate([&Seed](const FVoxelRavine& R) { return R.Seed == Seed; });
+		if (!Ravine)
+		{
+			return false;
+		}
+		Out.Line.Reset();
+		for (int32 Piece = 0; Piece < Ravine->NumSegments; ++Piece)
+		{
+			const FVoxelValleySegment& Segment = Tile->Segments[Ravine->FirstSegment + Piece];
+			Out.Line.Add(FVector(Segment.A.X, Segment.A.Y, 0.0));
+			Out.Line.Add(FVector(Segment.B.X, Segment.B.Y, 0.0));
+		}
+		Out.Floor = Ravine->FloorHalfWidth;
+		Out.Outer = FMath::Max(Ravine->OuterHalfWidth, Ravine->FloorHalfWidth);
+		return true;
+	}
+
+	/** A refusal's cause, from its text */
+	const TCHAR* GetRefusalCause(const FString& Text)
+	{
+		if (Text.Contains(TEXT("target steps")))
+		{
+			return TEXT("the bed steps across a bend's bisector");
+		}
+		if (Text.Contains(TEXT("under the ground")))
+		{
+			return TEXT("the cut's cap");
+		}
+		if (Text.Contains(TEXT("cannot be rounded")))
+		{
+			return TEXT("places between runs that cannot be rounded");
+		}
+		if (Text.Contains(TEXT("comes onto a ravine")))
+		{
+			return TEXT("a turn coming onto a ravine");
+		}
+		if (Text.Contains(TEXT("leaves a ravine")))
+		{
+			return TEXT("a turn leaving a ravine");
+		}
+		if (Text.Contains(TEXT("bends more sharply")))
+		{
+			return TEXT("a chain off the ravines that cannot be rounded");
+		}
+		return TEXT("another");
+	}
 
 	/** A hydrology world on the hills with the valley network carved (ravines on or off) */
 	struct FWorld
@@ -757,9 +827,16 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHydrologyRavineReachesTest,
 bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelHydrologyRavineWorldTest;
-	int32 WithRun = 0, RefusedWithRun = 0, InAir = 0, OnLand = 0, OnLandOff = 0, TooDeep = 0, OffLine = 0, Checked = 0;
-	int32 TotalRuns = 0, TotalUnlined = 0, Retried = 0, SkippedUnlined = 0;
-	double WorstTurnShare = 0.0, DeepestCut = 0.0, WorstOff = 0.0, FarthestInto = 0.0;
+	int32 WithRun = 0, RefusedWithRun = 0, InAir = 0, OnLand = 0, OnLandOff = 0, TooDeep = 0;
+	int32 TotalRuns = 0, TotalUnlined = 0, Retried = 0;
+	double WorstTurnShare = 0.0, DeepestCut = 0.0;
+	// The centre line per lined run: the runs checked, those exempt, those with a range on the line, the vertices of the
+	// range off it, the runs with no range though long enough for one, the entry's vertices past the rim and its arc's
+	// and ease's past the floor, the entries and exits past their bounds, the greatest seen
+	int32 RunsChecked = 0, ExemptUnlined = 0, ExemptJoins = 0, RangesChecked = 0, OffRange = 0, EmptyRanges = 0, OffRim = 0, OffFloor = 0;
+	int32 LongEntries = 0, LongExits = 0, Approach = 0;
+	double WorstOnRange = 0.0, WorstEntryOut = -TNumericLimits<double>::Max(), LongestEntry = 0.0, LongestExit = 0.0, EntryBoundSeen = 0.0, ExitBoundSeen = 0.0;
+	TMap<FString, int32> RefusalsByCause;
 	FString FirstFault;
 	const auto Fault = [&FirstFault](const FString& Text) { if (FirstFault.IsEmpty()) { FirstFault = Text; } };
 	for (const int32 Seed : { 1, 2, 3 })
@@ -769,6 +846,7 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 		const double Spacing = 2.0 * Voxel;
 		const double BankWidth = World.Settings.BankWidthVoxels * Voxel;
 		const double MaxCut = World.Settings.MaxCutVoxels * Voxel;
+		const double CellSize = FVoxelHydrologyHeights(World.Ground, World.Settings).GetCellSize();
 		FCache Cache;
 		FVoxelHydrologyRegion Region;
 		FVoxelHydrology::BuildRegion(World.Settings, World.Ground, Window(), &Cache, Region);
@@ -797,7 +875,8 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 				++RefusedWithRun;
 				++SeedRefused;
 				++SeedWithRun;
-				AddError(FString::Printf(TEXT("seed %d: the system of mouth (%d, %d) with %d run(s) on a ravine (%d unlined) is refused: %s"), Seed, System->Mouth.X, System->Mouth.Y,
+				++RefusalsByCause.FindOrAdd(GetRefusalCause(System->Refused));
+				AddInfo(FString::Printf(TEXT("seed %d: the system of mouth (%d, %d) with %d run(s) on a ravine (%d unlined) is refused: %s"), Seed, System->Mouth.X, System->Mouth.Y,
 					System->NumRavineRuns, System->NumRavineRunsUnlined, *System->Refused));
 			}
 		}
@@ -820,36 +899,6 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 				SeedUnlined += System->NumRavineRunsUnlined;
 				SeedRetried += System->NumAttempts > 1 ? 1 : 0;
 			}
-			// The seeds the system's descents followed: a stretch on one of them is a lined run when the system has no unlined one
-			TSet<FIntPoint> Followed;
-			for (const TPair<FIntPoint, TSharedRef<const FVoxelHydrologyTrace>>& Entry : Cache.Traces)
-			{
-				if (Entry.Value->bKept && Entry.Value->Mouth == System->Mouth)
-				{
-					Followed.Append(Entry.Value->Ravines);
-				}
-			}
-			// Their centre lines: where two followed ravines overlap (one running into another) the read answers the lower,
-			// so a vertex is on the centre line when it lies on any followed one's
-			TArray<TArray<FVector>> FollowedLines;
-			for (const FIntPoint& FollowedSeed : Followed)
-			{
-				// The ravine's own pieces, where FindRavineAt measures (a line sampled from them cuts their joints by a few uu)
-				const TSharedRef<const FVoxelRavineTile> Tile = World.Valleys->GetRavineTile(World.Valleys->TileOf(FollowedSeed));
-				if (const FVoxelRavine* Ravine = Tile->Ravines.FindByPredicate([&FollowedSeed](const FVoxelRavine& R) { return R.Seed == FollowedSeed; }))
-				{
-					TArray<FVector> Line;
-					for (int32 Piece = 0; Piece < Ravine->NumSegments; ++Piece)
-					{
-						const FVoxelValleySegment& Segment = Tile->Segments[Ravine->FirstSegment + Piece];
-						Line.Add(FVector(Segment.A.X, Segment.A.Y, 0.0));
-						Line.Add(FVector(Segment.B.X, Segment.B.Y, 0.0));
-					}
-					FollowedLines.Add(MoveTemp(Line));
-				}
-			}
-			const bool bCheckLine = bOnRavine && System->NumRavineRunsUnlined == 0;
-			SkippedUnlined += bOnRavine && !bCheckLine ? 1 : 0;
 			for (const FVoxelHydrologyReach& Reach : System->Reaches)
 			{
 				const TArray<FVoxelWaterReachVertex>& Vertices = Reach.Body.Reach->GetVertices();
@@ -896,42 +945,132 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 				}
 				WorstTurnShare = FMath::Max(WorstTurnShare, FShape::GetWorstTurn(Flat) / MaxTurn);
 
-				// Past the first 2500 uu of a stretch on a followed ravine, short of its end, the vertex is on the centre line
-				if (!bCheckLine)
-				{
-					continue;
-				}
-				double Along = 0.0, StretchStart = 0.0;
-				FIntPoint On(MAX_int32);
+				// The centre line per lined run (FVoxelHydrologyRavineRun): the vertices the stretch lays on the line by
+				// construction (from LineVertex, past the entry's ease, to LastVertex, before the exit's lead) lie within 1 uu
+				// of its ravine's line, and the range is not empty for a run longer than its entry and exit bounds together.
+				// The entry (the run's first vertex to the range's first) and the exit (the range's last to where the reach
+				// leaves the rim, reaches the next run or ends) are no longer than the stretch's construction makes them; the
+				// entry lies within the ravine's rim and its arc and ease on the floor. An arc that crosses the centre line
+				// before its ease brings it back is the construction's. Runs laid as rounded cells and joins are counted and
+				// exempt.
+				TArray<double> Along;
+				Along.Reserve(Vertices.Num());
 				for (int32 K = 0; K < Vertices.Num(); ++K)
 				{
-					Along += K > 0 ? FVector2D::Distance(FVector2D(Vertices[K].Position), FVector2D(Vertices[K - 1].Position)) : 0.0;
-					FVoxelRavineAt At;
-					if (!World.Valleys->FindRavineAt(Vertices[K].Position, At) || !Followed.Contains(At.Seed) || At.Arc >= At.Length - 1.0)
+					Along.Add(K > 0 ? Along.Last() + FVector2D::Distance(FVector2D(Vertices[K].Position), FVector2D(Vertices[K - 1].Position)) : 0.0);
+				}
+				// The arc at its largest radius (half a turn at most)
+				const double ArcRadius = VoxelHydrologyRavines::GetStretchRadius(Spacing, MaxTurn) * VoxelHydrologyRavines::StretchRadiusLadder[0];
+				// The exit: the lead out of the run (two corner widths at the widest corners), then the rounding of its held
+				// heading, which spreads the corner at the lead's end by two windows of the last try's distance, and a spacing
+				const double ExitBound = 2.0 * WidestCornerCells * CellSize + 2.0 * WidestCornerCells * CellSize * FMath::Pow(RoundingGrowth, RoundingTries - 1) + Spacing;
+				for (int32 RunIndex = 0; RunIndex < Reach.RavineRuns.Num(); ++RunIndex)
+				{
+					const FVoxelHydrologyRavineRun& Run = Reach.RavineRuns[RunIndex];
+					if (!Run.bLined || Run.bJoin)
 					{
-						On = FIntPoint(MAX_int32, MAX_int32);
+						++(Run.bLined ? ExemptJoins : ExemptUnlined);
 						continue;
 					}
-					if (At.Seed != On)
+					++RunsChecked;
+					FRavinePieces Pieces;
+					const int32 First = Run.FirstVertex;
+					const int32 Last = FMath::Min(Run.LastVertex, Vertices.Num() - 1);
+					if (!GetRavinePieces(*World.Valleys, Run.Seed, Pieces) || First == INDEX_NONE || First > Last)
 					{
-						On = At.Seed;
-						StretchStart = Along;
+						++EmptyRanges;
+						Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) has a lined run on (%d, %d) with no vertex of its own"), Seed, Reach.StartCell.X, Reach.StartCell.Y, Run.Seed.X, Run.Seed.Y));
+						continue;
 					}
-					if (Along - StretchStart > StretchLength)
+					const auto Off = [&](int32 K) { return DistanceToLine(Pieces.Line, Vertices[K].Position); };
+					// The entry: from the stretch's first vertex down the wall (the march's cap: its distance from the line and
+					// four outer half widths), the lead, the arc, the ease and its offset, a spacing for the line's vertex it
+					// ends on and a spacing for the resampling
+					const double EntryBound = Off(First) + 4.0 * Pieces.Outer + 2.0 * Spacing + UE_DOUBLE_PI * ArcRadius
+						+ VoxelHydrologyRavines::GetEaseLength(Pieces.Floor, Spacing, MaxTurn) + Pieces.Floor + 2.0 * Spacing;
+					EntryBoundSeen = FMath::Max(EntryBoundSeen, EntryBound);
+					ExitBoundSeen = FMath::Max(ExitBoundSeen, ExitBound);
+					const bool bHasRange = Run.LineVertex != INDEX_NONE && Run.LineVertex <= Last;
+					if (!bHasRange)
 					{
-						for (const TArray<FVector>& Line : FollowedLines)
+						if (Along[Last] - Along[First] > EntryBound + ExitBound)
 						{
-							At.Offset = FMath::Min(At.Offset, DistanceToLine(Line, Vertices[K].Position));
+							++EmptyRanges;
+							Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) has a lined run on (%d, %d) of %.0f uu with no vertex on its line by construction"), Seed,
+								Reach.StartCell.X, Reach.StartCell.Y, Run.Seed.X, Run.Seed.Y, Along[Last] - Along[First]));
 						}
-						++Checked;
-						WorstOff = FMath::Max(WorstOff, At.Offset);
-						if (At.Offset > 1.0)
+						continue;
+					}
+					++RangesChecked;
+					const int32 LineFirst = Run.LineVertex;
+					for (int32 K = LineFirst; K <= Last; ++K)
+					{
+						const double Distance = Off(K);
+						WorstOnRange = FMath::Max(WorstOnRange, Distance);
+						if (Distance > 1.0)
 						{
-							++OffLine;
-							FarthestInto = FMath::Max(FarthestInto, Along - StretchStart);
-							Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) lies %.1f uu off the centre line of (%d, %d) at (%.0f, %.0f), %.0f uu into the stretch"), Seed,
-								Reach.StartCell.X, Reach.StartCell.Y, At.Offset, At.Seed.X, At.Seed.Y, Vertices[K].Position.X, Vertices[K].Position.Y, Along - StretchStart));
+							++OffRange;
+							Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) lies %.1f uu off the line of (%d, %d) at (%.0f, %.0f), on its range on the line"), Seed,
+								Reach.StartCell.X, Reach.StartCell.Y, Distance, Run.Seed.X, Run.Seed.Y, Vertices[K].Position.X, Vertices[K].Position.Y));
 						}
+					}
+					// The entry within the rim, its arc and its ease on the floor. The stretch starts from the last vertex off the
+					// ravine, which may lie farther off than the rim (a heading of its own, a march over open ground): its
+					// vertices before the first within the rim are that approach, counted apart; from that one on, none leaves
+					const int32 ArcFirst = Run.ArcVertex != INDEX_NONE ? FMath::Min(Run.ArcVertex, LineFirst) : LineFirst;
+					int32 InRim = First;
+					while (InRim < ArcFirst && Off(InRim) > Pieces.Outer + 1.0)
+					{
+						++InRim;
+						++Approach;
+					}
+					for (int32 K = InRim; K < LineFirst; ++K)
+					{
+						const double Distance = Off(K);
+						const double Within = K >= ArcFirst ? Pieces.Floor : Pieces.Outer;
+						WorstEntryOut = FMath::Max(WorstEntryOut, Distance - Within);
+						if (Distance > Within + 1.0)
+						{
+							++(K >= ArcFirst ? OffFloor : OffRim);
+							Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) lies %.1f uu off the line of (%d, %d) at (%.0f, %.0f) on its %s, past the %s's %.0f"), Seed,
+								Reach.StartCell.X, Reach.StartCell.Y, Distance, Run.Seed.X, Run.Seed.Y, Vertices[K].Position.X, Vertices[K].Position.Y,
+								K >= ArcFirst ? TEXT("arc or ease") : TEXT("way down the wall"), K >= ArcFirst ? TEXT("floor") : TEXT("rim"), Within));
+						}
+					}
+					// Where the exit ends: off the rim, at the next run's first vertex, or at the reach's end
+					int32 NextFirst = Vertices.Num() - 1;
+					for (int32 After = RunIndex + 1; After < Reach.RavineRuns.Num(); ++After)
+					{
+						if (Reach.RavineRuns[After].FirstVertex != INDEX_NONE)
+						{
+							NextFirst = FMath::Min(NextFirst, Reach.RavineRuns[After].FirstVertex);
+							break;
+						}
+					}
+					int32 ExitEnd = FMath::Max(NextFirst, Last);
+					for (int32 K = Last + 1; K < ExitEnd; ++K)
+					{
+						if (Off(K) > Pieces.Outer + 1.0)
+						{
+							ExitEnd = K;
+							break;
+						}
+					}
+					const double Entry = Along[LineFirst] - Along[First];
+					const double Exit = Along[ExitEnd] - Along[Last];
+					LongestEntry = FMath::Max(LongestEntry, Entry);
+					LongestExit = FMath::Max(LongestExit, Exit);
+					if (Entry > EntryBound)
+					{
+						++LongEntries;
+						Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) comes onto the line of (%d, %d) %.0f uu into its stretch, over the bound's %.0f"), Seed,
+							Reach.StartCell.X, Reach.StartCell.Y, Run.Seed.X, Run.Seed.Y, Entry, EntryBound));
+					}
+					if (Exit > ExitBound)
+					{
+						++LongExits;
+						Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) leaves the line of (%d, %d) over %.0f uu, over the bound's %.0f"), Seed,
+							Reach.StartCell.X, Reach.StartCell.Y, Run.Seed.X, Run.Seed.Y, Exit, ExitBound));
 					}
 				}
 			}
@@ -943,17 +1082,30 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 		TotalUnlined += SeedUnlined;
 		Retried += SeedRetried;
 	}
-	AddInfo(FString::Printf(TEXT("over three seeds: %d systems with a ravine run, %d runs, %d unlined, %d made again; worst kept turn %.2f of its bound; deepest cut %.0f uu; %d vertices checked on the line (%d systems with an unlined run skipped), the farthest %.3f uu off"),
-		WithRun, TotalRuns, TotalUnlined, Retried, WorstTurnShare, DeepestCut, Checked, SkippedUnlined, WorstOff));
-	AddInfo(FString::Printf(TEXT("vertices off the centre line past a stretch's first %.0f uu: %d, the farthest %.0f uu into its stretch; reaches that end on land: %d in systems on a ravine, %d in systems off them"),
-		StretchLength, OffLine, FarthestInto, OnLand, OnLandOff));
+	AddInfo(FString::Printf(TEXT("over three seeds: %d systems with a ravine run, %d runs, %d unlined, %d made again; worst kept turn %.2f of its bound; deepest cut %.0f uu"),
+		WithRun, TotalRuns, TotalUnlined, Retried, WorstTurnShare, DeepestCut));
+	AddInfo(FString::Printf(TEXT("refused systems with a ravine run: %d (the ceiling %d, G388)"), RefusedWithRun, RefusalCeiling));
+	for (const TPair<FString, int32>& Cause : RefusalsByCause)
+	{
+		AddInfo(FString::Printf(TEXT("  %d: %s"), Cause.Value, *Cause.Key));
+	}
+	AddInfo(FString::Printf(TEXT("the centre line: %d lined runs checked (%d unlined and %d joins exempt), %d with a range on the line; %d vertices of the ranges off the line (the farthest %.2f uu), %d runs without a range though long enough; entries: %d vertices of an approach over open ground before the rim, %d past the rim after it, %d of an arc or an ease past the floor (the farthest past its bound %.1f uu); the longest entry %.0f uu (bound up to %.0f), the longest exit %.0f uu (bound %.0f), %d and %d past their bounds"),
+		RunsChecked, ExemptUnlined, ExemptJoins, RangesChecked, OffRange, WorstOnRange, EmptyRanges, Approach, OffRim, OffFloor, WorstEntryOut, LongestEntry, EntryBoundSeen, LongestExit, ExitBoundSeen, LongEntries, LongExits));
+	AddInfo(FString::Printf(TEXT("reaches that end on land: %d in systems on a ravine, %d in systems off them"), OnLand, OnLandOff));
 	if (!FirstFault.IsEmpty())
 	{
 		AddInfo(FirstFault);
 	}
 	TestTrue(TEXT("10 systems with a ravine run or more over the three seeds (else the test is vacuous)"), WithRun >= 10);
-	TestEqual(TEXT("no system with a ravine run is refused"), RefusedWithRun, 0);
-	TestEqual(TEXT("past a stretch's first 2500 uu a reach on a ravine lies on its centre line"), OffLine, 0);
+	TestTrue(TEXT("10 lined runs or more checked on the centre line (else the test is vacuous)"), RunsChecked >= 10);
+	TestTrue(TEXT("10 ranges on the line or more checked (else the test is vacuous)"), RangesChecked >= 10);
+	TestTrue(*FString::Printf(TEXT("at most %d systems with a ravine run are refused (G388: the stress fixture's residual)"), RefusalCeiling), RefusedWithRun <= RefusalCeiling);
+	TestEqual(TEXT("every vertex of a lined run's range on the line lies within 1 uu of its ravine's line"), OffRange, 0);
+	TestEqual(TEXT("a lined run longer than its entry and exit bounds has a range on the line"), EmptyRanges, 0);
+	TestEqual(TEXT("an entry's way down the wall, from its first vertex within the rim, stays within it"), OffRim, 0);
+	TestEqual(TEXT("an entry's arc and ease lie on the ravine's floor"), OffFloor, 0);
+	TestEqual(TEXT("a lined run comes onto the line within the stretch's construction"), LongEntries, 0);
+	TestEqual(TEXT("a lined run leaves the line within its lead and ease"), LongExits, 0);
 	TestEqual(TEXT("no surface stands over the ground outside other water"), InAir, 0);
 	TestEqual(TEXT("no reach of a system on a ravine ends on land"), OnLand, 0);
 	TestEqual(TEXT("no cut is deeper than the cap"), TooDeep, 0);

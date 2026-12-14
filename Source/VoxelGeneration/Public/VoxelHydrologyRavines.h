@@ -11,17 +11,47 @@ class FVoxelValleyNetwork;
  * Hydrology at a ravine (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.5.1; D238): the line of a reach where its
  * descent comes onto a ravine. A brook that meets a ravine runs down its floor on the ravine's own centre line; between
  * the reach's line off the ravine and that centre line the stretch goes straight down the wall, runs a straight lead
- * over the floor, turns onto the centre line's direction by a circular arc of the bend bound's radius and eases onto the
+ * over the floor, turns onto the centre line's direction by a circular arc of the bend bound's radius or more and eases onto the
  * centre line. Pure and thread-safe; plain positions on a heightmap world, measured in X and Y (Z is carried, not read).
  */
 namespace VoxelHydrologyRavines
 {
 	/**
+	 * The radii a stretch's arc may take, as multiples of GetStretchRadius, the largest first. A floor that falls steeply
+	 * needs a wider arc than the bend bound's for the bed's target to hold a tenth of a voxel across each bend's
+	 * bisector: the arc takes the smallest of these that holds it at the floor's grade (the largest when none does),
+	 * and a smaller one where the floor is too narrow for it or too little line is left for the ease.
+	 */
+	inline constexpr double StretchRadiusLadder[] = { 2.0, 1.5, 1.25, 1.0 };
+
+	/**
+	 * The stretch arc's smallest radius: the bend bound's corner radius (FVoxelConditioningLineShape::GetCornerRadius)
+	 * over 0.95, since an arc at that radius, sampled a spacing apart along its quarter-spacing chords, turns by up to a
+	 * tenth of a degree past the bound at some vertices.
+	 * @param Spacing The reach's vertex spacing
+	 * @param MaxTurn The bend bound, radians
+	 * @return The radius, uu
+	 */
+	VOXELGENERATION_API double GetStretchRadius(double Spacing, double MaxTurn);
+
+	/**
+	 * The length along the centre line over which a stretch eases the offset its arc ends at onto the line: long enough
+	 * that the smoothstep's bend at either end stays under half the bound, two spacings at least.
+	 * @param Offset The arc's end's distance from the centre line, uu
+	 * @param Spacing The reach's vertex spacing
+	 * @param MaxTurn The bend bound, radians
+	 * @return The ease's length along the line, uu (the ease ends on the first of the line's vertices at or past it)
+	 */
+	VOXELGENERATION_API double GetEaseLength(double Offset, double Spacing, double MaxTurn);
+
+	/**
 	 * The line of a reach from where its descent comes onto a ravine to where it leaves it (D238). The rule: the stretch
 	 * leaves Before's last vertex on a heading (square to the centre line, or Before's own last heading), straight down
 	 * the wall from the rim to the wall's foot; then a straight lead over the floor (up to two spacings, less where the
-	 * floor is too narrow for it); then a circular arc of FVoxelConditioningLineShape::GetCornerRadius onto the centre
-	 * line's direction; then an ease of the offset left onto the centre line, ending on one of Line's vertices; then
+	 * floor is too narrow for it); then a circular arc onto the centre line's direction, of a radius of
+	 * StretchRadiusLadder times GetStretchRadius (the bound's on a level floor, wider on a falling one, where it fits);
+	 * then an ease of the offset left onto the centre
+	 * line (GetEaseLength), ending on one of Line's vertices; then
 	 * Line's vertices to its last. A Before of fewer than two vertices is a reach that begins on the ravine (a spring that
 	 * lies on one): the stretch is Line itself, every zone Floor. Each vertex's Z is the line's floor on the floor and an
 	 * interpolation from the floor to Before's last Z on the wall; the caller reads the ground again along the line.
@@ -37,6 +67,12 @@ namespace VoxelHydrologyRavines
 	 *        than a spacing off it): down the wall, a straight lead on the floor, an arc onto the line's direction, an
 	 *        ease onto the line, then Line's vertices to its last (emptied first)
 	 * @param OutZones Receives each vertex's zone: Wall while past the floor's half width, else Floor (emptied first)
+	 * @param VoxelSize The world's voxel size, for the arc's radius on a falling floor (Line's Z is the floor's height);
+	 *        0: the arc keeps the bound's radius where it fits, whatever the floor's grade
+	 * @param OutArcFrom Receives the index in OutPoints of the first vertex of the arc and the ease (past the wall and
+	 *        the lead), when not null: the vertices from it to OutLineFrom lie on the floor
+	 * @param OutLineFrom Receives the index in OutPoints of Line's first own vertex (where the ease ends), when not null:
+	 *        the vertices from it on lie on the centre line by construction
 	 * @return False, with OutPoints and OutZones left empty, when Line has fewer than two vertices or Spacing or MaxTurn
 	 *         is not positive; when the heading does not reach the floor within the entry's distance and four outer half
 	 *         widths (a heading shallower than about 7 degrees to the line is refused); when no lead lets the arc fit on
@@ -45,7 +81,8 @@ namespace VoxelHydrologyRavines
 	 *         caller then takes its next attempt or lays the run another way
 	 */
 	VOXELGENERATION_API bool MakeStretch(TConstArrayView<FVector> Before, TConstArrayView<FVector> Line, float FloorHalfWidth, float OuterHalfWidth,
-		double Spacing, double MaxTurn, bool bOwnHeading, TArray<FVector>& OutPoints, TArray<FVoxelConditioningLineShape::ERiverProfileZone>& OutZones);
+		double Spacing, double MaxTurn, bool bOwnHeading, TArray<FVector>& OutPoints, TArray<FVoxelConditioningLineShape::ERiverProfileZone>& OutZones,
+		double VoxelSize = 0.0, int32* OutArcFrom = nullptr, int32* OutLineFrom = nullptr);
 
 	/**
 	 * A ravine's line as a descent walks it (D238): the hydrology cells its centre line passes from the seed down, in
@@ -121,6 +158,26 @@ namespace VoxelHydrologyRavines
 		int32 NumRuns = 0;
 		int32 NumUnlined = 0;
 
+		/** A run on a ravine's line: the ravine, whether it was laid on the line (else as rounded cells) and whether it is a join's last cell */
+		struct FRun
+		{
+			FIntPoint Seed = FIntPoint::ZeroValue;
+			bool bLined = false;
+			bool bJoin = false;
+			/** A lined run: the first and the last of Points its stretch laid (INDEX_NONE when unlined) */
+			int32 FirstVertex = INDEX_NONE;
+			int32 LastVertex = INDEX_NONE;
+			/**
+			 * A lined run: the first of Points on its arc or its ease, and the first on the centre line by construction
+			 * (past the ease; every vertex from it to LastVertex lies on the line); INDEX_NONE when none was kept
+			 */
+			int32 ArcVertex = INDEX_NONE;
+			int32 LineVertex = INDEX_NONE;
+		};
+
+		/** The runs, in the order laid along the line */
+		TArray<FRun> Runs;
+
 		/** Whether every rounded piece came within the bend bound and no vertex turns by more than the bound's margin of it */
 		bool bWithinBound = true;
 
@@ -151,6 +208,7 @@ namespace VoxelHydrologyRavines
 	 * @param Cells The chain's cells
 	 * @param Spacing The vertex spacing
 	 * @param MaxTurn The bend bound of a reach this wide, radians
+	 * @param VoxelSize The world's voxel size (MakeStretch's arc on a falling floor)
 	 * @param ExitLead How far the line leaving a run goes on in the run's last direction, at most (half the way to the next place at most)
 	 * @param bOwnHeading Onto a ravine on the approach's own heading (true) or square to the line (false)
 	 * @param bFallback Whether a run whose stretch is refused is laid as rounded cells (else the line is not made: Fault)
@@ -161,7 +219,7 @@ namespace VoxelHydrologyRavines
 	 *              start (a zero heading: the start's direction is free): false when not within the bend bound
 	 * @param Out Receives the line
 	 */
-	VOXELGENERATION_API void MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn,
+	VOXELGENERATION_API void MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn, double VoxelSize,
 		double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TConstArrayView<FVector> JoinLine, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
 		TFunctionRef<bool(TConstArrayView<FVector> Raw, const FVector2D& StartHeading, TArray<FVector>& OutRounded)> Round, FChainLine& Out);
 }

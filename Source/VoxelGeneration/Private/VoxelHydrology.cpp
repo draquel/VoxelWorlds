@@ -2324,6 +2324,8 @@ namespace VoxelHydrologyPrivate
 		/** The runs on ravines of the chain's line, and those laid as rounded cells */
 		int32 NumRavineRuns = 0;
 		int32 NumRavineRunsUnlined = 0;
+		/** Those runs, each with its ravine and how it was laid, in order down the line */
+		TArray<FVoxelHydrologyRavineRun> RavineRuns;
 
 		// The first profile: the surface it arrives with at its end. NaN until made
 		double Arrival = std::numeric_limits<double>::quiet_NaN();
@@ -2850,6 +2852,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		Chain.RavineFault.Reset();
 		Chain.NumRavineRuns = 0;
 		Chain.NumRavineRunsUnlined = 0;
+		Chain.RavineRuns.Reset();
 		TArray<FVector> Raw;
 		Raw.Reserve(Chain.Cells.Num());
 		for (const FIntPoint& Cell : Chain.Cells)
@@ -2879,7 +2882,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			// A chain that joins another on a ravine ends in the joined reach's water: within its half width of the line
 			const double JoinWithin = Chain.bEndsAtJoin && Chains.IsValidIndex(Chain.Downstream) ? Voxel * FMath::Min(static_cast<double>(Settings.MaxHalfWidthVoxels),
 				Settings.HalfWidthVoxels * (1.0 + Settings.HalfWidthGrowth * FMath::Log2(static_cast<double>(Chains[Chain.Downstream].Flow)))) : 0.0;
-			VoxelHydrologyRavines::MakeChainLine(*RavineNetwork, RavineChain, Spacing, MaxTurn, CellSize * CornerCells[Attempt], Attempt > 0, Attempt + 1 == NumAttempts, JoinWithin, JoinLine,
+			VoxelHydrologyRavines::MakeChainLine(*RavineNetwork, RavineChain, Spacing, MaxTurn, Voxel, CellSize * CornerCells[Attempt], Attempt > 0, Attempt + 1 == NumAttempts, JoinWithin, JoinLine,
 				[&Grid](const FVector& Place) { return Grid.CellAt(Place); },
 				[&](TConstArrayView<FVector> Piece, const FVector2D& StartHeading, TArray<FVector>& OutRounded)
 				{
@@ -2892,6 +2895,10 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			Chain.RavineFault = MoveTemp(Line.Fault);
 			Chain.NumRavineRuns = Line.NumRuns;
 			Chain.NumRavineRunsUnlined = Line.NumUnlined;
+			for (const VoxelHydrologyRavines::FChainLine::FRun& Run : Line.Runs)
+			{
+				Chain.RavineRuns.Add({ Run.Seed, Run.bLined, Run.bJoin, Run.FirstVertex, Run.LastVertex, Run.ArcVertex, Run.LineVertex });
+			}
 		}
 		else
 		{
@@ -3111,6 +3118,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		Reach.StartCell = Chain.Cells[0];
 		Reach.Flow = Chain.Flow;
 		Reach.bEndsAtJoin = Chain.Downstream != INDEX_NONE;
+		Reach.RavineRuns = Chain.RavineRuns;
 		// A chain that ends in the sea or a lake was given its whole profile above; one that ends at a join is made
 		// again with its last vertices in the reach it joins.
 		Reach.Profile = FMath::IsNaN(EndLevel) ? Chain.FirstProfile : MakeProfile(Chain, EndLevel);

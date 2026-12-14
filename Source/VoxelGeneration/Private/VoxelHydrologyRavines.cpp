@@ -204,12 +204,29 @@ namespace VoxelHydrologyRavinesPrivate
 	}
 }
 
+double VoxelHydrologyRavines::GetStretchRadius(double Spacing, double MaxTurn)
+{
+	return FVoxelConditioningLineShape::GetCornerRadius(Spacing, MaxTurn) / 0.95;
+}
+
+double VoxelHydrologyRavines::GetEaseLength(double Offset, double Spacing, double MaxTurn)
+{
+	return FMath::Max(2.0 * Spacing, FMath::Sqrt(6.0 * Offset * Spacing / (0.45 * FMath::Max(MaxTurn, UE_DOUBLE_SMALL_NUMBER))));
+}
+
 bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstArrayView<FVector> Line, float FloorHalfWidth, float OuterHalfWidth,
-	double Spacing, double MaxTurn, bool bOwnHeading, TArray<FVector>& OutPoints, TArray<FVoxelConditioningLineShape::ERiverProfileZone>& OutZones)
+	double Spacing, double MaxTurn, bool bOwnHeading, TArray<FVector>& OutPoints, TArray<FVoxelConditioningLineShape::ERiverProfileZone>& OutZones,
+	double VoxelSize, int32* OutArcFrom, int32* OutLineFrom)
 {
 	using namespace VoxelHydrologyRavinesPrivate;
 	OutPoints.Reset();
 	OutZones.Reset();
+	const auto SetParts = [OutArcFrom, OutLineFrom](int32 ArcFrom, int32 LineFrom)
+	{
+		if (OutArcFrom) { *OutArcFrom = ArcFrom; }
+		if (OutLineFrom) { *OutLineFrom = LineFrom; }
+	};
+	SetParts(INDEX_NONE, INDEX_NONE);
 	if (Line.Num() < 2 || Spacing <= UE_DOUBLE_SMALL_NUMBER || MaxTurn <= UE_DOUBLE_SMALL_NUMBER)
 	{
 		// No spacing or no turn allowed: no arc can be laid (its radius would have no bound).
@@ -220,6 +237,7 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 		// A reach that begins on the ravine: the centre line itself, on the floor.
 		OutPoints = TArray<FVector>(Line);
 		OutZones.Init(EZone::Floor, Line.Num());
+		SetParts(0, 0);
 		return true;
 	}
 	const FFlatLine Centre(Line);
@@ -287,60 +305,112 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 	}
 
 	// A straight lead over the floor from the wall's foot (two spacings, less where the floor is too narrow for it, so the
-	// first vertex that turns has the floor on both sides), then a circular arc of the bend bound's radius onto the
-	// centre line's direction where the arc ends. The arc stays on the floor and ends a quarter spacing inside its edge.
-	// Its radius turns by 0.95 of the bound per spacing of arc: an arc at the bound's own radius, sampled a spacing apart
-	// along its quarter-spacing chords, turns by up to a tenth of a degree past the bound at some vertices.
-	const double Radius = FShape::GetCornerRadius(Spacing, MaxTurn) / 0.95;
+	// first vertex that turns has the floor on both sides), then a circular arc onto the centre line's direction where
+	// the arc ends. The arc stays on the floor and ends a quarter spacing inside its edge.
+	// Its radius is the bend bound's or more. A floor that falls moves the bed's target across a bend's bisector by up
+	// to 2 x grade x tan(turn / 2) x the reach's height reach (FVoxelConditioningLine's bend bound, with the peak of
+	// distance x weight at most that reach), so on a steep floor an arc at the bound's radius breaks a tenth of a voxel:
+	// the arc takes the smallest radius of StretchRadiusLadder that holds it at the floor's steepest grade over the
+	// stretch's span, the largest of the ladder when none does, and a smaller one where the floor is too narrow for it
+	// or too little line is left for the ease. A level floor keeps the bound's radius.
+	const double BoundRadius = GetStretchRadius(Spacing, MaxTurn);
+	double FirstScale = 1.0;
+	if (VoxelSize > 0.0 && Centre.Heights.Num() == Centre.Points.Num())
+	{
+		const double Span = UE_DOUBLE_PI * BoundRadius * StretchRadiusLadder[0] + GetEaseLength(Floor, Spacing, MaxTurn) + Spacing;
+		double Grade = 0.0;
+		for (int32 Index = 1; Index < Centre.Points.Num(); ++Index)
+		{
+			const double Length = Centre.Arcs[Index] - Centre.Arcs[Index - 1];
+			if (Centre.Arcs[Index] >= EntryArc && Centre.Arcs[Index - 1] <= EntryArc + Span && Length > UE_DOUBLE_SMALL_NUMBER)
+			{
+				Grade = FMath::Max(Grade, FMath::Abs(Centre.Heights[Index] - Centre.Heights[Index - 1]) / Length);
+			}
+		}
+		// The height reach the bound was made for (GetMaxTurnForReach: tan(bound / 2) = spacing / (2 x reach)), and the
+		// turn a vertex may make at this grade; an arc of radius R sampled a spacing apart turns by 2 asin(spacing / 2R)
+		const double Reach = Spacing / (2.0 * FMath::Tan(0.5 * MaxTurn));
+		if (Grade > UE_DOUBLE_SMALL_NUMBER)
+		{
+			const double HalfTan = 0.1 * VoxelSize / (2.0 * Grade * Reach);
+			const double Allowed = 2.0 * FMath::Atan(HalfTan);
+			const double Needed = Spacing / (2.0 * FMath::Sin(0.5 * FMath::Max(Allowed, UE_DOUBLE_SMALL_NUMBER)));
+			FirstScale = StretchRadiusLadder[0];
+			for (const double Scale : StretchRadiusLadder)
+			{
+				FirstScale = BoundRadius * Scale >= Needed ? Scale : FirstScale;
+			}
+		}
+	}
 	const double Inside = 0.25 * Spacing;
 	TArray<FVector2D> Turn;
 	FVector2D TurnEnd = Foot;
+	FVector2D ArcStart = Foot;
 	FVector2D Onto = Centre.TangentAt(EntryArc);
 	bool bFits = false;
-	for (double Lead = bWall ? 2.0 * Spacing : 0.0; Lead >= -UE_DOUBLE_KINDA_SMALL_NUMBER && !bFits; Lead -= 0.25 * Spacing)
+	double EaseFrom = 0.0, Offset = 0.0, EaseLength = 0.0;
+	int32 Join = Centre.Points.Num();
+	for (const double Scale : StretchRadiusLadder)
 	{
-		const FVector2D LeadEnd = Foot + In * FMath::Max(Lead, 0.0);
-		for (int32 Pass = 0; Pass < 3; ++Pass)
+		if (Scale > FirstScale)
 		{
-			// The direction to turn onto is the line's where the arc ends: found again from the arc's end, twice.
-			Turn.Reset();
-			if (Lead > 1.0)
-			{
-				Turn.Add(LeadEnd);
-			}
-			if (!AddArc(LeadEnd, In, Onto, Radius, Spacing, Turn))
-			{
-				return false; // the heading runs exactly against the line: no side to turn to
-			}
-			TurnEnd = Turn.Num() > 0 ? Turn.Last() : LeadEnd;
-			double EndArc = 0.0, EndDistance = 0.0;
-			Centre.Project(TurnEnd, EndArc, EndDistance);
-			Onto = Centre.TangentAt(EndArc);
+			continue;
 		}
-		bFits = true;
-		for (const FVector2D& Point : Turn)
+		const double Radius = BoundRadius * Scale;
+		bFits = false;
+		Onto = Centre.TangentAt(EntryArc);
+		for (double Lead = bWall ? 2.0 * Spacing : 0.0; Lead >= -UE_DOUBLE_KINDA_SMALL_NUMBER && !bFits; Lead -= 0.25 * Spacing)
 		{
-			bFits &= Centre.DistanceTo(Point) <= Floor;
+			const FVector2D LeadEnd = Foot + In * FMath::Max(Lead, 0.0);
+			for (int32 Pass = 0; Pass < 3; ++Pass)
+			{
+				// The direction to turn onto is the line's where the arc ends: found again from the arc's end, twice.
+				Turn.Reset();
+				if (Lead > 1.0)
+				{
+					Turn.Add(LeadEnd);
+				}
+				if (!AddArc(LeadEnd, In, Onto, Radius, Spacing, Turn))
+				{
+					return false; // the heading runs exactly against the line: no side to turn to
+				}
+				TurnEnd = Turn.Num() > 0 ? Turn.Last() : LeadEnd;
+				double EndArc = 0.0, EndDistance = 0.0;
+				Centre.Project(TurnEnd, EndArc, EndDistance);
+				Onto = Centre.TangentAt(EndArc);
+			}
+			bFits = true;
+			for (const FVector2D& Point : Turn)
+			{
+				bFits &= Centre.DistanceTo(Point) <= Floor;
+			}
+			bFits &= Centre.DistanceTo(TurnEnd) <= Floor - Inside;
+			ArcStart = LeadEnd;
 		}
-		bFits &= Centre.DistanceTo(TurnEnd) <= Floor - Inside;
+		if (!bFits)
+		{
+			continue; // the floor is too narrow for the arc at this heading and radius
+		}
+
+		// The ease: the offset the arc ends at taken onto the centre line along a smoothstep, long enough that its bend
+		// at either end stays within under half the bound, ending on one of Line's vertices.
+		Centre.Project(TurnEnd, EaseFrom, Offset);
+		EaseLength = GetEaseLength(Offset, Spacing, MaxTurn);
+		Join = Algo::LowerBound(Centre.Arcs, EaseFrom + EaseLength);
+		if (Join < Centre.Points.Num())
+		{
+			break;
+		}
+		bFits = false; // too little line left for the turn and the ease at this radius
 	}
 	if (!bFits)
 	{
-		return false; // the floor is too narrow for the arc at this heading
+		return false; // the floor is too narrow for the arc at this heading, or too little line is left
 	}
 	Path.Append(Turn);
 
-	// The ease: the offset the arc ends at taken onto the centre line along a smoothstep, long enough that its bend at
-	// either end stays within under half the bound, ending on one of Line's vertices. The ray on from the arc's end and
-	// the centre line are blended, so the ease leaves on the arc's heading and arrives on the line's.
-	double EaseFrom = 0.0, Offset = 0.0;
-	Centre.Project(TurnEnd, EaseFrom, Offset);
-	const double EaseLength = FMath::Max(2.0 * Spacing, FMath::Sqrt(6.0 * Offset * Spacing / (0.45 * FMath::Max(MaxTurn, UE_DOUBLE_SMALL_NUMBER))));
-	const int32 Join = Algo::LowerBound(Centre.Arcs, EaseFrom + EaseLength);
-	if (Join >= Centre.Points.Num())
-	{
-		return false; // too little line left for the turn and the ease
-	}
+	// The ease: the ray on from the arc's end and the centre line blended, so the ease leaves on the arc's heading and
+	// arrives on the line's.
 	const double EaseTo = Centre.Arcs[Join];
 	const int32 EaseSteps = FMath::Max(2, FMath::CeilToInt32((EaseTo - EaseFrom) / (0.25 * Spacing)));
 	for (int32 Step = 1; Step < EaseSteps; ++Step)
@@ -363,6 +433,15 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 	}
 	TArray<FVector> Sampled;
 	FShape::ResampleEvenly(Flat, Spacing, Sampled);
+	// Where the arc starts along the stretch, for the first vertex on it (the samples lie evenly along the stretch)
+	double ToArc = 0.0;
+	for (int32 Index = 1; Index < Flat.Num() && FVector2D::Distance(FVector2D(Flat[Index - 1]), ArcStart) > UE_DOUBLE_KINDA_SMALL_NUMBER; ++Index)
+	{
+		ToArc += FVector2D::Distance(FVector2D(Flat[Index - 1]), FVector2D(Flat[Index]));
+	}
+	const double Length = FShape::GetLength(Flat);
+	const int32 Steps = FMath::Max(Sampled.Num() - 1, 1);
+	const int32 ArcSample = Length > UE_DOUBLE_SMALL_NUMBER ? FMath::CeilToInt32(ToArc / (Length / Steps) - 1.0e-6) : 0;
 	const double RimZ = Before.Last().Z;
 	for (int32 Index = 1; Index + 1 < Sampled.Num(); ++Index)
 	{
@@ -375,11 +454,13 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 		OutPoints.Add(FVector(Point, FMath::Lerp(FloorZ, RimZ, Up)));
 		OutZones.Add(Distance > Floor ? EZone::Wall : EZone::Floor);
 	}
+	const int32 LineFrom = OutPoints.Num();
 	for (int32 Index = Join; Index < Line.Num(); ++Index)
 	{
 		OutPoints.Add(Line[Index]);
 		OutZones.Add(EZone::Floor);
 	}
+	SetParts(FMath::Clamp(ArcSample - 1, 0, LineFrom), LineFrom);
 	return true;
 }
 
@@ -446,7 +527,7 @@ int32 VoxelHydrologyRavines::FindRavineEntry(const FRavineCells& Cells, const FI
 	return Cells.Cells.Num() - 1;
 }
 
-void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn,
+void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn, double VoxelSize,
 	double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TConstArrayView<FVector> JoinLine, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
 	TFunctionRef<bool(TConstArrayView<FVector> Raw, const FVector2D& StartHeading, TArray<FVector>& OutRounded)> Round, FChainLine& Out)
 {
@@ -489,6 +570,12 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 	// The line made so far, where each vertex came from (false: rounded places, true: a stretch onto a ravine), and the
 	// first piece of places that could not be rounded within the bound
 	TArray<bool> FromStretch;
+	// Each vertex's run (an index of Out.Runs) when a run's stretch laid it, else INDEX_NONE
+	TArray<int32> RunOfPoint;
+	// Each vertex's part of its run's stretch: down the wall or the lead, on the arc or the ease, or on the centre line
+	enum class EPart : uint8 { Entry, Arc, Line };
+	TArray<EPart> PartOfPoint;
+	int32 StretchArcFrom = INDEX_NONE, StretchLineFrom = INDEX_NONE;
 	FString RoundFault;
 	const auto Append = [&](TConstArrayView<FVector> Points, TConstArrayView<EZone> Zones, bool bStretch)
 	{
@@ -502,6 +589,8 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 			Out.Points.Add(Place);
 			Out.Zones.Add(Zones.IsValidIndex(Index) ? Zones[Index] : ZoneAt(Place));
 			FromStretch.Add(bStretch);
+			RunOfPoint.Add(bStretch ? Out.Runs.Num() - 1 : INDEX_NONE);
+			PartOfPoint.Add(!bStretch || StretchArcFrom < 0 || StretchLineFrom < 0 || Index < StretchArcFrom ? EPart::Entry : Index < StretchLineFrom ? EPart::Arc : EPart::Line);
 		}
 	};
 	const auto RoundPiece = [&](TConstArrayView<FVector> Piece, const FVector2D& StartHeading, TArray<FVector>& OutRounded)
@@ -617,10 +706,12 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 		TArray<FVector> Stretch;
 		TArray<EZone> StretchZones;
 		bool bLined = false;
+		// A join's descent has no arc and lies on no centre line: its vertices all count as the entry
+		StretchArcFrom = StretchLineFrom = TNumericLimits<int32>::Max();
 		if (Out.Points.Num() == 0 && Raw.Num() == 0)
 		{
 			// The chain starts on the run: its line is the ravine's.
-			bLined = MakeStretch(TConstArrayView<FVector>(), Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bOwnHeading, Stretch, StretchZones);
+			bLined = MakeStretch(TConstArrayView<FVector>(), Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bOwnHeading, Stretch, StretchZones, VoxelSize, &StretchArcFrom, &StretchLineFrom);
 		}
 		else
 		{
@@ -741,7 +832,7 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 					{
 						Line.Add(JoinLine[Vertex]);
 					}
-					bLined = MakeStretch(Before, Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bHeading, Stretch, StretchZones);
+					bLined = MakeStretch(Before, Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bHeading, Stretch, StretchZones, VoxelSize, &StretchArcFrom, &StretchLineFrom);
 					int32 OnJoined = 0;
 					while (bLined && OnJoined < Stretch.Num() && Joined.DistanceTo(FVector2D(Stretch[OnJoined])) > 1.0)
 					{
@@ -756,13 +847,20 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 				}
 				else
 				{
-					bLined = MakeStretch(Before, Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bHeading, Stretch, StretchZones);
+					bLined = MakeStretch(Before, Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bHeading, Stretch, StretchZones, VoxelSize, &StretchArcFrom, &StretchLineFrom);
 				}
 			}
 			if (!bLined && bJoinOn && Before.Num() >= 2 && Joined.Points.Num() >= 2)
 			{
-				// Else straight from the rim to the join
-				bLined = MakeJoinDescent(From, FVector2D::ZeroVector, Centre, Joined, FloorHalf, OuterHalf, JoinWithin, Spacing, true, Stretch, StretchZones);
+				// Else straight from the rim to the join, where that turns off the line's last heading within the bound's
+				// margin (else the run is laid another way: the chord would make the turn at its start, unrounded)
+				const FVector2D LastHeading = (From - FVector2D(Before[Before.Num() - 2])).GetSafeNormal();
+				const FVector2D Chord = (Joined.Points[0] - From).GetSafeNormal();
+				const double ChordTurn = FMath::Acos(FMath::Clamp(FVector2D::DotProduct(LastHeading, Chord), -1.0, 1.0));
+				if (!LastHeading.IsNearlyZero() && !Chord.IsNearlyZero() && ChordTurn <= FShape::BoundMargin * MaxTurn)
+				{
+					bLined = MakeJoinDescent(From, FVector2D::ZeroVector, Centre, Joined, FloorHalf, OuterHalf, JoinWithin, Spacing, true, Stretch, StretchZones);
+				}
 			}
 		}
 
@@ -778,6 +876,8 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 			Out.Points.SetNum(SavedPoints);
 			Out.Zones.SetNum(SavedPoints);
 			FromStretch.SetNum(SavedPoints);
+			RunOfPoint.SetNum(SavedPoints);
+			PartOfPoint.SetNum(SavedPoints);
 			Raw = SavedRaw;
 			RawFixed = SavedFixed;
 			Out.bWithinBound = bSavedBound;
@@ -785,6 +885,7 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 			bLeaving = bSavedLeaving;
 			bHoldHeading = bSavedHoldHeading;
 			++Out.NumUnlined;
+			Out.Runs.Add({ First.Seed, false, bJoinOn });
 			for (int32 Cell = Index; Cell <= Last; ++Cell)
 			{
 				Raw.Add(PlaceOn(Cells[Cell]));
@@ -794,6 +895,7 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 			Index = Last + 1;
 			continue;
 		}
+		Out.Runs.Add({ First.Seed, true, bJoinOn });
 		Append(Stretch, StretchZones, true);
 		if (bGoesOn && Out.Points.Num() >= 2)
 		{
@@ -829,6 +931,8 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 		TArray<FVector> Points;
 		TArray<EZone> Zones;
 		TArray<bool> Sources;
+		TArray<int32> RunSources;
+		TArray<EPart> PartSources;
 		for (int32 Index = 0; Index < Out.Points.Num(); ++Index)
 		{
 			const bool bLastVertex = Index + 1 == Out.Points.Num();
@@ -843,15 +947,41 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 					Points.Pop();
 					Zones.Pop();
 					Sources.Pop();
+					RunSources.Pop();
+					PartSources.Pop();
 				}
 			}
 			Points.Add(Out.Points[Index]);
 			Zones.Add(Out.Zones[Index]);
 			Sources.Add(FromStretch[Index]);
+			RunSources.Add(RunOfPoint[Index]);
+			PartSources.Add(PartOfPoint[Index]);
 		}
 		Out.Points = MoveTemp(Points);
 		Out.Zones = MoveTemp(Zones);
 		FromStretch = MoveTemp(Sources);
+		RunOfPoint = MoveTemp(RunSources);
+		PartOfPoint = MoveTemp(PartSources);
+	}
+	// Each lined run's vertices: the first and the last its stretch laid, the first on its arc or its ease and the first
+	// on the centre line
+	for (int32 Index = 0; Index < RunOfPoint.Num(); ++Index)
+	{
+		if (Out.Runs.IsValidIndex(RunOfPoint[Index]))
+		{
+			FChainLine::FRun& Run = Out.Runs[RunOfPoint[Index]];
+			Run.FirstVertex = Run.FirstVertex == INDEX_NONE ? Index : Run.FirstVertex;
+			Run.LastVertex = Index;
+			if (PartOfPoint[Index] == EPart::Arc && Run.ArcVertex == INDEX_NONE)
+			{
+				Run.ArcVertex = Index;
+			}
+			if (PartOfPoint[Index] == EPart::Line && Run.LineVertex == INDEX_NONE)
+			{
+				Run.LineVertex = Index;
+				Run.ArcVertex = Run.ArcVertex == INDEX_NONE ? Index : Run.ArcVertex;
+			}
+		}
 	}
 
 	// The bend bound at every vertex, the junctions with the ravines' lines included
