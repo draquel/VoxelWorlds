@@ -6,7 +6,9 @@
 #include "VoxelChunkManager.h"
 #include "VoxelStreaming.h"
 #include "Diagnostics/VoxelConsoleHelpers.h"
+#include "Diagnostics/VoxelHydrologyRavineSurvey.h"
 #include "VoxelHydrologyNetwork.h"
+#include "VoxelHydrologyRavines.h"
 #include "VoxelRiverCourse.h"
 #include "VoxelValleyNetwork.h"
 #include "VoxelWorldConfiguration.h"
@@ -270,6 +272,89 @@ namespace VoxelHydrologyConsole
 		}
 		const int32 Violations = Rises + EndsOnLand + EndsOverBody + BadHeads + LineWarnings + Conflicts;
 
+		// The ravines (D238), on a world with ravines alone, none of it in the digest: the descents of the region's springs
+		// that came onto a ravine's line (as the survey above made or found them), by where each run came onto its line and
+		// how it ended; the systems with a run on one, refused or not, and their runs laid without the line. A world
+		// without ravines reads nothing more, and its line and its numbers are what they were.
+		const bool bRavines = !Ground.bRadial && Ground.Valleys.IsValid() && Ground.Valleys->HasRavines();
+		VoxelHydrologyRavineSurvey::FRavineDescentCounts RavineDescents;
+		int32 RavineSystems = 0, RavineRefused = 0, RavineRuns = 0, RavineRunsUnlined = 0;
+		FString RavineNote;
+		FString RavineJson;
+		if (bRavines)
+		{
+			const FVoxelValleyNetwork& Valleys = *Ground.Valleys;
+			const FVoxelHydrologySettings Sanitized = FVoxelHydrology::Sanitize(Settings, Ground);
+			const FVoxelHydrologyGrid RavineGrid(Ground, Sanitized);
+			TMap<FIntPoint, TOptional<VoxelHydrologyRavineSurvey::FRavineFacts>> Known;
+			const auto ReadRavine = [&](const FIntPoint& Seed, VoxelHydrologyRavineSurvey::FRavineFacts& OutFacts) -> bool
+			{
+				if (const TOptional<VoxelHydrologyRavineSurvey::FRavineFacts>* Found = Known.Find(Seed))
+				{
+					OutFacts = Found->Get(VoxelHydrologyRavineSurvey::FRavineFacts());
+					return Found->IsSet();
+				}
+				TOptional<VoxelHydrologyRavineSurvey::FRavineFacts>& Made = Known.Add(Seed);
+				const TSharedRef<const FVoxelRavineTile> Tile = Valleys.GetRavineTile(Valleys.TileOf(Seed));
+				const FVoxelRavine* Ravine = Tile->Ravines.FindByPredicate([&Seed](const FVoxelRavine& Each) { return Each.Seed == Seed; });
+				VoxelHydrologyRavines::FRavineCells Cells;
+				if (!Ravine || !VoxelHydrologyRavines::MakeRavineCells(Valleys, Seed, RavineGrid.GetCellSize(), [&RavineGrid](const FVector& Place) { return RavineGrid.CellAt(Place); }, Cells))
+				{
+					return false;
+				}
+				VoxelHydrologyRavineSurvey::FRavineFacts Facts;
+				Facts.Length = Ravine->Length;
+				Facts.OuterHalfWidth = Ravine->OuterHalfWidth;
+				Facts.LastCell = Cells.Cells.Last();
+				Made = Facts;
+				OutFacts = Facts;
+				return true;
+			};
+			TArray<FIntPoint> Squares;
+			FVoxelHydrology::GetSquaresFor(Sanitized, Ground, SurveyRegion, Squares);
+			for (const FIntPoint& Square : Squares)
+			{
+				if (const TSharedPtr<const FVoxelHydrologyTrace> Trace = Network.FindTrace(Square))
+				{
+					RavineDescents.Add(*Trace, ReadRavine);
+				}
+			}
+			FString RefusedList;
+			const auto AddSystem = [&](const FVoxelHydrologySystem& System)
+			{
+				RavineRuns += System.NumRavineRuns;
+				RavineRunsUnlined += System.NumRavineRunsUnlined;
+				if (System.NumRavineRuns <= 0)
+				{
+					return;
+				}
+				++RavineSystems;
+				if (!System.Refused.IsEmpty())
+				{
+					++RavineRefused;
+					const FString Text = System.Refused.Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\""));
+					RefusedList += FString::Printf(TEXT("%s\n  {\"mouth\": [%d, %d], \"springs\": %d, \"runs\": %d, \"unlined\": %d, \"refused\": \"%s\"}"),
+						RefusedList.IsEmpty() ? TEXT("") : TEXT(","), System.Mouth.X, System.Mouth.Y, System.NumSprings, System.NumRavineRuns, System.NumRavineRunsUnlined, *Text);
+				}
+			};
+			for (const TSharedRef<const FVoxelHydrologySystem>& System : Region.Systems)
+			{
+				AddSystem(*System);
+			}
+			for (const TSharedRef<const FVoxelHydrologySystem>& System : Region.Refused)
+			{
+				AddSystem(*System);
+			}
+			const VoxelHydrologyRavineSurvey::FRavineDescentCounts& R = RavineDescents;
+			RavineNote = FString::Printf(TEXT("; ravines: %d descent(s) came onto one (runs: %d at the head, %d from the side, %d at the mouth; ended %d at the ravine's end, %d in the sea, %d in a valley river, %d at the cap or a cell met before, %d onto a lower ravine, %d otherwise), %d system(s) with a run on one (%d refused), %d run(s) of them, %d laid without the line"),
+				R.Descents, R.Head, R.Side, R.Mouth, R.EndedAtEnd, R.EndedInSea, R.EndedInValleyRiver, R.EndedAtCap, R.EndedOntoRavine, R.EndedOtherwise,
+				RavineSystems, RavineRefused, RavineRuns, RavineRunsUnlined);
+			RavineJson = FString::Printf(TEXT(" \"ravine_descents\": %d, \"ravine_head\": %d, \"ravine_side\": %d, \"ravine_mouth\": %d, \"ravine_ended_at_end\": %d, \"ravine_ended_sea\": %d, \"ravine_ended_valley_river\": %d, \"ravine_ended_cap\": %d, \"ravine_ended_onto_ravine\": %d, \"ravine_ended_otherwise\": %d,\n"),
+				R.Descents, R.Head, R.Side, R.Mouth, R.EndedAtEnd, R.EndedInSea, R.EndedInValleyRiver, R.EndedAtCap, R.EndedOntoRavine, R.EndedOtherwise);
+			RavineJson += FString::Printf(TEXT(" \"ravine_systems\": %d, \"ravine_refused\": %d, \"ravine_runs\": %d, \"ravine_runs_unlined\": %d, \"ravine_refused_list\": [%s%s],\n"),
+				RavineSystems, RavineRefused, RavineRuns, RavineRunsUnlined, *RefusedList, RefusedList.IsEmpty() ? TEXT("") : TEXT("\n "));
+		}
+
 		// The picture and the land's share: the natural ground on a grid over the window.
 		const int32 N = FMath::Clamp(FMath::CeilToInt32(2.0 * Half / (Settings.CellVoxels * Voxel)), 64, 1536);
 		const double Pixel = 2.0 * Half / N;
@@ -395,6 +480,7 @@ namespace VoxelHydrologyConsole
 		Json += FString::Printf(TEXT(" \"lakes\": %d, \"lake_ha\": %.3f, \"largest_lake_ha\": %.3f, \"deepest_lake_m\": %.2f,\n"), Region.Lakes.Num(), LakeArea / 1.0e8, LargestLake / 1.0e8, DeepestLake / 100.0);
 		Json += FString::Printf(TEXT(" \"violations\": %d, \"rises\": %d, \"ends_on_land\": %d, \"ends_over_body\": %d, \"bad_heads\": %d, \"line_warnings\": %d, \"conflicts\": %d, \"digest\": \"%08X\",\n"),
 			Violations, Rises, EndsOnLand, EndsOverBody, BadHeads, LineWarnings, Conflicts, Digest);
+		Json += RavineJson;
 		Json += TEXT(" \"lake_list\": [");
 		for (int32 Index = 0; Index < Region.Lakes.Num(); ++Index)
 		{
@@ -449,18 +535,21 @@ namespace VoxelHydrologyConsole
 		FFileHelper::SaveStringToFile(Json, *(Base + TEXT(".json")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 
 		UE_LOG(LogVoxelStreaming, Warning,
-			TEXT("voxel.Water.Hydrology.Survey [%s]: net=%s: (%.0f, %.0f) +- %.0f uu, %.2f km2 of land: %d spring(s), %d river(s), %d system(s) (%d refused), %d river reach(es) of %.2f km (the longest river %.0f m, most springs through one %d, deepest cut %.1f voxels), %d lake(s) of %.2f ha (the largest %.2f ha, the deepest %.1f m), %d valley river piece(s) of %.2f km; violations=%d (%d rise(s), %d end(s) on land, %d end(s) over the body, %d head(s), %d line warning(s), %d cell(s) with two ways on); digest=%08X; %.0f ms -> %s.json"),
+			TEXT("voxel.Water.Hydrology.Survey [%s]: net=%s: (%.0f, %.0f) +- %.0f uu, %.2f km2 of land: %d spring(s), %d river(s), %d system(s) (%d refused), %d river reach(es) of %.2f km (the longest river %.0f m, most springs through one %d, deepest cut %.1f voxels), %d lake(s) of %.2f ha (the largest %.2f ha, the deepest %.1f m), %d valley river piece(s) of %.2f km; violations=%d (%d rise(s), %d end(s) on land, %d end(s) over the body, %d head(s), %d line warning(s), %d cell(s) with two ways on)%s; digest=%08X; %.0f ms -> %s.json"),
 			*World->GetName(), NetName(World), Centre.X, Centre.Y, Half, LandKm2, Region.NumSprings, Region.NumRivers, Region.Systems.Num(), Region.NumRefused, NumReaches,
 			ReachLength / 1.0e5, LongestRiver / 100.0, MostFlow, DeepestCut / Voxel, Region.Lakes.Num(), LakeArea / 1.0e8, LargestLake / 1.0e8, DeepestLake / 100.0,
-			NumValleyRivers, ValleyRiverLength / 1.0e5, Violations, Rises, EndsOnLand, EndsOverBody, BadHeads, LineWarnings, Conflicts, Digest, SurveyMs, *Base);
+			NumValleyRivers, ValleyRiverLength / 1.0e5, Violations, Rises, EndsOnLand, EndsOverBody, BadHeads, LineWarnings, Conflicts, *RavineNote, Digest, SurveyMs, *Base);
 		if (!FirstWarning.IsEmpty())
 		{
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Hydrology.Survey [%s]: the first fault: %s"), *World->GetName(), *FirstWarning);
 		}
 		for (const TSharedRef<const FVoxelHydrologySystem>& System : Region.Refused)
 		{
-			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Hydrology.Survey [%s]: the system at mouth (%d, %d), %d spring(s), is refused: %s"),
-				*World->GetName(), System->Mouth.X, System->Mouth.Y, System->NumSprings, *System->Refused);
+			// On a world with ravines a refused system with a run on one says so (its runs, and those laid without the line)
+			const FString RunNote = (bRavines && System->NumRavineRuns > 0)
+				? FString::Printf(TEXT(" (%d ravine run(s), %d laid without the line)"), System->NumRavineRuns, System->NumRavineRunsUnlined) : FString();
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Hydrology.Survey [%s]: the system at mouth (%d, %d), %d spring(s)%s, is refused: %s"),
+				*World->GetName(), System->Mouth.X, System->Mouth.Y, System->NumSprings, *RunNote, *System->Refused);
 		}
 	}
 }
