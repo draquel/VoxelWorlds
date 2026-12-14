@@ -1,6 +1,7 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelHydrologyRavines.h"
+#include "VoxelValleyNetwork.h"
 #include "Algo/BinarySearch.h"
 
 namespace VoxelHydrologyRavinesPrivate
@@ -121,6 +122,61 @@ namespace VoxelHydrologyRavinesPrivate
 			Out.Add(Start + Radius * (FMath::Sin(Theta) * In + (1.0 - FMath::Cos(Theta)) * Side));
 		}
 		return true;
+	}
+}
+
+namespace VoxelHydrologyRavinesPrivate
+{
+	/**
+	 * A line that joins a reach on a ravine's floor from over its wall: straight on a heading from the last place off the
+	 * ravine, down the wall and on over the floor to where it first comes within a distance of the centre line (to its
+	 * nearest approach when it never does), a vertex a spacing apart (the first place left out). No vertex turns: the
+	 * water it brings meets the joined reach's, whatever their headings.
+	 * @return False when the heading never reaches the floor within four outer half widths past the line's distance
+	 */
+	bool MakeJoinDescent(const FVector2D& From, const FVector2D& In, const FFlatLine& Centre, double Floor, double Outer, double Within,
+		double Spacing, TArray<FVector>& OutPoints, TArray<EZone>& OutZones)
+	{
+		OutPoints.Reset();
+		OutZones.Reset();
+		if (In.IsNearlyZero() || Centre.Points.Num() < 2 || Spacing <= UE_DOUBLE_SMALL_NUMBER)
+		{
+			return false;
+		}
+		constexpr double March = 10.0;
+		const double Farthest = Centre.DistanceTo(From) + 4.0 * Outer;
+		double EndT = -1.0, NearestT = 0.0, Nearest = TNumericLimits<double>::Max();
+		for (double T = March; T <= Farthest; T += March)
+		{
+			const double Distance = Centre.DistanceTo(From + In * T);
+			if (Distance <= Within)
+			{
+				EndT = T;
+				break;
+			}
+			if (Distance < Nearest)
+			{
+				Nearest = Distance;
+				NearestT = T;
+			}
+		}
+		if (EndT < 0.0)
+		{
+			if (Nearest > Floor)
+			{
+				return false;
+			}
+			EndT = NearestT;
+		}
+		const TArray<FVector> Flat = { FVector(From, 0.0), FVector(From + In * EndT, 0.0) };
+		TArray<FVector> Sampled;
+		FShape::ResampleEvenly(Flat, Spacing, Sampled);
+		for (int32 Index = 1; Index < Sampled.Num(); ++Index)
+		{
+			OutPoints.Add(Sampled[Index]);
+			OutZones.Add(Centre.DistanceTo(FVector2D(Sampled[Index])) > Floor ? EZone::Wall : EZone::Floor);
+		}
+		return OutPoints.Num() > 0;
 	}
 }
 
@@ -299,4 +355,495 @@ bool VoxelHydrologyRavines::MakeStretch(TConstArrayView<FVector> Before, TConstA
 		OutZones.Add(EZone::Floor);
 	}
 	return true;
+}
+
+bool VoxelHydrologyRavines::MakeRavineCells(const FVoxelValleyNetwork& Network, const FIntPoint& Seed, double CellSize,
+	TFunctionRef<FIntPoint(const FVector& Place)> CellAt, FRavineCells& Out)
+{
+	Out = FRavineCells();
+	Out.Seed = Seed;
+	TArray<FVector> Points;
+	TArray<double> Arcs;
+	if (CellSize <= 0.0 || !Network.GetRavineLine(Seed, 0.0, 0.25 * CellSize, Points, &Arcs) || Points.Num() == 0 || Arcs.Num() != Points.Num())
+	{
+		return false;
+	}
+	double Along = 0.0;
+	for (int32 Index = 0; Index < Points.Num(); ++Index)
+	{
+		if (Index > 0)
+		{
+			Along += FVector2D::Distance(FVector2D(Points[Index - 1]), FVector2D(Points[Index]));
+		}
+		const FIntPoint Cell = CellAt(FVector(Points[Index].X, Points[Index].Y, 0.0));
+		if (Out.Cells.Num() > 0 && Out.Cells.Last() == Cell)
+		{
+			continue;
+		}
+		// A line that wanders back into a cell it left: the loop is cut there, the way on from the cell is the line's on
+		// from its last visit (the length along the line still counts the loop).
+		const int32 Seen = Out.Cells.Find(Cell);
+		if (Seen != INDEX_NONE)
+		{
+			Out.Cells.SetNum(Seen + 1);
+			Out.Arcs.SetNum(Seen + 1);
+			Out.Along.SetNum(Seen + 1);
+			continue;
+		}
+		Out.Cells.Add(Cell);
+		Out.Arcs.Add(Arcs[Index]);
+		Out.Along.Add(Along);
+	}
+	return Out.Cells.Num() > 0;
+}
+
+int32 VoxelHydrologyRavines::FindRavineEntry(const FRavineCells& Cells, const FIntPoint& Cell, double Arc)
+{
+	if (Cells.Cells.Num() == 0)
+	{
+		return INDEX_NONE;
+	}
+	const int32 Own = Cells.Cells.Find(Cell);
+	if (Own != INDEX_NONE)
+	{
+		return Own;
+	}
+	for (int32 Index = 0; Index < Cells.Arcs.Num(); ++Index)
+	{
+		if (Cells.Arcs[Index] >= Arc)
+		{
+			return Index;
+		}
+	}
+	return Cells.Cells.Num() - 1;
+}
+
+void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn,
+	double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
+	TFunctionRef<bool(TConstArrayView<FVector> Raw, TArray<FVector>& OutRounded)> Round, FChainLine& Out)
+{
+	using namespace VoxelHydrologyRavinesPrivate;
+	Out = FChainLine();
+	const int32 Num = Cells.Num();
+	const auto Flat = [](const FVector& Point) { return FVector(Point.X, Point.Y, 0.0); };
+	const auto ZoneAt = [&Network](const FVector& Point)
+	{
+		FVoxelRavineAt At;
+		if (!Network.FindRavineAt(Point, At))
+		{
+			return EZone::Open;
+		}
+		return At.Place == EVoxelRavinePlace::Floor ? EZone::Floor : EZone::Wall;
+	};
+	// The place of a cell: off a ravine its own; on one the place of its arc on the line (the line from that arc starts there)
+	const auto PlaceOn = [&Network, &Flat](const FChainCell& Cell)
+	{
+		if (!Cell.bOnRavine)
+		{
+			return Cell.Place;
+		}
+		TArray<FVector> From;
+		return Network.GetRavineLine(Cell.Seed, Cell.Arc, TNumericLimits<float>::Max(), From) && From.Num() > 0 ? Flat(From[0]) : Cell.Place;
+	};
+	const auto WidthsOf = [&Network](const FIntPoint& Seed, float& OutFloor, float& OutOuter)
+	{
+		const TSharedRef<const FVoxelRavineTile> Tile = Network.GetRavineTile(Network.TileOf(Seed));
+		const FVoxelRavine* Found = Tile->Ravines.FindByPredicate([&Seed](const FVoxelRavine& Ravine) { return Ravine.Seed == Seed; });
+		if (!Found)
+		{
+			return false;
+		}
+		OutFloor = Found->FloorHalfWidth;
+		OutOuter = Found->OuterHalfWidth;
+		return true;
+	};
+
+	// The line made so far, where each vertex came from (false: rounded places, true: a stretch onto a ravine), and the
+	// first piece of places that could not be rounded within the bound
+	TArray<bool> FromStretch;
+	FString RoundFault;
+	const auto Append = [&](TConstArrayView<FVector> Points, TConstArrayView<EZone> Zones, bool bStretch)
+	{
+		for (int32 Index = 0; Index < Points.Num(); ++Index)
+		{
+			const FVector Place = Flat(Points[Index]);
+			if (Out.Points.Num() > 0 && FVector2D::Distance(FVector2D(Out.Points.Last()), FVector2D(Place)) < 1.0e-3)
+			{
+				continue;
+			}
+			Out.Points.Add(Place);
+			Out.Zones.Add(Zones.IsValidIndex(Index) ? Zones[Index] : ZoneAt(Place));
+			FromStretch.Add(bStretch);
+		}
+	};
+	const auto RoundPiece = [&](TConstArrayView<FVector> Piece, TArray<FVector>& OutRounded)
+	{
+		if (Piece.Num() < 2)
+		{
+			OutRounded = TArray<FVector>(Piece);
+		}
+		else if (!Round(Piece, OutRounded))
+		{
+			Out.bWithinBound = false;
+			if (RoundFault.IsEmpty())
+			{
+				RoundFault = FString::Printf(TEXT("its %d places off a ravine's line from (%.0f, %.0f) to (%.0f, %.0f) cannot be rounded within the bend bound"),
+					Piece.Num(), Piece[0].X, Piece[0].Y, Piece.Last().X, Piece.Last().Y);
+			}
+		}
+	};
+
+	// The places not yet laid, rounded as one piece when a run or the chain's end comes. The first RawFixed of them are
+	// never left out as an approach: the chain's first place, or a run's end and the lead on from it. Leaving a run, the
+	// places within the lead of its end are left out, so the turn from the run's direction is the rounding's, past the lead.
+	TArray<FVector> Raw;
+	int32 RawFixed = 0;
+	bool bLeaving = false;
+	FVector2D LeaveFrom = FVector2D::ZeroVector;
+	double LeaveLength = 0.0;
+	// Leaving a run: the rounded places' first vertices eased from the run's last direction onto the rounded line, as a
+	// stretch eases onto a ravine's line, so the turn off the run is spread along the ease and not made at its end.
+	bool bEaseOff = false;
+	FVector2D EaseFrom = FVector2D::ZeroVector;
+	FVector2D EaseDirection = FVector2D::ZeroVector;
+	const auto EaseOff = [&](TArray<FVector>& Rounded)
+	{
+		if (!bEaseOff || Rounded.Num() < 3)
+		{
+			return;
+		}
+		double Total = 0.0;
+		for (int32 Index = 1; Index < Rounded.Num(); ++Index)
+		{
+			Total += FVector2D::Distance(FVector2D(Rounded[Index - 1]), FVector2D(Rounded[Index]));
+		}
+		const double Off = FMath::Acos(FMath::Clamp(FVector2D::DotProduct(EaseDirection, (FVector2D(Rounded[1]) - FVector2D(Rounded[0])).GetSafeNormal()), -1.0, 1.0));
+		// A smoothstep blend over L turns by about 1.5 Off Spacing / L per vertex: under half the bound's margin of it
+		const double Length = FMath::Min(0.5 * Total, FMath::Max(2.0 * Spacing, 1.5 * Off * Spacing / (0.45 * FMath::Max(MaxTurn, UE_DOUBLE_SMALL_NUMBER))));
+		double Along = 0.0;
+		for (int32 Index = 1; Index + 1 < Rounded.Num(); ++Index)
+		{
+			Along += FVector2D::Distance(FVector2D(Rounded[Index - 1]), FVector2D(Rounded[Index]));
+			if (Along >= Length)
+			{
+				break;
+			}
+			const double Share = Along / Length;
+			const double Weight = Share * Share * (3.0 - 2.0 * Share);
+			Rounded[Index] = FVector(FMath::Lerp(EaseFrom + EaseDirection * Along, FVector2D(Rounded[Index]), Weight), 0.0);
+		}
+	};
+	const auto Flush = [&]()
+	{
+		TArray<FVector> Rounded;
+		RoundPiece(Raw, Rounded);
+		EaseOff(Rounded);
+		bEaseOff = false;
+		Append(Rounded, TConstArrayView<EZone>(), false);
+		Raw.Reset();
+		RawFixed = 0;
+		bLeaving = false;
+	};
+
+	for (int32 Index = 0; Index < Num;)
+	{
+		const FChainCell& First = Cells[Index];
+		int32 Last = Index;
+		if (First.bOnRavine)
+		{
+			while (Last + 1 < Num && Cells[Last + 1].bOnRavine && Cells[Last + 1].Seed == First.Seed && Cells[Last + 1].Arc > Cells[Last].Arc)
+			{
+				++Last;
+			}
+		}
+		// The chain's last cell alone on a ravine where it joins another chain: come down the wall onto the line from there
+		const bool bJoinOn = Last == Index && First.bOnRavine && Index > 0 && Index + 1 == Num && JoinWithin > 0.0;
+		float FloorHalf = 0.0f, OuterHalf = 0.0f;
+		if ((Last == Index && !bJoinOn) || !WidthsOf(First.Seed, FloorHalf, OuterHalf))
+		{
+			// A place off a ravine, or alone on one's line
+			const FVector Place = PlaceOn(First);
+			if (!(bLeaving && Index + 1 < Num && FVector2D::Distance(FVector2D(Place), LeaveFrom) < LeaveLength))
+			{
+				Raw.Add(Place);
+				bLeaving = false;
+			}
+			RawFixed = Index == 0 ? 1 : RawFixed;
+			++Index;
+			continue;
+		}
+
+		// A run: the ravine's line from the place of its first cell's arc to its last's, or on to the ravine's end when the
+		// chain goes on past the run and that end lies in its last cell.
+		++Out.NumRuns;
+		const bool bGoesOn = Last + 1 < Num;
+		const auto LineFrom = [&](double StartArc, TArray<FVector>& OutLine)
+		{
+			OutLine.Reset();
+			TArray<FVector> Full;
+			TArray<double> Arcs;
+			Network.GetRavineLine(First.Seed, StartArc, Spacing, Full, &Arcs);
+			if (bGoesOn && Full.Num() > 0 && CellAt(Flat(Full.Last())) == Cells[Last].Cell)
+			{
+				OutLine = MoveTemp(Full);
+			}
+			else
+			{
+				const FVector EndPlace = PlaceOn(Cells[Last]);
+				for (int32 Vertex = 0; Vertex < Full.Num() && Arcs[Vertex] < Cells[Last].Arc; ++Vertex)
+				{
+					OutLine.Add(Full[Vertex]);
+				}
+				OutLine.Add(FVector(EndPlace.X, EndPlace.Y, OutLine.Num() > 0 ? OutLine.Last().Z : 0.0));
+			}
+			// No last segment much shorter than a spacing (the end lies anywhere past the last vertex)
+			if (OutLine.Num() >= 3 && FVector2D::Distance(FVector2D(OutLine[OutLine.Num() - 2]), FVector2D(OutLine.Last())) < 0.5 * Spacing)
+			{
+				OutLine.RemoveAt(OutLine.Num() - 2);
+			}
+		};
+		TArray<FVector> Line;
+		LineFrom(First.Arc, Line);
+		TArray<FVector> Whole;
+		Network.GetRavineLine(First.Seed, 0.0, Spacing, Whole);
+		const FFlatLine Centre(Whole);
+
+		const int32 SavedPoints = Out.Points.Num();
+		const TArray<FVector> SavedRaw = Raw;
+		const int32 SavedFixed = RawFixed;
+		const bool bSavedBound = Out.bWithinBound;
+		const FString SavedRoundFault = RoundFault;
+		const bool bSavedLeaving = bLeaving;
+		const bool bSavedEaseOff = bEaseOff;
+		TArray<FVector> Stretch;
+		TArray<EZone> StretchZones;
+		bool bLined = false;
+		if (Out.Points.Num() == 0 && Raw.Num() == 0)
+		{
+			// The chain starts on the run: its line is the ravine's.
+			bLined = MakeStretch(TConstArrayView<FVector>(), Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bOwnHeading, Stretch, StretchZones);
+		}
+		else
+		{
+			// The approach's places within the rim are left out: the stretch goes down the wall itself.
+			while (Raw.Num() > RawFixed)
+			{
+				FVoxelRavineAt At;
+				if (!Network.FindRavineAt(Raw.Last(), At) || At.Seed != First.Seed)
+				{
+					break;
+				}
+				Raw.Pop();
+			}
+			bool bHeading = bOwnHeading;
+			const FVector2D Off = Raw.Num() > 0 ? FVector2D(Raw.Last()) : FVector2D::ZeroVector;
+			double OffArc = 0.0, OffDistance = 0.0;
+			if (Raw.Num() > 0 && Centre.Points.Num() >= 2)
+			{
+				Centre.Project(Off, OffArc, OffDistance);
+			}
+			if (!bOwnHeading && Raw.Num() > 0 && OffDistance > OuterHalf + 1.0)
+			{
+				// Square to the line: the rim's place on the square heading, and the heading on past it into the ravine,
+				// enter the rounding; the rounded line is cut where it crosses the rim. The turn square is the rounding's,
+				// made on open ground, and the stretch goes on on the rounded line's own heading from the rim (D238).
+				const FVector2D Near = Centre.At(OffArc);
+				const FVector2D Into = (Near - Off).GetSafeNormal();
+				TArray<FVector> Piece = Raw;
+				const FVector2D Rim = Near - Into * OuterHalf;
+				Piece.Add(FVector(Rim, 0.0));
+				const int32 Tail = FMath::Clamp(FMath::CeilToInt32((2.0 * Spacing + 6.0 * ExitLead) / FMath::Max(Spacing, 1.0)), 2, 400);
+				for (int32 Step = 1; Step <= Tail; ++Step)
+				{
+					Piece.Add(FVector(Rim + Into * (Step * Spacing), 0.0));
+				}
+				TArray<FVector> Rounded;
+				RoundPiece(Piece, Rounded);
+				EaseOff(Rounded);
+				bEaseOff = false;
+				int32 Cut = 0;
+				while (Cut < Rounded.Num() && Centre.DistanceTo(FVector2D(Rounded[Cut])) > OuterHalf)
+				{
+					++Cut;
+				}
+				TArray<FVector> Kept(Rounded.GetData(), FMath::Max(Cut, 1));
+				if (Cut > 0 && Cut < Rounded.Num())
+				{
+					// Where the rounded line crosses the rim, to within a hundredth of a uu
+					FVector2D Low(Rounded[Cut - 1]), High(Rounded[Cut]);
+					for (int32 Halving = 0; Halving < 30; ++Halving)
+					{
+						const FVector2D Mid = 0.5 * (Low + High);
+						(Centre.DistanceTo(Mid) > OuterHalf ? Low : High) = Mid;
+					}
+					if (FVector2D::Distance(Low, FVector2D(Kept.Last())) > 1.0)
+					{
+						Kept.Add(FVector(Low, 0.0));
+					}
+				}
+				Append(Kept, TConstArrayView<EZone>(), false);
+				Raw.Reset();
+				RawFixed = 0;
+				bLeaving = false;
+				bHeading = true;
+			}
+			else
+			{
+				Flush();
+			}
+			TArray<FVector> Before;
+			if (Out.Points.Num() >= 2)
+			{
+				Before = TArray<FVector>(Out.Points);
+			}
+			else if (Out.Points.Num() == 1 && Centre.Points.Num() >= 2)
+			{
+				// One place before the ravine: a heading into it square to the line (along the line where it lies on it)
+				double Arc = 0.0, Distance = 0.0;
+				const FVector2D From(Out.Points[0]);
+				Centre.Project(From, Arc, Distance);
+				const FVector2D In = Distance > 1.0 ? (Centre.At(Arc) - From).GetSafeNormal() : Centre.TangentAt(Arc);
+				Before = { FVector(From - In * Spacing, 0.0), Out.Points[0] };
+			}
+			if (bJoinOn && Before.Num() >= 2)
+			{
+				// Joining a reach on the floor: straight down the wall on the heading (square to the line, or the
+				// approach's own), ending in the joined reach's water
+				const FVector2D From(Before.Last());
+				double FromArc = 0.0, FromDistance = 0.0;
+				Centre.Project(From, FromArc, FromDistance);
+				const FVector2D In = bHeading ? (From - FVector2D(Before[Before.Num() - 2])).GetSafeNormal()
+					: (FromDistance > 1.0 ? (Centre.At(FromArc) - From).GetSafeNormal() : Centre.TangentAt(FromArc));
+				bLined = MakeJoinDescent(From, In, Centre, FloorHalf, OuterHalf, JoinWithin, Spacing, Stretch, StretchZones);
+			}
+			else
+			{
+				// The line from where the approach comes square to it, when that lies before the run's first cell's arc (the
+				// cell's first vertex lies up to a cell's diagonal down the line from where the descent came over the rim)
+				if (Before.Num() > 0 && Centre.Points.Num() >= 2)
+				{
+					double BeforeArc = 0.0, BeforeDistance = 0.0;
+					Centre.Project(FVector2D(Before.Last()), BeforeArc, BeforeDistance);
+					if (BeforeArc < First.Arc - 1.0)
+					{
+						LineFrom(BeforeArc, Line);
+					}
+				}
+				bLined = MakeStretch(Before, Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bHeading, Stretch, StretchZones);
+			}
+		}
+
+		if (!bLined)
+		{
+			if (!bFallback)
+			{
+				Out.Fault = FString::Printf(TEXT("cannot come onto the ravine seeded at (%d, %d) at cell (%d, %d) within the bend bound"),
+					First.Seed.X, First.Seed.Y, First.Cell.X, First.Cell.Y);
+				return;
+			}
+			// The last attempt: the run laid as the rounded places of its cells on the line.
+			Out.Points.SetNum(SavedPoints);
+			Out.Zones.SetNum(SavedPoints);
+			FromStretch.SetNum(SavedPoints);
+			Raw = SavedRaw;
+			RawFixed = SavedFixed;
+			Out.bWithinBound = bSavedBound;
+			RoundFault = SavedRoundFault;
+			bLeaving = bSavedLeaving;
+			bEaseOff = bSavedEaseOff;
+			++Out.NumUnlined;
+			for (int32 Cell = Index; Cell <= Last; ++Cell)
+			{
+				Raw.Add(PlaceOn(Cells[Cell]));
+			}
+			bLeaving = false;
+			RawFixed = Index == 0 ? FMath::Max(RawFixed, 1) : RawFixed;
+			Index = Last + 1;
+			continue;
+		}
+		Append(Stretch, StretchZones, true);
+		if (bGoesOn && Out.Points.Num() >= 2)
+		{
+			// Leaving the run on its last direction (over a spacing at least), for a lead of two corner widths at most and
+			// half the way to the chain's end: the rounding turns from there, on open ground.
+			const FVector2D End(Out.Points.Last());
+			int32 Back = Out.Points.Num() - 2;
+			while (Back > 0 && FVector2D::Distance(FVector2D(Out.Points[Back]), End) < Spacing)
+			{
+				--Back;
+			}
+			const FVector2D Direction = (End - FVector2D(Out.Points[Back])).GetSafeNormal();
+			const double Lead = FMath::Min(2.0 * ExitLead, 0.5 * FVector2D::Distance(End, FVector2D(PlaceOn(Cells[Num - 1]))));
+			Raw.Add(Out.Points.Last());
+			bEaseOff = !Direction.IsNearlyZero();
+			EaseFrom = End;
+			EaseDirection = Direction;
+			if (Lead > 1.0 && !Direction.IsNearlyZero())
+			{
+				Raw.Add(FVector(End + Direction * Lead, 0.0));
+				bLeaving = true;
+				LeaveFrom = End;
+				LeaveLength = Lead;
+			}
+			RawFixed = Raw.Num();
+		}
+		Index = Last + 1;
+	}
+	Flush();
+
+	// No segment much shorter than a spacing (where two pieces meet): a vertex so near the one before is left out (the
+	// one before it, at the line's end)
+	{
+		TArray<FVector> Points;
+		TArray<EZone> Zones;
+		TArray<bool> Sources;
+		for (int32 Index = 0; Index < Out.Points.Num(); ++Index)
+		{
+			const bool bLastVertex = Index + 1 == Out.Points.Num();
+			if (Points.Num() > 0 && FVector2D::Distance(FVector2D(Points.Last()), FVector2D(Out.Points[Index])) < 0.5 * Spacing)
+			{
+				if (!bLastVertex)
+				{
+					continue;
+				}
+				if (Points.Num() >= 2)
+				{
+					Points.Pop();
+					Zones.Pop();
+					Sources.Pop();
+				}
+			}
+			Points.Add(Out.Points[Index]);
+			Zones.Add(Out.Zones[Index]);
+			Sources.Add(FromStretch[Index]);
+		}
+		Out.Points = MoveTemp(Points);
+		Out.Zones = MoveTemp(Zones);
+		FromStretch = MoveTemp(Sources);
+	}
+
+	// The bend bound at every vertex, the junctions with the ravines' lines included
+	int32 Worst = INDEX_NONE;
+	double WorstTurn = 0.0;
+	for (int32 Index = 1; Index + 1 < Out.Points.Num(); ++Index)
+	{
+		const double Turn = FShape::GetTurnAt(Out.Points, Index);
+		if (Turn > WorstTurn)
+		{
+			WorstTurn = Turn;
+			Worst = Index;
+		}
+	}
+	if (Worst != INDEX_NONE && WorstTurn > FShape::BoundMargin * MaxTurn)
+	{
+		Out.bWithinBound = false;
+		const TCHAR* Where = FromStretch[Worst - 1] == FromStretch[Worst + 1] ? (FromStretch[Worst] ? TEXT("on a ravine") : TEXT("off the ravines"))
+			: (FromStretch[Worst + 1] ? TEXT("where it comes onto a ravine") : TEXT("where it leaves a ravine"));
+		Out.Fault = FString::Printf(TEXT("turns %.1f degrees at (%.0f, %.0f) %s, over the bend bound's %.1f"), FMath::RadiansToDegrees(WorstTurn),
+			Out.Points[Worst].X, Out.Points[Worst].Y, Where, FMath::RadiansToDegrees(FShape::BoundMargin * MaxTurn));
+	}
+	if (!RoundFault.IsEmpty())
+	{
+		Out.Fault = RoundFault;
+	}
 }

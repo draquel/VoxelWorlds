@@ -137,7 +137,7 @@ bool FVoxelRavineFingerprintTest::RunTest(const FString& Parameters)
 	// Ravines on: a term of their own after the valleys', and the valleys' term does not move
 	Valleys->Settings.bEnableRavines = true;
 	const FString RavineTerm = FVoxelValleyNetwork::GetRavineFingerprintTerm(*Config);
-	TestTrue(TEXT("the ravine term starts Ravines=1:"), RavineTerm.StartsWith(TEXT("Ravines=1:")));
+	TestTrue(TEXT("the ravine term starts Ravines=2:"), RavineTerm.StartsWith(TEXT("Ravines=2:")));
 	TestEqual(TEXT("the valleys' term is unchanged"), FVoxelValleyNetwork::GetFingerprintTerm(*Config), ValleyTerm);
 	const FVoxelWorldFingerprint On = FVoxelWorldModeFactory::MakeFingerprint(*Config);
 	TestTrue(TEXT("the shape holds the ravine term"), On.Shape.Contains(RavineTerm));

@@ -5,6 +5,8 @@
 #include "CoreMinimal.h"
 #include "VoxelConditioningLineShape.h"
 
+class FVoxelValleyNetwork;
+
 /**
  * Hydrology at a ravine (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.5.1; D238): the line of a reach where its
  * descent comes onto a ravine. A brook that meets a ravine runs down its floor on the ravine's own centre line; between
@@ -44,4 +46,115 @@ namespace VoxelHydrologyRavines
 	 */
 	VOXELGENERATION_API bool MakeStretch(TConstArrayView<FVector> Before, TConstArrayView<FVector> Line, float FloorHalfWidth, float OuterHalfWidth,
 		double Spacing, double MaxTurn, bool bOwnHeading, TArray<FVector>& OutPoints, TArray<FVoxelConditioningLineShape::ERiverProfileZone>& OutZones);
+
+	/**
+	 * A ravine's line as a descent walks it (D238): the hydrology cells its centre line passes from the seed down, in
+	 * order. A cell the line comes back to after leaving it ends the loop there (the cells between are left out), so no
+	 * cell is listed twice and each listed cell is a neighbour (of eight) of the one before. The way on from a listed
+	 * cell is the next listed cell, the cell's alone whichever descent comes to it.
+	 */
+	struct VOXELGENERATION_API FRavineCells
+	{
+		/** The ravine's seed */
+		FIntPoint Seed = FIntPoint::ZeroValue;
+
+		/** The cells, down the line */
+		TArray<FIntPoint> Cells;
+
+		/** Each cell's arc: the arc of the first line vertex that falls in it, uu from the seed (FindRavineAt's arc) */
+		TArray<double> Arcs;
+
+		/** Each cell's distance along the line in X and Y to that vertex, uu from the seed */
+		TArray<double> Along;
+	};
+
+	/**
+	 * A ravine's cells (FRavineCells), from its centre line sampled a quarter cell apart.
+	 * @param Network The valley network the ravine belongs to
+	 * @param Seed The ravine's seed
+	 * @param CellSize The hydrology grid's cell size
+	 * @param CellAt The hydrology cell a place lies in
+	 * @param Out Receives the cells
+	 * @return False when no kept ravine has that seed
+	 */
+	VOXELGENERATION_API bool MakeRavineCells(const FVoxelValleyNetwork& Network, const FIntPoint& Seed, double CellSize,
+		TFunctionRef<FIntPoint(const FVector& Place)> CellAt, FRavineCells& Out);
+
+	/**
+	 * Where a descent that comes to a cell on a ravine joins its cells: the cell itself when it is one of them, else the
+	 * first whose arc is at or past the cell's own arc on the line (the last when none is).
+	 * @param Cells The ravine's cells
+	 * @param Cell The cell the descent came to
+	 * @param Arc The cell's arc on the ravine's line (FVoxelRavineAt::Arc at its place)
+	 * @return The index in Cells, or INDEX_NONE when Cells is empty
+	 */
+	VOXELGENERATION_API int32 FindRavineEntry(const FRavineCells& Cells, const FIntPoint& Cell, double Arc);
+
+	/** A cell of a river chain, as MakeChainLine reads it */
+	struct FChainCell
+	{
+		/** The hydrology cell */
+		FIntPoint Cell = FIntPoint::ZeroValue;
+
+		/** Its place, where distances are measured (Z 0) */
+		FVector Place = FVector::ZeroVector;
+
+		/** Whether a descent followed a ravine's line through it; then Seed and Arc name the place on that line */
+		bool bOnRavine = false;
+		FIntPoint Seed = FIntPoint::ZeroValue;
+		double Arc = 0.0;
+	};
+
+	/** A river chain's line where it follows ravines (MakeChainLine) */
+	struct FChainLine
+	{
+		/** The vertices, about a spacing apart (Z 0) */
+		TArray<FVector> Points;
+
+		/** Each vertex's zone: Floor or Wall on a ravine, else Open */
+		TArray<FVoxelConditioningLineShape::ERiverProfileZone> Zones;
+
+		/** The runs on ravines' lines (a join's last cell counted as one), and of them those laid as rounded cells (not lined) */
+		int32 NumRuns = 0;
+		int32 NumUnlined = 0;
+
+		/** Whether every rounded piece came within the bend bound and no vertex turns by more than the bound's margin of it */
+		bool bWithinBound = true;
+
+		/**
+		 * Why the line is not fit: a stretch onto a ravine refused on an attempt that may not fall back, a piece of places
+		 * that could not be rounded within the bend bound, or the vertex that turns most past the bound's margin and where
+		 * (on a ravine, off them, coming onto or leaving one); empty when the line is fit
+		 */
+		FString Fault;
+	};
+
+	/**
+	 * The line of a river chain whose cells follow ravines (D238). The cells off a ravine are rounded as any chain's are;
+	 * a run of two cells or more on one ravine's line (the arcs rising) is laid on that line: from the place of its first
+	 * cell's arc to its last's (on to the ravine's end when the chain goes on past it and that end lies in the last cell),
+	 * reached by MakeStretch from the rounded line before it (the line taken from where the approach comes square to it
+	 * when that lies before the first cell's arc). The approach's places within the ravine's rim are left out; heading
+	 * square to the line, the places off the ravine are rounded with the rim's place on that heading and a straight tail
+	 * on into the ravine, the rounded line is cut at the rim and the stretch goes on on its heading there, so the turn
+	 * square is made on open ground, never at the rim. Leaving a run, the line goes on in the run's last direction for a
+	 * lead (the places within it left out) and eases from that direction onto the rounded places after it. A cell on a ravine's line alone is the place of its arc on the line, but for a chain's last cell when the
+	 * chain ends at a join there (JoinWithin over 0): the line comes over the rim as onto a run, runs straight on down the
+	 * wall and ends where it first comes within JoinWithin of the centre line, in the water of the reach it joins. A chain
+	 * that starts on a run starts on the line itself.
+	 * @param Network The valley network
+	 * @param Cells The chain's cells
+	 * @param Spacing The vertex spacing
+	 * @param MaxTurn The bend bound of a reach this wide, radians
+	 * @param ExitLead How far the line leaving a run goes on in the run's last direction, at most (half the way to the next place at most)
+	 * @param bOwnHeading Onto a ravine on the approach's own heading (true) or square to the line (false)
+	 * @param bFallback Whether a run whose stretch is refused is laid as rounded cells (else the line is not made: Fault)
+	 * @param JoinWithin The half width of the reach the chain joins at its last cell, or 0 when it ends at no join
+	 * @param CellAt The hydrology cell a place lies in
+	 * @param Round Rounds a piece of raw places into vertices a spacing apart: false when not within the bend bound
+	 * @param Out Receives the line
+	 */
+	VOXELGENERATION_API void MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn,
+		double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
+		TFunctionRef<bool(TConstArrayView<FVector> Raw, TArray<FVector>& OutRounded)> Round, FChainLine& Out);
 }

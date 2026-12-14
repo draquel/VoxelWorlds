@@ -424,7 +424,11 @@ struct VOXELGENERATION_API FVoxelHydrologyTrace
 
 	EVoxelHydrologyEnd End = EVoxelHydrologyEnd::NoSpring;
 
-	/** The cells, spring first. Each is one of the eight neighbours of the one before */
+	/**
+	 * The cells, spring first. Each is one of the eight neighbours of the one before, but where the descent comes onto a
+	 * ravine: the first cell of the ravine's line may lie a few cells from the cell the descent came onto it at (within
+	 * the ravine's outer half width of its centre line; D238)
+	 */
 	TArray<FIntPoint> Cells;
 
 	/** Per cell: the lake whose hollow it lies in (an index into Lakes), or -1 */
@@ -432,6 +436,22 @@ struct VOXELGENERATION_API FVoxelHydrologyTrace
 
 	/** The lakes the descent came to, in order */
 	TArray<TSharedPtr<const FVoxelHydrologyLake>> Lakes;
+
+	/**
+	 * Per cell, parallel to Cells (D238): the index in Ravines of the ravine whose line the descent follows there, or
+	 * INDEX_NONE. Empty when the descent met no ravine (always on a world without ravines, a block world or a planet)
+	 */
+	TArray<int32> RavineOf;
+
+	/**
+	 * Per cell, parallel to Cells: the arc on that ravine's line the cell stands for, uu from the ravine's seed as
+	 * FVoxelValleyNetwork::FindRavineAt measures it (the arc of the first vertex of the line that falls in the cell); 0
+	 * where RavineOf is INDEX_NONE. Empty when RavineOf is
+	 */
+	TArray<double> RavineArc;
+
+	/** The seeds of the ravines the descent followed, in order: a descent comes onto a ravine once */
+	TArray<FIntPoint> Ravines;
 
 	/** The descent's length along its cells, and its fall, spring to end */
 	double Length = 0.0;
@@ -495,6 +515,18 @@ struct VOXELGENERATION_API FVoxelHydrologySystem
 
 	/** How many times the system was made: again, with its corners spread wider, while a bed broke the bend bound */
 	int32 NumAttempts = 1;
+
+	/**
+	 * How many stretches of its reaches lie on a ravine (D238): runs of two cells or more of a chain on one ravine's line,
+	 * counted on the last attempt made (a refused system keeps its count)
+	 */
+	int32 NumRavineRuns = 0;
+
+	/**
+	 * Of NumRavineRuns, those laid as the rounded cells with each vertex's zone read from the ravines, not on the
+	 * ravine's centre line: on the last attempt, a run whose stretch onto the line could not be made
+	 */
+	int32 NumRavineRunsUnlined = 0;
 
 	/** The first such cell, for a diagnostic: the cell and the two ways on */
 	FString ConflictNote;

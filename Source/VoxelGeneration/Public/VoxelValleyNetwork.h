@@ -372,8 +372,12 @@ public:
 	 */
 	static constexpr int32 Version = 3;
 
-	/** The ravines' version, in their fingerprint term: it moves when the same ravine settings would make other ravines */
-	static constexpr int32 RavineVersion = 1;
+	/**
+	 * The ravines' version, in their fingerprint term: it moves when the same ravine settings would make other ravines or
+	 * other things of them (2: the readers at a ravine, D238 to D240: a brook follows a ravine's floor, no generated POI
+	 * stands on one, a wall shows the ground's layers)
+	 */
+	static constexpr int32 RavineVersion = 2;
 
 	FVoxelValleyNetwork(const FVoxelValleySettings& InSettings, FVoxelValleyGround InGround);
 
@@ -586,9 +590,10 @@ public:
 	 * @param FromArc Where the line starts, uu along it from the seed (clamped to the ravine's length)
 	 * @param Spacing The distance between two vertices along the pieces' XY length (over 0), so two are never further apart in XY
 	 * @param OutPoints The vertices (replaced)
+	 * @param OutArcs If given, each vertex's arc, uu along the line from the seed as FindRavineAt measures an arc (replaced)
 	 * @return Whether a kept ravine has that seed
 	 */
-	bool GetRavineLine(const FIntPoint& Seed, double FromArc, double Spacing, TArray<FVector>& OutPoints) const;
+	bool GetRavineLine(const FIntPoint& Seed, double FromArc, double Spacing, TArray<FVector>& OutPoints, TArray<double>* OutArcs = nullptr) const;
 
 	/**
 	 * @param Centre The disc's centre (world X, Y)
