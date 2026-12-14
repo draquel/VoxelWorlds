@@ -550,13 +550,16 @@ struct VOXELGENERATION_API FVoxelHydrologySystem
 
 	/**
 	 * How many stretches of its reaches lie on a ravine (D238): runs of two cells or more of a chain on one ravine's line,
+	 * and a chain's last cell alone on a ravine where it joins another chain (a join's last cell counts as one run),
 	 * counted on the last attempt made (a refused system keeps its count)
 	 */
 	int32 NumRavineRuns = 0;
 
 	/**
 	 * Of NumRavineRuns, those laid as the rounded cells with each vertex's zone read from the ravines, not on the
-	 * ravine's centre line: on the last attempt, a run whose stretch onto the line could not be made
+	 * ravine's centre line: on the last attempt, a run whose stretch onto the line could not be made, and a run after
+	 * which the chain's places could not be rounded holding the run's last heading (the line then laid again, once per
+	 * run)
 	 */
 	int32 NumRavineRunsUnlined = 0;
 
