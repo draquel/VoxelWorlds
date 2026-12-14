@@ -2710,4 +2710,353 @@ bool FVoxelRavineTimingTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+namespace VoxelRavineReadTest
+{
+	using namespace VoxelRavineTest;
+
+	/** @return The distance in XY from a point to a ravine's pieces (the nearest place on the pieces) */
+	double DistanceToRavine(const FKept& Kept, const FVector2D& P)
+	{
+		double Nearest = TNumericLimits<double>::Max();
+		for (const FVoxelValleySegment& Piece : Kept.Pieces)
+		{
+			const FVector2D Closest = FMath::ClosestPointOnSegment2D(P, FVector2D(Piece.A), FVector2D(Piece.B));
+			Nearest = FMath::Min(Nearest, FVector2D::Distance(P, Closest));
+		}
+		return Nearest;
+	}
+
+	/** @return The point a distance to the left of a piece's middle, in XY (left of A to B); zero vector for a piece with no length */
+	FVector SideOfMiddle(const FVoxelValleySegment& Piece, double Distance)
+	{
+		const FVector2D Along = FVector2D(Piece.B - Piece.A).GetSafeNormal();
+		const FVector2D Middle = 0.5 * FVector2D(Piece.A + Piece.B);
+		const FVector2D Side = Middle + FVector2D(-Along.Y, Along.X) * Distance;
+		return Along.IsNearlyZero() ? FVector::ZeroVector : FVector(Side.X, Side.Y, 0.0);
+	}
+
+	/** @return Whether a point lies in the window's inner part, clear of the ravines seeded outside the window that could reach it */
+	bool InInterior(const FVoxelValleyNetwork& Network, const FVector& P)
+	{
+		const double Limit = (WindowCells - 8) * Network.GetLattice().GetCellSize();
+		return FMath::Abs(P.X) < Limit && FMath::Abs(P.Y) < Limit;
+	}
+
+	/** @return Whether two answers are the same ravine and place, to a micro-unit */
+	bool SameAnswer(const FVoxelRavineAt& A, const FVoxelRavineAt& B)
+	{
+		return A.Seed == B.Seed && A.Place == B.Place && FMath::IsNearlyEqual(A.Arc, B.Arc, 1e-6) && FMath::IsNearlyEqual(A.Offset, B.Offset, 1e-6)
+			&& FMath::IsNearlyEqual(A.Floor, B.Floor, 1e-6) && FMath::IsNearlyEqual(A.Length, B.Length, 1e-6);
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineFindAtTest,
+	"VoxelWorlds.Generation.Ravines.FindAt",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineFindAtTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using namespace VoxelRavineReadTest;
+	const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+	const TSharedRef<FVoxelValleyNetwork> Four = MakeRavineNetwork(4);
+	FVoxelValleySettings OffSettings = MakeRavineSettings(8, 0.5f);
+	OffSettings.bEnableRavines = false;
+	const TSharedRef<FVoxelValleyNetwork> Off = MakeShared<FVoxelValleyNetwork>(OffSettings, MakeHillsGround());
+	const TMap<FIntPoint, FKept> All = RavinesBySeed(*Network);
+	if (!TestTrue(FString::Printf(TEXT("the window holds 20 kept ravines or more (%d)"), All.Num()), All.Num() >= 20))
+	{
+		return false;
+	}
+	TArray<const FKept*> Ordered;
+	for (const TPair<FIntPoint, FKept>& Pair : All)
+	{
+		Ordered.Add(&Pair.Value);
+	}
+	Ordered.Sort([](const FKept& P, const FKept& Q) { return SeedLess(P.Ravine.Seed, Q.Ravine.Seed); });
+
+	int32 Middles = 0, Walls = 0, Outside = 0, Tilings = 0, Wrong = 0;
+	auto Report = [&](const FString& What)
+	{
+		if (++Wrong <= 5)
+		{
+			AddError(What);
+		}
+	};
+	for (const FKept* Kept : Ordered)
+	{
+		const FVoxelRavine& Ravine = Kept->Ravine;
+		for (int32 K = 0; K < Kept->Pieces.Num(); K += 10)
+		{
+			const FVoxelValleySegment& Piece = Kept->Pieces[K];
+			const FVector Middle = 0.5 * (Piece.A + Piece.B);
+			const double MiddleArc = 0.5 * (Piece.LinkA + Piece.LinkB) * Ravine.Length;
+			const double PieceLength = (Piece.LinkB - Piece.LinkA) * Ravine.Length;
+			const double MiddleFloor = 0.5 * (Piece.FloorA + Piece.FloorB);
+			const FString Name = FString::Printf(TEXT("ravine [%d, %d] piece %d"), Ravine.Seed.X, Ravine.Seed.Y, K);
+
+			FVoxelRavineAt At;
+			if (!Network->FindRavineAt(Middle, At))
+			{
+				Report(Name + TEXT(": its middle is not found"));
+				continue;
+			}
+			if (At.Seed != Ravine.Seed)
+			{
+				// Another ravine lies over this one there: it must have the lower floor
+				if (At.Floor > MiddleFloor)
+				{
+					Report(Name + TEXT(": its middle answers a ravine with a higher floor"));
+				}
+			}
+			else
+			{
+				++Middles;
+				if (At.Place != EVoxelRavinePlace::Floor || At.Offset >= 1.0 || FMath::Abs(At.Arc - MiddleArc) >= 1.0 || FMath::Abs(At.Floor - MiddleFloor) >= 0.5
+					|| At.Length != Ravine.Length || At.FloorHalfWidth != Ravine.FloorHalfWidth || At.OuterHalfWidth != Ravine.OuterHalfWidth || At.End != Ravine.End)
+				{
+					Report(FString::Printf(TEXT("%s: middle place=%d offset=%.3f arc=%.3f (want %.3f) floor=%.3f (want %.3f)"), *Name, static_cast<int32>(At.Place), At.Offset, At.Arc, MiddleArc, At.Floor, MiddleFloor));
+				}
+			}
+			FVoxelRavineAt AtFour;
+			if (!Four->FindRavineAt(Middle, AtFour) || !SameAnswer(At, AtFour))
+			{
+				Report(Name + TEXT(": tiles of 4 and of 8 answer differently at its middle"));
+			}
+			++Tilings;
+
+			// The wall: half a wall width past the floor
+			const FVector OnWall = SideOfMiddle(Piece, Ravine.FloorHalfWidth + 0.5 * 500.0);
+			if (!OnWall.IsZero() && InInterior(*Network, OnWall))
+			{
+				FVoxelRavineAt WallAt;
+				const bool bFound = Network->FindRavineAt(OnWall, WallAt);
+				if (!bFound)
+				{
+					Report(Name + TEXT(": its wall is not found"));
+				}
+				else if (WallAt.Seed == Ravine.Seed && FMath::Abs(DistanceToRavine(*Kept, FVector2D(OnWall)) - (Ravine.FloorHalfWidth + 250.0)) < 1.0)
+				{
+					++Walls;
+					if (WallAt.Place != EVoxelRavinePlace::Wall || WallAt.Offset <= Ravine.FloorHalfWidth || WallAt.Offset >= Ravine.OuterHalfWidth || FMath::Abs(WallAt.Arc - MiddleArc) > PieceLength)
+					{
+						Report(FString::Printf(TEXT("%s: wall place=%d offset=%.3f arc=%.3f (middle %.3f)"), *Name, static_cast<int32>(WallAt.Place), WallAt.Offset, WallAt.Arc, MiddleArc));
+					}
+				}
+				FVoxelRavineAt WallFour;
+				if (!Four->FindRavineAt(OnWall, WallFour) || !SameAnswer(WallAt, WallFour))
+				{
+					Report(Name + TEXT(": tiles of 4 and of 8 answer differently on its wall"));
+				}
+				++Tilings;
+			}
+
+			// Past the wall: not found when no ravine at all covers the point
+			const FVector Past = SideOfMiddle(Piece, Ravine.OuterHalfWidth + 200.0);
+			if (!Past.IsZero() && InInterior(*Network, Past))
+			{
+				bool bCovered = false;
+				for (const FKept* Other : Ordered)
+				{
+					bCovered |= DistanceToRavine(*Other, FVector2D(Past)) < Other->Ravine.OuterHalfWidth + 1.0;
+				}
+				FVoxelRavineAt PastAt;
+				const bool bFound = Network->FindRavineAt(Past, PastAt);
+				if (!bCovered)
+				{
+					++Outside;
+					if (bFound)
+					{
+						Report(Name + TEXT(": a point past its wall is found"));
+					}
+				}
+				if (bFound != Four->FindRavineAt(Past, AtFour) || (bFound && !SameAnswer(PastAt, AtFour)))
+				{
+					Report(Name + TEXT(": tiles of 4 and of 8 answer differently past its wall"));
+				}
+				++Tilings;
+			}
+
+			// With ravines off: never found
+			FVoxelRavineAt OffAt;
+			if (Off->FindRavineAt(Middle, OffAt))
+			{
+				Report(Name + TEXT(": found with ravines off"));
+			}
+		}
+	}
+	TestEqual(TEXT("no wrong answer"), Wrong, 0);
+	TestTrue(FString::Printf(TEXT("20 middles checked in full (%d)"), Middles), Middles >= 20);
+	TestTrue(FString::Printf(TEXT("20 walls checked in full (%d)"), Walls), Walls >= 20);
+	TestTrue(FString::Printf(TEXT("5 points past a wall checked (%d)"), Outside), Outside >= 5);
+	AddInfo(FString::Printf(TEXT("[RavineFindAt] ravines=%d middles=%d walls=%d outside=%d tilings=%d"), All.Num(), Middles, Walls, Outside, Tilings));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineLineTest,
+	"VoxelWorlds.Generation.Ravines.Line",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineLineTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using namespace VoxelRavineReadTest;
+	constexpr double Spacing = 150.0;
+	const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+	const TMap<FIntPoint, FKept> All = RavinesBySeed(*Network);
+	if (!TestTrue(FString::Printf(TEXT("the window holds 20 kept ravines or more (%d)"), All.Num()), All.Num() >= 20))
+	{
+		return false;
+	}
+	int32 Lines = 0, Halves = 0, Wrong = 0;
+	auto Report = [&](const FString& What)
+	{
+		if (++Wrong <= 5)
+		{
+			AddError(What);
+		}
+	};
+	for (const TPair<FIntPoint, FKept>& Pair : All)
+	{
+		const FVoxelRavine& Ravine = Pair.Value.Ravine;
+		const FString Name = FString::Printf(TEXT("ravine [%d, %d]"), Ravine.Seed.X, Ravine.Seed.Y);
+		TArray<FVector> Line;
+		if (!Network->GetRavineLine(Ravine.Seed, 0.0, Spacing, Line) || Line.Num() < 2)
+		{
+			Report(Name + TEXT(": no line"));
+			continue;
+		}
+		++Lines;
+		const FVoxelValleySegment& First = Pair.Value.Pieces[0];
+		const FVoxelValleySegment& Last = Pair.Value.Pieces.Last();
+		if (!FMath::IsNearlyEqual(Line[0].X, First.A.X, 1e-6) || !FMath::IsNearlyEqual(Line[0].Y, First.A.Y, 1e-6) || !FMath::IsNearlyEqual(Line[0].Z, First.FloorA, 1e-6))
+		{
+			Report(Name + TEXT(": the line does not start at the seed's place"));
+		}
+		if (!FMath::IsNearlyEqual(Line.Last().X, Last.B.X, 1e-6) || !FMath::IsNearlyEqual(Line.Last().Y, Last.B.Y, 1e-6) || !FMath::IsNearlyEqual(Line.Last().Z, Last.FloorB, 1e-6))
+		{
+			Report(Name + TEXT(": the line does not end at the last piece's end"));
+		}
+		for (int32 K = 1; K < Line.Num(); ++K)
+		{
+			if (FVector2D::Distance(FVector2D(Line[K]), FVector2D(Line[K - 1])) > Spacing + 1e-6)
+			{
+				Report(FString::Printf(TEXT("%s: vertices %d and %d lie more than %.0f apart"), *Name, K - 1, K, Spacing));
+			}
+			if (Line[K].Z > Line[K - 1].Z + 1e-6)
+			{
+				Report(FString::Printf(TEXT("%s: the line rises at vertex %d"), *Name, K));
+			}
+		}
+
+		// From half its length: the first vertex is the point FindRavineAt places at that arc
+		TArray<FVector> Half;
+		if (!Network->GetRavineLine(Ravine.Seed, 0.5 * Ravine.Length, Spacing, Half) || Half.IsEmpty())
+		{
+			Report(Name + TEXT(": no line from half its length"));
+			continue;
+		}
+		FVoxelRavineAt At;
+		if (Network->FindRavineAt(Half[0], At) && At.Seed == Ravine.Seed)
+		{
+			++Halves;
+			if (FMath::Abs(At.Arc - 0.5 * Ravine.Length) >= 1.0 || FMath::Abs(At.Floor - Half[0].Z) >= 0.5 || At.Offset >= 1.0)
+			{
+				Report(FString::Printf(TEXT("%s: from half its length the first vertex is at arc %.3f, floor %.3f (line z %.3f)"), *Name, At.Arc, At.Floor, Half[0].Z));
+			}
+		}
+	}
+	TArray<FVector> None;
+	None.Add(FVector::OneVector);
+	TestFalse(TEXT("an unknown seed has no line"), Network->GetRavineLine(FIntPoint(100000, 100000), 0.0, Spacing, None));
+	TestEqual(TEXT("... and the points are left empty"), None.Num(), 0);
+	FVoxelValleySettings OffSettings = MakeRavineSettings(8, 0.5f);
+	OffSettings.bEnableRavines = false;
+	const TSharedRef<FVoxelValleyNetwork> Off = MakeShared<FVoxelValleyNetwork>(OffSettings, MakeHillsGround());
+	TestFalse(TEXT("with ravines off a seed has no line"), Off->GetRavineLine(All.begin()->Key, 0.0, Spacing, None));
+	TestEqual(TEXT("no wrong answer"), Wrong, 0);
+	TestEqual(TEXT("every ravine's line was read"), Lines, All.Num());
+	TestTrue(FString::Printf(TEXT("20 half lines checked (%d)"), Halves), Halves >= 20);
+	AddInfo(FString::Printf(TEXT("[RavineLine] ravines=%d lines=%d halves=%d"), All.Num(), Lines, Halves));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineMeetsTest,
+	"VoxelWorlds.Generation.Ravines.Meets",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineMeetsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using namespace VoxelRavineReadTest;
+	const TSharedRef<FVoxelValleyNetwork> Network = MakeRavineNetwork(8);
+	FVoxelValleySettings OffSettings = MakeRavineSettings(8, 0.5f);
+	OffSettings.bEnableRavines = false;
+	const TSharedRef<FVoxelValleyNetwork> Off = MakeShared<FVoxelValleyNetwork>(OffSettings, MakeHillsGround());
+	const TMap<FIntPoint, FKept> All = RavinesBySeed(*Network);
+	if (!TestTrue(FString::Printf(TEXT("the window holds 20 kept ravines or more (%d)"), All.Num()), All.Num() >= 20))
+	{
+		return false;
+	}
+	int32 Middles = 0, Apart = 0, Near = 0, Wrong = 0;
+	auto Report = [&](const FString& What)
+	{
+		if (++Wrong <= 5)
+		{
+			AddError(What);
+		}
+	};
+	for (const TPair<FIntPoint, FKept>& Pair : All)
+	{
+		const FKept& Kept = Pair.Value;
+		const FVoxelRavine& Ravine = Kept.Ravine;
+		const FVoxelValleySegment& Piece = Kept.Pieces[Kept.Pieces.Num() / 2];
+		const FString Name = FString::Printf(TEXT("ravine [%d, %d]"), Ravine.Seed.X, Ravine.Seed.Y);
+		const FVector2D Middle = 0.5 * FVector2D(Piece.A + Piece.B);
+		++Middles;
+		if (!Network->MeetsRavine(Middle, 100.0))
+		{
+			Report(Name + TEXT(": a disc on its middle does not meet it"));
+		}
+		if (Off->MeetsRavine(Middle, 100.0))
+		{
+			Report(Name + TEXT(": a disc meets a ravine with ravines off"));
+		}
+		const FVector Side = SideOfMiddle(Piece, Ravine.OuterHalfWidth + 150.0);
+		if (Side.IsZero())
+		{
+			continue;
+		}
+		const FVector2D SideAt(Side.X, Side.Y);
+		if (!Network->MeetsRavine(SideAt, 300.0))
+		{
+			Report(Name + TEXT(": a disc of 300 centred 150 past its wall does not meet it"));
+		}
+		if (InInterior(*Network, Side))
+		{
+			bool bCovered = false;
+			for (const TPair<FIntPoint, FKept>& Other : All)
+			{
+				bCovered |= DistanceToRavine(Other.Value, SideAt) < 100.0 + Other.Value.Ravine.OuterHalfWidth + 1.0;
+			}
+			if (!bCovered)
+			{
+				++Apart;
+				if (Network->MeetsRavine(SideAt, 100.0))
+				{
+					Report(Name + TEXT(": a disc of 100 centred 150 past its wall meets a ravine"));
+				}
+			}
+			else
+			{
+				++Near;
+			}
+		}
+	}
+	TestEqual(TEXT("no wrong answer"), Wrong, 0);
+	TestTrue(FString::Printf(TEXT("5 discs apart from every ravine (%d)"), Apart), Apart >= 5);
+	AddInfo(FString::Printf(TEXT("[RavineMeets] ravines=%d middles=%d apart=%d near=%d"), All.Num(), Middles, Apart, Near));
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

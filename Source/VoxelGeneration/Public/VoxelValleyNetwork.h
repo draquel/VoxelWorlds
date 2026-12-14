@@ -308,6 +308,40 @@ struct FVoxelRavineTile
 	int32 DroppedShallow = 0;
 };
 
+/** Where a point lies across a ravine */
+enum class EVoxelRavinePlace : uint8
+{
+	/** Within the floor's half width of the centre line */
+	Floor,
+	/** Past the floor, within the outer half width */
+	Wall
+};
+
+/** The ravine a point lies on (FVoxelValleyNetwork::FindRavineAt) */
+struct FVoxelRavineAt
+{
+	/** The ravine's seed cell: its identity */
+	FIntPoint Seed = FIntPoint::ZeroValue;
+
+	/** The nearest place on its centre line, uu along the line from the seed */
+	double Arc = 0.0;
+
+	/** The point's distance from that place in XY, uu */
+	double Offset = 0.0;
+
+	EVoxelRavinePlace Place = EVoxelRavinePlace::Floor;
+
+	/** The floor's height at Arc */
+	double Floor = 0.0;
+
+	/** The ravine's length */
+	double Length = 0.0;
+
+	float FloorHalfWidth = 0.0f;
+	float OuterHalfWidth = 0.0f;
+	EVoxelRavineEnd End = EVoxelRavineEnd::Daylight;
+};
+
 /**
  * The valley network of a world (Documentation/VALLEYS_PLAN.md, section 6.1): a pure function of the seed, the settings
  * and the natural ground, worked out by tiles that any thread may build and keeps once built. Two tiles never disagree:
@@ -532,6 +566,37 @@ public:
 
 	/** @return How far from its seed's tile a ravine's piece can lie, in cells: RavineMaxLinks + 1 */
 	int32 GetRavineReachCells() const;
+
+	/**
+	 * The ravine a point of a heightmap world lies on: among the ravines of the tiles within GetRavineReachCells of
+	 * it, those whose centre line passes within their outer half width of it in XY; of several the one whose floor is
+	 * lowest at the point, and of two equal the one whose seed's cell comes first (Y, then X). Any thread; no state beyond
+	 * the ravine tiles'.
+	 * @param Point The point (world X, Y; Z is not read)
+	 * @param OutAt The ravine and the point's place across it
+	 * @return Whether a ravine lies there; false when the world has no ravines
+	 */
+	bool FindRavineAt(const FVector& Point, FVoxelRavineAt& OutAt) const;
+
+	/**
+	 * A ravine's centre line from an arc to its end: a vertex every Spacing along the line and one at the end, each
+	 * (X, Y, floor). The pieces are straight between samples; a vertex between two samples has the floor interpolated
+	 * along the piece as the height's formula does. Any thread.
+	 * @param Seed The ravine's seed cell
+	 * @param FromArc Where the line starts, uu along it from the seed (clamped to the ravine's length)
+	 * @param Spacing The distance between two vertices along the pieces' XY length (over 0), so two are never further apart in XY
+	 * @param OutPoints The vertices (replaced)
+	 * @return Whether a kept ravine has that seed
+	 */
+	bool GetRavineLine(const FIntPoint& Seed, double FromArc, double Spacing, TArray<FVector>& OutPoints) const;
+
+	/**
+	 * @param Centre The disc's centre (world X, Y)
+	 * @param Radius The disc's radius
+	 * @return Whether any ravine's centre line passes within Radius plus that ravine's outer half width of Centre;
+	 *         false when the world has no ravines
+	 */
+	bool MeetsRavine(const FVector2D& Centre, double Radius) const;
 
 #if WITH_DEV_AUTOMATION_TESTS
 	/**
