@@ -503,6 +503,17 @@ public:
 	float GetCarveWeightAt(double X, double Y) const;
 
 	/**
+	 * The depth, uu, a ravine adds at a world (X, Y) of a heightmap world to the depth the surface's material layer is
+	 * chosen by (D240): VoxelValleyCarve::RavineMaterialShift from ApplyToHeight's valleys' height, ravines' cut and the
+	 * deepest piece's weight, the point form of FVoxelColumnHeights::RavineMaterialShift. Any thread.
+	 * @param X, Y The place
+	 * @param Natural The natural height there (what ApplyToHeight takes: after the island's falloff)
+	 * @param FinalHeight The generated height there (after the ravines, the lines and the zones)
+	 * @return The depth to add, uu; 0 off a ravine, on its floor, under the sea, on a planet and on a world without ravines
+	 */
+	float GetRavineMaterialShiftAt(double X, double Y, double Natural, double FinalHeight) const;
+
+	/**
 	 * The deepest standing water a ravine adds where there was none: two depression fills from the border of a grid over
 	 * the ravine's bounds widened by 5000 uu, of the valleys' height (ApplyValleysToHeight) and of the height with ravines
 	 * (ApplyToHeight). A diagnostic of the ravines' floor rule (a ravine is never a pit); any thread.
@@ -691,6 +702,19 @@ private:
 	 * @return The height with the ravines' cut; Carved itself where no ravine row reaches
 	 */
 	static double ApplyRavines(const FReach& Reach, int32 Bucket, double X, double Y, double Carved);
+
+	/**
+	 * ApplyRavines' fold, keeping the weight of the piece whose cut is the deepest (VoxelValleyCarve::FoldRavine's
+	 * five-argument form): the same rows, frame and operations, so the same cut.
+	 * @param Reach A heightmap world's reach
+	 * @param Bucket The bucket that holds the point (HeightmapBucket)
+	 * @param X The point's world X
+	 * @param Y The point's world Y
+	 * @param Carved The valleys' height there, in float
+	 * @param OutWeight The weight of the deepest piece, 0 where no ravine row cuts
+	 * @return The ravines' cut, 0 or less
+	 */
+	static float FoldRavinesAt(const FReach& Reach, int32 Bucket, double X, double Y, float Carved, float& OutWeight);
 
 	/** @return A heightmap world's bucket's corner, the frame of its ravine rows */
 	static FVector BucketCorner(const FReach& Reach, int32 Bucket);

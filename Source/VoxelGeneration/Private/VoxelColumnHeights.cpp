@@ -80,6 +80,7 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 	Out.SlopeDivisors.Reset();
 	Out.HeightGradients.Reset();
 	Out.ReliefAmplitudes.Reset();
+	Out.RavineMaterialShift.Reset();
 	Out.MarginHeights.Reset();
 	Out.LineColumns = FVoxelChunkLineColumns();
 
@@ -124,6 +125,10 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 		ValleySegments.EvaluateColumns(ChunkSize, VoxelSize, ValleyColumns);
 	}
 	const bool bValleys = !ValleyColumns.IsEmpty();
+	// A ravine's wall reads the depth under the ground it was cut from (D240): with a ravine entry in any column, each
+	// column keeps the valleys' height, the ravines' cut and the deepest piece's weight, and its shift is worked out from
+	// its height after the zones. A chunk no ravine piece reaches keeps no shift.
+	const bool bRavines = bValleys && ValleyColumns.RavineFirst.Num() > 0;
 	const VoxelColumnHeightsPrivate::FColumnPipeline Pipeline{ Request, TerrainParams, IslandParams, BiomeSnapshot,
 		Request.Conditioning.Zones.Num() > 0 };
 
@@ -131,6 +136,10 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 	Out.Heights.SetNumUninitialized(NumColumns);
 	Out.Continentalness.SetNumUninitialized(NumColumns);
 	Out.Erosion.SetNumUninitialized(NumColumns);
+	if (bRavines)
+	{
+		Out.RavineMaterialShift.SetNumUninitialized(NumColumns);
+	}
 
 	for (int32 Y = 0; Y < ChunkSize; ++Y)
 	{
@@ -145,10 +154,15 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 			const int32 Column = X + Y * ChunkSize;
 			float Continentalness = 0.0f;
 			float Erosion = 0.0f;
+			float Carved = 0.0f, RavineCut = 0.0f, RavineWeight = 0.0f;
 			// The valleys' and the lines' per-column tables
 			Out.Heights[Column] = Pipeline.Height(WorldPos, Continentalness, Erosion, [&](float TerrainHeight)
 			{
-				if (bValleys)
+				if (bRavines)
+				{
+					TerrainHeight = ValleyColumns.ApplyKeepingRavine(Column, TerrainHeight, Carved, RavineCut, RavineWeight);
+				}
+				else if (bValleys)
 				{
 					TerrainHeight = ValleyColumns.Apply(Column, TerrainHeight);
 				}
@@ -160,6 +174,11 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 			});
 			Out.Continentalness[Column] = Continentalness;
 			Out.Erosion[Column] = Erosion;
+			if (bRavines)
+			{
+				// After the lines and the zones: the part of the cut still open at the column's final height
+				Out.RavineMaterialShift[Column] = VoxelValleyCarve::RavineMaterialShift(RavineWeight, RavineCut, Carved, Out.Heights[Column]);
+			}
 		}
 	}
 

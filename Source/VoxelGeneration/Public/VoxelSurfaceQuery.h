@@ -484,6 +484,8 @@ public:
 	 *        voxel at the surface: 0, the surface's own material; the relief's underside depth
 	 *        (VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS) gives what generation writes on a relief's underside or a rock face
 	 *        there (FVoxelRelief3D::MaterialDepthVoxels). The line's band reads the vertical depth, 0, as generation's does
+	 * @param LayerShiftVoxels The depth, in voxels, added to MaterialDepthVoxels for the biomes' layers alone (not the
+	 *        height rules): a ravine's wall's (D240; FVoxelValleyNetwork::GetRavineMaterialShiftAt over the voxel size), 0 elsewhere
 	 */
 	static void QuerySurfaceConditions(
 		float WorldX, float WorldY, float TerrainHeight, float VoxelSize,
@@ -492,7 +494,8 @@ public:
 		bool bEnableWaterLevel, float WaterLevel,
 		uint8& OutSurfaceMaterial, uint8& OutBiomeID,
 		const struct FVoxelConditioning* Conditioning = nullptr,
-		float MaterialDepthVoxels = 0.0f);
+		float MaterialDepthVoxels = 0.0f,
+		float LayerShiftVoxels = 0.0f);
 
 	/**
 	 * Convenience: sample everything (height, normal, slope, material, biome) at a world X,Y.
