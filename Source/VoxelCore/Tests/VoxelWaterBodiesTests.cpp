@@ -20,6 +20,11 @@
 //   level interpolated along the nearest segment: level across the river, falling along it; outside the half width it
 //   does not answer; the normal tilts against the slope and the flow runs downstream at the reach's speed. At a join the
 //   higher level answers, and a reach that enters a lake hands over where the lake's level is reached.
+// - Core.WaterLevels.ReachSteep: a reach's sample is steep where its surface falls along it more steeply than
+//   FVoxelWaterReach::SteepSlope (the water on a ravine's wall, D238): a reach falling 0.5 a unit is not, one falling 2
+//   is, one falling exactly the bound is not; the sea and a lake never are; the steep sample's level, depth and flow are
+//   what they would be. On a planet the same along an arc. Only a reach made with its steep stretches marked (a brook
+//   on a ravine's wall) is ever steep: the same reach falling 2 a unit made without the mark is not.
 // ---------------------------------------------------------------------------
 
 namespace VoxelWaterBodiesTestUtils
@@ -420,6 +425,92 @@ bool FVoxelWaterLevelsReachTest::RunTest(const FString& Parameters)
 			!Over.bUniform && Over.MaxLevel > R + 250.0 && Over.MaxLevel <= R + 400.0 && Over.MinLevel == R - 500.0);
 		const FVoxelWaterLevelRange Away = Levels.GetRange(FBox::BuildAABB(Frame.Center - Middle * R, FVector(300.0)));
 		TestTrue(TEXT("Planet: the range on the far side is the sea's, uniform"), Away.bUniform && Away.MaxLevel == R - 500.0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelWaterLevelsReachSteepTest,
+	"VoxelWorlds.Core.WaterLevels.ReachSteep",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelWaterLevelsReachSteepTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelWaterBodiesTestUtils;
+
+	TestEqual(TEXT("The bound is a rise of 1 over a run of 1"), FVoxelWaterReach::SteepSlope, 1.0);
+
+	// ---- A plane with a sea at -2000. Three reaches running east, 1,000 uu long, far apart in Y: one falls 500 (0.5 a
+	// unit), one 2,000 (2 a unit), one 1,000 (the bound). A lake at 800 south of them.
+	{
+		FVoxelWaterFrame Frame;
+		auto Straight = [](double Y, double Fall, bool bMarked = true)
+		{
+			TArray<FVoxelWaterReachVertex> Vertices;
+			for (int32 Step = 0; Step <= 4; ++Step)
+			{
+				const double T = Step / 4.0;
+				Vertices.Add(FVoxelWaterReachVertex(FVector(1000.0 * T, Y, 0.0), 2950.0 - Fall * T, 3000.0 - Fall * T, 150.0));
+			}
+			return FVoxelWaterReach::Make(Vertices, false, 100.0f, bMarked);
+		};
+		const TSharedRef<const FVoxelWaterLake> LakeCells = FVoxelWaterLake::Make(FVector2D(0.0, -3000.0), 200.0, FIntPoint(5, 5), SquareCells(5, NoHole));
+		TArray<FVoxelWaterBody> Bodies;
+		Bodies.Add(FVoxelWaterBody::MakeReach(40, Straight(0.0, 500.0), Frame));
+		Bodies.Add(FVoxelWaterBody::MakeReach(41, Straight(2000.0, 2000.0), Frame));
+		Bodies.Add(FVoxelWaterBody::MakeReach(42, Straight(4000.0, 1000.0), Frame));
+		Bodies.Add(FVoxelWaterBody::MakeReach(43, Straight(6000.0, 2000.0, false), Frame));
+		Bodies.Add(FVoxelWaterBody::MakeLake(10, 800.0, LakeCells, Frame, 200.0));
+		const FVoxelWaterLevels Levels = FVoxelWaterLevels::Make(FVoxelSeaSurface::MakePlane(-2000.0), Frame, FVoxelWaterLevels::WholeWorld(), Bodies);
+
+		FVoxelWaterSample Gentle, Steep, AtBound, Lake, Sea;
+		const bool bGentle = Levels.Sample(FVector(500.0, 50.0, 2700.0), Gentle);
+		const bool bSteep = Levels.Sample(FVector(500.0, 2050.0, 1900.0), Steep);
+		const bool bAtBound = Levels.Sample(FVector(500.0, 4050.0, 2400.0), AtBound);
+		TestTrue(TEXT("Plane: each reach answers over its own line"),
+			bGentle && bSteep && bAtBound && Gentle.BodyId == 40 && Steep.BodyId == 41 && AtBound.BodyId == 42);
+		TestFalse(TEXT("Plane: a reach sampled on a slope of 0.5 is not steep"), Gentle.bSteep);
+		TestTrue(TEXT("Plane: a reach sampled on a slope of 2 is steep"), Steep.bSteep);
+		TestFalse(TEXT("Plane: a reach sampled on a slope of exactly the bound is not steep"), AtBound.bSteep);
+		TestTrue(TEXT("Plane: the steep sample is still the reach's: its level, its depth and its flow down the slope"),
+			Steep.bWater && Steep.Kind == EVoxelWaterBodyKind::Reach && FMath::IsNearlyEqual(Steep.SurfaceLevel, 2000.0, 1.0e-6)
+			&& FMath::IsNearlyEqual(Steep.Depth, 100.0, 1.0e-6) && Steep.Flow.Equals(FVector(1.0, 0.0, -2.0).GetSafeNormal() * 100.0, 1.0e-3));
+		FVoxelWaterSample Unmarked;
+		TestTrue(TEXT("Plane: a reach made without the mark is never steep, at a slope of 2 too"),
+			Levels.Sample(FVector(500.0, 6050.0, 1900.0), Unmarked) && Unmarked.BodyId == 43 && Unmarked.bWater && !Unmarked.bSteep);
+		TestTrue(TEXT("Plane: the mark is the reach's own"), Straight(0.0, 0.0)->IsSteepMarked() && !Straight(0.0, 0.0, false)->IsSteepMarked());
+		TestTrue(TEXT("Plane: a lake is not steep"), Levels.Sample(FVector(500.0, -2500.0, 0.0), Lake) && Lake.Kind == EVoxelWaterBodyKind::Lake && !Lake.bSteep);
+		TestTrue(TEXT("Plane: the sea is not steep"), Levels.Sample(FVector(-5000.0, -5000.0, 0.0), Sea) && Sea.Kind == EVoxelWaterBodyKind::Sea && !Sea.bSteep);
+	}
+
+	// ---- A planet: a reach along an arc of 2,000 uu falling 4,000 (2 a unit), and one falling 1,000 (0.5 a unit).
+	{
+		FVoxelWaterFrame Frame;
+		Frame.bRadial = true;
+		Frame.Center = FVector(20000.0, -10000.0, 5000.0);
+		Frame.DatumRadius = 100000.0;
+		const double R = Frame.DatumRadius;
+		auto Arc = [R](double Longitude, double Fall)
+		{
+			TArray<FVoxelWaterReachVertex> Vertices;
+			for (int32 Step = 0; Step <= 10; ++Step)
+			{
+				const double T = Step / 10.0;
+				const FVector Direction = FVector(FMath::Cos(0.02 * T) * FMath::Cos(Longitude), FMath::Cos(0.02 * T) * FMath::Sin(Longitude), FMath::Sin(0.02 * T));
+				Vertices.Add(FVoxelWaterReachVertex(Direction, R + 4950.0 - Fall * T, R + 5000.0 - Fall * T, 200.0));
+			}
+			return FVoxelWaterReach::Make(Vertices, true, 90.0f, true);
+		};
+		TArray<FVoxelWaterBody> Bodies;
+		Bodies.Add(FVoxelWaterBody::MakeReach(50, Arc(0.0, 4000.0), Frame));
+		Bodies.Add(FVoxelWaterBody::MakeReach(51, Arc(0.5, 1000.0), Frame));
+		const FVoxelWaterLevels Levels = FVoxelWaterLevels::Make(FVoxelSeaSurface::MakeSphere(Frame.Center, R - 500.0), Frame, FVoxelWaterLevels::WholeWorld(), Bodies);
+		const FVector SteepMiddle(FMath::Cos(0.01), 0.0, FMath::Sin(0.01));
+		const FVector GentleMiddle(FMath::Cos(0.01) * FMath::Cos(0.5), FMath::Cos(0.01) * FMath::Sin(0.5), FMath::Sin(0.01));
+		FVoxelWaterSample Steep, Gentle;
+		TestTrue(TEXT("Planet: a reach falling 2 a unit of arc is steep"),
+			Levels.Sample(Frame.Center + SteepMiddle * R, Steep) && Steep.BodyId == 50 && Steep.bSteep);
+		TestTrue(TEXT("Planet: one falling 0.5 a unit is not"),
+			Levels.Sample(Frame.Center + GentleMiddle * R, Gentle) && Gentle.BodyId == 51 && !Gentle.bSteep);
 	}
 	return true;
 }

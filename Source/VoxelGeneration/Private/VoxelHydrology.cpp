@@ -3164,7 +3164,14 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 				Reach.Length += FVector::Dist(Chain.Points[Vertex], Chain.Points[Vertex - 1]);
 			}
 		}
-		const TSharedRef<const FVoxelWaterReach> Shape = FVoxelWaterReach::Make(MoveTemp(Vertices), bRadial, Settings.FlowSpeed);
+		// A reach whose line comes down a ravine's wall marks its steep stretches: the water on the wall is no water to
+		// the game layer (D238). Any other reach is never steep.
+		bool bOnWall = false;
+		for (int32 Vertex = Profile.First; Vertex < Profile.First + Profile.Num && !bOnWall; ++Vertex)
+		{
+			bOnWall = Chain.Zones.IsValidIndex(Vertex) && Chain.Zones[Vertex] == FVoxelConditioningLineShape::ERiverProfileZone::Wall;
+		}
+		const TSharedRef<const FVoxelWaterReach> Shape = FVoxelWaterReach::Make(MoveTemp(Vertices), bRadial, Settings.FlowSpeed, bOnWall);
 		if (Shape->NumSegments() < 1)
 		{
 			System->Refused = TEXT("a river reach of one place");

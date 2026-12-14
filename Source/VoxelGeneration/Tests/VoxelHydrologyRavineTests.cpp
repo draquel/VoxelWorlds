@@ -47,7 +47,10 @@
 //   rim (or reaches the next run, or ends), is no longer than its lead and the rounding's spread. No reach's surface
 //   stands over the ground outside other water; no reach of a system on a ravine ends on land; no cut is deeper than
 //   the cap. The cells with two ways on are printed, with each system's first, and not asserted (Regions asserts one
-//   answer for one place).
+//   answer for one place). The steep mark (FVoxelWaterReach::IsSteepMarked, D238's fallback): a reach with a vertex of
+//   a run's stretch on a ravine's wall (more than 2 uu past its floor's half width, more than 2 uu within its outer half
+//   width) has it; a reach no vertex of which lies near a ravine's wall (FindRavineAt) and a valley river's reach do
+//   not (10 reaches or more of each of the first two kinds, else the check is vacuous).
 // - Generation.Hydrology.Ravines.Regions: the window as one region, as four quarters and traced in reverse order gives
 //   the same systems, reaches and lakes.
 // - Generation.Hydrology.Ravines.Off: with ravines off no descent carries a ravine record and the systems are those of
@@ -864,6 +867,9 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 	int32 RunsChecked = 0, ExemptUnlined = 0, ExemptJoins = 0, RangesChecked = 0, OffRange = 0, EmptyRanges = 0, OffRim = 0, OffFloor = 0;
 	int32 LongEntries = 0, LongExits = 0, Approach = 0;
 	double WorstOnRange = 0.0, WorstEntryOut = -TNumericLimits<double>::Max(), LongestEntry = 0.0, LongestExit = 0.0, EntryBoundSeen = 0.0, ExitBoundSeen = 0.0;
+	// The steep mark: reaches with a run's vertex on a wall, marked and not; reaches near no wall, marked and not; the
+	// reaches between (printed, not asserted); valley rivers' reaches marked
+	int32 WallMarked = 0, WallUnmarked = 0, OffMarked = 0, OffUnmarked = 0, BetweenMarked = 0, BetweenUnmarked = 0, ValleyMarked = 0;
 	TMap<FString, int32> RefusalsByCause;
 	FString FirstFault;
 	const auto Fault = [&FirstFault](const FString& Text) { if (FirstFault.IsEmpty()) { FirstFault = Text; } };
@@ -918,6 +924,10 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 			}
 			if (System->bValleyRiver)
 			{
+				for (const FVoxelHydrologyReach& Reach : System->Reaches)
+				{
+					ValleyMarked += Reach.Body.Reach->IsSteepMarked() ? 1 : 0;
+				}
 				continue;
 			}
 			DeepestCut = FMath::Max(DeepestCut, System->DeepestCut);
@@ -961,6 +971,54 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 						// A system off the ravines that ends on land is the generator's as it was before them: counted apart
 						++(bOnRavine ? OnLand : OnLandOff);
 						Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) ends on land at (%.0f, %.0f)"), Seed, Reach.StartCell.X, Reach.StartCell.Y, Last.Position.X, Last.Position.Y));
+					}
+				}
+
+				// The steep mark against the reach's own vertices. A run's stretch zones its vertices by their distance from its
+				// ravine's line (Stretch), so a vertex of a run's range clearly on the wall (more than 2 uu past the floor, 2 uu
+				// within the rim) makes a wall reach; a reach no vertex of which lies near a ravine's wall (FindRavineAt: none,
+				// or more than 2 uu within a floor) has no wall vertex. A reach between the two is counted, not asserted.
+				{
+					bool bOnWall = false;
+					for (const FVoxelHydrologyRavineRun& Run : Reach.RavineRuns)
+					{
+						FRavinePieces Pieces;
+						if (Run.FirstVertex == INDEX_NONE || !GetRavinePieces(*World.Valleys, Run.Seed, Pieces))
+						{
+							continue;
+						}
+						for (int32 K = Run.FirstVertex; K <= FMath::Min(Run.LastVertex, Vertices.Num() - 1); ++K)
+						{
+							const double Off = DistanceToLine(Pieces.Line, Vertices[K].Position);
+							bOnWall |= Off > Pieces.Floor + 2.0 && Off < Pieces.Outer - 2.0;
+						}
+					}
+					bool bNearWall = false;
+					for (const FVoxelWaterReachVertex& Vertex : Vertices)
+					{
+						FVoxelRavineAt At;
+						bNearWall |= World.Valleys->FindRavineAt(Vertex.Position, At) && At.Offset > At.FloorHalfWidth - 2.0;
+					}
+					const bool bMarked = Reach.Body.Reach->IsSteepMarked();
+					if (bOnWall)
+					{
+						++(bMarked ? WallMarked : WallUnmarked);
+						if (!bMarked)
+						{
+							Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) has a vertex of a run on a ravine's wall and no steep mark"), Seed, Reach.StartCell.X, Reach.StartCell.Y));
+						}
+					}
+					else if (!bNearWall)
+					{
+						++(bMarked ? OffMarked : OffUnmarked);
+						if (bMarked)
+						{
+							Fault(FString::Printf(TEXT("seed %d: the reach from cell (%d, %d) lies near no ravine's wall and has the steep mark"), Seed, Reach.StartCell.X, Reach.StartCell.Y));
+						}
+					}
+					else
+					{
+						++(bMarked ? BetweenMarked : BetweenUnmarked);
 					}
 				}
 
@@ -1129,6 +1187,8 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 		RunsChecked, ExemptUnlined, ExemptJoins, RangesChecked, OffRange, WorstOnRange, EmptyRanges, Approach, OffRim, OffFloor, WorstEntryOut, LongestEntry, EntryBoundSeen, LongestExit, ExitBoundSeen, LongEntries, LongExits));
 	AddInfo(FString::Printf(TEXT("reaches that end on land: %d in systems on a ravine, %d in systems off them"), OnLand, OnLandOff));
 	AddInfo(FString::Printf(TEXT("cells with two ways on: %d in all (the region keeps a count per system, not which descents met there)"), Conflicts));
+	AddInfo(FString::Printf(TEXT("the steep mark: %d reaches with a run's vertex on a wall marked, %d not; %d near no wall marked, %d not; between: %d marked, %d not; %d valley rivers' reaches marked"),
+		WallMarked, WallUnmarked, OffMarked, OffUnmarked, BetweenMarked, BetweenUnmarked, ValleyMarked));
 	if (!FirstFault.IsEmpty())
 	{
 		AddInfo(FirstFault);
@@ -1146,6 +1206,11 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("no surface stands over the ground outside other water"), InAir, 0);
 	TestEqual(TEXT("no reach of a system on a ravine ends on land"), OnLand, 0);
 	TestEqual(TEXT("no cut is deeper than the cap"), TooDeep, 0);
+	TestTrue(TEXT("10 reaches or more with a run's vertex on a wall, and 10 or more near no wall (else the steep mark's check is vacuous)"),
+		WallMarked + WallUnmarked >= 10 && OffMarked + OffUnmarked >= 10);
+	TestEqual(TEXT("a reach with a run's vertex on a ravine's wall has the steep mark"), WallUnmarked, 0);
+	TestEqual(TEXT("a reach near no ravine's wall has no steep mark"), OffMarked, 0);
+	TestEqual(TEXT("a valley river's reach has no steep mark"), ValleyMarked, 0);
 	return true;
 }
 
