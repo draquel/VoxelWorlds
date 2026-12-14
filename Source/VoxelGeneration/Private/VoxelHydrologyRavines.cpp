@@ -541,7 +541,8 @@ namespace VoxelHydrologyRavines
 	 * MakeChainLine's line with some runs laid as their rounded cells whatever their stretch (bFallback must be set for any).
 	 * @param Unlined The runs, by their first cell's index in Cells, laid as rounded cells
 	 * @param OutLeavingRun Receives the run (its first cell's index) whose last direction the first piece that could not be
-	 *                      rounded held at its start, or INDEX_NONE when no piece failed or the first that did held none
+	 *                      rounded held at its start, or INDEX_NONE when no piece failed or the first that did held none; a
+	 *                      failure rolled back with a run's stretch counts for none
 	 * The other parameters are MakeChainLine's.
 	 */
 	static void LayChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn, double VoxelSize,
@@ -729,6 +730,7 @@ void VoxelHydrologyRavines::LayChainLine(const FVoxelValleyNetwork& Network, TCo
 		const int32 SavedFixed = RawFixed;
 		const bool bSavedBound = Out.bWithinBound;
 		const FString SavedRoundFault = RoundFault;
+		const int32 SavedLeavingRun = OutLeavingRun;
 		const bool bSavedLeaving = bLeaving;
 		const bool bSavedHoldHeading = bHoldHeading;
 		TArray<FVector> Stretch;
@@ -917,6 +919,7 @@ void VoxelHydrologyRavines::LayChainLine(const FVoxelValleyNetwork& Network, TCo
 			RawFixed = SavedFixed;
 			Out.bWithinBound = bSavedBound;
 			RoundFault = SavedRoundFault;
+			OutLeavingRun = SavedLeavingRun;
 			bLeaving = bSavedLeaving;
 			bHoldHeading = bSavedHoldHeading;
 			++Out.NumUnlined;
@@ -1043,6 +1046,11 @@ void VoxelHydrologyRavines::LayChainLine(const FVoxelValleyNetwork& Network, TCo
 	if (!RoundFault.IsEmpty())
 	{
 		Out.Fault = RoundFault;
+	}
+	else
+	{
+		// Only the failure the line keeps names a leaving run: one rolled back with a run's stretch names none
+		OutLeavingRun = INDEX_NONE;
 	}
 }
 

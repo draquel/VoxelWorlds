@@ -45,7 +45,9 @@
 //   cell off it past the ravine's end, 40 to 75 degrees off the line's last heading; where the attempt that may not fall
 //   back cannot round the places after the run holding its heading, the attempt that may lays the run as its rounded
 //   cells, within the bound at every vertex and ending on the last place (10 such chains or more, else vacuous); a cell
-//   straight on is laid the same by both attempts. For three seeds, the systems with a ravine run refused are at most the
+//   straight on is laid the same by both attempts. A chain of two runs whose second's stretch is refused is laid the
+//   same whether the approach to that run, rolled back with it, could be rounded or not (the first run stays lined;
+//   1 such chain or more, else vacuous). For three seeds, the systems with a ravine run refused are at most the
 //   ceiling (G388), each printed with its cause. Per lined run of a kept reach (runs laid as rounded cells and joins
 //   counted and exempt): the vertices its stretch lays on the centre line by construction (past the entry's ease, before
 //   the exit's lead) lie within 1 uu of the line, and a run longer than its entry and exit bounds has some; the entry
@@ -1093,6 +1095,131 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("leaving a run: ... each ending on the last cell's place"), OffEnd, 0);
 		TestTrue(TEXT("leaving a run: 10 chains or more straight on from a ravine's end (else the check is vacuous)"), Straight >= 10);
 		TestEqual(TEXT("leaving a run: a chain straight on is laid the same by both attempts"), StraightDiffer, 0);
+
+		// A failure rolled back leaves nothing: a chain of two runs, a ravine's last six cells (run A, lined) and one cell
+		// on another ravine's line nearly straight ahead (run B, a join whose descent finds no water: its stretch is
+		// refused and laid as its rounded cell). A rounding that refuses the approach to B (the places after A, held to A's
+		// heading), a piece then rolled back with B's stretch, must give the line the rounding that takes it gives: A
+		// lined, B alone laid as its rounded cell, no fault. The leaving run named by the rolled-back failure is not kept.
+		int32 RollbackCases = 0, RollbackDiffer = 0;
+		FString FirstRollback;
+		TArray<FIntPoint> All;
+		for (int32 TY = Low.Y; TY <= High.Y; ++TY)
+		{
+			for (int32 TX = Low.X; TX <= High.X; ++TX)
+			{
+				for (const FVoxelRavine& Ravine : World.Valleys->GetRavineTile(FIntPoint(TX, TY))->Ravines)
+				{
+					All.Add(Ravine.Seed);
+				}
+			}
+		}
+		for (const FIntPoint& Seed : All)
+		{
+			VoxelHydrologyRavines::FRavineCells RavineCells;
+			TArray<FVector> Line;
+			if (!VoxelHydrologyRavines::MakeRavineCells(*World.Valleys, Seed, CellSize, CellAt, RavineCells) || RavineCells.Cells.Num() < 8
+				|| !World.Valleys->GetRavineLine(Seed, 0.0, Spacing, Line) || Line.Num() < 3)
+			{
+				continue;
+			}
+			TArray<VoxelHydrologyRavines::FChainCell> Chain;
+			for (int32 Index = RavineCells.Cells.Num() - 6; Index < RavineCells.Cells.Num(); ++Index)
+			{
+				VoxelHydrologyRavines::FChainCell& Cell = Chain.AddDefaulted_GetRef();
+				Cell.Cell = RavineCells.Cells[Index];
+				Cell.Place = Grid.PointOf(Heights.PlaceOf(Cell.Cell));
+				Cell.bOnRavine = true;
+				Cell.Seed = Seed;
+				Cell.Arc = RavineCells.Arcs[Index];
+			}
+			const FVector2D End(Line.Last());
+			const FVector2D Heading = (End - FVector2D(Line[Line.Num() - 3])).GetSafeNormal();
+			// The nearest place on another ravine's line 1500 to 8000 uu on, within 12 degrees of the heading
+			FIntPoint Other = FIntPoint::ZeroValue;
+			bool bOther = false;
+			double OtherArc = 0.0, OtherDistance = TNumericLimits<double>::Max();
+			FVector2D OtherPlace = FVector2D::ZeroVector;
+			for (const FIntPoint& Candidate : All)
+			{
+				TArray<FVector> CandidateLine;
+				TArray<double> Arcs;
+				if (Candidate == Seed || !World.Valleys->GetRavineLine(Candidate, 0.0, Spacing, CandidateLine, &Arcs))
+				{
+					continue;
+				}
+				for (int32 Vertex = 0; Vertex < CandidateLine.Num(); ++Vertex)
+				{
+					const FVector2D To = FVector2D(CandidateLine[Vertex]) - End;
+					const double Distance = To.Size();
+					if (Distance >= 1500.0 && Distance <= 8000.0 && Distance < OtherDistance
+						&& FVector2D::DotProduct(To / Distance, Heading) >= FMath::Cos(FMath::DegreesToRadians(12.0)))
+					{
+						Other = Candidate;
+						bOther = true;
+						OtherArc = Arcs[Vertex];
+						OtherDistance = Distance;
+						OtherPlace = FVector2D(CandidateLine[Vertex]);
+					}
+				}
+			}
+			if (!bOther)
+			{
+				continue;
+			}
+			VoxelHydrologyRavines::FChainCell& Join = Chain.AddDefaulted_GetRef();
+			Join.Cell = Grid.CellAt(FVector(OtherPlace, 0.0));
+			Join.Place = FVector(OtherPlace, 0.0);
+			Join.bOnRavine = true;
+			Join.Seed = Other;
+			Join.Arc = OtherArc;
+			if (RavineCells.Cells.Contains(Join.Cell))
+			{
+				continue;
+			}
+			// Refuses only a held piece that does not end on B's place: the approach to B, rolled back with B's stretch
+			const auto RefuseApproach = [&](TConstArrayView<FVector> Raw, const FVector2D& Heading2, TArray<FVector>& Out)
+			{
+				const bool bResult = Round(Raw, Heading2, Out);
+				return bResult && (Heading2.IsNearlyZero() || FVector2D::Distance(FVector2D(Raw.Last()), OtherPlace) < 1.0);
+			};
+			const auto LayJoin = [&](bool bFallback, bool bRefuse, VoxelHydrologyRavines::FChainLine& Out)
+			{
+				if (bRefuse)
+				{
+					VoxelHydrologyRavines::MakeChainLine(*World.Valleys, Chain, Spacing, MaxTurn, Voxel, ExitLead, true, bFallback, 1.0e-3, TConstArrayView<FVector>(), CellAt, RefuseApproach, Out);
+				}
+				else
+				{
+					VoxelHydrologyRavines::MakeChainLine(*World.Valleys, Chain, Spacing, MaxTurn, Voxel, ExitLead, true, bFallback, 1.0e-3, TConstArrayView<FVector>(), CellAt, Round, Out);
+				}
+			};
+			VoxelHydrologyRavines::FChainLine MayNot, Taken, Refused;
+			LayJoin(false, false, MayNot);
+			LayJoin(true, false, Taken);
+			if (!MayNot.Fault.StartsWith(TEXT("cannot come onto")) || !Taken.Fault.IsEmpty() || Taken.Runs.Num() != 2 || !Taken.Runs[0].bLined || Taken.Runs[1].bLined)
+			{
+				continue;
+			}
+			++RollbackCases;
+			LayJoin(true, true, Refused);
+			if (!SameLine(Taken, Refused) || Refused.Runs.Num() != 2 || !Refused.Runs[0].bLined)
+			{
+				++RollbackDiffer;
+				if (FirstRollback.IsEmpty())
+				{
+					FirstRollback = FString::Printf(TEXT("from the ravine seeded at (%d, %d) onto the one at (%d, %d): %d runs, %d unlined, the first %s; fault '%s'"), Seed.X, Seed.Y,
+						Other.X, Other.Y, Refused.Runs.Num(), Refused.NumUnlined, Refused.Runs.Num() > 0 && Refused.Runs[0].bLined ? TEXT("lined") : TEXT("unlined"), *Refused.Fault);
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("a failure rolled back: %d chains of two runs, the second's stretch refused; %d laid otherwise when the approach to it cannot be rounded"), RollbackCases, RollbackDiffer));
+		if (!FirstRollback.IsEmpty())
+		{
+			AddInfo(FirstRollback);
+		}
+		TestTrue(TEXT("a failure rolled back: 1 chain or more of two runs whose second's stretch is refused (else the check is vacuous)"), RollbackCases >= 1);
+		TestEqual(TEXT("a failure rolled back: such a chain is laid the same whether the approach rolled back with the run could be rounded or not"), RollbackDiffer, 0);
 	}
 
 	for (const int32 Seed : { 1, 2, 3 })
