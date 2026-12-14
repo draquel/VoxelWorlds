@@ -535,12 +535,29 @@ int32 VoxelHydrologyRavines::FindRavineEntry(const FRavineCells& Cells, const FI
 	return Cells.Cells.Num() - 1;
 }
 
-void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn, double VoxelSize,
+namespace VoxelHydrologyRavines
+{
+	/**
+	 * MakeChainLine's line with some runs laid as their rounded cells whatever their stretch (bFallback must be set for any).
+	 * @param Unlined The runs, by their first cell's index in Cells, laid as rounded cells
+	 * @param OutLeavingRun Receives the run (its first cell's index) whose last direction the first piece that could not be
+	 *                      rounded held at its start, or INDEX_NONE when no piece failed or the first that did held none
+	 * The other parameters are MakeChainLine's.
+	 */
+	static void LayChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn, double VoxelSize,
+		double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TConstArrayView<FVector> JoinLine, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
+		TFunctionRef<bool(TConstArrayView<FVector> Raw, const FVector2D& StartHeading, TArray<FVector>& OutRounded)> Round, const TSet<int32>& Unlined,
+		int32& OutLeavingRun, FChainLine& Out);
+}
+
+void VoxelHydrologyRavines::LayChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn, double VoxelSize,
 	double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TConstArrayView<FVector> JoinLine, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
-	TFunctionRef<bool(TConstArrayView<FVector> Raw, const FVector2D& StartHeading, TArray<FVector>& OutRounded)> Round, FChainLine& Out)
+	TFunctionRef<bool(TConstArrayView<FVector> Raw, const FVector2D& StartHeading, TArray<FVector>& OutRounded)> Round, const TSet<int32>& Unlined,
+	int32& OutLeavingRun, FChainLine& Out)
 {
 	using namespace VoxelHydrologyRavinesPrivate;
 	Out = FChainLine();
+	OutLeavingRun = INDEX_NONE;
 	const int32 Num = Cells.Num();
 	const auto Flat = [](const FVector& Point) { return FVector(Point.X, Point.Y, 0.0); };
 	const auto ZoneAt = [&Network](const FVector& Point)
@@ -585,6 +602,8 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 	TArray<EPart> PartOfPoint;
 	int32 StretchArcFrom = INDEX_NONE, StretchLineFrom = INDEX_NONE;
 	FString RoundFault;
+	// The run (its first cell's index) whose last direction the places being rounded hold at their start
+	int32 HoldRun = INDEX_NONE;
 	const auto Append = [&](TConstArrayView<FVector> Points, TConstArrayView<EZone> Zones, bool bStretch)
 	{
 		for (int32 Index = 0; Index < Points.Num(); ++Index)
@@ -612,6 +631,7 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 			Out.bWithinBound = false;
 			if (RoundFault.IsEmpty())
 			{
+				OutLeavingRun = StartHeading.IsNearlyZero() ? INDEX_NONE : HoldRun;
 				RoundFault = FString::Printf(TEXT("its %d places off a ravine's line from (%.0f, %.0f) to (%.0f, %.0f) cannot be rounded within the bend bound"),
 					Piece.Num(), Piece[0].X, Piece[0].Y, Piece.Last().X, Piece.Last().Y);
 			}
@@ -716,7 +736,11 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 		bool bLined = false;
 		// A join's descent has no arc and lies on no centre line: its vertices all count as the entry
 		StretchArcFrom = StretchLineFrom = TNumericLimits<int32>::Max();
-		if (Out.Points.Num() == 0 && Raw.Num() == 0)
+		if (Unlined.Contains(Index))
+		{
+			// Laid as its rounded cells (below)
+		}
+		else if (Out.Points.Num() == 0 && Raw.Num() == 0)
 		{
 			// The chain starts on the run: its line is the ravine's.
 			bLined = MakeStretch(TConstArrayView<FVector>(), Line, FloorHalf, OuterHalf, Spacing, MaxTurn, bOwnHeading, Stretch, StretchZones, VoxelSize, &StretchArcFrom, &StretchLineFrom);
@@ -923,6 +947,7 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 			Raw.Add(Out.Points.Last());
 			bHoldHeading = !Direction.IsNearlyZero();
 			HoldHeading = Direction;
+			HoldRun = Index;
 			if (Lead > 1.0 && !Direction.IsNearlyZero())
 			{
 				Raw.Add(FVector(End + Direction * Lead, 0.0));
@@ -1018,5 +1043,24 @@ void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TC
 	if (!RoundFault.IsEmpty())
 	{
 		Out.Fault = RoundFault;
+	}
+}
+
+void VoxelHydrologyRavines::MakeChainLine(const FVoxelValleyNetwork& Network, TConstArrayView<FChainCell> Cells, double Spacing, double MaxTurn, double VoxelSize,
+	double ExitLead, bool bOwnHeading, bool bFallback, double JoinWithin, TConstArrayView<FVector> JoinLine, TFunctionRef<FIntPoint(const FVector& Place)> CellAt,
+	TFunctionRef<bool(TConstArrayView<FVector> Raw, const FVector2D& StartHeading, TArray<FVector>& OutRounded)> Round, FChainLine& Out)
+{
+	// On the attempt that may fall back, a run after which the places cannot be rounded holding its last direction is laid
+	// as its rounded cells, as a run whose stretch is refused, and the line is laid again; each run once at most (D238).
+	TSet<int32> Unlined;
+	for (;;)
+	{
+		int32 LeavingRun = INDEX_NONE;
+		LayChainLine(Network, Cells, Spacing, MaxTurn, VoxelSize, ExitLead, bOwnHeading, bFallback, JoinWithin, JoinLine, CellAt, Round, Unlined, LeavingRun, Out);
+		if (!bFallback || LeavingRun == INDEX_NONE || Unlined.Contains(LeavingRun))
+		{
+			return;
+		}
+		Unlined.Add(LeavingRun);
 	}
 }

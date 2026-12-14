@@ -201,7 +201,8 @@ namespace VoxelHydrologyRavines
 	 * on into the ravine, the rounded line is cut at the rim and the stretch goes on on its heading there, so the turn
 	 * square is made on open ground, never at the rim. Leaving a run, the line goes on in the run's last direction for a
 	 * lead (the places within it left out), and the places after it are rounded holding that direction at their start, so the
-	 * turn off the run is the rounding's, past the run's end. A cell on a ravine's line alone is the place of its arc on the line, but for a chain's last cell when the
+	 * turn off the run is the rounding's, past the run's end. Where those places cannot be rounded so on the attempt that
+	 * may fall back, the run is laid as its rounded cells instead, as a run whose stretch is refused (once per run). A cell on a ravine's line alone is the place of its arc on the line, but for a chain's last cell when the
 	 * chain ends at a join there (JoinWithin over 0): the line comes over the rim as onto a run, runs straight on down the
 	 * wall and ends where it first comes within JoinWithin of the joined reach's line (JoinLine), in that reach's water; a
 	 * heading that never comes so near goes straight from the rim to the joined line's first vertex instead. A chain
@@ -213,7 +214,8 @@ namespace VoxelHydrologyRavines
 	 * @param VoxelSize The world's voxel size (MakeStretch's arc on a falling floor)
 	 * @param ExitLead How far the line leaving a run goes on in the run's last direction, at most (half the way to the next place at most)
 	 * @param bOwnHeading Onto a ravine on the approach's own heading (true) or square to the line (false)
-	 * @param bFallback Whether a run whose stretch is refused is laid as rounded cells (else the line is not made: Fault)
+	 * @param bFallback Whether a run whose stretch is refused, or after which the places cannot be rounded holding its last
+	 *                  direction, is laid as rounded cells (else the line is not made: Fault)
 	 * @param JoinWithin The half width of the reach the chain joins at its last cell, or 0 when it ends at no join
 	 * @param JoinLine The line of the reach the chain joins, from its first vertex (the join); empty when it ends at no join
 	 * @param CellAt The hydrology cell a place lies in

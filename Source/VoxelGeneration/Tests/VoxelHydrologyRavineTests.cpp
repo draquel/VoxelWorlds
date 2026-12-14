@@ -41,7 +41,11 @@
 //   holding the ravine's last vertex (unless the descent ended in it, in the sea, a valley river or too long, or that cell
 //   starts a run on another ravine), and every
 //   cell of a run lies within a cell's diagonal of the ravine's line.
-// - Generation.Hydrology.Ravines.Reaches: for three seeds, the systems with a ravine run refused are at most the
+// - Generation.Hydrology.Ravines.Reaches: leaving a run (MakeChainLine): a chain of a ravine's last six cells and one
+//   cell off it past the ravine's end, 40 to 75 degrees off the line's last heading; where the attempt that may not fall
+//   back cannot round the places after the run holding its heading, the attempt that may lays the run as its rounded
+//   cells, within the bound at every vertex and ending on the last place (10 such chains or more, else vacuous); a cell
+//   straight on is laid the same by both attempts. For three seeds, the systems with a ravine run refused are at most the
 //   ceiling (G388), each printed with its cause. Per lined run of a kept reach (runs laid as rounded cells and joins
 //   counted and exempt): the vertices its stretch lays on the centre line by construction (past the entry's ease, before
 //   the exit's lead) lie within 1 uu of the line, and a run longer than its entry and exit bounds has some; the entry
@@ -434,7 +438,7 @@ namespace VoxelHydrologyRavineWorldTest
 	 * The most systems with a ravine run the fixture refuses (G388): the residual of a stress world far denser in hanging
 	 * and overlapping ravines than a world made for them, each refusal printed with its cause
 	 */
-	constexpr int32 RefusalCeiling = 9;
+	constexpr int32 RefusalCeiling = 7;
 
 	/**
 	 * FVoxelHydrology::BuildSystem's construction, for the bounds on a run's entry and exit: its widest corner (in cells)
@@ -948,6 +952,149 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 	TMap<FString, int32> RefusalsByCause;
 	FString FirstFault;
 	const auto Fault = [&FirstFault](const FString& Text) { if (FirstFault.IsEmpty()) { FirstFault = Text; } };
+
+	// Leaving a run where the places after it cannot be rounded holding its last direction (MakeChainLine, D238): a chain
+	// of a ravine's last six cells and one cell off it, 600 to 900 uu past the ravine's end at 40 to 75 degrees off the
+	// line's last heading, to either side. The rounding is the hydrology's in kind: a piece held to a heading is only
+	// sampled evenly (the turn from the heading counted), a free piece has its corners spread (RoundCorners). Where the
+	// attempt that may not fall back cannot round the places after the run, the attempt that may lays the run as its
+	// rounded cells; where those come within the bound (many, not all: rounded cells may break it too), the line holds the
+	// bound's margin at every vertex and ends on the last cell's place. A cell straight on from the ravine's end is rounded
+	// holding the heading, and there both attempts lay the same line.
+	{
+		const FWorld World = MakeRavineWorld(1);
+		FVoxelHydrologyHeights Heights(World.Ground, World.Settings);
+		const FVoxelHydrologyGrid& Grid = Heights.GetGrid();
+		const double CellSize = Heights.GetCellSize();
+		const double Voxel = World.Ground.VoxelSize;
+		const double Spacing = 2.0 * Voxel;
+		const double MaxTurn = FShape::GetMaxTurnForReach(Spacing, World.Settings.HalfWidthVoxels * Voxel + World.Settings.BankWidthVoxels * Voxel);
+		const double Bound = FShape::BoundMargin * MaxTurn;
+		const double ExitLead = WidestCornerCells * CellSize;
+		const auto CellAt = [&Grid](const FVector& Place) { return Grid.CellAt(Place); };
+		const auto Round = [&](TConstArrayView<FVector> Raw, const FVector2D& Heading, TArray<FVector>& Out)
+		{
+			if (Heading.IsNearlyZero())
+			{
+				return FShape::RoundCorners(Raw, Spacing, MaxTurn, CellSize, Out, RoundingTries).bWithinBound;
+			}
+			FShape::ResampleEvenly(Raw, Spacing, Out);
+			const double Start = Out.Num() >= 2 ? FMath::Acos(FMath::Clamp(FVector2D::DotProduct((FVector2D(Out[1]) - FVector2D(Out[0])).GetSafeNormal(), Heading.GetSafeNormal()), -1.0, 1.0)) : 0.0;
+			return Out.Num() >= 2 && FMath::Max(FShape::GetWorstTurn(Out), Start) <= Bound;
+		};
+		const auto Lay = [&](TConstArrayView<VoxelHydrologyRavines::FChainCell> Chain, bool bFallback, VoxelHydrologyRavines::FChainLine& Out)
+		{
+			VoxelHydrologyRavines::MakeChainLine(*World.Valleys, Chain, Spacing, MaxTurn, Voxel, ExitLead, true, bFallback, 0.0, TConstArrayView<FVector>(), CellAt, Round, Out);
+		};
+		const auto SameLine = [](const VoxelHydrologyRavines::FChainLine& A, const VoxelHydrologyRavines::FChainLine& B)
+		{
+			return A.Points == B.Points && A.Zones == B.Zones && A.NumRuns == B.NumRuns && A.NumUnlined == B.NumUnlined && A.Fault == B.Fault && A.bWithinBound == B.bWithinBound;
+		};
+		int32 Cases = 0, Kept = 0, OffBound = 0, OffEnd = 0, Lined = 0, Straight = 0, StraightDiffer = 0;
+		FString FirstLeft;
+		const double Reach = (World.Valleys->GetRavineReachCells() + 1) * World.Valleys->GetLattice().GetCellSize();
+		const FIntPoint Low = World.Valleys->TileOf(World.Valleys->CellOf(FVector2D(-WindowHalf - Reach)));
+		const FIntPoint High = World.Valleys->TileOf(World.Valleys->CellOf(FVector2D(WindowHalf + Reach)));
+		for (int32 TY = Low.Y; TY <= High.Y; ++TY)
+		{
+			for (int32 TX = Low.X; TX <= High.X; ++TX)
+			{
+				for (const FVoxelRavine& Ravine : World.Valleys->GetRavineTile(FIntPoint(TX, TY))->Ravines)
+				{
+					VoxelHydrologyRavines::FRavineCells RavineCells;
+					TArray<FVector> Line;
+					if (!VoxelHydrologyRavines::MakeRavineCells(*World.Valleys, Ravine.Seed, CellSize, CellAt, RavineCells) || RavineCells.Cells.Num() < 8
+						|| !World.Valleys->GetRavineLine(Ravine.Seed, 0.0, Spacing, Line) || Line.Num() < 3)
+					{
+						continue;
+					}
+					TArray<VoxelHydrologyRavines::FChainCell> Chain;
+					for (int32 Index = RavineCells.Cells.Num() - 6; Index < RavineCells.Cells.Num(); ++Index)
+					{
+						VoxelHydrologyRavines::FChainCell& Cell = Chain.AddDefaulted_GetRef();
+						Cell.Cell = RavineCells.Cells[Index];
+						Cell.Place = Grid.PointOf(Heights.PlaceOf(Cell.Cell));
+						Cell.bOnRavine = true;
+						Cell.Seed = Ravine.Seed;
+						Cell.Arc = RavineCells.Arcs[Index];
+					}
+					const FVector2D End(Line.Last());
+					const FVector2D Heading = (End - FVector2D(Line[Line.Num() - 3])).GetSafeNormal();
+					const auto WithTail = [&](const FVector2D& Towards)
+					{
+						TArray<VoxelHydrologyRavines::FChainCell> Out = Chain;
+						VoxelHydrologyRavines::FChainCell& Tail = Out.AddDefaulted_GetRef();
+						Tail.Cell = Grid.CellAt(FVector(Towards, 0.0));
+						Tail.Place = Grid.PointOf(Heights.PlaceOf(Tail.Cell));
+						return Out;
+					};
+					// Straight on: rounded holding the heading, the same line on both attempts
+					{
+						const TArray<VoxelHydrologyRavines::FChainCell> Ahead = WithTail(End + Heading * 1500.0);
+						if (Ahead.Last().Cell != Chain.Last().Cell)
+						{
+							VoxelHydrologyRavines::FChainLine May, MayNot;
+							Lay(Ahead, true, May);
+							Lay(Ahead, false, MayNot);
+							if (MayNot.Fault.IsEmpty() && MayNot.NumUnlined == 0)
+							{
+								++Straight;
+								StraightDiffer += SameLine(May, MayNot) ? 0 : 1;
+							}
+						}
+					}
+					for (const double Side : { -1.0, 1.0 })
+					{
+						for (const double Degrees : { 40.0, 55.0, 75.0 })
+						{
+							for (const double Distance : { 600.0, 900.0 })
+							{
+								const FVector2D Off = Heading.GetRotated(Side * Degrees);
+								const TArray<VoxelHydrologyRavines::FChainCell> Turned = WithTail(End + Off * Distance);
+								if (Turned.Last().Cell == Chain.Last().Cell || RavineCells.Cells.Contains(Turned.Last().Cell))
+								{
+									continue;
+								}
+								VoxelHydrologyRavines::FChainLine MayNot;
+								Lay(Turned, false, MayNot);
+								if (!MayNot.Fault.Contains(TEXT("cannot be rounded")))
+								{
+									continue;
+								}
+								++Cases;
+								VoxelHydrologyRavines::FChainLine May;
+								Lay(Turned, true, May);
+								const bool bKept = May.Fault.IsEmpty() && May.bWithinBound && May.Points.Num() >= 2;
+								Kept += bKept ? 1 : 0;
+								OffBound += bKept && FShape::GetWorstTurn(May.Points) > Bound + 1.0e-6 ? 1 : 0;
+								OffEnd += bKept && FVector2D::Distance(FVector2D(May.Points.Last()), FVector2D(Turned.Last().Place)) > 1.0e-3 ? 1 : 0;
+								Lined += May.NumUnlined != 1 || May.Runs.Num() != 1 || May.Runs[0].bLined ? 1 : 0;
+								if (!bKept && FirstLeft.IsEmpty())
+								{
+									FirstLeft = FString::Printf(TEXT("leaving the ravine seeded at (%d, %d) %.0f degrees to the %s, %.0f uu on, the run as its rounded cells: %s"), Ravine.Seed.X, Ravine.Seed.Y, Degrees,
+										Side < 0.0 ? TEXT("right") : TEXT("left"), Distance, *May.Fault);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("leaving a run: %d chains whose places after the run cannot be rounded holding its heading, %d with the run not laid as its rounded cells; %d of them laid within the bound (%d past the bound, %d not ending on the last place); %d chains straight on, %d laid differently by the two attempts"),
+			Cases, Lined, Kept, OffBound, OffEnd, Straight, StraightDiffer));
+		if (!FirstLeft.IsEmpty())
+		{
+			AddInfo(FirstLeft);
+		}
+		TestTrue(TEXT("leaving a run: 10 chains or more whose places after it cannot be rounded holding its heading (else the check is vacuous)"), Cases >= 10);
+		TestEqual(TEXT("leaving a run: the attempt that may fall back lays the run of each such chain as its rounded cells"), Lined, 0);
+		TestTrue(TEXT("leaving a run: 10 such chains or more then laid within the bound (else the check is vacuous)"), Kept >= 10);
+		TestEqual(TEXT("leaving a run: ... each within the bound's margin at every vertex"), OffBound, 0);
+		TestEqual(TEXT("leaving a run: ... each ending on the last cell's place"), OffEnd, 0);
+		TestTrue(TEXT("leaving a run: 10 chains or more straight on from a ravine's end (else the check is vacuous)"), Straight >= 10);
+		TestEqual(TEXT("leaving a run: a chain straight on is laid the same by both attempts"), StraightDiffer, 0);
+	}
+
 	for (const int32 Seed : { 1, 2, 3 })
 	{
 		const FWorld World = MakeRavineWorld(Seed);
