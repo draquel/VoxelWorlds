@@ -236,6 +236,17 @@ struct VOXELGENERATION_API FVoxelConditioningLineShape
 
 	// ---- A river's profile (Documentation/HYDROLOGY_PLAN.md, section 5.3) ----
 
+	/** What a river vertex lies on, for a reach that runs on a ravine (D238) */
+	enum class ERiverProfileZone : uint8
+	{
+		/** Off any ravine */
+		Open,
+		/** On a ravine's wall: past its floor's half width, within its outer half width */
+		Wall,
+		/** On a ravine's floor */
+		Floor
+	};
+
 	/** What a river's profile is made with. Heights are world Z or altitudes, lengths world units. */
 	struct FRiverProfileParams
 	{
@@ -297,6 +308,14 @@ struct VOXELGENERATION_API FVoxelConditioningLineShape
 		 * then lies is in DeepestCut, for the caller to judge against its cap
 		 */
 		double MaxBedGrade = 0.0;
+
+		/**
+		 * Per vertex, what it lies on; empty for a reach on no ravine, which is then profiled as before. When given, a river
+		 * that follows the ground averages the ground at a vertex only over the vertices of its own zone contiguous with it,
+		 * and not at all at a Wall vertex, so neither the rim nor the floor pulls the surface across a wall (D238). A vertex
+		 * past the end of the array is Open
+		 */
+		TArray<ERiverProfileZone> Zones;
 	};
 
 	/** What MakeRiverProfile made: a value per vertex of the input, and which of them the river keeps. */
