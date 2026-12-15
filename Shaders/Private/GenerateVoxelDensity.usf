@@ -141,6 +141,13 @@ StructuredBuffer<float4> ValleyData;
 int RavineSegmentCount;
 StructuredBuffer<float4> RavineData;
 #endif
+#if VOXELGEN_CAVE_ENTRANCES
+// The chunk's tube rows (FVoxelChunkEntranceSegments), 2 float4s a segment of a tunnel's axis relative to the chunk's
+// origin, [A, radius] [B, 0]; layout in CaveEntrances.ush. Declared only in the variant with cave entrances
+// (FGenerateVoxelDensityCS::FCaveEntrances).
+int CaveEntranceSegmentCount;
+StructuredBuffer<float4> CaveEntranceData;
+#endif
 // The steep-face density (FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity), 1 or 0: on a heightmap world, within
 // VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's four
 // neighbours' heights (SlopeDensityDivisor). With it the line and valley segment lists reach one voxel past the chunk.
@@ -236,6 +243,10 @@ RWStructuredBuffer<uint> OutputVoxelData;
 #if VOXELGEN_RAVINES
 // The ravines' cut (references the ravine globals declared above and Valleys.ush's stride).
 #include "/Plugin/VoxelWorlds/Private/Ravines.ush"
+#endif
+#if VOXELGEN_CAVE_ENTRANCES
+// The cave entrances' tubes (references the tube globals declared above).
+#include "/Plugin/VoxelWorlds/Private/CaveEntrances.ush"
 #endif
 // The planet noise (references NoiseOrigins) and the chunk frame.
 #include "/Plugin/VoxelWorlds/Private/VoxelNoise.ush"
@@ -1009,6 +1020,25 @@ void MainCS(
             }
         }
 
+#if VOXELGEN_CAVE_ENTRANCES
+        // The tube's carve (the CPU's VoxelCaveEntranceCarve::Apply), after the caves and the material and before the
+        // flags: a voxel solid before the caves and air after the tube carries the cave and underground flags as a cave's
+        // does. Then the voxels still solid within 1.5 voxels of the tube take the cave wall material, with no minimum
+        // depth (the lip is at the surface). P is the voxel's offset from the chunk's origin, as the CPU's.
+        [branch]
+        if (CaveEntranceSegmentCount > 0)
+        {
+            const float EntranceDistance = GpuCaveEntranceDistance(VoxelOffset);
+            if (EntranceDistance < 2.0f * EffectiveVoxelSize)
+            {
+                Density = min(Density, SignedDistanceToDensity(EntranceDistance, EffectiveVoxelSize));
+                if (CaveWallOverrideEnabled != 0 && Density >= 127u && EntranceDistance < 1.5f * EffectiveVoxelSize)
+                {
+                    MaterialID = CaveWallMaterialID;
+                }
+            }
+        }
+#endif
         // Per-voxel cave/underground flag when cave carving turned solid -> air (matches CPU). The CPU
         // ApplyWaterFillPass + ApplyUndergroundClassificationPass run after readback and refine these.
         if (PreCaveDensity >= 127u && Density < 127u)
