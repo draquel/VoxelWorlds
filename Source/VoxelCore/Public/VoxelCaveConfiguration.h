@@ -84,6 +84,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Materials", meta = (ClampMin = "0", EditCondition = "bOverrideCaveWallMaterial"))
 	float CaveWallMaterialMinDepth = 10.0f;
 
+	// ==================== Entrances ====================
+
+	/** Tunnels from the surface that end in a cave (heightmap worlds with smooth meshing; off by default) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances")
+	FVoxelCaveEntranceSettings Entrances;
+
 	// ==================== Methods ====================
 
 	/**
