@@ -1,9 +1,269 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelCaveEntrances.h"
+#include "IVoxelWorldMode.h"
 #include "Misc/Crc.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelGeneration.h"
+#include "VoxelRelief3D.h"
+#include "VoxelSurfaceQuery.h"
 #include "VoxelWorldConfiguration.h"
+
+namespace VoxelCaveEntrancesPrivate
+{
+	/** The rule's integer mix (a 32-bit finaliser) */
+	uint32 Mix(uint32 H)
+	{
+		H ^= H >> 16;
+		H *= 0x7feb352du;
+		H ^= H >> 15;
+		H *= 0x846ca68bu;
+		H ^= H >> 16;
+		return H;
+	}
+
+	/** A cell's hash for a salt: the seed, the cell's X and its Y mixed in turn */
+	uint32 CellHash(int32 Seed, int32 CX, int32 CY, uint32 Salt)
+	{
+		return Mix(Mix(Mix(static_cast<uint32>(Seed) ^ (Salt * 0x9E3779B9u)) ^ (static_cast<uint32>(CX) * 0x85EBCA6Bu)) ^ (static_cast<uint32>(CY) * 0xC2B2AE35u));
+	}
+
+	/** A hash's top 24 bits as a number in [0, 1) */
+	float U01(uint32 H)
+	{
+		return static_cast<float>(H >> 8) * (1.0f / 16777216.0f);
+	}
+
+	/** What one cell's computation holds while it runs: the context's parts read on every column */
+	struct FCellRun
+	{
+		const FVoxelCaveEntranceContext& Context;
+		const IVoxelWorldMode& Mode;
+		const FVoxelConditioning* Conditioning;
+		const FVoxelRelief3DParams* Relief;
+		/** The tunnel's radius */
+		double Radius;
+
+		explicit FCellRun(const FVoxelCaveEntranceContext& InContext)
+			: Context(InContext)
+			, Mode(*InContext.WorldMode)
+			, Conditioning(InContext.Conditioning.IsEmpty() ? nullptr : &InContext.Conditioning)
+			, Relief(InContext.WorldMode->GetRelief3D())
+			, Radius(0.5 * InContext.Settings.Width)
+		{
+		}
+
+		/** A column's generated height */
+		double HeightAt(double X, double Y) const
+		{
+			return FVoxelSurfaceQuery::GetGeneratedSurface(Mode, FVector(X, Y, 0.0), Context.Noise, Conditioning).Position.Z;
+		}
+
+		/** A column's ground: the relief's top where the world has the relief, the generated height elsewhere (under water the bed) */
+		double GroundAt(double X, double Y) const
+		{
+			if (Relief)
+			{
+				return FVoxelSurfaceQuery::GetReliefTop(Mode, X, Y, Context.VoxelSize, Context.Noise, Conditioning, Context.Water, Context.GridOriginZ).Z;
+			}
+			return HeightAt(X, Y);
+		}
+
+		/**
+		 * Whether any conditioning lies within a distance of a column: a heightmap line whose reach comes that near (its
+		 * profile or its clear width at some point of the disc), or a heightmap zone whose weight does. A line's reach is
+		 * its widest half width plus its falloff, or its clear width where wider, so the test is exact for a line of one
+		 * width and errs toward clear elsewhere.
+		 */
+		bool ConditioningWithin(double X, double Y, double Distance) const
+		{
+			if (!Conditioning)
+			{
+				return false;
+			}
+			for (const FVoxelConditioningZone& Zone : Conditioning->Zones)
+			{
+				// A zone's weight is over 0 nearer its centre than its inner radius plus its falloff (at least 1), at a strength over 0
+				if (!Zone.IsRadial() && Zone.Strength > 0.0f
+					&& FVector2D::Distance(FVector2D(X, Y), Zone.Center) < Distance + Zone.InnerRadius + FMath::Max(1.0, static_cast<double>(Zone.FalloffWidth)))
+				{
+					return true;
+				}
+			}
+			const double LeastHalfWidth = FMath::Max(0.0, static_cast<double>(Conditioning->LeastHalfWidth));
+			FVoxelConditioningLineSample Sample;
+			for (const FVoxelConditioningLineRef& Line : Conditioning->Lines)
+			{
+				if (Line->IsRadial())
+				{
+					continue;
+				}
+				// The search reaches the line's reach plus the distance and the least half width: a nearest segment found
+				// within that is within the disc's reach
+				const double Reach = Line->GetReach() + LeastHalfWidth;
+				if (Line->Sample(X, Y, Distance + LeastHalfWidth, Sample) && Sample.Distance < Distance + Reach)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/**
+		 * The column rules at a column whose ground is known: over the water by the margin, clear of the water bodies, clear of
+		 * the conditioning by the radius and the clearance.
+		 * @return None when the column passes, else the first rule it fails
+		 */
+		EVoxelCaveEntranceReject ColumnRules(double X, double Y, double Ground) const
+		{
+			using namespace VoxelCaveEntranceRules;
+			const FVector Column(X, Y, Ground);
+			FVoxelWaterSample Water;
+			if (Context.Water.Sample(Column, Water) && Water.bWater && Ground < Water.SurfaceLevel + WaterMargin)
+			{
+				return EVoxelCaveEntranceReject::UnderWater;
+			}
+			if (Context.Water.GetDistanceToBodies(Column, WaterBodyClearance) < WaterBodyClearance)
+			{
+				return EVoxelCaveEntranceReject::WaterBody;
+			}
+			if (ConditioningWithin(X, Y, Radius + ConditioningClearance))
+			{
+				return EVoxelCaveEntranceReject::Conditioning;
+			}
+			return EVoxelCaveEntranceReject::None;
+		}
+
+		/**
+		 * The ground over a step's tube when it is under the shallow cover, else a value at or over it. The relief's top is
+		 * asked only where the generated height less the most the relief can lower it there leaves less than the cover.
+		 * @param Position The step
+		 * @param Height The step's column's generated height
+		 * @param OutGround The column's ground, set where the cover is under ShallowCover
+		 * @return Whether the step is shallow
+		 */
+		bool IsShallow(const FVector& Position, double Height, double& OutGround) const
+		{
+			using namespace VoxelCaveEntranceRules;
+			const double Roof = Position.Z + Radius;
+			if (!Relief)
+			{
+				OutGround = Height;
+				return Height - Roof < ShallowCover;
+			}
+			// The relief's top lies no lower than its reach (and a voxel, the grid's rounding) under the height: the setting's
+			// amplitude bounds every column's, then the column's own is asked
+			const double Voxel = Context.VoxelSize;
+			if (Height - (FVoxelRelief3D::Reach(*Relief, Relief->Amplitude) + Voxel) - Roof >= ShallowCover)
+			{
+				return false;
+			}
+			const float Amplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(Mode, Position.X, Position.Y, Context.VoxelSize, Context.Noise,
+				Conditioning, Context.Water);
+			if (Amplitude <= 0.0f)
+			{
+				OutGround = Height;
+				return Height - Roof < ShallowCover;
+			}
+			if (Height - (FVoxelRelief3D::Reach(*Relief, Amplitude) + Voxel) - Roof >= ShallowCover)
+			{
+				return false;
+			}
+			OutGround = FVoxelSurfaceQuery::GetReliefTop(Mode, Position.X, Position.Y, Context.VoxelSize, Context.Noise, Conditioning, Context.Water,
+				Context.GridOriginZ).Z;
+			return OutGround - Roof < ShallowCover;
+		}
+
+		/** A valid candidate, waiting for its walk */
+		struct FCandidate
+		{
+			int32 K = 0;
+			uint32 Hash = 0;
+			FVector Mouth = FVector::ZeroVector;
+			FVector2D Gradient = FVector2D::ZeroVector;
+			float Slope = 0.0f;
+		};
+
+		/**
+		 * A candidate's walk from its mouth.
+		 * @param Candidate The candidate
+		 * @param OutSite Its site, filled when the walk reaches a cave
+		 * @return None when it reached, else why it did not
+		 */
+		EVoxelCaveEntranceReject Walk(const FCandidate& Candidate, FVoxelCaveEntranceSite& OutSite) const
+		{
+			using namespace VoxelCaveEntranceRules;
+			const FVoxelCaveEntranceSettings& S = Context.Settings;
+
+			// The heading: seeded, or up the slope (into the rising ground) with a seeded jitter where the ground is steep
+			float Heading = 360.0f * U01(Mix(Candidate.Hash ^ 0x2545F491u));
+			if (Candidate.Slope >= S.IntoSlopeMinAngle && Candidate.Gradient.SizeSquared() > 0.0)
+			{
+				Heading = FMath::RadiansToDegrees(FMath::Atan2(static_cast<float>(Candidate.Gradient.Y), static_cast<float>(Candidate.Gradient.X)))
+					+ HeadingJitterDegrees * (U01(Mix(Candidate.Hash ^ 0x68E31DA4u)) - 0.5f);
+			}
+			const float Phase = 1000.0f * U01(Mix(Candidate.Hash ^ 0x1B56C4E9u));
+			const float Pitch = FMath::DegreesToRadians(S.DescentAngle);
+
+			TArray<FVector> Points;
+			Points.Add(Candidate.Mouth + FVector(0.0, 0.0, Radius));
+			FVector Position = Candidate.Mouth;
+			int32 Open = 0;
+			for (double T = StepLength; T <= static_cast<double>(S.MaxLength) + 1.0; T += StepLength)
+			{
+				const float StepHeading = FMath::DegreesToRadians(Heading + WanderDegrees * FMath::PerlinNoise1D(Phase + static_cast<float>(T / WanderPeriod)));
+				const FVector Direction(FMath::Cos(Pitch) * FMath::Cos(StepHeading), FMath::Cos(Pitch) * FMath::Sin(StepHeading), -FMath::Sin(Pitch));
+				Position += Direction * StepLength;
+				Points.Add(Position);
+				if (Position.Z < Context.FloorZ)
+				{
+					return EVoxelCaveEntranceReject::Floor;
+				}
+
+				// The column's height once a step: both voxels below take it
+				const FVoxelTerrainSurfacePoint Surface = FVoxelSurfaceQuery::GetGeneratedSurface(Mode, Position, Context.Noise, Conditioning);
+				const bool bBaseSolid = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, Position, Context.VoxelSize, Context.Noise, Conditioning, nullptr,
+					Context.Water, Context.bEnableBiomes, -1, &Surface).IsSolid();
+				if (!bBaseSolid)
+				{
+					// In the open: counted from the third step on
+					if (T > 2.0 * StepLength && ++Open >= OpenStepsToSurface)
+					{
+						return EVoxelCaveEntranceReject::Surfaced;
+					}
+				}
+				else
+				{
+					Open = 0;
+				}
+
+				// A shallow step stands on a column that passes the mouth's rules
+				double Ground = 0.0;
+				if (IsShallow(Position, Surface.Position.Z, Ground) && ColumnRules(Position.X, Position.Y, Ground) != EVoxelCaveEntranceReject::None)
+				{
+					return EVoxelCaveEntranceReject::ShallowStep;
+				}
+
+				if (bBaseSolid && Context.Caves
+					&& !FVoxelSurfaceQuery::GenerateVoxelAt(Mode, Position, Context.VoxelSize, Context.Noise, Conditioning, Context.Caves,
+						Context.Water, Context.bEnableBiomes, -1, &Surface).IsSolid())
+				{
+					OutSite.Candidate = Candidate.K;
+					OutSite.Mouth = Candidate.Mouth;
+					OutSite.SlopeDegrees = Candidate.Slope;
+					OutSite.HeadingDegrees = FMath::Fmod(Heading + 720.0f, 360.0f);
+					OutSite.Arrival = Position;
+					OutSite.ArrivalDepth = static_cast<float>(Surface.Position.Z - Position.Z);
+					OutSite.Length = static_cast<float>(T);
+					OutSite.Bounds = FBox(Points).ExpandBy(Radius);
+					OutSite.Points = MoveTemp(Points);
+					return EVoxelCaveEntranceReject::None;
+				}
+			}
+			return EVoxelCaveEntranceReject::TooLong;
+		}
+	};
+}
 
 bool FVoxelCaveEntrances::AppliesToWorld(const UVoxelWorldConfiguration& Config)
 {
@@ -28,4 +288,92 @@ FString FVoxelCaveEntrances::GetFingerprintTerm(const UVoxelWorldConfiguration& 
 		return FString();
 	}
 	return FString::Printf(TEXT("CaveEntrances=%d:%08X"), Version, FCrc::StrCrc32(*Described));
+}
+
+FIntPoint FVoxelCaveEntrances::CellAt(const FVoxelCaveEntranceSettings& Settings, double X, double Y)
+{
+	const double CellSize = Settings.CellSize;
+	return FIntPoint(FMath::FloorToInt32(X / CellSize), FMath::FloorToInt32(Y / CellSize));
+}
+
+FBox2D FVoxelCaveEntrances::GetCellGatherBounds(const FVoxelCaveEntranceSettings& Settings, float VoxelSize, const FIntPoint& Cell)
+{
+	const double CellSize = Settings.CellSize;
+	const double Grow = static_cast<double>(Settings.MaxLength) + VoxelCaveEntranceRules::WaterBodyClearance + 0.5 * Settings.Width + 2.0 * VoxelSize;
+	const FVector2D Min(Cell.X * CellSize, Cell.Y * CellSize);
+	return FBox2D(Min - FVector2D(Grow), Min + FVector2D(CellSize + Grow));
+}
+
+TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const FVoxelCaveEntranceContext& Context, const FIntPoint& Cell)
+{
+	using namespace VoxelCaveEntrancesPrivate;
+	TSharedRef<FVoxelCaveEntranceCell> Out = MakeShared<FVoxelCaveEntranceCell>();
+	Out->Cell = Cell;
+	if (!Context.WorldMode.IsValid())
+	{
+		UE_LOG(LogVoxelGeneration, Warning, TEXT("Cave entrances: cell (%d, %d) asked for with no world mode in its context: no site"), Cell.X, Cell.Y);
+		return Out;
+	}
+	const FVoxelCaveEntranceSettings& S = Context.Settings;
+	const int32 Count = FMath::Max(S.Candidates, 0);
+	Out->CandidateRejects.Init(EVoxelCaveEntranceReject::None, Count);
+	Out->CandidateSlopes.Init(0.0f, Count);
+
+	// The probability thins the cells: one number a cell, from candidate 0's hash
+	const int32 Seed = Context.Noise.Seed;
+	if (Count == 0 || U01(Mix(CellHash(Seed, Cell.X, Cell.Y, 11u) ^ 0x51ED270Bu)) >= S.Probability)
+	{
+		Out->CandidateRejects.Init(EVoxelCaveEntranceReject::Probability, Count);
+		return Out;
+	}
+
+	// Each candidate's column: its place in the cell's inner 80 %, its ground, the column rules, then its slope
+	const FCellRun Run(Context);
+	const double CellSize = S.CellSize;
+	const double D = 2.0 * Context.VoxelSize;
+	TArray<FCellRun::FCandidate, TInlineAllocator<32>> Valid;
+	for (int32 K = 0; K < Count; ++K)
+	{
+		const uint32 Hash = CellHash(Seed, Cell.X, Cell.Y, 11u + 101u * static_cast<uint32>(K));
+		const double X = (Cell.X + 0.1 + 0.8 * U01(Mix(Hash ^ 0x3C6EF372u))) * CellSize;
+		const double Y = (Cell.Y + 0.1 + 0.8 * U01(Mix(Hash ^ 0xA54FF53Au))) * CellSize;
+		const double Ground = Run.GroundAt(X, Y);
+		const EVoxelCaveEntranceReject Column = Run.ColumnRules(X, Y, Ground);
+		if (Column != EVoxelCaveEntranceReject::None)
+		{
+			Out->CandidateRejects[K] = Column;
+			continue;
+		}
+		FCellRun::FCandidate Candidate;
+		Candidate.K = K;
+		Candidate.Hash = Hash;
+		Candidate.Mouth = FVector(X, Y, Ground);
+		Candidate.Gradient = FVector2D((Run.GroundAt(X + D, Y) - Run.GroundAt(X - D, Y)) / (2.0 * D), (Run.GroundAt(X, Y + D) - Run.GroundAt(X, Y - D)) / (2.0 * D));
+		Candidate.Slope = FMath::RadiansToDegrees(FMath::Atan(static_cast<float>(Candidate.Gradient.Size())));
+		Out->CandidateSlopes[K] = Candidate.Slope;
+		if (Candidate.Slope < S.SlopeMin || Candidate.Slope > S.SlopeMax)
+		{
+			Out->CandidateRejects[K] = EVoxelCaveEntranceReject::Slope;
+			continue;
+		}
+		Valid.Add(Candidate);
+	}
+
+	// The valid ones walked from the steepest down, ties by the lower k: the first to reach a cave is the site
+	Valid.Sort([](const FCellRun::FCandidate& A, const FCellRun::FCandidate& B)
+	{
+		return A.Slope > B.Slope || (A.Slope == B.Slope && A.K < B.K);
+	});
+	for (const FCellRun::FCandidate& Candidate : Valid)
+	{
+		const EVoxelCaveEntranceReject Walked = Run.Walk(Candidate, Out->Site);
+		Out->CandidateRejects[Candidate.K] = Walked;
+		if (Walked == EVoxelCaveEntranceReject::None)
+		{
+			Out->bHasSite = true;
+			Out->Site.Cell = Cell;
+			break;
+		}
+	}
+	return Out;
 }
