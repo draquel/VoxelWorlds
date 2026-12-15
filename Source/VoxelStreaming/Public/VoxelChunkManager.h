@@ -1647,7 +1647,8 @@ public:
 	 * GetGeneratedReliefTop passes it), the world's floor, and the conditioning and the water gathered complete over the
 	 * cell's gather bounds (FVoxelCaveEntrances::GetCellGatherBounds) through the world's whole height, the water's box
 	 * grown as the 3D relief asks (FVoxelRelief3D::GrowWaterGatherBox). The result is a value: a worker may compute the cell
-	 * from it. Game thread. Before Initialize the context has no world mode (the cell then has no site).
+	 * from it. Game thread. Before Initialize the context has no world mode (the cell then has no site) and its settings are
+	 * sanitised for the context's default voxel size.
 	 *
 	 * @param Cell The lattice cell
 	 * @param Settings The entrance settings (sanitised here for the world's voxel size)

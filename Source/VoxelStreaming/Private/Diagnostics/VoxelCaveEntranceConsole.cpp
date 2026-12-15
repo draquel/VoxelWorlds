@@ -34,6 +34,8 @@ namespace VoxelCaveEntranceConsole
 	const TCHAR* const RejectKeys[] = { TEXT("none"), TEXT("probability"), TEXT("under_water"), TEXT("water_body"), TEXT("conditioning"),
 		TEXT("slope"), TEXT("surfaced"), TEXT("too_long"), TEXT("floor"), TEXT("shallow_step") };
 	constexpr int32 NumRejects = UE_ARRAY_COUNT(RejectKeys);
+	static_assert(NumRejects == static_cast<int32>(EVoxelCaveEntranceReject::ShallowStep) + 1,
+		"RejectKeys names every EVoxelCaveEntranceReject in order: a new reject needs its key here");
 
 	/** A run's options: the settings the keys leave, how many sites the check reads, whether each site is written */
 	struct FOptions
@@ -191,21 +193,28 @@ namespace VoxelCaveEntranceConsole
 	};
 
 	/**
-	 * The first sites checked against the generated chunks: the arrival's nearest voxel or one of the 8 voxels about it is
-	 * air; the step before the arrival, where the walk found it solid without caves (a step in the open is skipped), has
-	 * its nearest voxel or one of the 8 about it solid, and where its nearest voxel is air in the chunk the single-voxel
-	 * reader finds that voxel air too (a step 150 uu short of a cave can have its nearest voxel across the cave's wall).
+	 * The first sites checked against the generated chunks. Two halves check the walk's answer against the chunk: the
+	 * arrival's nearest voxel or one of the 8 voxels of the grid cell holding it is air; and the step before the arrival,
+	 * where the walk found it solid without caves (a step in the open is skipped), has its nearest voxel or one of those 8
+	 * solid. The tolerance of the 8 is there because the walk guarantees only the step's exact point is solid, 150 uu short
+	 * of a point inside a cave, so its nearest voxel can lie across the cave's wall; a step that passes only by it (nearest
+	 * voxel air, another of the 8 solid) is counted as a note. The third part is a parity check between the two generators,
+	 * not of the walk: where the step's nearest voxel is air in the chunk, the single-voxel reader must find that grid voxel
+	 * air too. A site counts at most one failure.
 	 * @param OutChecked The sites checked
+	 * @param OutNotes The steps that passed only by the tolerance of the 8
 	 * @param OutLines A line for each failure
-	 * @param OutNotes A line for each step before an arrival whose nearest voxel is air in the chunk
-	 * @return The failures
+	 * @param OutNoteLines A line for each step before an arrival whose nearest voxel is air in the chunk
+	 * @return The sites that failed
 	 */
 	int32 Check(UVoxelChunkManager& Manager, const UVoxelWorldConfiguration& Config, const TArray<FVoxelCaveEntranceContext>& Contexts,
-		const TArray<TSharedPtr<const FVoxelCaveEntranceCell>>& Cells, int32 Count, int32& OutChecked, TArray<FString>& OutLines, TArray<FString>& OutNotes)
+		const TArray<TSharedPtr<const FVoxelCaveEntranceCell>>& Cells, int32 Count, int32& OutChecked, int32& OutNotes, TArray<FString>& OutLines,
+		TArray<FString>& OutNoteLines)
 	{
 		FCheckChunks Chunks(Manager, Config);
 		int32 Failures = 0;
 		OutChecked = 0;
+		OutNotes = 0;
 		for (int32 Index = 0; Index < Cells.Num() && OutChecked < Count; ++Index)
 		{
 			const FVoxelCaveEntranceCell& Cell = *Cells[Index];
@@ -215,10 +224,10 @@ namespace VoxelCaveEntranceConsole
 			}
 			++OutChecked;
 			const FVoxelCaveEntranceSite& Site = Cell.Site;
+			TArray<FString, TInlineAllocator<3>> Reasons;
 			if (!Chunks.AnyAbout(Site.Arrival, false))
 			{
-				++Failures;
-				OutLines.Add(FString::Printf(TEXT("cell (%d, %d): no voxel about the arrival %s is air"), Cell.Cell.X, Cell.Cell.Y, *JsonVector(Site.Arrival)));
+				Reasons.Add(FString::Printf(TEXT("no voxel about the arrival %s is air"), *JsonVector(Site.Arrival)));
 			}
 			// The step before the arrival (Points[0] is the lifted mouth, not a step)
 			if (Site.Points.Num() >= 3)
@@ -228,29 +237,37 @@ namespace VoxelCaveEntranceConsole
 				const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
 				const bool bBaseSolid = FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, Before, Context.VoxelSize, Context.Noise,
 					Conditioning, nullptr, Context.Water, Context.bEnableBiomes).IsSolid();
-				if (!bBaseSolid)
+				if (bBaseSolid)
 				{
-					continue;
-				}
-				if (!Chunks.AnyAbout(Before, true))
-				{
-					++Failures;
-					OutLines.Add(FString::Printf(TEXT("cell (%d, %d): no voxel about the step before the arrival %s is solid"), Cell.Cell.X, Cell.Cell.Y, *JsonVector(Before)));
-				}
-				const FIntVector Nearest = Chunks.Nearest(Before);
-				if (!Chunks.IsSolidAt(Nearest))
-				{
-					const FVector At = Chunks.PositionOf(Nearest);
-					const bool bReaderSolid = FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, At, Context.VoxelSize, Context.Noise,
-						Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes).IsSolid();
-					OutNotes.Add(FString::Printf(TEXT("cell (%d, %d): the step before the arrival %s has its nearest voxel %s air in the chunk, %s to the single-voxel reader"),
-						Cell.Cell.X, Cell.Cell.Y, *JsonVector(Before), *JsonVector(At), bReaderSolid ? TEXT("solid") : TEXT("air")));
-					if (bReaderSolid)
+					const FIntVector Nearest = Chunks.Nearest(Before);
+					const bool bNearestSolid = Chunks.IsSolidAt(Nearest);
+					if (!Chunks.AnyAbout(Before, true))
 					{
-						++Failures;
-						OutLines.Add(FString::Printf(TEXT("cell (%d, %d): the chunk and the single-voxel reader disagree at %s"), Cell.Cell.X, Cell.Cell.Y, *JsonVector(At)));
+						Reasons.Add(FString::Printf(TEXT("no voxel about the step before the arrival %s is solid"), *JsonVector(Before)));
+					}
+					else if (!bNearestSolid)
+					{
+						++OutNotes;
+					}
+					if (!bNearestSolid)
+					{
+						// Parity of the two generators at one grid voxel, not a check of the walk
+						const FVector At = Chunks.PositionOf(Nearest);
+						const bool bReaderSolid = FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, At, Context.VoxelSize, Context.Noise,
+							Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes).IsSolid();
+						OutNoteLines.Add(FString::Printf(TEXT("cell (%d, %d): the step before the arrival %s has its nearest voxel %s air in the chunk, %s to the single-voxel reader"),
+							Cell.Cell.X, Cell.Cell.Y, *JsonVector(Before), *JsonVector(At), bReaderSolid ? TEXT("solid") : TEXT("air")));
+						if (bReaderSolid)
+						{
+							Reasons.Add(FString::Printf(TEXT("the chunk and the single-voxel reader disagree at %s"), *JsonVector(At)));
+						}
 					}
 				}
+			}
+			if (Reasons.Num() > 0)
+			{
+				++Failures;
+				OutLines.Add(FString::Printf(TEXT("cell (%d, %d): %s"), Cell.Cell.X, Cell.Cell.Y, *FString::Join(Reasons, TEXT("; "))));
 			}
 		}
 		return Failures;
@@ -386,8 +403,9 @@ namespace VoxelCaveEntranceConsole
 
 		// The check against the generated chunks
 		int32 Checked = 0;
+		int32 CheckNoteCount = 0;
 		TArray<FString> CheckLines, CheckNotes;
-		const int32 CheckFailures = Options.Check > 0 ? Check(Manager, Config, Contexts, Cells, Options.Check, Checked, CheckLines, CheckNotes) : 0;
+		const int32 CheckFailures = Options.Check > 0 ? Check(Manager, Config, Contexts, Cells, Options.Check, Checked, CheckNoteCount, CheckLines, CheckNotes) : 0;
 
 		// Land: the share of the evaluated candidates' columns over the water plus the margin, which sample the window
 		// uniformly; the sites a km2 of it
@@ -412,13 +430,13 @@ namespace VoxelCaveEntranceConsole
 			TEXT(" \"cells\": %d, \"sites\": %d, \"no_site\": %d,\n \"rejects\": {%s},\n \"kept_rank\": [%s],\n")
 			TEXT(" \"share_slope_15\": %.4f, \"slope_classes\": {\"under_15\": %d, \"15_to_30\": %d, \"30_to_45\": %d, \"45_up\": %d},\n")
 			TEXT(" \"land_share\": %.4f, \"per_km2_land\": %.3f,\n \"length_m\": %s, \"arrival_depth_m\": %s,\n \"gather_ms\": %s, \"cell_ms\": %s, \"compute_ms\": %.1f,\n")
-			TEXT(" \"checked\": %d, \"check_failures\": %d, \"shallow_steps\": %d, \"shallow_violations\": %d%s\n}\n"),
+			TEXT(" \"checked\": %d, \"check_failures\": %d, \"check_notes\": %d, \"shallow_steps\": %d, \"shallow_violations\": %d%s\n}\n"),
 			*Config.GetName(), *Tag, FVoxelCaveEntrances::Version, Centre.X, Centre.Y, Half, Origin.X, Origin.Y, Origin.Z, Contexts[0].FloorZ,
 			S.Candidates, S.CellSize, S.Probability, S.DescentAngle, S.MaxLength, S.Width, S.SlopeMin, S.SlopeMax, S.IntoSlopeMinAngle,
 			CellCoords.Num(), Sites, CellCoords.Num() - Sites, *RejectJson, *RankJson,
 			ShareSlope15, SlopeClasses[0], SlopeClasses[1], SlopeClasses[2], SlopeClasses[3],
 			LandShare, PerKm2Land, *Spread(Lengths, 0.01), *Spread(Depths, 0.01), *Spread(GatherMs, 1.0, true), *Spread(CellMs, 1.0, true), ComputeMs,
-			Checked, CheckFailures, ShallowSteps, ShallowViolations,
+			Checked, CheckFailures, CheckNoteCount, ShallowSteps, ShallowViolations,
 			Options.bSites ? *FString::Printf(TEXT(",\n \"site_list\": [\n%s\n ]"), *SiteList) : TEXT(""));
 		const FString Folder = FPaths::ProjectSavedDir() / TEXT("Caves");
 		IFileManager::Get().MakeDirectory(*Folder, true);
@@ -427,9 +445,9 @@ namespace VoxelCaveEntranceConsole
 
 		UE_LOG(LogVoxelStreaming, Log,
 			TEXT("voxel.World.CaveEntrances.Survey [%s]: (%.0f, %.0f) +- %.0f uu, %d candidates a cell: %d cells, %d sites (%.1f %% at 15 degrees or more, %.2f a km2 of land); ")
-			TEXT("rejects %s; a cell's context %s ms, a cell %s ms; checked %d, %d failing; %d shallow steps, %d violating -> %s"),
+			TEXT("rejects %s; a cell's context %s ms, a cell %s ms; checked %d, %d failing, %d passing only by the tolerance of the 8; %d shallow steps, %d violating -> %s"),
 			*Config.GetName(), Centre.X, Centre.Y, Half, S.Candidates, CellCoords.Num(), Sites, 100.0 * ShareSlope15, PerKm2Land, *RejectJson,
-			*Spread(GatherMs, 1.0, true), *Spread(CellMs, 1.0, true), Checked, CheckFailures, ShallowSteps, ShallowViolations, *Path);
+			*Spread(GatherMs, 1.0, true), *Spread(CellMs, 1.0, true), Checked, CheckFailures, CheckNoteCount, ShallowSteps, ShallowViolations, *Path);
 		for (int32 Index = 0; Index < FMath::Min(CheckLines.Num(), 20); ++Index)
 		{
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.CaveEntrances.Survey [%s]: check: %s"), *Config.GetName(), *CheckLines[Index]);
@@ -466,12 +484,20 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
 		TArray<FString> Positional;
 		TArray<TPair<FString, FString>> Keys;
 		bool bSites = false;
+		FString HalfKey;
 		for (const FString& Arg : Args)
 		{
 			FString Key, Value;
 			if (Arg.Split(TEXT("="), &Key, &Value))
 			{
-				Keys.Add(TPair<FString, FString>(Key.ToLower(), Value));
+				if (Key.Equals(TEXT("half"), ESearchCase::IgnoreCase))
+				{
+					HalfKey = Value;
+				}
+				else
+				{
+					Keys.Add(TPair<FString, FString>(Key.ToLower(), Value));
+				}
 			}
 			else if (Arg.Equals(TEXT("sites"), ESearchCase::IgnoreCase))
 			{
@@ -498,8 +524,18 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
 			Centre = FVector2D(FCString::Atod(*Positional[0]), FCString::Atod(*Positional[1]));
 			Next = 2;
 		}
-		const double Half = Positional.Num() > Next ? FMath::Max(1000.0, FCString::Atod(*Positional[Next])) : 400000.0;
-		const FString Tag = Positional.Num() > Next + 1 ? Positional[Next + 1] : TEXT("survey");
+		// half=<uu> as a key, or the positional after the centre (then the tag follows it)
+		double Half = 400000.0;
+		if (!HalfKey.IsEmpty())
+		{
+			Half = FMath::Max(1000.0, FCString::Atod(*HalfKey));
+		}
+		else if (Positional.Num() > Next)
+		{
+			Half = FMath::Max(1000.0, FCString::Atod(*Positional[Next]));
+			++Next;
+		}
+		const FString Tag = Positional.Num() > Next ? Positional[Next] : TEXT("survey");
 
 		for (UVoxelChunkManager* CM : UVoxelChunkManager::FindAll(TargetWorld))
 		{

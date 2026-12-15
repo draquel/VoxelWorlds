@@ -3685,7 +3685,8 @@ void UVoxelChunkManager::MakeCaveEntranceContext(const FIntPoint& Cell, const FV
 	Out = FVoxelCaveEntranceContext();
 	if (!bIsInitialized || !Configuration || !WorldMode.IsValid())
 	{
-		Out.Settings = Settings;
+		// No world: sanitised for the context's default voxel size; with no world mode the cell has no site
+		Out.Settings = Settings.Sanitized(Out.VoxelSize);
 		return;
 	}
 	Out.WorldMode = WorldMode;
