@@ -1,6 +1,7 @@
 # Streaming and Seams
 
-> State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5), with later changes dated where they are described (a chunk held for its cave
+> entrance cells: 2026-12-15). Terms: `Documentation/GLOSSARY.md`.
 
 How `UVoxelChunkManager` (module `VoxelStreaming`) takes a chunk from the LOD strategy's request to a drawn mesh with
 collision, and back out; how the boundaries between chunks are meshed; and how workers read voxels. The voxel window
@@ -131,6 +132,22 @@ over the chunk, `FVoxelConditioning`) and launches it within `voxel.Stream.MaxAs
   the CPU, and a dedicated server process generates on the CPU by itself, G289, `GPU_PIPELINE.md`): the compute
   dispatch goes to the render thread with an async readback (`FVoxelGPUNoiseGenerator`), polled each tick in
   `ProcessPendingGPUReadbacks`; the CPU post-passes run after it (`LaunchPostReadbackProcessing`).
+
+**A chunk held for its cave entrance cells** (the terrain variety plan's T5b; `CAVE_SYSTEM.md`, "Entrances"). Every
+other input of a request is gathered on the game thread as the request is built, or made inside the generation job,
+so nothing else holds a chunk back. On a world with cave entrances a
+chunk's request also needs the cells whose tunnels can reach it, and those are computed on workers: before it marks a
+chunk `Generating`, `ProcessGenerationQueue` asks whether every cell in the reach of the chunk's box grown by two voxels
+is stored (`RequestCaveEntranceCells`, which starts the missing cells' jobs: their context made on the game thread, at
+most `voxel.World.CaveEntrances.CellsPerFrame` a tick and `voxel.World.CaveEntrances.MaxCellJobs` at once). If one is
+not, the request is put back with the frame's other deferred requests (the same limit of 48 a frame) and the chunk stays
+`PendingGeneration`; the requests behind it go on. The tick sweeps the finished jobs (`UpdateCaveEntranceCellJobs`)
+before the queue runs. The same box at every LOD, so a request at any LOD waits for the cells its rows read. The
+synchronous `GetGenerationRequestForChunk` computes the missing cells on its own thread instead. On a world without
+entrances none of this runs (one test of a null store a frame). Its cost after a far teleport is G394: 179 to 282
+requests put back a teleport, the landing about 0.1 s later in the median over four pairs (not significant), and one
+context of 25 to 50 ms after three of the far teleports. Tests `Streaming.CaveEntrances.Wait`, `.Order`, `.SyncRequest`
+and `.Teardown`.
 
 Either path scans the result for a uniform chunk (all air, all rock, open sea) as it is made (`bUniform`); the chunk
 is then stored collapsed (`FChunkDescriptor::CollapseToUniform`), its readers take a shared array and a point query
