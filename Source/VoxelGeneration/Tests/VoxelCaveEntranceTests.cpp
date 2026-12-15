@@ -45,6 +45,11 @@
 //   tube's formula, and voxels well inside the tube are air on both sides.
 // - Generation.CaveEntrances.Reader: the single-voxel reader with the store is solid where the chunk is, near 10 tunnels.
 // - Generation.CaveEntrances.Off: a store whose cells in reach hold no site changes no byte of a chunk.
+// - Generation.CaveEntrances.Timing: a measure, no time asserted. "[EntranceTiming] <case> ..." lines: the CPU generator's
+//   milliseconds a chunk without and with the store on 64 chunks tunnels cross and on 64 surface chunks no tunnel reaches
+//   (five passes, the median pass), ComputeCell's milliseconds over 100 cells, and the single-voxel reader's
+//   microseconds a call without and with the store near tunnels and far from them. It asserts that the crossed chunks
+//   generated with the store differ from those without (the measure is not of a store that carves nothing).
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceSettingsTest,
@@ -2557,6 +2562,273 @@ bool FVoxelCaveEntranceOffTest::RunTest(const FString& Parameters)
 	FVoxelChunkEntranceSegments None;
 	FVoxelChunkEntranceSegments::Build(MakeWorldRequest(S.Config(), Coords[0]), None);
 	TestEqual(TEXT("a request with no store has no row"), None.Num(), 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceTimingTest,
+	"VoxelWorlds.Generation.CaveEntrances.Timing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceTimingTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	constexpr int32 ChunkCount = 64;
+	constexpr int32 Passes = 5;
+	constexpr int32 ReaderPoints = 10000;
+
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	const FGrid Grid(S.Config());
+	const double R = S.R();
+	const double V = S.V();
+
+	/** The median of a list of values (the upper middle for an even count) */
+	auto Median = [](TArray<double> Values)
+	{
+		Values.Sort();
+		return Values.Num() > 0 ? Values[Values.Num() / 2] : 0.0;
+	};
+
+	// The window's cells, stored (the rule's caches of the world warm as they are computed)
+	const TArray<FCellRef> Cells = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
+	StoreAll(*S.Store, Cells);
+	const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
+	if (All.Num() < MinSites)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), All.Num()));
+		return false;
+	}
+
+	// ComputeCell over 100 cells of the window's middle, one at a time on this thread, computed again (the rule is pure)
+	{
+		TArray<double> CellMs;
+		int32 WithSite = 0;
+		for (int32 Index = 0; Index < 100; ++Index)
+		{
+			const FIntPoint Cell(-5 + Index % 10, -5 + Index / 10);
+			const double Start = FPlatformTime::Seconds();
+			const TSharedRef<const FVoxelCaveEntranceCell> Result = FVoxelCaveEntrances::ComputeCell(S.Context, Cell);
+			CellMs.Add(1000.0 * (FPlatformTime::Seconds() - Start));
+			WithSite += Result->bHasSite ? 1 : 0;
+		}
+		CellMs.Sort();
+		AddInfo(FString::Printf(TEXT("[EntranceTiming] compute_cell cells=100 sites=%d candidates=%d median_ms=%.3f p90_ms=%.3f max_ms=%.3f"),
+			WithSite, S.Context.Settings.Candidates, CellMs[50], CellMs[90], CellMs.Last()));
+	}
+
+	// 64 chunks a tunnel's axis passes through, spread over the window's tunnels (every k-th of the sorted list)
+	TArray<FIntVector> Crossed;
+	{
+		TSet<FIntVector> Set;
+		for (const FVoxelCaveEntranceSite& Site : All)
+		{
+			AddChunksAlong(Site, Grid, 0.0, Set);
+		}
+		TArray<FIntVector> Sorted = Set.Array();
+		Sorted.Sort([](const FIntVector& A, const FIntVector& B)
+		{
+			return A.Y != B.Y ? A.Y < B.Y : (A.X != B.X ? A.X < B.X : A.Z < B.Z);
+		});
+		const int32 Stride = FMath::Max(1, Sorted.Num() / ChunkCount);
+		for (int32 Index = 0; Index < Sorted.Num() && Crossed.Num() < ChunkCount; Index += Stride)
+		{
+			Crossed.Add(Sorted[Index]);
+		}
+	}
+
+	// 64 surface chunks no tunnel reaches: the chunk holding the generated height at the middle of a lattice of
+	// columns over the window, kept where the request with the store builds no row
+	TArray<FIntVector> Unreached;
+	{
+		const double ChunkSize = Grid.ChunkWorldSize();
+		for (int32 Y = -56; Y <= 56 && Unreached.Num() < ChunkCount; Y += 7)
+		{
+			for (int32 X = -56; X <= 56 && Unreached.Num() < ChunkCount; X += 7)
+			{
+				const FVector Middle = Grid.ChunkOrigin(FIntVector(X, Y, 0)) + FVector(0.5 * ChunkSize, 0.5 * ChunkSize, 0.0);
+				const double Height = HeightAt(S.Context, Middle.X, Middle.Y);
+				const FIntVector Coord = Grid.ChunkOfPosition(FVector(Middle.X, Middle.Y, Height));
+				EnsureCells(S.Context, *S.Store, Grid.ChunkBox(Coord));
+				FVoxelNoiseGenerationRequest Request = MakeWorldRequest(S.Config(), Coord);
+				Request.CaveEntrances = S.Store;
+				FVoxelChunkEntranceSegments Segments;
+				FVoxelChunkEntranceSegments::Build(Request, Segments);
+				if (Segments.Num() == 0)
+				{
+					Unreached.Add(Coord);
+				}
+			}
+		}
+	}
+	if (Crossed.Num() < ChunkCount || Unreached.Num() < ChunkCount)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d crossed chunks and %d chunks no tunnel reaches, %d of each wanted"), Crossed.Num(), Unreached.Num(), ChunkCount));
+		return false;
+	}
+
+	// A set's chunks: generated once without and with the store (the warm pass, whose voxels are compared), then
+	// Passes timed passes on this thread, each chunk without and with the store in turn (the first of the two
+	// alternating by chunk); a pass's milliseconds a chunk, the median pass logged with the passes' spread
+	auto TimeSet = [&](const TCHAR* Label, const TArray<FIntVector>& Coords, int32& OutDiffer, int32& OutRows)
+	{
+		OutDiffer = 0;
+		OutRows = 0;
+		bool bGenerated = true;
+		for (const FIntVector& Coord : Coords)
+		{
+			EnsureCells(S.Context, *S.Store, Grid.ChunkBox(Coord));
+			FVoxelNoiseGenerationRequest Without = MakeWorldRequest(S.Config(), Coord);
+			FVoxelNoiseGenerationRequest With = Without;
+			With.CaveEntrances = S.Store;
+			FVoxelChunkEntranceSegments Segments;
+			FVoxelChunkEntranceSegments::Build(With, Segments);
+			OutRows += Segments.Num();
+			TArray<FVoxelData> A;
+			TArray<FVoxelData> B;
+			bGenerated &= S.Generator.GenerateChunkCPU(Without, A);
+			bGenerated &= S.Generator.GenerateChunkCPU(With, B);
+			OutDiffer += (A.Num() != B.Num() || FMemory::Memcmp(A.GetData(), B.GetData(), A.Num() * sizeof(FVoxelData)) != 0) ? 1 : 0;
+		}
+		TArray<double> PassWithout;
+		TArray<double> PassWith;
+		for (int32 Pass = 0; Pass < Passes; ++Pass)
+		{
+			double SecondsWithout = 0.0;
+			double SecondsWith = 0.0;
+			for (int32 Index = 0; Index < Coords.Num(); ++Index)
+			{
+				FVoxelNoiseGenerationRequest Without = MakeWorldRequest(S.Config(), Coords[Index]);
+				FVoxelNoiseGenerationRequest With = Without;
+				With.CaveEntrances = S.Store;
+				for (int32 Turn = 0; Turn < 2; ++Turn)
+				{
+					const bool bWith = ((Index + Pass) & 1) == Turn;
+					TArray<FVoxelData> Voxels;
+					const double Start = FPlatformTime::Seconds();
+					bGenerated &= S.Generator.GenerateChunkCPU(bWith ? With : Without, Voxels);
+					(bWith ? SecondsWith : SecondsWithout) += FPlatformTime::Seconds() - Start;
+				}
+			}
+			PassWithout.Add(1000.0 * SecondsWithout / Coords.Num());
+			PassWith.Add(1000.0 * SecondsWith / Coords.Num());
+		}
+		TestTrue(FString::Printf(TEXT("%s: every chunk generated"), Label), bGenerated);
+		const double MedianWithout = Median(PassWithout);
+		const double MedianWith = Median(PassWith);
+		auto JoinPasses = [](const TArray<double>& Values)
+		{
+			FString Out;
+			for (const double Value : Values)
+			{
+				Out += FString::Printf(TEXT("%s%.3f"), Out.IsEmpty() ? TEXT("") : TEXT("/"), Value);
+			}
+			return Out;
+		};
+		AddInfo(FString::Printf(TEXT("[EntranceTiming] %s chunks=%d rows=%d differ=%d without_ms=%.3f with_ms=%.3f change=%+.2f%% passes_without=%s passes_with=%s"),
+			Label, Coords.Num(), OutRows, OutDiffer, MedianWithout, MedianWith, MedianWithout > 0.0 ? 100.0 * (MedianWith / MedianWithout - 1.0) : 0.0,
+			*JoinPasses(PassWithout), *JoinPasses(PassWith)));
+	};
+	int32 CrossedDiffer = 0;
+	int32 CrossedRows = 0;
+	TimeSet(TEXT("crossed"), Crossed, CrossedDiffer, CrossedRows);
+	int32 UnreachedDiffer = 0;
+	int32 UnreachedRows = 0;
+	TimeSet(TEXT("unreached"), Unreached, UnreachedDiffer, UnreachedRows);
+
+	// The single-voxel reader (GenerateVoxelAt, as IsUnderGeneratedGround and scatter call it) a call, in microseconds:
+	// ReaderPoints points within R + 3V of the tunnels' axes and as many far from every tunnel (no row in reach),
+	// each read without and with the store in turn
+	{
+		const IVoxelWorldMode& Mode = *S.Context.WorldMode;
+		const FVoxelWaterLevels Water = FVoxelWaterLevels::FromConfig(S.Config());
+		const UVoxelCaveConfiguration* Caves = S.Context.Caves;
+		FRandomStream Random(4417);
+		TArray<const FVoxelCaveEntranceSite*> Tunnels;
+		for (const FVoxelCaveEntranceSite& Site : All)
+		{
+			if (Site.Points.Num() >= 2)
+			{
+				Tunnels.Add(&Site);
+			}
+		}
+		TArray<FVector> Near;
+		for (int32 Index = 0; Index < ReaderPoints; ++Index)
+		{
+			const FVoxelCaveEntranceSite& Site = *Tunnels[Index % Tunnels.Num()];
+			const int32 Segment = Random.RandRange(0, Site.Points.Num() - 2);
+			const FVector OnAxis = FMath::Lerp(Site.Points[Segment], Site.Points[Segment + 1], static_cast<double>(Random.FRand()));
+			Near.Add(OnAxis + Random.GetUnitVector() * (Random.FRand() * (R + 3.0 * V)));
+		}
+		TArray<FVector> Far;
+		int32 Tries = 0;
+		while (Far.Num() < ReaderPoints && Tries++ < 50 * ReaderPoints)
+		{
+			const double X = Random.FRandRange(-250000.0f, 250000.0f);
+			const double Y = Random.FRandRange(-250000.0f, 250000.0f);
+			const FVector P(X, Y, HeightAt(S.Context, X, Y) + Random.FRandRange(-3000.0f, 1000.0f));
+			bool bNear = false;
+			for (const FVoxelCaveEntranceSite& Site : All)
+			{
+				if (Site.Bounds.ExpandBy(3.0 * V).IsInsideOrOn(P))
+				{
+					bNear = true;
+					break;
+				}
+			}
+			if (!bNear)
+			{
+				Far.Add(P);
+			}
+		}
+		auto TimeReader = [&](const TCHAR* Label, const TArray<FVector>& Points)
+		{
+			TArray<double> Without;
+			TArray<double> With;
+			int32 Differ = 0;
+			for (int32 Index = 0; Index < Points.Num(); ++Index)
+			{
+				bool bSolid[2] = {};
+				for (int32 Turn = 0; Turn < 2; ++Turn)
+				{
+					const bool bWith = (Index & 1) == Turn;
+					const uint64 Start = FPlatformTime::Cycles64();
+					const FVoxelData Voxel = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, Points[Index], S.V(), S.Context.Noise, nullptr, Caves, Water,
+						S.Context.bEnableBiomes, -1, nullptr, 0.0f, bWith ? S.Store.Get() : nullptr);
+					const double Us = 1.0e6 * FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - Start);
+					(bWith ? With : Without).Add(Us);
+					bSolid[bWith ? 1 : 0] = Voxel.IsSolid();
+				}
+				Differ += bSolid[0] != bSolid[1] ? 1 : 0;
+			}
+			// The median is read at the timer's resolution (a tenth of a microsecond here); the mean is not
+			auto Mean = [](const TArray<double>& Values)
+			{
+				double Sum = 0.0;
+				for (const double Value : Values)
+				{
+					Sum += Value;
+				}
+				return Values.Num() > 0 ? Sum / Values.Num() : 0.0;
+			};
+			const double MedianWithout = Median(Without);
+			const double MedianWith = Median(With);
+			const double MeanWithout = Mean(Without);
+			const double MeanWith = Mean(With);
+			AddInfo(FString::Printf(TEXT("[EntranceTiming] reader_%s points=%d solid_differ=%d without_us=%.3f with_us=%.3f mean_without_us=%.3f mean_with_us=%.3f mean_change=%+.2f%%"),
+				Label, Points.Num(), Differ, MedianWithout, MedianWith, MeanWithout, MeanWith, MeanWithout > 0.0 ? 100.0 * (MeanWith / MeanWithout - 1.0) : 0.0));
+		};
+		TimeReader(TEXT("near"), Near);
+		TimeReader(TEXT("far"), Far);
+		TestEqual(TEXT("points far from every tunnel found"), Far.Num(), ReaderPoints);
+	}
+
+	TestTrue(FString::Printf(TEXT("the crossed chunks with the store differ from those without (%d of %d differ)"), CrossedDiffer, Crossed.Num()), CrossedDiffer > 0);
+	TestEqual(TEXT("chunks no tunnel reaches that differ with the store"), UnreachedDiffer, 0);
+	TestEqual(TEXT("rows in the chunks no tunnel reaches"), UnreachedRows, 0);
 	return true;
 }
 
