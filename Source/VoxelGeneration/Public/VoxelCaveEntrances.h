@@ -364,6 +364,10 @@ enum class EVoxelCaveEntranceUnstored : uint8
  * is a segment of a tunnel's axis, [A - Origin, R] and [B - Origin, 0], in single precision relative to an origin (a
  * chunk's GetChunkWorldPosition, or a reader's point); the voxel's P is relative to the same origin. The operations are
  * written in the order the shader repeats them.
+ * The wall: after the carve, a voxel still solid (density at the surface threshold or over) within 1.5 voxels of the
+ * tube takes the cave configuration's wall material when the request has caves on (bEnableCaves) and its cave
+ * configuration overrides the wall material (bOverrideCaveWallMaterial), with no minimum depth. The chunk generators
+ * apply it (the shader's CaveWallOverrideEnabled is the same condition); the single-voxel reader gives no material.
  */
 namespace VoxelCaveEntranceCarve
 {

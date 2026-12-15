@@ -819,7 +819,37 @@ namespace VoxelCaveEntranceParity
 		FString Name;
 		FVoxelNoiseGenerationRequest Request;
 		TArray<FVoxelData> Without;
+		/** A level under which the voxels the tube carves must hold no water on the GPU (none when -UE_BIG_NUMBER) */
+		double DryLevel = -UE_BIG_NUMBER;
 	};
+
+	/**
+	 * The voxels the tube carves under a level that hold water: solid without the store, air with it, under the level,
+	 * with the water flag.
+	 * @param Request The chunk's request
+	 * @param With The chunk with the store
+	 * @param Without The chunk without the store
+	 * @param Level The level, world Z
+	 * @param OutTube The voxels the tube carves under the level
+	 * @return The voxels of those that hold water
+	 */
+	int32 WaterInTube(const FVoxelNoiseGenerationRequest& Request, const TArray<FVoxelData>& With, const TArray<FVoxelData>& Without, double Level,
+		int32& OutTube)
+	{
+		const int32 N = Request.ChunkSize;
+		const double OriginZ = Request.GetChunkWorldPosition().Z;
+		OutTube = 0;
+		int32 Water = 0;
+		for (int32 Index = 0; Index < With.Num() && Index < Without.Num(); ++Index)
+		{
+			if (Without[Index].IsSolid() && !With[Index].IsSolid() && OriginZ + (Index / (N * N)) * Request.VoxelSize < Level)
+			{
+				++OutTube;
+				Water += With[Index].HasWaterFlag() ? 1 : 0;
+			}
+		}
+		return Water;
+	}
 }
 
 // The cave entrances on the GPU (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.6; D241): a chunk's tube rows
@@ -830,11 +860,13 @@ namespace VoxelCaveEntranceParity
 // Entrances.Dry's window of cells and every cell in a case's reach: mouth (the chunk holding a site's mouth), joint (a
 // chunk holding at least two joints of a tunnel's axis), arrival (the chunk holding a site's arrival), border_a and
 // border_b (the two chunks either side of a face a segment crosses), under_level (Entrances.Dry's world, the sea at the
-// level Dry chooses, a chunk under the level the tube crosses: the meta bytes compared), wall (the cave wall material
-// on), relief (MakeEntranceReliefWorld(), a mouth on a column the relief reaches), ravines (GPUvsCPURavineParity's valley
-// and ravine settings added: both variants' bits) and far (the plane's grid origin at (1,000,037.5, -1,999,887.5)). Each
-// is non-vacuous: the tube carves at least 50 of its chunk's voxels on the CPU (under the level for under_level), and the
-// wall case gives at least 20 voxels the wall material. Held tighter than the thresholds: at each LOD no voxel's density
+// level Dry chooses, a chunk wholly under the level whose top layer the tube carves: the tube's voxels under the level
+// hold no water on the CPU and the GPU, and a CPU control with the cave flags gone floods them), wall (the cave wall
+// material on), relief (MakeEntranceReliefWorld(), a mouth on a column the relief reaches), ravines
+// (GPUvsCPURavineParity's valley and ravine settings added: both variants' bits, on a chunk a ravine cuts) and far (the
+// plane's grid origin at (1,000,037.5, -1,999,887.5)). Each is non-vacuous: the tube carves at least 50 of its chunk's
+// voxels on the CPU (under the level for under_level), the wall case gives at least 20 voxels the wall material, and the
+// ravines change at least 50 of the ravines case's voxels. Held tighter than the thresholds: at each LOD no voxel's density
 // differs by more than 2 steps, and of the voxels the tube changes on the CPU (any byte, against the chunk made without
 // the store) none differs on the GPU in density by more than 2 and at most 32 in any byte. off_demo_a to _f:
 // GPUvsCPURavineParity's six chunks of VoxelDemo's terrain (VoxelGenerationTestRequests::MakeDemoTerrainWorld, no
@@ -1008,8 +1040,11 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 	}
 
 	// under_level: Entrances.Dry's world, the sea at the level that puts the most tunnels of the window partly under it
-	// with their mouths 400 or more over it; a fitting site's cell computed again under that sea, the chunk of the first
-	// point of its axis two radii under the level (a chunk no case above holds), carved there under the level
+	// with their mouths 400 or more over it; a fitting site's cell computed again under that sea. The chunk: one wholly
+	// under the level (the fill seeds every column of its top layer that is open air without a cave flag) whose top layer
+	// the tube carves, so the fill would reach the tube but for the tube's cave flags. Asserted: the tube's voxels under
+	// the level hold no water on the CPU and on the GPU, and a control (the CPU's chunk with its water cleared, the fill
+	// run again on it after the generation has cleared the cave flags) floods them.
 	TUniquePtr<FEntranceWorld> Under;
 	{
 		TArray<TPair<double, int32>> Events;
@@ -1036,11 +1071,15 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 		}
 		const FVoxelWaterLevels Water(FVoxelSeaSurface::MakePlane(Level));
 		Under = MakeUnique<FEntranceWorld>(Requests::MakeEntranceWorld(), &Water);
+		const double ChunkWorldSize = static_cast<double>(Under->World.Config->ChunkSize) * Under->World.Config->VoxelSize;
+		const int32 N = Under->World.Config->ChunkSize;
 		bool bFound = false;
-		int32 Tries = 0;
+		int32 Fitting = 0;
+		double DeepestArrival = UE_BIG_NUMBER;
+		TSet<FIntVector> Tried;
 		for (const FCellRef& Cell : Natural)
 		{
-			if (bFound || Tries >= MaxTries)
+			if (bFound || Tried.Num() >= 40)
 			{
 				break;
 			}
@@ -1048,31 +1087,63 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 			{
 				continue;
 			}
-			++Tries;
 			const TSharedRef<const FVoxelCaveEntranceCell> Chosen = Under->Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Under->Context, Cell->Cell));
 			if (!Chosen->bHasSite)
 			{
 				continue;
 			}
-			const FVector* Deep = Chosen->Site.Points.FindByPredicate([Level, R](const FVector& P) { return P.Z < Level - 2.0 * R; });
-			if (!Deep || Used.Contains(Under->ChunkOf(*Deep)))
+			++Fitting;
+			DeepestArrival = FMath::Min(DeepestArrival, Chosen->Site.Arrival.Z);
+			for (const FVector& Point : Chosen->Site.Points)
 			{
-				continue;
-			}
-			FVoxelNoiseGenerationRequest Request = Under->MakeRequest(Under->ChunkOf(*Deep));
-			Request.bEnableWaterLevel = true;
-			Request.WaterLevel = static_cast<float>(Level);
-			FProbe Probed = Probe(CPU, Request, Level);
-			if (Probed.CarvedUnder >= MinCarved)
-			{
-				AddInfo(FString::Printf(TEXT("under_level: the sea at %.0f (%d sites of the window fit it); cell (%d, %d), %d voxels carved under the level"),
-					Level, Best, Cell->Cell.X, Cell->Cell.Y, Probed.CarvedUnder));
-				Used.Add(Request.ChunkCoord);
+				const FIntVector Coord = Under->ChunkOf(Point);
+				const FVector ChunkOrigin = Under->World.Config->WorldOrigin + FVector(Coord) * ChunkWorldSize;
+				if (bFound || ChunkOrigin.Z + ChunkWorldSize > Level || Used.Contains(Coord) || Tried.Contains(Coord))
+				{
+					continue;
+				}
+				Tried.Add(Coord);
+				FVoxelNoiseGenerationRequest Request = Under->MakeRequest(Coord);
+				Request.bEnableWaterLevel = true;
+				Request.WaterLevel = static_cast<float>(Level);
+				FProbe Probed = Probe(CPU, Request, Level);
+				int32 TopCarved = 0;
+				for (int32 Index = (N - 1) * N * N; Index < Probed.With.Num() && Index < Probed.Without.Num(); ++Index)
+				{
+					TopCarved += Probed.Without[Index].IsSolid() && !Probed.With[Index].IsSolid() ? 1 : 0;
+				}
+				if (Probed.CarvedUnder < MinCarved || TopCarved == 0)
+				{
+					continue;
+				}
+				// The control: the generated chunk (its cave flags already cleared by the fill) with its water cleared,
+				// the post passes run again
+				TArray<FVoxelData> Control = Probed.With;
+				for (FVoxelData& Voxel : Control)
+				{
+					Voxel.SetWaterFlag(false);
+				}
+				FVoxelCPUNoiseGenerator::ApplyPostReadbackPasses(Request, Control);
+				int32 Tube = 0;
+				const int32 Wet = WaterInTube(Request, Probed.With, Probed.Without, Level, Tube);
+				int32 ControlTube = 0;
+				const int32 Flooded = WaterInTube(Request, Control, Probed.Without, Level, ControlTube);
+				AddInfo(FString::Printf(TEXT("under_level: the sea at %.0f (%d sites of the window fit it); cell (%d, %d), chunk (%d, %d, %d) wholly under the level, %d voxels of its top layer carved by the tube; %d tube voxels under the level, %d with water as generated, %d flooded in the control"),
+					Level, Best, Cell->Cell.X, Cell->Cell.Y, Coord.X, Coord.Y, Coord.Z, TopCarved, Tube, Wet, Flooded));
+				TestEqual(TEXT("under_level: the tube's voxels under the level hold no water on the CPU"), Wet, 0);
+				TestTrue(TEXT("under_level: the control (the cave flags cleared) floods the tube"), Flooded > 0);
+				Used.Add(Coord);
 				AddCase(TEXT("Entrances under_level"), Request, Probed);
+				Cases.Last().DryLevel = Level;
 				bFound = true;
 			}
 		}
-		TestTrue(TEXT("under_level: a chunk where the tube carves 50 voxels or more under the chosen sea"), bFound);
+		if (!bFound)
+		{
+			AddInfo(FString::Printf(TEXT("under_level: the sea at %.0f; %d fitting sites, the deepest arrival at %.0f, %d chunks wholly under the level tried"),
+				Level, Fitting, DeepestArrival, Tried.Num()));
+		}
+		TestTrue(TEXT("under_level: a chunk wholly under the chosen sea whose top layer the tube carves, with 50 voxels or more carved under the level"), bFound);
 	}
 
 	// relief: MakeEntranceReliefWorld(), the chunk holding a mouth on a column the relief reaches
@@ -1103,36 +1174,86 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("relief: a chunk holding a mouth on a relief column the tube carves"), bFound);
 	}
 
-	// ravines: the plane with GPUvsCPURavineParity's valley and ravine settings (Requests::MakeRavineParitySettings), a
-	// chunk at the middle of a tunnel
-	FHeldWorld RavineHeld = Requests::MakeEntranceWorld();
-	UVoxelValleyConfiguration* RavineValleys = NewObject<UVoxelValleyConfiguration>();
-	RavineValleys->AddToRoot();
-	RavineHeld.Rooted.Add(RavineValleys);
-	RavineValleys->Settings = Requests::MakeRavineParitySettings();
-	RavineHeld.Config->ValleyConfiguration = RavineValleys;
-	FEntranceWorld Ravines(MoveTemp(RavineHeld));
+	// ravines: the plane with GPUvsCPURavineParity's valley and ravine settings (Requests::MakeRavineParitySettings): both
+	// variants' bits. The chunk: one on a tunnel's axis that a ravine cuts and the tube carves, so the variant with both
+	// is held to the CPU where the two meet. Asserted: the chunk's list holds ravine pieces, the ravines change at least
+	// 50 of its voxels on the CPU (against the same valleys without ravines, the store attached to both) and the tube
+	// carves at least 50.
+	auto MakeRavineWorld = [](bool bRavines)
+	{
+		FHeldWorld Held = Requests::MakeEntranceWorld();
+		UVoxelValleyConfiguration* Valleys = NewObject<UVoxelValleyConfiguration>();
+		Valleys->AddToRoot();
+		Held.Rooted.Add(Valleys);
+		Valleys->Settings = Requests::MakeRavineParitySettings();
+		Valleys->Settings.bEnableRavines = bRavines;
+		Held.Config->ValleyConfiguration = Valleys;
+		return Held;
+	};
+	FEntranceWorld Ravines(MakeRavineWorld(true));
+	FEntranceWorld ValleysOnly(MakeRavineWorld(false));
 	{
 		const TSharedPtr<const FVoxelValleyNetwork> Network = Ravines.Context.WorldMode->GetValleyNetwork();
+		const TSharedPtr<const FVoxelValleyNetwork> PlainNetwork = ValleysOnly.Context.WorldMode->GetValleyNetwork();
 		TestTrue(TEXT("ravines: the world's valley network has ravines"), Network.IsValid() && Network->HasRavines());
-		const FSiteList RavineSites = Ravines.Store.IsValid() ? SitesOf(Ravines.ComputeWindow(FIntPoint(-3, -3), 6), 6) : FSiteList();
+		TestTrue(TEXT("ravines: the control's valley network has none"), PlainNetwork.IsValid() && !PlainNetwork->HasRavines());
+		const FSiteList RavineSites = Ravines.Store.IsValid() ? SitesOf(Ravines.ComputeWindow(FIntPoint(-10, -10), 20), 2) : FSiteList();
 		bool bFound = false;
-		for (int32 Index = 0; Index < RavineSites.Num() && Index < MaxTries && !bFound; ++Index)
+		int32 AxisChunks = 0;
+		int32 RavineChunks = 0;
+		TSet<FIntVector> Seen;
+		for (int32 Index = 0; Index < RavineSites.Num() && !bFound; ++Index)
 		{
-			const TArray<FVector>& Points = RavineSites[Index]->Points;
-			const FVoxelNoiseGenerationRequest Request = Ravines.MakeRequest(Ravines.ChunkOf(Points[Points.Num() / 2]));
-			FProbe Probed = Probe(CPU, Request);
-			if (Probed.Carved >= MinCarved)
+			for (const FVector& Point : RavineSites[Index]->Points)
 			{
+				const FIntVector Coord = Ravines.ChunkOf(Point);
+				if (bFound || Seen.Contains(Coord))
+				{
+					continue;
+				}
+				Seen.Add(Coord);
+				++AxisChunks;
+				FVoxelNoiseGenerationRequest Light = Requests::MakeWorldRequest(*Ravines.World.Config, Coord);
+				Light.Valleys = Network;
 				FVoxelChunkValleySegments Segments;
-				FVoxelChunkValleySegments::Build(Request, Segments);
-				AddInfo(FString::Printf(TEXT("ravines: %d sites in the window; the chunk has %d valley segments and %d ravine pieces"),
-					RavineSites.Num(), Segments.Num(), Segments.NumRavines()));
+				FVoxelChunkValleySegments::Build(Light, Segments);
+				if (Segments.NumRavines() == 0)
+				{
+					continue;
+				}
+				++RavineChunks;
+				const FVoxelNoiseGenerationRequest Request = Ravines.MakeRequest(Coord);
+				FProbe Probed = Probe(CPU, Request);
+				if (Probed.Carved < MinCarved)
+				{
+					continue;
+				}
+				FVoxelNoiseGenerationRequest Plain = Request;
+				Plain.Valleys = PlainNetwork;
+				TArray<FVoxelData> PlainVoxels;
+				CPU.GenerateChunkCPU(Plain, PlainVoxels);
+				int32 RavineDiffer = 0;
+				for (int32 Voxel = 0; Voxel < Probed.With.Num() && Voxel < PlainVoxels.Num(); ++Voxel)
+				{
+					RavineDiffer += Probed.With[Voxel].Density != PlainVoxels[Voxel].Density ? 1 : 0;
+				}
+				if (RavineDiffer < 50)
+				{
+					continue;
+				}
+				AddInfo(FString::Printf(TEXT("ravines: %d sites in the window; chunk (%d, %d, %d) of cell (%d, %d)'s axis: %d valley segments, %d ravine pieces, %d voxels changed by the ravines, %d carved by the tube"),
+					RavineSites.Num(), Coord.X, Coord.Y, Coord.Z, RavineSites[Index]->Cell.X, RavineSites[Index]->Cell.Y, Segments.Num(), Segments.NumRavines(),
+					RavineDiffer, Probed.Carved));
 				AddCase(TEXT("Entrances ravines"), Request, Probed);
 				bFound = true;
 			}
 		}
-		TestTrue(TEXT("ravines: a chunk of the world with ravines the tube carves"), bFound);
+		if (!bFound)
+		{
+			AddInfo(FString::Printf(TEXT("ravines: %d sites in the window, %d chunks on their axes, %d of them with ravine pieces; none cut by a ravine and carved by the tube"),
+				RavineSites.Num(), AxisChunks, RavineChunks));
+		}
+		TestTrue(TEXT("ravines: a chunk a ravine cuts (50 voxels or more) and the tube carves (50 or more)"), bFound);
 	}
 
 	// far: the plane's grid origin at (1,000,037.5, -1,999,887.5), a chunk at the middle of a tunnel of the cells about it
@@ -1191,6 +1312,17 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 			}
 			AddInfo(FString::Printf(TEXT("%s LOD%d: %d voxels the tube changes on the CPU; on the GPU %d of them differ (%d in density by more than 2, %d in material, %d in metadata)"),
 				*Case.Name, LOD, Tube, Differ, DensityOver2, Material, Meta));
+			if (Case.DryLevel > -UE_BIG_NUMBER)
+			{
+				int32 TubeUnder = 0;
+				const int32 Wet = WaterInTube(Case.Request, GPUData, Case.Without, Case.DryLevel, TubeUnder);
+				AddInfo(FString::Printf(TEXT("%s LOD%d: on the GPU %d of the %d tube voxels under the level hold water"), *Case.Name, LOD, Wet, TubeUnder));
+				if (Wet > 0)
+				{
+					AddError(FString::Printf(TEXT("%s LOD%d: %d tube voxels under the level hold water on the GPU"), *Case.Name, LOD, Wet));
+					return false;
+				}
+			}
 			if (DensityOver2 > 0 || Differ > MaxTubeDiffer)
 			{
 				AddError(FString::Printf(TEXT("%s LOD%d: of %d voxels the tube changes on the CPU, %d differ on the GPU (%d allowed), %d in density by more than 2 (0 allowed)"),

@@ -353,7 +353,9 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	FVoxelChunkEntranceSegments EntranceSegments;
 	FVoxelChunkEntranceSegments::Build(Request, EntranceSegments);
 	const bool bEntrances = EntranceSegments.Num() > 0;
-	const bool bEntranceWall = bEntrances && Request.CaveConfiguration && Request.CaveConfiguration->bOverrideCaveWallMaterial;
+	// The tube's wall rule (VoxelCaveEntranceCarve): the cave configuration's wall material with caves on, as the shader's
+	// CaveWallOverrideEnabled
+	const bool bEntranceWall = bEntrances && Request.bEnableCaves && Request.CaveConfiguration && Request.CaveConfiguration->bOverrideCaveWallMaterial;
 	const uint8 EntranceWallID = bEntranceWall ? Request.CaveConfiguration->CaveWallMaterialID : 0;
 
 	// The climate and the biome blend once per column: temperature and moisture are
