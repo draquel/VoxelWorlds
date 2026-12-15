@@ -19,12 +19,13 @@
 // as it was: `Scripts/qa/mesh_digest.py <a.log> <b.log> --tag=GenDigest` compares two suite logs. Then the four chunks
 // generated three more times, "[GenTiming] <case> ms=<mean milliseconds a chunk>". Pure CPU; headless.
 //
-// The supplementary digest, VoxelWorlds.Generation.DigestExtra (the terrain variety plan's T1): six more
+// The supplementary digest, VoxelWorlds.Generation.DigestExtra (the terrain variety plan's T1): seven more
 // worlds in the same form under the tag "[GenDigestExtra]", with no timing: the biomes' static registry fallback (alone,
 // then with the caves and the water), and an island and a plane with the valleys, a line and a zone (the plane also with
 // the caves, a sea and a lake) in the same chunks; and "regions", a plane with the fine continentalness bake, the erosion
 // field and the noise shape (T3); and "ravines", the valleys' plane with ravines on, the chunk at a ravine's floor
-// (T4b). The first four's base was recorded on the generator from before the heights were
+// (T4b); and "entrances", the cave entrances' plane with its store, a chunk a tunnel crosses (T5). The first four's base
+// was recorded on the generator from before the heights were
 // worked out once per column: a suite run of a base build, compared with a change's run with `--tag=GenDigestExtra`.
 // ---------------------------------------------------------------------------
 
@@ -274,9 +275,22 @@ bool FVoxelGenerationDigestExtraTest::RunTest(const FString& Parameters)
 			D.Run(TEXT("ravines"), Held.Request);
 		}
 	}
+	{
+		bool bFound = false;
+		const FHeldRequest Held = Requests::MakeEntrances(bFound);
+		TestTrue(TEXT("entrances: a tunnel is found"), bFound);
+		if (bFound)
+		{
+			FVoxelChunkEntranceSegments Segments;
+			FVoxelChunkEntranceSegments::Build(Held.Request, Segments);
+			TestTrue(TEXT("entrances: a plane with the cave entrances' store whose chunk holds tunnel segments"),
+				Held.Request.WorldMode == EWorldMode::InfinitePlane && Held.Request.CaveEntrances.IsValid() && Segments.Num() > 0);
+			D.Run(TEXT("entrances"), Held.Request);
+		}
+	}
 
 	D.LogTotal();
-	TestEqual(TEXT("cases"), D.NumCases, 6);
+	TestEqual(TEXT("cases"), D.NumCases, 7);
 	return true;
 }
 

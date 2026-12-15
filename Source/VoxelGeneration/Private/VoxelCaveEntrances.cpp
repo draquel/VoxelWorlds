@@ -2,9 +2,11 @@
 
 #include "VoxelCaveEntrances.h"
 #include "IVoxelWorldMode.h"
+#include "InfinitePlaneWorldMode.h"
 #include "Misc/Crc.h"
 #include "VoxelCaveConfiguration.h"
 #include "VoxelGeneration.h"
+#include "VoxelNoiseTypes.h"
 #include "VoxelRelief3D.h"
 #include "VoxelSurfaceQuery.h"
 #include "VoxelWorldConfiguration.h"
@@ -486,4 +488,203 @@ FVoxelCaveEntranceShallowProbe FVoxelCaveEntrances::ProbeShallowSteps(const FVox
 		}
 	}
 	return Out;
+}
+
+FVoxelCaveEntrances::FVoxelCaveEntrances(const FVoxelCaveEntranceSettings& InSettings, float InVoxelSize)
+	: Settings(InSettings)
+	, VoxelSize(InVoxelSize)
+{
+}
+
+TSharedPtr<FVoxelCaveEntrances> FVoxelCaveEntrances::Create(const UVoxelWorldConfiguration& Config)
+{
+	if (!AppliesToWorld(Config) || !Config.CaveConfiguration->Entrances.bEnableEntrances)
+	{
+		return nullptr;
+	}
+	return MakeShareable(new FVoxelCaveEntrances(Config.CaveConfiguration->Entrances.Sanitized(Config.VoxelSize), Config.VoxelSize));
+}
+
+void FVoxelCaveEntrances::GetCellsInReach(const FBox& Box, TArray<FIntPoint>& Out) const
+{
+	Out.Reset();
+	if (!Box.IsValid)
+	{
+		return;
+	}
+	// A cell's square grown by the reach meets the box when Min - Reach <= Box.Max and Max + Reach >= Box.Min on X and Y
+	const double CellSize = Settings.CellSize;
+	const double Reach = static_cast<double>(Settings.MaxLength) + 0.5 * Settings.Width + 2.0 * VoxelSize;
+	const int32 MinX = FMath::FloorToInt32((Box.Min.X - Reach) / CellSize) - 1;
+	const int32 MaxX = FMath::FloorToInt32((Box.Max.X + Reach) / CellSize);
+	const int32 MinY = FMath::FloorToInt32((Box.Min.Y - Reach) / CellSize) - 1;
+	const int32 MaxY = FMath::FloorToInt32((Box.Max.Y + Reach) / CellSize);
+	for (int32 Y = MinY; Y <= MaxY; ++Y)
+	{
+		if (Y * CellSize - Reach > Box.Max.Y || (Y + 1) * CellSize + Reach < Box.Min.Y)
+		{
+			continue;
+		}
+		for (int32 X = MinX; X <= MaxX; ++X)
+		{
+			if (X * CellSize - Reach > Box.Max.X || (X + 1) * CellSize + Reach < Box.Min.X)
+			{
+				continue;
+			}
+			Out.Add(FIntPoint(X, Y));
+		}
+	}
+}
+
+TSharedPtr<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::FindCell(const FIntPoint& Cell) const
+{
+	FReadScopeLock ReadLock(Lock);
+	const TSharedRef<const FVoxelCaveEntranceCell>* Found = Cells.Find(Cell);
+	return Found ? TSharedPtr<const FVoxelCaveEntranceCell>(*Found) : nullptr;
+}
+
+TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::StoreCell(const TSharedRef<const FVoxelCaveEntranceCell>& Cell) const
+{
+	// A cell computed twice at once is stored by both: the same result, and the first kept
+	FWriteScopeLock WriteLock(Lock);
+	return Cells.FindOrAdd(Cell->Cell, Cell);
+}
+
+bool FVoxelCaveEntrances::AreCellsReady(const FBox& Box) const
+{
+	TArray<FIntPoint> InReach;
+	GetCellsInReach(Box, InReach);
+	FReadScopeLock ReadLock(Lock);
+	for (const FIntPoint& Cell : InReach)
+	{
+		if (!Cells.Contains(Cell))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+void FVoxelCaveEntrances::ListSites(const FBox2D& Bounds, TArray<FVoxelCaveEntranceSite>& Out) const
+{
+	Out.Reset();
+	TArray<TSharedRef<const FVoxelCaveEntranceCell>> Found;
+	{
+		FReadScopeLock ReadLock(Lock);
+		for (const TPair<FIntPoint, TSharedRef<const FVoxelCaveEntranceCell>>& Pair : Cells)
+		{
+			const FVoxelCaveEntranceCell& Cell = Pair.Value.Get();
+			if (Cell.bHasSite && Bounds.IsInsideOrOn(FVector2D(Cell.Site.Mouth.X, Cell.Site.Mouth.Y)))
+			{
+				Found.Add(Pair.Value);
+			}
+		}
+	}
+	Found.Sort([](const TSharedRef<const FVoxelCaveEntranceCell>& A, const TSharedRef<const FVoxelCaveEntranceCell>& B)
+	{
+		return A->Cell.Y < B->Cell.Y || (A->Cell.Y == B->Cell.Y && A->Cell.X < B->Cell.X);
+	});
+	Out.Reserve(Found.Num());
+	for (const TSharedRef<const FVoxelCaveEntranceCell>& Cell : Found)
+	{
+		Out.Add(Cell->Site);
+	}
+}
+
+int32 FVoxelCaveEntrances::NumCells() const
+{
+	FReadScopeLock ReadLock(Lock);
+	return Cells.Num();
+}
+
+SIZE_T FVoxelCaveEntrances::GetAllocatedSize() const
+{
+	FReadScopeLock ReadLock(Lock);
+	SIZE_T Size = Cells.GetAllocatedSize();
+	for (const TPair<FIntPoint, TSharedRef<const FVoxelCaveEntranceCell>>& Pair : Cells)
+	{
+		const FVoxelCaveEntranceCell& Cell = Pair.Value.Get();
+		Size += sizeof(FVoxelCaveEntranceCell) + Cell.Site.Points.GetAllocatedSize() + Cell.CandidateRejects.GetAllocatedSize()
+			+ Cell.CandidateSlopes.GetAllocatedSize();
+	}
+	return Size;
+}
+
+bool VoxelCaveEntranceCarve::Apply(float Distance, float VoxelSize, uint8& InOutDensity)
+{
+	if (!(Distance < 2.0f * VoxelSize))
+	{
+		return false;
+	}
+	const uint8 Tube = FInfinitePlaneWorldMode::SignedDistanceToDensity(Distance, VoxelSize);
+	InOutDensity = FMath::Min(InOutDensity, Tube);
+	return true;
+}
+
+void FVoxelChunkEntranceSegments::Build(const FVoxelNoiseGenerationRequest& Request, FVoxelChunkEntranceSegments& Out)
+{
+	Out.Data.Reset();
+	if (!Request.CaveEntrances.IsValid())
+	{
+		return;
+	}
+	const FVector Origin = Request.GetChunkWorldPosition();
+	const double ChunkWorldSize = static_cast<double>(Request.ChunkSize) * Request.VoxelSize;
+	BuildForBox(*Request.CaveEntrances, Origin, FBox(Origin, Origin + FVector(ChunkWorldSize)), Out, EVoxelCaveEntranceUnstored::Error);
+}
+
+void FVoxelChunkEntranceSegments::BuildForBox(const FVoxelCaveEntrances& Entrances, const FVector& Origin, const FBox& Box, FVoxelChunkEntranceSegments& Out,
+	EVoxelCaveEntranceUnstored Unstored)
+{
+	Out.Data.Reset();
+	TArray<FIntPoint> InReach;
+	Entrances.GetCellsInReach(Box, InReach);
+	const double Radius = 0.5 * Entrances.GetSettings().Width;
+	const double Keep = Radius + 2.0 * Entrances.GetVoxelSize();
+	for (const FIntPoint& CellCoord : InReach)
+	{
+		const TSharedPtr<const FVoxelCaveEntranceCell> Cell = Entrances.FindCell(CellCoord);
+		if (!Cell.IsValid())
+		{
+			if (Unstored == EVoxelCaveEntranceUnstored::Error && !Entrances.bReportedUnstored.exchange(true))
+			{
+				UE_LOG(LogVoxelGeneration, Error, TEXT("Cave entrances: cell (%d, %d) in the reach of the box %s is not stored; its tunnel is left out of the chunk (logged once a world)"),
+					CellCoord.X, CellCoord.Y, *Box.ToString());
+			}
+			continue;
+		}
+		if (!Cell->bHasSite)
+		{
+			continue;
+		}
+		// The site's bounds hold its points grown by the radius: a tunnel whose bounds miss the box by two voxels has no row
+		const FVoxelCaveEntranceSite& Site = Cell->Site;
+		if (!Site.Bounds.ExpandBy(Keep - Radius).Intersect(Box))
+		{
+			continue;
+		}
+		const float RowRadius = static_cast<float>(Radius);
+		for (int32 Index = 0; Index + 1 < Site.Points.Num(); ++Index)
+		{
+			const FVector& A = Site.Points[Index];
+			const FVector& B = Site.Points[Index + 1];
+			const FBox Segment = FBox(A.ComponentMin(B), A.ComponentMax(B)).ExpandBy(Keep);
+			if (!Segment.Intersect(Box))
+			{
+				continue;
+			}
+			Out.Data.Add(FVector4f(FVector3f(A - Origin), RowRadius));
+			Out.Data.Add(FVector4f(FVector3f(B - Origin), 0.0f));
+		}
+	}
+}
+
+float FVoxelChunkEntranceSegments::DistanceAt(const FVector3f& P) const
+{
+	float Distance = MAX_flt;
+	for (int32 Row = 0; Row + 1 < Data.Num(); Row += SegmentStride)
+	{
+		Distance = FMath::Min(Distance, VoxelCaveEntranceCarve::SegmentDistance(P, Data[Row], Data[Row + 1]));
+	}
+	return Distance;
 }

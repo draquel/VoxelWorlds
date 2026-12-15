@@ -3,14 +3,17 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Misc/ScopeRWLock.h"
 #include "VoxelCaveTypes.h"
 #include "VoxelCoreTypes.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelWaterLevels.h"
+#include <atomic>
 
 class IVoxelWorldMode;
 class UVoxelCaveConfiguration;
 class UVoxelWorldConfiguration;
+struct FVoxelNoiseGenerationRequest;
 
 /**
  * The fixed values of the cave entrances' rule (D241), in world units and degrees: what FVoxelCaveEntrances::ComputeCell
@@ -155,8 +158,14 @@ struct FVoxelCaveEntranceShallowProbe
  * configuration (FVoxelCaveEntranceSettings); this is where the worlds they apply to are decided, the save
  * fingerprint's term, and the rule that gives a lattice cell its site (ComputeCell). A world that has not turned them
  * on generates what it did and has no term.
+ *
+ * An instance is a world's store of computed cells (Create): the cells are computed elsewhere (ComputeCell) and stored
+ * here, the first stored kept; the generators build a chunk's tube rows from the stored cells
+ * (FVoxelChunkEntranceSegments) and the single-voxel reader carves from them. Every member is thread-safe: the store is
+ * read and written from the game thread, the generation workers and the render thread. Cells are never removed during
+ * the world's life.
  */
-class VOXELGENERATION_API FVoxelCaveEntrances
+class VOXELGENERATION_API FVoxelCaveEntrances : public TSharedFromThis<FVoxelCaveEntrances>
 {
 public:
 	/** The version of the fingerprint's term: moves when what the settings mean changes */
@@ -254,4 +263,187 @@ public:
 	 * @return The steps looked at, the shallow ones, and a line for each shallow step that fails (none on a correct rule)
 	 */
 	static FVoxelCaveEntranceShallowProbe ProbeShallowSteps(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);
+
+	/**
+	 * A world's store, empty.
+	 *
+	 * @param Config The world's configuration
+	 * @return The store, or null unless AppliesToWorld and the cave configuration's entrances are on (every other world
+	 *         has none, so its requests carry none and it generates what it did)
+	 */
+	static TSharedPtr<FVoxelCaveEntrances> Create(const UVoxelWorldConfiguration& Config);
+
+	/**
+	 * @return The world's entrance settings, sanitised
+	 */
+	const FVoxelCaveEntranceSettings& GetSettings() const { return Settings; }
+
+	/**
+	 * @return The world's voxel size
+	 */
+	float GetVoxelSize() const { return VoxelSize; }
+
+	/**
+	 * The cells whose tunnels can reach a box: those whose square grown by the longest tunnel, the radius and two voxels
+	 * meets the box in XY.
+	 *
+	 * @param Box The box, in world units (its Z is not read)
+	 * @param Out Set to the cells, by Y then X
+	 */
+	void GetCellsInReach(const FBox& Box, TArray<FIntPoint>& Out) const;
+
+	/**
+	 * A stored cell.
+	 *
+	 * @param Cell The cell
+	 * @return Its result, or null when it is not stored
+	 */
+	TSharedPtr<const FVoxelCaveEntranceCell> FindCell(const FIntPoint& Cell) const;
+
+	/**
+	 * Stores a cell's result. A cell already stored keeps its first result: a cell computed twice gives the same result,
+	 * so either may be kept, and the first is.
+	 *
+	 * @param Cell The cell's result (ComputeCell)
+	 * @return The result stored for the cell: this one, or the one stored before it
+	 */
+	TSharedRef<const FVoxelCaveEntranceCell> StoreCell(const TSharedRef<const FVoxelCaveEntranceCell>& Cell) const;
+
+	/**
+	 * @param Box A box, in world units
+	 * @return Whether every cell in the box's reach (GetCellsInReach) is stored
+	 */
+	bool AreCellsReady(const FBox& Box) const;
+
+	/**
+	 * The stored cells' sites whose mouth lies in some bounds.
+	 *
+	 * @param Bounds The bounds in world XY (inclusive)
+	 * @param Out Set to copies of the sites, by cell Y then X
+	 */
+	void ListSites(const FBox2D& Bounds, TArray<FVoxelCaveEntranceSite>& Out) const;
+
+	/**
+	 * @return How many cells are stored
+	 */
+	int32 NumCells() const;
+
+	/**
+	 * @return The memory the store holds: its map and each stored cell with its arrays
+	 */
+	SIZE_T GetAllocatedSize() const;
+
+private:
+	friend struct FVoxelChunkEntranceSegments;
+
+	FVoxelCaveEntrances(const FVoxelCaveEntranceSettings& InSettings, float InVoxelSize);
+
+	/** The world's entrance settings, sanitised */
+	FVoxelCaveEntranceSettings Settings;
+	/** The world's voxel size */
+	float VoxelSize = 100.0f;
+	/** Guards Cells: read by every reader, written by StoreCell (the valley network's tile cache's rule) */
+	mutable FRWLock Lock;
+	/** The stored cells */
+	mutable TMap<FIntPoint, TSharedRef<const FVoxelCaveEntranceCell>> Cells;
+	/** Whether a chunk's rows found a cell in reach not stored (logged once a store) */
+	mutable std::atomic<bool> bReportedUnstored{false};
+};
+
+/** What a list of tube rows does with a cell in its reach that the store does not hold */
+enum class EVoxelCaveEntranceUnstored : uint8
+{
+	/** Leave its tunnel out without a word: a reader outside the loaded chunks sees a tunnel only where its cell is computed */
+	Skip,
+	/** Leave its tunnel out and log an error, once a store: a chunk generated before its cells is a bug */
+	Error,
+};
+
+/**
+ * The tube's carve (D241): one formula for the CPU generator, the density shader and the single-voxel reader. A row pair
+ * is a segment of a tunnel's axis, [A - Origin, R] and [B - Origin, 0], in single precision relative to an origin (a
+ * chunk's GetChunkWorldPosition, or a reader's point); the voxel's P is relative to the same origin. The operations are
+ * written in the order the shader repeats them.
+ */
+namespace VoxelCaveEntranceCarve
+{
+	/**
+	 * A voxel's distance to one segment's tube: AB = B - A; T = saturate(dot(P - A, AB) / max(dot(AB, AB), 1e-6));
+	 * length(P - (A + AB * T)) - R.
+	 *
+	 * @param P The voxel, relative to the rows' origin
+	 * @param RowA The segment's first row: A and the radius
+	 * @param RowB The segment's second row: B and 0
+	 * @return The distance from the tube's wall, negative inside
+	 */
+	inline float SegmentDistance(const FVector3f& P, const FVector4f& RowA, const FVector4f& RowB)
+	{
+		const FVector3f A(RowA.X, RowA.Y, RowA.Z);
+		const FVector3f B(RowB.X, RowB.Y, RowB.Z);
+		const FVector3f AB = B - A;
+		const float T = FMath::Clamp(FVector3f::DotProduct(P - A, AB) / FMath::Max(FVector3f::DotProduct(AB, AB), 1.0e-6f), 0.0f, 1.0f);
+		return (P - (A + AB * T)).Size() - RowA.W;
+	}
+
+	/**
+	 * The carve at a voxel: where the distance is under two voxels, the density becomes the lesser of itself and the
+	 * tube's (FInfinitePlaneWorldMode::SignedDistanceToDensity of the distance, the terrain's own conversion).
+	 *
+	 * @param Distance The voxel's least distance over the rows (FVoxelChunkEntranceSegments::DistanceAt)
+	 * @param VoxelSize The voxel size the terrain's density is converted with
+	 * @param InOutDensity The voxel's density after the caves; lowered where the tube carves
+	 * @return Whether the tube is within two voxels (the density was compared)
+	 */
+	VOXELGENERATION_API bool Apply(float Distance, float VoxelSize, uint8& InOutDensity);
+}
+
+/**
+ * A chunk's tube rows (D241): the segments of the stored tunnels that can reach the chunk, two FVector4f a segment
+ * relative to the chunk's origin, as the conditioning lines' FVoxelChunkLineSegments are a chunk's line rows. Built by
+ * each generator from the request's store (Build); empty without a store, and the voxel loop then does what it did.
+ */
+struct VOXELGENERATION_API FVoxelChunkEntranceSegments
+{
+	/** The FVector4f rows a segment */
+	static constexpr int32 SegmentStride = 2;
+
+	/** The rows: [A - Origin, R], [B - Origin, 0] a segment, by cell (Y, then X) and then along the tunnel */
+	TArray<FVector4f> Data;
+
+	/**
+	 * @return How many segments
+	 */
+	int32 Num() const { return Data.Num() / SegmentStride; }
+
+	/**
+	 * A chunk's rows from its request's store: the segments whose box grown by the radius and two voxels meets the
+	 * chunk's box, relative to the chunk's origin. Empty when the request has no store. A cell in the chunk's reach that
+	 * is not stored is left out with an error, logged once a store (the chunk manager stores a chunk's cells before it
+	 * generates the chunk).
+	 *
+	 * @param Request The chunk's request (its CaveEntrances)
+	 * @param Out Set to the rows
+	 */
+	static void Build(const FVoxelNoiseGenerationRequest& Request, FVoxelChunkEntranceSegments& Out);
+
+	/**
+	 * The rows of the stored tunnels whose segment box grown by the radius and two of the store's voxels meets a box,
+	 * relative to an origin.
+	 *
+	 * @param Entrances The store
+	 * @param Origin The rows' origin (a chunk's, or a reader's point)
+	 * @param Box The box the rows must reach, in world units
+	 * @param Out Set to the rows
+	 * @param Unstored What a cell in the box's reach that is not stored does: Skip (a reader) or Error (a chunk)
+	 */
+	static void BuildForBox(const FVoxelCaveEntrances& Entrances, const FVector& Origin, const FBox& Box, FVoxelChunkEntranceSegments& Out,
+		EVoxelCaveEntranceUnstored Unstored = EVoxelCaveEntranceUnstored::Skip);
+
+	/**
+	 * A voxel's least distance from the tubes' walls over the rows (VoxelCaveEntranceCarve::SegmentDistance).
+	 *
+	 * @param P The voxel, relative to the rows' origin
+	 * @return The distance, negative inside a tube; MAX_flt with no row
+	 */
+	float DistanceAt(const FVector3f& P) const;
 };

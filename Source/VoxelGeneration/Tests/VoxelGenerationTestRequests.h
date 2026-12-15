@@ -2088,6 +2088,63 @@ namespace VoxelGenerationTestRequests
 		Context.FloorZ = Mode->GetWorldBounds().MinZ;
 		return Context;
 	}
+
+	/**
+	 * "entrances" (VoxelWorlds.Generation.DigestExtra): MakeEntranceWorld()'s chunk at the middle point of the first tunnel
+	 * of at least 6 points among the cells (-3, -3) to (2, 2) in Y then X order, with the world's store
+	 * (FVoxelCaveEntrances::Create) on the request holding every cell in the reach of the digest's four chunks (the
+	 * request's, +1 X, +1 Z and -1 Z), each computed with the world's sea and no conditioning.
+	 * @param bOutFound Whether such a tunnel was found
+	 * @return The request and the world's objects, rooted; the store is held by the request
+	 */
+	inline FHeldRequest MakeEntrances(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		FHeldWorld World = MakeEntranceWorld();
+		Held.Rooted = MoveTemp(World.Rooted);
+		World.Rooted.Reset();
+		bOutFound = false;
+		const UVoxelWorldConfiguration& Config = *World.Config;
+		const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(Config);
+		if (!Store.IsValid())
+		{
+			return Held;
+		}
+		const FVoxelCaveEntranceContext Context = MakeEntranceContext(Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(Config));
+		FVector Middle = FVector::ZeroVector;
+		for (int32 Y = -3; Y <= 2 && !bOutFound; ++Y)
+		{
+			for (int32 X = -3; X <= 2 && !bOutFound; ++X)
+			{
+				const TSharedRef<const FVoxelCaveEntranceCell> Cell = Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, FIntPoint(X, Y)));
+				if (Cell->bHasSite && Cell->Site.Points.Num() >= 6)
+				{
+					Middle = Cell->Site.Points[Cell->Site.Points.Num() / 2];
+					bOutFound = true;
+				}
+			}
+		}
+		if (!bOutFound)
+		{
+			return Held;
+		}
+		const float ChunkWorldSize = Config.ChunkSize * Config.VoxelSize;
+		const FVector Chunk = (Middle - Config.WorldOrigin) / ChunkWorldSize;
+		Held.Request = MakeWorldRequest(Config, FIntVector(FMath::FloorToInt32(Chunk.X), FMath::FloorToInt32(Chunk.Y), FMath::FloorToInt32(Chunk.Z)));
+		Held.Request.CaveEntrances = Store;
+		const FVector Origin = Held.Request.GetChunkWorldPosition();
+		const FBox Box(Origin - FVector(0.0, 0.0, ChunkWorldSize), Origin + FVector(2.0 * ChunkWorldSize, ChunkWorldSize, 2.0 * ChunkWorldSize));
+		TArray<FIntPoint> Cells;
+		Store->GetCellsInReach(Box, Cells);
+		for (const FIntPoint& Cell : Cells)
+		{
+			if (!Store->FindCell(Cell).IsValid())
+			{
+				Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Cell));
+			}
+		}
+		return Held;
+	}
 }
 
 #endif // WITH_DEV_AUTOMATION_TESTS

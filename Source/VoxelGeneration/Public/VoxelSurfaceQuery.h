@@ -12,6 +12,7 @@ struct FVoxelNoiseParams;
 class IVoxelWorldMode;
 class FSphericalPlanetWorldMode;
 class FVoxelValleyNetwork;
+class FVoxelCaveEntrances;
 class UVoxelCaveConfiguration;
 
 /**
@@ -368,6 +369,10 @@ public:
 	 * @param Surface The generated surface on the position's up-line when the caller has it (its height sampled where
 	 *        the caller sampled it), else sampled here with Conditioning
 	 * @param Continentalness What GetGeneratedSurface returned with Surface (a planet's biome reuses it)
+	 * @param Entrances The world's store of cave entrance cells, or null: with it the density takes the tube's carve
+	 *        (VoxelCaveEntranceCarve) after the caves, from the rows of the stored cells' tunnels near the point built with
+	 *        the point as their origin; a cell not stored yet is left out (a reader sees a tunnel only where its cell is
+	 *        computed). Without it the function is what it was
 	 * @return The voxel's density (the material 0)
 	 */
 	static FVoxelData GenerateVoxelAt(
@@ -381,7 +386,8 @@ public:
 		bool bEnableBiomes,
 		int32 BiomeHint = -1,
 		const FVoxelTerrainSurfacePoint* Surface = nullptr,
-		float Continentalness = 0.0f);
+		float Continentalness = 0.0f,
+		const FVoxelCaveEntrances* Entrances = nullptr);
 
 	/**
 	 * A heightmap column's 3D relief amplitude, as generation weighs it: FVoxelRelief3D::AmplitudeBoundAt times the sea

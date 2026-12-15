@@ -33,6 +33,17 @@
 // - Generation.CaveEntrances.Steepest: eight candidates put more sites on ground of 15 degrees or more than one, and a
 //   site is the steepest valid candidate whose walk reached.
 // - Generation.CaveEntrances.Candidate0: with one candidate a site's mouth is the first candidate's hashed point.
+// - Generation.CaveEntrances.Carve: with the store on the request the CPU generator's chunks along 20 tunnels are air
+//   well inside the tube, the chunk without the store in all four bytes well outside it, and open at the mouth.
+// - Generation.CaveEntrances.ReachesCave: every site's arrival is open in its chunk, and is a cave without the tunnel.
+// - Generation.CaveEntrances.Dry: under a raised sea the tube's voxels carry no water after the fill, and the chunks
+//   without the store hold the water they held.
+// - Generation.CaveEntrances.WallMaterial: with the cave wall override every solid voxel within 1.5 voxels of the tube
+//   takes the wall material, at the mouth too; without it no material moves.
+// - Generation.CaveEntrances.Border: at 10 segments crossing a chunk's face each chunk's facing layer is carved by the
+//   tube's formula, and voxels well inside the tube are air on both sides.
+// - Generation.CaveEntrances.Reader: the single-voxel reader with the store is solid where the chunk is, near 10 tunnels.
+// - Generation.CaveEntrances.Off: a store whose cells in reach hold no site changes no byte of a chunk.
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceSettingsTest,
@@ -1299,6 +1310,1106 @@ bool FVoxelCaveEntranceCandidate0Test::RunTest(const FString& Parameters)
 	}
 	AddInfo(FString::Printf(TEXT("Candidate0: %d sites in the window; %d of the nine recorded mouths are sites here"), Sites, Kept));
 	TestEqual(TEXT("mouths off the hashed point"), Failures.Count, 0);
+	return true;
+}
+
+namespace VoxelCaveEntranceCarveTestUtil
+{
+	using namespace VoxelCaveEntranceTestUtil;
+	using FChunks = TMap<FIntVector, TArray<FVoxelData>>;
+	using FSiteList = TArray<const FVoxelCaveEntranceSite*>;
+
+	/** The entrance world with its store, the context its cells are computed from and a CPU generator */
+	struct FStoreWorld
+	{
+		FHeldWorld World;
+		FVoxelCaveEntranceContext Context;
+		TSharedPtr<FVoxelCaveEntrances> Store;
+		FVoxelCPUNoiseGenerator Generator;
+
+		explicit FStoreWorld(FHeldWorld&& InWorld)
+			: World(MoveTemp(InWorld))
+		{
+			Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+			Store = FVoxelCaveEntrances::Create(*World.Config);
+			Generator.Initialize();
+		}
+
+		~FStoreWorld()
+		{
+			Generator.Shutdown();
+		}
+
+		const UVoxelWorldConfiguration& Config() const { return *World.Config; }
+		/** The voxel size */
+		float V() const { return World.Config->VoxelSize; }
+		/** The tunnel's radius */
+		double R() const { return 0.5 * Context.Settings.Width; }
+	};
+
+	/** The world's voxel grid: chunks from the grid's origin, voxels at the chunk's origin plus the index times the voxel size */
+	struct FGrid
+	{
+		FVector Origin;
+		int32 ChunkSize;
+		float VoxelSize;
+
+		explicit FGrid(const UVoxelWorldConfiguration& Config)
+			: Origin(Config.WorldOrigin), ChunkSize(Config.ChunkSize), VoxelSize(Config.VoxelSize)
+		{
+		}
+
+		static int32 FloorDiv(int32 A, int32 B)
+		{
+			return A >= 0 ? A / B : -((-A + B - 1) / B);
+		}
+
+		/** A chunk's span in world units, as the request forms it */
+		double ChunkWorldSize() const
+		{
+			const float Size = ChunkSize * VoxelSize;
+			return Size;
+		}
+
+		/** The global index of the voxel nearest a position */
+		FIntVector Nearest(const FVector& P) const
+		{
+			const FVector G = (P - Origin) / VoxelSize;
+			return FIntVector(FMath::RoundToInt32(G.X), FMath::RoundToInt32(G.Y), FMath::RoundToInt32(G.Z));
+		}
+
+		/** The global index of the voxel at or under a position on each axis */
+		FIntVector Floor(const FVector& P) const
+		{
+			const FVector G = (P - Origin) / VoxelSize;
+			return FIntVector(FMath::FloorToInt32(G.X), FMath::FloorToInt32(G.Y), FMath::FloorToInt32(G.Z));
+		}
+
+		FIntVector ChunkOfVoxel(const FIntVector& G) const
+		{
+			return FIntVector(FloorDiv(G.X, ChunkSize), FloorDiv(G.Y, ChunkSize), FloorDiv(G.Z, ChunkSize));
+		}
+
+		FIntVector ChunkOfPosition(const FVector& P) const
+		{
+			const FVector C = (P - Origin) / ChunkWorldSize();
+			return FIntVector(FMath::FloorToInt32(C.X), FMath::FloorToInt32(C.Y), FMath::FloorToInt32(C.Z));
+		}
+
+		int32 Index(const FIntVector& Local) const
+		{
+			return Local.X + Local.Y * ChunkSize + Local.Z * ChunkSize * ChunkSize;
+		}
+
+		/** A chunk's origin, as FVoxelNoiseGenerationRequest::GetChunkWorldPosition forms it */
+		FVector ChunkOrigin(const FIntVector& Chunk) const
+		{
+			const float Size = ChunkSize * VoxelSize;
+			return Origin + FVector(Chunk) * Size;
+		}
+
+		/** A voxel's position, as the CPU generator forms it */
+		FVector Position(const FIntVector& Chunk, const FIntVector& Local) const
+		{
+			return ChunkOrigin(Chunk) + FVector(Local.X * VoxelSize, Local.Y * VoxelSize, Local.Z * VoxelSize);
+		}
+
+		FBox ChunkBox(const FIntVector& Chunk) const
+		{
+			const FVector O = ChunkOrigin(Chunk);
+			return FBox(O, O + FVector(ChunkWorldSize()));
+		}
+	};
+
+	/** Stores every cell of a list, in its order */
+	void StoreAll(const FVoxelCaveEntrances& Store, const TArray<FCellRef>& Cells)
+	{
+		for (const FCellRef& Cell : Cells)
+		{
+			Store.StoreCell(Cell.ToSharedRef());
+		}
+	}
+
+	/** Computes and stores every cell in a box's reach the store does not hold yet */
+	void EnsureCells(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntrances& Store, const FBox& Box)
+	{
+		TArray<FIntPoint> Cells;
+		Store.GetCellsInReach(Box, Cells);
+		TArray<FIntPoint> Missing;
+		for (const FIntPoint& Cell : Cells)
+		{
+			if (!Store.FindCell(Cell).IsValid())
+			{
+				Missing.Add(Cell);
+			}
+		}
+		ParallelFor(Missing.Num(), [&](int32 Index)
+		{
+			Store.StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Missing[Index]));
+		}, EParallelForFlags::Unbalanced);
+	}
+
+	/** The first sites of a window in its order */
+	FSiteList FirstSites(const TArray<FCellRef>& Cells, int32 Count, int32 MinPoints = 2)
+	{
+		FSiteList Out;
+		for (const FCellRef& Cell : Cells)
+		{
+			if (Out.Num() >= Count)
+			{
+				break;
+			}
+			if (Cell->bHasSite && Cell->Site.Points.Num() >= MinPoints)
+			{
+				Out.Add(&Cell->Site);
+			}
+		}
+		return Out;
+	}
+
+	/** Every site the store holds */
+	TArray<FVoxelCaveEntranceSite> AllSites(const FVoxelCaveEntrances& Store)
+	{
+		TArray<FVoxelCaveEntranceSite> Sites;
+		Store.ListSites(FBox2D(FVector2D(-1.0e12), FVector2D(1.0e12)), Sites);
+		return Sites;
+	}
+
+	/** The sites whose bounds grown by Grow meet a box */
+	FSiteList SitesNear(const TArray<FVoxelCaveEntranceSite>& Sites, const FBox& Box, double Grow)
+	{
+		FSiteList Out;
+		for (const FVoxelCaveEntranceSite& Site : Sites)
+		{
+			if (Site.Bounds.ExpandBy(Grow).Intersect(Box))
+			{
+				Out.Add(&Site);
+			}
+		}
+		return Out;
+	}
+
+	/** The distance from a point to a segment, in double */
+	double SegmentDistance3D(const FVector& P, const FVector& A, const FVector& B)
+	{
+		const FVector AB = B - A;
+		const double T = FMath::Clamp(FVector::DotProduct(P - A, AB) / FMath::Max(AB.SizeSquared(), 1.0e-9), 0.0, 1.0);
+		return FVector::Distance(P, A + AB * T);
+	}
+
+	/**
+	 * The distance from a point to the nearest tube axis of a list of sites, in double. A site whose bounds grown by Reach
+	 * miss the point is skipped: its axis is farther than the radius plus Reach.
+	 */
+	double AxisDistance(const FSiteList& Sites, const FVector& P, double Reach)
+	{
+		double Best = TNumericLimits<double>::Max();
+		for (const FVoxelCaveEntranceSite* Site : Sites)
+		{
+			if (!Site->Bounds.ExpandBy(Reach).IsInsideOrOn(P))
+			{
+				continue;
+			}
+			for (int32 Index = 0; Index + 1 < Site->Points.Num(); ++Index)
+			{
+				Best = FMath::Min(Best, SegmentDistance3D(P, Site->Points[Index], Site->Points[Index + 1]));
+			}
+		}
+		return Best;
+	}
+
+	/** The chunks a site's tube, grown by a margin, reaches: the axis sampled every half voxel, a box of the margin about each sample */
+	void AddChunksAlong(const FVoxelCaveEntranceSite& Site, const FGrid& Grid, double Margin, TSet<FIntVector>& Out)
+	{
+		auto AddAround = [&](const FVector& Q)
+		{
+			const FIntVector Low = Grid.ChunkOfPosition(Q - FVector(Margin));
+			const FIntVector High = Grid.ChunkOfPosition(Q + FVector(Margin));
+			for (int32 Z = Low.Z; Z <= High.Z; ++Z)
+			{
+				for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+				{
+					for (int32 X = Low.X; X <= High.X; ++X)
+					{
+						Out.Add(FIntVector(X, Y, Z));
+					}
+				}
+			}
+		};
+		for (int32 Index = 0; Index + 1 < Site.Points.Num(); ++Index)
+		{
+			const FVector A = Site.Points[Index];
+			const FVector B = Site.Points[Index + 1];
+			const int32 Steps = FMath::Max(1, FMath::CeilToInt32((B - A).Size() / (0.5 * Grid.VoxelSize)));
+			for (int32 Step = 0; Step <= Steps; ++Step)
+			{
+				AddAround(FMath::Lerp(A, B, static_cast<double>(Step) / Steps));
+			}
+		}
+	}
+
+	/**
+	 * Generates chunks with a store on the request and without one, in parallel, the store's cells in each chunk's reach
+	 * computed first from a context.
+	 * @param Modify Applied to each request after it is made (both of a pair), or unbound
+	 * @param bWithout Whether the chunks without the store are made too
+	 */
+	void GeneratePairs(FStoreWorld& S, const TSharedPtr<FVoxelCaveEntrances>& Store, const FVoxelCaveEntranceContext& CellContext,
+		const TArray<FIntVector>& Coords, FChunks& OutWith, FChunks& OutWithout,
+		const TFunction<void(FVoxelNoiseGenerationRequest&)>& Modify = TFunction<void(FVoxelNoiseGenerationRequest&)>(), bool bWithout = true)
+	{
+		const FGrid Grid(S.Config());
+		for (const FIntVector& Coord : Coords)
+		{
+			EnsureCells(CellContext, *Store, Grid.ChunkBox(Coord));
+		}
+		const int32 Count = Coords.Num();
+		TArray<TArray<FVoxelData>> Results;
+		Results.SetNum(2 * Count);
+		ParallelFor(bWithout ? 2 * Count : Count, [&](int32 Index)
+		{
+			FVoxelNoiseGenerationRequest Request = MakeWorldRequest(S.Config(), Coords[Index % Count]);
+			if (Index < Count)
+			{
+				Request.CaveEntrances = Store;
+			}
+			if (Modify)
+			{
+				Modify(Request);
+			}
+			S.Generator.GenerateChunkCPU(Request, Results[Index]);
+		}, EParallelForFlags::Unbalanced);
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			OutWith.Add(Coords[Index], MoveTemp(Results[Index]));
+			if (bWithout)
+			{
+				OutWithout.Add(Coords[Index], MoveTemp(Results[Count + Index]));
+			}
+		}
+	}
+
+	/** A voxel of the generated chunks by its global index, or null when its chunk was not made */
+	const FVoxelData* VoxelAt(const FChunks& Chunks, const FGrid& Grid, const FIntVector& Global)
+	{
+		const FIntVector Chunk = Grid.ChunkOfVoxel(Global);
+		const TArray<FVoxelData>* Voxels = Chunks.Find(Chunk);
+		return Voxels ? &(*Voxels)[Grid.Index(Global - Chunk * Grid.ChunkSize)] : nullptr;
+	}
+
+	/** The chunk of a global voxel index and of each of its 8 corners' cell about a position, added to a set */
+	void AddCornerChunks(const FGrid& Grid, const FVector& P, TSet<FIntVector>& Out)
+	{
+		const FIntVector Base = Grid.Floor(P);
+		for (int32 Corner = 0; Corner < 8; ++Corner)
+		{
+			Out.Add(Grid.ChunkOfVoxel(Base + FIntVector(Corner & 1, (Corner >> 1) & 1, (Corner >> 2) & 1)));
+		}
+		Out.Add(Grid.ChunkOfVoxel(Grid.Nearest(P)));
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceCarveTest,
+	"VoxelWorlds.Generation.CaveEntrances.Carve",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceCarveTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	const TArray<FCellRef> Cells = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
+	StoreAll(*S.Store, Cells);
+	TestEqual(TEXT("the store holds the window's cells"), S.Store->NumCells(), Cells.Num());
+	TestTrue(TEXT("the store's size counts its cells"), S.Store->GetAllocatedSize() > static_cast<SIZE_T>(Cells.Num()) * sizeof(FVoxelCaveEntranceCell));
+
+	// A cell computed again and stored is not kept: the first is returned
+	{
+		const TSharedRef<const FVoxelCaveEntranceCell> Again = FVoxelCaveEntrances::ComputeCell(S.Context, Cells[0]->Cell);
+		const TSharedRef<const FVoxelCaveEntranceCell> Kept = S.Store->StoreCell(Again);
+		TestTrue(TEXT("storing a cell twice keeps the first"), &Kept.Get() == Cells[0].Get());
+		TestEqual(TEXT("... and adds no cell"), S.Store->NumCells(), Cells.Num());
+	}
+
+	const FSiteList Sites = FirstSites(Cells, MinSites);
+	if (Sites.Num() < MinSites)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites.Num()));
+		return false;
+	}
+	const FGrid Grid(S.Config());
+	const double R = S.R();
+	const double V = S.V();
+	FFailures Failures(*this);
+	int64 Inner = 0;
+	int64 Outer = 0;
+	int64 Carved = 0;
+	int32 Chunks = 0;
+	for (const FVoxelCaveEntranceSite* Site : Sites)
+	{
+		TSet<FIntVector> Set;
+		AddChunksAlong(*Site, Grid, R + 2.0 * V, Set);
+		const TArray<FIntVector> Coords = Set.Array();
+		FChunks With;
+		FChunks Without;
+		GeneratePairs(S, S.Store, S.Context, Coords, With, Without);
+		const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
+		Chunks += Coords.Num();
+		const FString Label = FString::Printf(TEXT("site of cell (%d, %d)"), Site->Cell.X, Site->Cell.Y);
+		for (const FIntVector& Coord : Coords)
+		{
+			const TArray<FVoxelData>& A = With[Coord];
+			const TArray<FVoxelData>& B = Without[Coord];
+			const FSiteList Near = SitesNear(All, Grid.ChunkBox(Coord), 3.0 * V);
+			for (int32 Z = 0; Z < Grid.ChunkSize; ++Z)
+			{
+				for (int32 Y = 0; Y < Grid.ChunkSize; ++Y)
+				{
+					for (int32 X = 0; X < Grid.ChunkSize; ++X)
+					{
+						const FIntVector Local(X, Y, Z);
+						const int32 Index = Grid.Index(Local);
+						const FVector P = Grid.Position(Coord, Local);
+						const double D = AxisDistance(Near, P, 3.0 * V);
+						if (D < R - V)
+						{
+							++Inner;
+							if (A[Index].IsSolid())
+							{
+								Failures.Add(FString::Printf(TEXT("%s: chunk %s voxel %s, %.1f from the axis, is solid (density %d)"), *Label,
+									*Coord.ToString(), *Local.ToString(), D, A[Index].Density));
+							}
+						}
+						else if (D > R + 2.0 * V)
+						{
+							++Outer;
+							if (FMemory::Memcmp(&A[Index], &B[Index], sizeof(FVoxelData)) != 0)
+							{
+								Failures.Add(FString::Printf(TEXT("%s: chunk %s voxel %s, %.1f from the axis, differs from the chunk without the store (%d %d %d %d against %d %d %d %d)"),
+									*Label, *Coord.ToString(), *Local.ToString(), D, A[Index].MaterialID, A[Index].Density, A[Index].BiomeID, A[Index].Metadata,
+									B[Index].MaterialID, B[Index].Density, B[Index].BiomeID, B[Index].Metadata));
+							}
+						}
+						Carved += (B[Index].IsSolid() && !A[Index].IsSolid()) ? 1 : 0;
+					}
+				}
+			}
+		}
+
+		// The mouth is open: the voxel at the first point and the one a voxel above it
+		const FIntVector Mouth = Grid.Nearest(Site->Points[0]);
+		for (const FIntVector& Global : { Mouth, Mouth + FIntVector(0, 0, 1) })
+		{
+			const FVoxelData* Voxel = VoxelAt(With, Grid, Global);
+			Failures.Expect(Voxel && !Voxel->IsSolid(), FString::Printf(TEXT("%s: the mouth's voxel %s is not open"), *Label, *Global.ToString()));
+		}
+	}
+	AddInfo(FString::Printf(TEXT("Carve: %d sites, %d chunks; %lld voxels within R - V of an axis, %lld farther than R + 2V; %lld voxels carved by the tubes"),
+		Sites.Num(), Chunks, Inner, Outer, Carved));
+	TestTrue(TEXT("voxels well inside the tubes were looked at"), Inner > 0);
+	TestTrue(TEXT("the tubes carve rock"), Carved > 0);
+	TestEqual(TEXT("voxels off the carve's rule"), Failures.Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceReachesCaveTest,
+	"VoxelWorlds.Generation.CaveEntrances.ReachesCave",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	const TArray<FCellRef> Cells = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
+	StoreAll(*S.Store, Cells);
+	const FSiteList Sites = FirstSites(Cells, Cells.Num());
+	if (Sites.Num() < MinSites)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites.Num()));
+		return false;
+	}
+	const FGrid Grid(S.Config());
+	FFailures Failures(*this);
+	int32 Open = 0;
+	int32 StepSolid = 0;
+	int32 StepNearestSolid = 0;
+	int32 StepFieldSolid = 0;
+	int32 StepAsked = 0;
+	int32 CaveWithout = 0;
+	int32 CaveWithinRadius = 0;
+	constexpr int32 Batch = 24;
+	for (int32 First = 0; First < Sites.Num(); First += Batch)
+	{
+		const int32 Last = FMath::Min(First + Batch, Sites.Num());
+		TSet<FIntVector> Set;
+		for (int32 Index = First; Index < Last; ++Index)
+		{
+			const FVoxelCaveEntranceSite& Site = *Sites[Index];
+			const FIntVector Nearest = Grid.Nearest(Site.Arrival);
+			for (int32 Neighbour = 0; Neighbour < 27; ++Neighbour)
+			{
+				Set.Add(Grid.ChunkOfVoxel(Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1)));
+			}
+			AddCornerChunks(Grid, Site.Arrival, Set);
+			AddCornerChunks(Grid, Site.Points[Site.Points.Num() - 2], Set);
+		}
+		FChunks With;
+		FChunks Without;
+		GeneratePairs(S, S.Store, S.Context, Set.Array(), With, Without);
+		for (int32 Index = First; Index < Last; ++Index)
+		{
+			const FVoxelCaveEntranceSite& Site = *Sites[Index];
+			const FString Label = FString::Printf(TEXT("site of cell (%d, %d)"), Site.Cell.X, Site.Cell.Y);
+			// The arrival's 8 corners with the store: the nearest voxel is one of them
+			const FIntVector Base = Grid.Floor(Site.Arrival);
+			bool bAirWith = false;
+			for (int32 Corner = 0; Corner < 8; ++Corner)
+			{
+				bAirWith |= !VoxelAt(With, Grid, Base + FIntVector(Corner & 1, (Corner >> 1) & 1, (Corner >> 2) & 1))->IsSolid();
+			}
+			// Without it, the arrival's neighbourhood: its nearest voxel and the 26 about it
+			const FIntVector Nearest = Grid.Nearest(Site.Arrival);
+			bool bAirWithout = false;
+			for (int32 Neighbour = 0; Neighbour < 27; ++Neighbour)
+			{
+				bAirWithout |= !VoxelAt(Without, Grid, Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1))->IsSolid();
+			}
+			Open += bAirWith ? 1 : 0;
+			CaveWithout += bAirWithout ? 1 : 0;
+			Failures.Expect(bAirWith, FString::Printf(TEXT("%s: the arrival (%.0f, %.0f, %.0f) is closed in its chunk"), *Label, Site.Arrival.X, Site.Arrival.Y, Site.Arrival.Z));
+			if (!bAirWithout)
+			{
+				// What the rule saw at the arrival, and how far the nearest air of the chunk without the store lies
+				const FVoxelData Point = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, S.Context.Caves,
+					S.Context.Water, S.Context.bEnableBiomes);
+				const FVoxelData Rock = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, nullptr,
+					S.Context.Water, S.Context.bEnableBiomes);
+				FChunks Wide;
+				FChunks Unused;
+				TSet<FIntVector> WideSet;
+				for (int32 Neighbour = 0; Neighbour < 729; ++Neighbour)
+				{
+					WideSet.Add(Grid.ChunkOfVoxel(Nearest + FIntVector(Neighbour % 9 - 4, (Neighbour / 9) % 9 - 4, Neighbour / 81 - 4)));
+				}
+				GeneratePairs(S, S.Store, S.Context, WideSet.Array(), Unused, Wide);
+				// The arrival on a cave's wall (the rule read air at the point, the grid holds rock about it): the tunnel reaches
+				// the cave when the cave's air in the chunk lies within the tube's radius of the arrival
+				double Air = -1.0;
+				for (int32 Neighbour = 0; Neighbour < 729; ++Neighbour)
+				{
+					const FIntVector Global = Nearest + FIntVector(Neighbour % 9 - 4, (Neighbour / 9) % 9 - 4, Neighbour / 81 - 4);
+					const double Distance = FVector::Dist(Grid.Origin + FVector(Global) * Grid.VoxelSize, Site.Arrival);
+					if (!VoxelAt(Wide, Grid, Global)->IsSolid() && (Air < 0.0 || Distance < Air))
+					{
+						Air = Distance;
+					}
+				}
+				if (Air >= 0.0 && Air <= S.R())
+				{
+					++CaveWithinRadius;
+				}
+				else
+				{
+					Failures.Add(FString::Printf(TEXT("%s: without the store no cave air within the tube's radius of the arrival (the point's density with the caves %d, without %d; the nearest air within 4 voxels %.0f away, -1 none)"),
+						*Label, Point.Density, Rock.Density, Air));
+				}
+				AddInfo(FString::Printf(TEXT("ReachesCave: %s: the arrival on the cave's wall (the point's density with the caves %d, without %d); the cave's nearest air in the chunk %.0f from it, the tube's radius %.0f"),
+					*Label, Point.Density, Rock.Density, Air, S.R()));
+			}
+			// The step before the arrival, where the walk was still in rock (the lifted mouth is no step). The rule reads the
+			// step's point; the chunk holds the grid about it, and a step within a voxel of the cave's wall can have air at its
+			// nearest voxel: the chunk holds rock there when one of its 8 corners is solid. The nearest voxel and the corners'
+			// densities interpolated at the step are counted too.
+			if (Site.Points.Num() > 2)
+			{
+				++StepAsked;
+				const FVector Step = Site.Points[Site.Points.Num() - 2];
+				const FIntVector StepBase = Grid.Floor(Step);
+				const FVector Fraction = (Step - Grid.Origin) / Grid.VoxelSize - FVector(StepBase);
+				double Field = 0.0;
+				bool bRock = false;
+				for (int32 Corner = 0; Corner < 8; ++Corner)
+				{
+					const FIntVector Offset(Corner & 1, (Corner >> 1) & 1, (Corner >> 2) & 1);
+					const FVoxelData& Voxel = *VoxelAt(Without, Grid, StepBase + Offset);
+					const double Weight = (Offset.X ? Fraction.X : 1.0 - Fraction.X) * (Offset.Y ? Fraction.Y : 1.0 - Fraction.Y) * (Offset.Z ? Fraction.Z : 1.0 - Fraction.Z);
+					Field += Weight * Voxel.Density;
+					bRock |= Voxel.IsSolid();
+				}
+				StepNearestSolid += VoxelAt(Without, Grid, Grid.Nearest(Step))->IsSolid() ? 1 : 0;
+				StepFieldSolid += Field >= VOXEL_SURFACE_THRESHOLD ? 1 : 0;
+				StepSolid += bRock ? 1 : 0;
+				if (!bRock)
+				{
+					const FVoxelData Point = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Step, S.V(), S.Context.Noise, nullptr, S.Context.Caves,
+						S.Context.Water, S.Context.bEnableBiomes);
+					Failures.Add(FString::Printf(TEXT("%s: without the store the step before the arrival has no rock on its corners (field %.1f; the point itself %d)"),
+						*Label, Field, Point.Density));
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("ReachesCave: %d sites; arrival open with the store %d; air in the arrival's neighbourhood without it %d (and %d more within the tube's radius); the step before the arrival without it: rock on its corners %d, its nearest voxel solid %d, its interpolated field solid %d, of %d"),
+		Sites.Num(), Open, CaveWithout, CaveWithinRadius, StepSolid, StepNearestSolid, StepFieldSolid, StepAsked));
+	TestEqual(TEXT("sites whose tunnel does not reach its cave in the chunks"), Failures.Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceDryTest,
+	"VoxelWorlds.Generation.CaveEntrances.Dry",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceDryTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	const double R = S.R();
+	const double V = S.V();
+
+	// The sea level that puts the most tunnels of the window (at the world's own sea) partly under it with their mouths
+	// over it by the margin: each site allows the levels from its arrival plus two radii to its mouth less 400
+	const TArray<FCellRef> Natural = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
+	TArray<TPair<double, int32>> Events;
+	for (const FCellRef& Cell : Natural)
+	{
+		if (Cell->bHasSite && Cell->Site.Arrival.Z + 2.0 * R < Cell->Site.Mouth.Z - 400.0)
+		{
+			Events.Add({ Cell->Site.Arrival.Z + 2.0 * R, 1 });
+			Events.Add({ Cell->Site.Mouth.Z - 400.0, -1 });
+		}
+	}
+	Events.Sort([](const TPair<double, int32>& A, const TPair<double, int32>& B) { return A.Key < B.Key || (A.Key == B.Key && A.Value > B.Value); });
+	double Level = 0.0;
+	int32 Best = 0;
+	int32 Running = 0;
+	for (const TPair<double, int32>& Event : Events)
+	{
+		Running += Event.Value;
+		if (Running > Best)
+		{
+			Best = Running;
+			Level = Event.Key;
+		}
+	}
+
+	// The cells computed again under the raised sea, the chunks made with it
+	const FVoxelCaveEntranceContext Raised = MakeEntranceContext(S.Config(), FVoxelConditioning(), FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(Level)));
+	const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(S.Config());
+	const TArray<FCellRef> Cells = ComputeWindow(Raised, WindowMin, WindowCells, WindowCells);
+	StoreAll(*Store, Cells);
+	const float WaterLevel = static_cast<float>(Level);
+	const TFunction<void(FVoxelNoiseGenerationRequest&)> Sea = [WaterLevel](FVoxelNoiseGenerationRequest& Request)
+	{
+		Request.bEnableWaterLevel = true;
+		Request.WaterLevel = WaterLevel;
+	};
+
+	const FGrid Grid(S.Config());
+	FFailures Failures(*this);
+	int32 SitesUnder = 0;
+	int32 ChunksUnder = 0;
+	int64 TubeUnder = 0;
+	int64 WaterWithout = 0;
+	int64 Compared = 0;
+	for (const FCellRef& Cell : Cells)
+	{
+		if (!Cell->bHasSite)
+		{
+			continue;
+		}
+		const FVoxelCaveEntranceSite& Site = Cell->Site;
+		Failures.Expect(Site.Mouth.Z >= Level + VoxelCaveEntranceRules::WaterMargin, FString::Printf(TEXT("cell (%d, %d): the mouth %.0f is not over the raised sea %.0f"),
+			Site.Cell.X, Site.Cell.Y, Site.Mouth.Z, Level));
+		if (Site.Bounds.Min.Z + R >= Level)
+		{
+			continue;
+		}
+		// The chunks the tube reaches that lie at or under the water level
+		TSet<FIntVector> Set;
+		AddChunksAlong(Site, Grid, R + 2.0 * V, Set);
+		TArray<FIntVector> Coords;
+		for (const FIntVector& Coord : Set)
+		{
+			if (Grid.ChunkOrigin(Coord).Z <= Level)
+			{
+				Coords.Add(Coord);
+			}
+		}
+		FChunks With;
+		FChunks Without;
+		GeneratePairs(S, Store, Raised, Coords, With, Without, Sea);
+		const TArray<FVoxelCaveEntranceSite> All = AllSites(*Store);
+		int64 SiteUnder = 0;
+		for (const FIntVector& Coord : Coords)
+		{
+			const TArray<FVoxelData>& A = With[Coord];
+			const TArray<FVoxelData>& B = Without[Coord];
+			const FSiteList Near = SitesNear(All, Grid.ChunkBox(Coord), 3.0 * V);
+			int64 ChunkUnder = 0;
+			for (int32 Z = 0; Z < Grid.ChunkSize; ++Z)
+			{
+				for (int32 Y = 0; Y < Grid.ChunkSize; ++Y)
+				{
+					for (int32 X = 0; X < Grid.ChunkSize; ++X)
+					{
+						const FIntVector Local(X, Y, Z);
+						const int32 Index = Grid.Index(Local);
+						const FVector P = Grid.Position(Coord, Local);
+						const double D = AxisDistance(Near, P, 3.0 * V);
+						WaterWithout += B[Index].HasWaterFlag() ? 1 : 0;
+						if (D < R)
+						{
+							ChunkUnder += P.Z < Level ? 1 : 0;
+							if (A[Index].HasWaterFlag())
+							{
+								Failures.Add(FString::Printf(TEXT("cell (%d, %d): chunk %s voxel %s, %.1f from the axis, holds water"),
+									Site.Cell.X, Site.Cell.Y, *Coord.ToString(), *Local.ToString(), D));
+							}
+						}
+						else if (D > R + 2.0 * V)
+						{
+							++Compared;
+							if (A[Index].HasWaterFlag() != B[Index].HasWaterFlag())
+							{
+								Failures.Add(FString::Printf(TEXT("cell (%d, %d): chunk %s voxel %s, %.1f from the axis, has water %d with the store and %d without"),
+									Site.Cell.X, Site.Cell.Y, *Coord.ToString(), *Local.ToString(), D, A[Index].HasWaterFlag(), B[Index].HasWaterFlag()));
+							}
+						}
+					}
+				}
+			}
+			ChunksUnder += ChunkUnder > 0 ? 1 : 0;
+			SiteUnder += ChunkUnder;
+		}
+		SitesUnder += SiteUnder > 0 ? 1 : 0;
+		TubeUnder += SiteUnder;
+	}
+	AddInfo(FString::Printf(TEXT("Dry: the sea raised to %.0f (the world's at %.0f; %d sites of the natural window fit it); %d sites' tubes cross %d chunks under the level (%lld tube voxels under it); %lld voxels compared away from the tubes, %lld with water without the store"),
+		Level, S.Config().WaterLevel, Best, SitesUnder, ChunksUnder, TubeUnder, Compared, WaterWithout));
+	TestTrue(TEXT("at least 3 sites' tunnels cross chunks under the water level"), SitesUnder >= 3);
+	TestEqual(TEXT("tube voxels holding water, or water moved away from the tubes"), Failures.Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceWallMaterialTest,
+	"VoxelWorlds.Generation.CaveEntrances.WallMaterial",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceWallMaterialTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	const TArray<FCellRef> Cells = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
+	StoreAll(*S.Store, Cells);
+	const FSiteList Sites = FirstSites(Cells, MinSites);
+	if (Sites.Num() < MinSites)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites.Num()));
+		return false;
+	}
+	UVoxelCaveConfiguration* Caves = S.World.Config->CaveConfiguration;
+	const uint8 WallID = 201;
+	const FGrid Grid(S.Config());
+	const double R = S.R();
+	const double V = S.V();
+	FFailures Failures(*this);
+	int64 Wall = 0;
+	int64 WallAtMouths = 0;
+	int32 MouthsWithWall = 0;
+	int64 OffCompared = 0;
+	for (const FVoxelCaveEntranceSite* Site : Sites)
+	{
+		TSet<FIntVector> Set;
+		AddChunksAlong(*Site, Grid, R + 2.0 * V, Set);
+		const TArray<FIntVector> Coords = Set.Array();
+		const FString Label = FString::Printf(TEXT("site of cell (%d, %d)"), Site->Cell.X, Site->Cell.Y);
+
+		// Off: no material differs from the chunk without the store
+		Caves->bOverrideCaveWallMaterial = false;
+		{
+			FChunks With;
+			FChunks Without;
+			GeneratePairs(S, S.Store, S.Context, Coords, With, Without);
+			for (const FIntVector& Coord : Coords)
+			{
+				const TArray<FVoxelData>& A = With[Coord];
+				const TArray<FVoxelData>& B = Without[Coord];
+				for (int32 Index = 0; Index < A.Num(); ++Index)
+				{
+					++OffCompared;
+					if (A[Index].MaterialID != B[Index].MaterialID)
+					{
+						Failures.Add(FString::Printf(TEXT("%s: off, chunk %s voxel %d's material %d is not %d"), *Label, *Coord.ToString(), Index,
+							A[Index].MaterialID, B[Index].MaterialID));
+					}
+				}
+			}
+		}
+
+		// On: every solid voxel within 1.5 voxels of the tube takes the wall material
+		Caves->bOverrideCaveWallMaterial = true;
+		Caves->CaveWallMaterialID = WallID;
+		{
+			FChunks With;
+			FChunks Unused;
+			GeneratePairs(S, S.Store, S.Context, Coords, With, Unused, TFunction<void(FVoxelNoiseGenerationRequest&)>(), false);
+			const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
+			int64 SiteMouth = 0;
+			for (const FIntVector& Coord : Coords)
+			{
+				const TArray<FVoxelData>& A = With[Coord];
+				const FSiteList Near = SitesNear(All, Grid.ChunkBox(Coord), 3.0 * V);
+				for (int32 Z = 0; Z < Grid.ChunkSize; ++Z)
+				{
+					for (int32 Y = 0; Y < Grid.ChunkSize; ++Y)
+					{
+						for (int32 X = 0; X < Grid.ChunkSize; ++X)
+						{
+							const FIntVector Local(X, Y, Z);
+							const int32 Index = Grid.Index(Local);
+							const FVector P = Grid.Position(Coord, Local);
+							const double D = AxisDistance(Near, P, 3.0 * V);
+							// Half a unit off the band's edge: the carve's single precision distance and this double one agree to far less
+							if (!A[Index].IsSolid() || D - R >= 1.5 * V - 0.5)
+							{
+								continue;
+							}
+							++Wall;
+							const bool bMouth = FVector::Distance(P, Site->Points[0]) < R + 2.0 * V;
+							SiteMouth += bMouth ? 1 : 0;
+							if (A[Index].MaterialID != WallID)
+							{
+								Failures.Add(FString::Printf(TEXT("%s: chunk %s voxel %s, %.1f from the tube%s, has material %d"), *Label,
+									*Coord.ToString(), *Local.ToString(), D - R, bMouth ? TEXT(" at the mouth") : TEXT(""), A[Index].MaterialID));
+							}
+						}
+					}
+				}
+			}
+			WallAtMouths += SiteMouth;
+			MouthsWithWall += SiteMouth > 0 ? 1 : 0;
+		}
+	}
+	Caves->bOverrideCaveWallMaterial = false;
+	AddInfo(FString::Printf(TEXT("WallMaterial: %d sites; %lld solid voxels within 1.5 voxels of a tube, %lld of them at %d mouths; %lld voxels compared with the override off"),
+		Sites.Num(), Wall, WallAtMouths, MouthsWithWall, OffCompared));
+	TestTrue(TEXT("solid voxels lie in the wall band"), Wall > 0);
+	TestTrue(TEXT("the wall band reaches the mouths"), MouthsWithWall > 0);
+	TestEqual(TEXT("voxels off the wall material's rule"), Failures.Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceBorderTest,
+	"VoxelWorlds.Generation.CaveEntrances.Border",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceBorderTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	const TArray<FCellRef> Cells = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
+	StoreAll(*S.Store, Cells);
+	const FGrid Grid(S.Config());
+	const double R = S.R();
+	const double V = S.V();
+
+	// Segments whose two points lie in chunks that share a face: one segment a site, the first in its walk, 10 in all
+	struct FCrossing
+	{
+		const FVoxelCaveEntranceSite* Site;
+		FIntVector Low;
+		int32 Axis;
+	};
+	TArray<FCrossing> Crossings;
+	for (const FCellRef& Cell : Cells)
+	{
+		if (Crossings.Num() >= 10)
+		{
+			break;
+		}
+		if (!Cell->bHasSite)
+		{
+			continue;
+		}
+		const TArray<FVector>& P = Cell->Site.Points;
+		for (int32 Index = 1; Index + 1 < P.Num(); ++Index)
+		{
+			const FIntVector A = Grid.ChunkOfPosition(P[Index]);
+			const FIntVector B = Grid.ChunkOfPosition(P[Index + 1]);
+			const FIntVector Delta = B - A;
+			const int32 Moved = (Delta.X != 0) + (Delta.Y != 0) + (Delta.Z != 0);
+			if (Moved == 1 && FMath::Abs(Delta.X + Delta.Y + Delta.Z) == 1)
+			{
+				const int32 Axis = Delta.X != 0 ? 0 : (Delta.Y != 0 ? 1 : 2);
+				Crossings.Add({ &Cell->Site, (Delta.X + Delta.Y + Delta.Z) > 0 ? A : B, Axis });
+				break;
+			}
+		}
+	}
+	if (Crossings.Num() < 10)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d segments crossing a chunk's face"), Crossings.Num()));
+		return false;
+	}
+
+	FFailures Failures(*this);
+	int64 Checked = 0;
+	int64 PairsInside = 0;
+	int64 Carved = 0;
+	for (const FCrossing& Crossing : Crossings)
+	{
+		FIntVector Step(0, 0, 0);
+		Step[Crossing.Axis] = 1;
+		const FIntVector High = Crossing.Low + Step;
+		FChunks With;
+		FChunks Without;
+		GeneratePairs(S, S.Store, S.Context, { Crossing.Low, High }, With, Without);
+		const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
+		const FSiteList Near = SitesNear(All, Grid.ChunkBox(Crossing.Low) + Grid.ChunkBox(High), 3.0 * V);
+		const FString Label = FString::Printf(TEXT("site of cell (%d, %d), face %s / %s"), Crossing.Site->Cell.X, Crossing.Site->Cell.Y, *Crossing.Low.ToString(), *High.ToString());
+		const int32 U = (Crossing.Axis + 1) % 3;
+		const int32 W = (Crossing.Axis + 2) % 3;
+		for (int32 J = 0; J < Grid.ChunkSize; ++J)
+		{
+			for (int32 I = 0; I < Grid.ChunkSize; ++I)
+			{
+				// The low chunk's last layer and the high chunk's first, facing each other
+				FIntVector LowLocal(0, 0, 0);
+				LowLocal[Crossing.Axis] = Grid.ChunkSize - 1;
+				LowLocal[U] = I;
+				LowLocal[W] = J;
+				FIntVector HighLocal = LowLocal;
+				HighLocal[Crossing.Axis] = 0;
+				double Distances[2];
+				bool bAir[2];
+				const FIntVector Chunks[2] = { Crossing.Low, High };
+				const FIntVector Locals[2] = { LowLocal, HighLocal };
+				for (int32 Side = 0; Side < 2; ++Side)
+				{
+					const int32 Index = Grid.Index(Locals[Side]);
+					const FVoxelData& A = With[Chunks[Side]][Index];
+					const FVoxelData& B = Without[Chunks[Side]][Index];
+					const double D = AxisDistance(Near, Grid.Position(Chunks[Side], Locals[Side]), 3.0 * V);
+					Distances[Side] = D;
+					bAir[Side] = !A.IsSolid();
+					if (D > R + 2.0 * V)
+					{
+						continue;
+					}
+					// The tube's formula from the axis' distance: the lesser of the density without the store and the tube's within two voxels
+					++Checked;
+					const double Distance = D - R;
+					const int32 Expected = Distance < 2.0 * V
+						? FMath::Min(static_cast<int32>(B.Density), static_cast<int32>(FInfinitePlaneWorldMode::SignedDistanceToDensity(static_cast<float>(Distance), S.V())))
+						: static_cast<int32>(B.Density);
+					Carved += A.Density < B.Density ? 1 : 0;
+					if (FMath::Abs(static_cast<int32>(A.Density) - Expected) > 1)
+					{
+						Failures.Add(FString::Printf(TEXT("%s: chunk %s voxel %s, %.2f from the tube, density %d where the tube gives %d"),
+							*Label, *Chunks[Side].ToString(), *Locals[Side].ToString(), Distance, A.Density, Expected));
+					}
+				}
+				if (Distances[0] < R - V && Distances[1] < R - V)
+				{
+					++PairsInside;
+					if (!bAir[0] || !bAir[1])
+					{
+						Failures.Add(FString::Printf(TEXT("%s: at (%d, %d) a voxel well inside the tube is solid across the face (%d, %d)"), *Label, I, J,
+							bAir[0], bAir[1]));
+					}
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("Border: %d segments crossing a face; %lld facing voxels within R + 2V of an axis checked, %lld carved; %lld facing pairs well inside a tube"),
+		Crossings.Num(), Checked, Carved, PairsInside));
+	TestTrue(TEXT("pairs well inside a tube were looked at"), PairsInside > 0);
+	TestEqual(TEXT("facing voxels off the tube's formula"), Failures.Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceReaderTest,
+	"VoxelWorlds.Generation.CaveEntrances.Reader",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceReaderTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	const TArray<FCellRef> Cells = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
+	StoreAll(*S.Store, Cells);
+	const FSiteList Tunnels = FirstSites(Cells, 10);
+	if (Tunnels.Num() < 10)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d tunnels in the window"), Tunnels.Num()));
+		return false;
+	}
+	const FGrid Grid(S.Config());
+	const double R = S.R();
+	const double V = S.V();
+
+	// 2,000 points within R + 3V of the tunnels' axes, seeded; each read at its nearest voxel
+	FRandomStream Random(9182);
+	TArray<FIntVector> Points;
+	TSet<FIntVector> Set;
+	for (int32 Index = 0; Index < 2000; ++Index)
+	{
+		const FVoxelCaveEntranceSite& Site = *Tunnels[Index % Tunnels.Num()];
+		const int32 Segment = Random.RandRange(0, Site.Points.Num() - 2);
+		const FVector OnAxis = FMath::Lerp(Site.Points[Segment], Site.Points[Segment + 1], static_cast<double>(Random.FRand()));
+		const FVector Point = OnAxis + Random.GetUnitVector() * (Random.FRand() * (R + 3.0 * V));
+		const FIntVector Global = Grid.Nearest(Point);
+		Points.Add(Global);
+		Set.Add(Grid.ChunkOfVoxel(Global));
+	}
+	FChunks With;
+	FChunks Without;
+	GeneratePairs(S, S.Store, S.Context, Set.Array(), With, Without);
+	const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
+	const IVoxelWorldMode& Mode = *S.Context.WorldMode;
+	const FVoxelWaterLevels Water = FVoxelWaterLevels::FromConfig(S.Config());
+
+	FFailures Failures(*this);
+	int32 Compared = 0;
+	int32 NearWall = 0;
+	int32 NearThreshold = 0;
+	int32 InTube = 0;
+	int32 Today = 0;
+	for (const FIntVector& Global : Points)
+	{
+		const FIntVector Chunk = Grid.ChunkOfVoxel(Global);
+		const FIntVector Local = Global - Chunk * Grid.ChunkSize;
+		const FVector P = Grid.Position(Chunk, Local);
+		const FVoxelData& A = With[Chunk][Grid.Index(Local)];
+		const FVoxelData& B = Without[Chunk][Grid.Index(Local)];
+
+		// Without the store: the function as it was (the argument left out), solid where the chunk without the store is
+		const FVoxelData Plain = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, S.V(), S.Context.Noise, nullptr, S.Context.Caves, Water, S.Context.bEnableBiomes, 0);
+		const FVoxelData NoStore = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, S.V(), S.Context.Noise, nullptr, S.Context.Caves, Water, S.Context.bEnableBiomes, 0,
+			nullptr, 0.0f, nullptr);
+		Today += FMemory::Memcmp(&Plain, &NoStore, sizeof(FVoxelData)) == 0 ? 1 : 0;
+
+		const double Distance = AxisDistance(SitesNear(All, FBox(P, P), 3.0 * V), P, 3.0 * V) - R;
+		if (FMath::Abs(Distance) < 0.5 * V)
+		{
+			++NearWall;
+			continue;
+		}
+		// Away from the threshold's own rounding, as the other readers' tests compare
+		if (FMath::Abs(static_cast<int32>(A.Density) - static_cast<int32>(VOXEL_SURFACE_THRESHOLD)) <= 6
+			|| FMath::Abs(static_cast<int32>(B.Density) - static_cast<int32>(VOXEL_SURFACE_THRESHOLD)) <= 6)
+		{
+			++NearThreshold;
+			continue;
+		}
+		++Compared;
+		InTube += Distance < 0.0 ? 1 : 0;
+		const FVoxelData Read = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, S.V(), S.Context.Noise, nullptr, S.Context.Caves, Water, S.Context.bEnableBiomes, 0,
+			nullptr, 0.0f, S.Store.Get());
+		Failures.Expect(Read.IsSolid() == A.IsSolid(), FString::Printf(TEXT("voxel %s, %.1f from the tube: the reader with the store is solid %d, the chunk %d"),
+			*Global.ToString(), Distance, Read.IsSolid(), A.IsSolid()));
+		Failures.Expect(NoStore.IsSolid() == B.IsSolid(), FString::Printf(TEXT("voxel %s, %.1f from the tube: the reader without the store is solid %d, the chunk without it %d"),
+			*Global.ToString(), Distance, NoStore.IsSolid(), B.IsSolid()));
+	}
+	AddInfo(FString::Printf(TEXT("Reader: %d points near %d tunnels; %d compared (%d inside a tube), %d within half a voxel of a wall and %d at the threshold left out; %d of %d read without the store as the function's own default"),
+		Points.Num(), Tunnels.Num(), Compared, InTube, NearWall, NearThreshold, Today, Points.Num()));
+	TestTrue(TEXT("points inside the tubes were compared"), InTube > 0);
+	TestEqual(TEXT("without the store the reader is the function as it was"), Today, Points.Num());
+	TestEqual(TEXT("points where the reader and the chunk differ"), Failures.Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceOffTest,
+	"VoxelWorlds.Generation.CaveEntrances.Off",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceOffTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	// The chunks along three tunnels of the window, where a store with sites would carve
+	const TArray<FCellRef> Cells = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
+	const FSiteList Sites = FirstSites(Cells, 3);
+	if (Sites.Num() < 3)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites.Num()));
+		return false;
+	}
+	const FGrid Grid(S.Config());
+	TSet<FIntVector> Set;
+	for (const FVoxelCaveEntranceSite* Site : Sites)
+	{
+		AddChunksAlong(*Site, Grid, S.R() + 2.0 * S.V(), Set);
+	}
+	const TArray<FIntVector> Coords = Set.Array();
+
+	// A store whose cells come from a probability of 0: every cell in reach stored, none with a site
+	FVoxelCaveEntranceContext Empty = S.Context;
+	Empty.Settings.Probability = 0.0f;
+	FChunks With;
+	FChunks Without;
+	GeneratePairs(S, S.Store, Empty, Coords, With, Without);
+	int32 Differ = 0;
+	int32 Rows = 0;
+	for (const FIntVector& Coord : Coords)
+	{
+		FVoxelNoiseGenerationRequest Request = MakeWorldRequest(S.Config(), Coord);
+		Request.CaveEntrances = S.Store;
+		TestTrue(FString::Printf(TEXT("chunk %s: its cells are stored"), *Coord.ToString()), S.Store->AreCellsReady(Grid.ChunkBox(Coord)));
+		FVoxelChunkEntranceSegments Segments;
+		FVoxelChunkEntranceSegments::Build(Request, Segments);
+		Rows += Segments.Num();
+		const TArray<FVoxelData>& A = With[Coord];
+		const TArray<FVoxelData>& B = Without[Coord];
+		Differ += (A.Num() != B.Num() || FMemory::Memcmp(A.GetData(), B.GetData(), A.Num() * sizeof(FVoxelData)) != 0) ? 1 : 0;
+	}
+	TArray<FVoxelCaveEntranceSite> Listed;
+	S.Store->ListSites(FBox2D(FVector2D(-1.0e12), FVector2D(1.0e12)), Listed);
+	AddInfo(FString::Printf(TEXT("Off: %d chunks along %d tunnels; %d cells stored, %d sites, %d rows; %d chunks differ"), Coords.Num(), Sites.Num(), S.Store->NumCells(),
+		Listed.Num(), Rows, Differ));
+	TestTrue(TEXT("cells were stored"), S.Store->NumCells() > 0);
+	TestEqual(TEXT("no stored cell has a site"), Listed.Num(), 0);
+	TestEqual(TEXT("no chunk has a row"), Rows, 0);
+	TestEqual(TEXT("chunks that differ from the chunk with no store, in any byte"), Differ, 0);
+
+	// A request with no store builds no row
+	FVoxelChunkEntranceSegments None;
+	FVoxelChunkEntranceSegments::Build(MakeWorldRequest(S.Config(), Coords[0]), None);
+	TestEqual(TEXT("a request with no store has no row"), None.Num(), 0);
 	return true;
 }
 
