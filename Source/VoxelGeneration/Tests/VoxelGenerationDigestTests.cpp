@@ -24,7 +24,7 @@
 // then with the caves and the water), and an island and a plane with the valleys, a line and a zone (the plane also with
 // the caves, a sea and a lake) in the same chunks; and "regions", a plane with the fine continentalness bake, the erosion
 // field and the noise shape (T3); and "ravines", the valleys' plane with ravines on, the chunk at a ravine's floor
-// (T4b); and "entrances", the cave entrances' plane with its store, a chunk a tunnel crosses (T5). The first four's base
+// (T4b); and "entrances", the cave entrances' plane with its store, a chunk a tunnel crosses, carved with the tube. The first four's base
 // was recorded on the generator from before the heights were
 // worked out once per column: a suite run of a base build, compared with a change's run with `--tag=GenDigestExtra`.
 // ---------------------------------------------------------------------------

@@ -35,11 +35,12 @@
 // - Generation.CaveEntrances.Candidate0: with one candidate a site's mouth is the first candidate's hashed point.
 // - Generation.CaveEntrances.Carve: with the store on the request the CPU generator's chunks along 20 tunnels are air
 //   well inside the tube, the chunk without the store in all four bytes well outside it, and open at the mouth.
-// - Generation.CaveEntrances.ReachesCave: every site's arrival is open in its chunk, and is a cave without the tunnel.
-// - Generation.CaveEntrances.Dry: under a raised sea the tube's voxels carry no water after the fill, and the chunks
-//   without the store hold the water they held.
+// - Generation.CaveEntrances.ReachesCave: every site's arrival is cave air (the underground flag) without the tunnel, and
+//   with it a fill from the arrival through the tube's air reaches cave air beyond the tube.
+// - Generation.CaveEntrances.Dry: under a sea level the test chooses (the most tunnels partly under it) the tube's voxels
+//   carry no water after the fill, and the chunks without the store hold the water they held.
 // - Generation.CaveEntrances.WallMaterial: with the cave wall override every solid voxel within 1.5 voxels of the tube
-//   takes the wall material, at the mouth too; without it no material moves.
+//   takes the wall material, at the mouth too, and a solid voxel past the band keeps its own; without it no material moves.
 // - Generation.CaveEntrances.Border: at 10 segments crossing a chunk's face each chunk's facing layer is carved by the
 //   tube's formula, and voxels well inside the tube are air on both sides.
 // - Generation.CaveEntrances.Reader: the single-voxel reader with the store is solid where the chunk is, near 10 tunnels.
@@ -1746,6 +1747,13 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 	int32 StepAsked = 0;
 	int32 CaveWithout = 0;
 	int32 CaveWithinRadius = 0;
+	// The fill of the air the tube joins: its cap, and the sites by how much cave air beyond the tube they join
+	constexpr int32 FillCap = 4000;
+	int32 JoinedUnder50 = 0;
+	int32 JoinedUnder200 = 0;
+	int32 JoinedCapped = 0;
+	int64 JoinedTotal = 0;
+	TArray<FString> SmallJoins;
 	constexpr int32 Batch = 24;
 	for (int32 First = 0; First < Sites.Num(); First += Batch)
 	{
@@ -1769,23 +1777,130 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 		{
 			const FVoxelCaveEntranceSite& Site = *Sites[Index];
 			const FString Label = FString::Printf(TEXT("site of cell (%d, %d)"), Site.Cell.X, Site.Cell.Y);
-			// The arrival's 8 corners with the store: the nearest voxel is one of them
+			// The arrival's 8 corners with the store: the nearest voxel is one of them (the tube's own air; the fill below is
+			// what shows the tube opens into more than itself)
 			const FIntVector Base = Grid.Floor(Site.Arrival);
 			bool bAirWith = false;
 			for (int32 Corner = 0; Corner < 8; ++Corner)
 			{
 				bAirWith |= !VoxelAt(With, Grid, Base + FIntVector(Corner & 1, (Corner >> 1) & 1, (Corner >> 2) & 1))->IsSolid();
 			}
-			// Without it, the arrival's neighbourhood: its nearest voxel and the 26 about it
+			// Without it, cave air in the arrival's neighbourhood: its nearest voxel and the 26 about it, air carrying the
+			// underground flag (open air over a shallow arrival is not a cave)
 			const FIntVector Nearest = Grid.Nearest(Site.Arrival);
 			bool bAirWithout = false;
 			for (int32 Neighbour = 0; Neighbour < 27; ++Neighbour)
 			{
-				bAirWithout |= !VoxelAt(Without, Grid, Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1))->IsSolid();
+				const FVoxelData* Voxel = VoxelAt(Without, Grid, Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1));
+				bAirWithout |= !Voxel->IsSolid() && Voxel->HasUndergroundFlag();
 			}
 			Open += bAirWith ? 1 : 0;
 			CaveWithout += bAirWithout ? 1 : 0;
 			Failures.Expect(bAirWith, FString::Printf(TEXT("%s: the arrival (%.0f, %.0f, %.0f) is closed in its chunk"), *Label, Site.Arrival.X, Site.Arrival.Y, Site.Arrival.Z));
+
+			// With it, the air the tube joins: a 6-connected fill over the air of the arrival's chunk and the chunks that touch
+			// it, from the air voxel nearest the arrival, through the tube (within R + 2V of the axis) and cave air (the
+			// underground flag; open air outside the tube is not passed, so the fill cannot leave by the mouth). The tube opens
+			// into a cave when the fill reaches air farther than R + 2V from every segment of the axis.
+			if (bAirWith)
+			{
+				const double Tube = S.R() + 2.0 * S.V();
+				const FIntVector ArrivalChunk = Grid.ChunkOfVoxel(Nearest);
+				FChunks Extra;
+				FChunks Unused;
+				auto FillVoxel = [&](const FIntVector& Global) -> const FVoxelData*
+				{
+					const FIntVector Chunk = Grid.ChunkOfVoxel(Global);
+					const FIntVector Off = Chunk - ArrivalChunk;
+					if (FMath::Abs(Off.X) > 1 || FMath::Abs(Off.Y) > 1 || FMath::Abs(Off.Z) > 1)
+					{
+						return nullptr;
+					}
+					if (const FVoxelData* Voxel = VoxelAt(With, Grid, Global))
+					{
+						return Voxel;
+					}
+					if (!Extra.Contains(Chunk))
+					{
+						GeneratePairs(S, S.Store, S.Context, { Chunk }, Extra, Unused, TFunction<void(FVoxelNoiseGenerationRequest&)>(), false);
+					}
+					return VoxelAt(Extra, Grid, Global);
+				};
+				auto FromAxis = [&](const FIntVector& Global)
+				{
+					const FVector P = Grid.Origin + FVector(Global) * Grid.VoxelSize;
+					double Best = TNumericLimits<double>::Max();
+					for (int32 Point = 0; Point + 1 < Site.Points.Num(); ++Point)
+					{
+						Best = FMath::Min(Best, SegmentDistance3D(P, Site.Points[Point], Site.Points[Point + 1]));
+					}
+					return Best;
+				};
+				FIntVector Start = Nearest;
+				double StartDistance = -1.0;
+				for (int32 Neighbour = 0; Neighbour < 27; ++Neighbour)
+				{
+					const FIntVector Global = Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1);
+					const FVoxelData* Voxel = FillVoxel(Global);
+					const double Distance = FVector::Dist(Grid.Origin + FVector(Global) * Grid.VoxelSize, Site.Arrival);
+					if (Voxel && !Voxel->IsSolid() && (StartDistance < 0.0 || Distance < StartDistance))
+					{
+						Start = Global;
+						StartDistance = Distance;
+					}
+				}
+				TArray<FIntVector> Queue;
+				TSet<FIntVector> Seen;
+				Queue.Add(Start);
+				Seen.Add(Start);
+				int32 Beyond = 0;
+				bool bCapped = false;
+				static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
+				for (int32 Head = 0; Head < Queue.Num(); ++Head)
+				{
+					if (Queue.Num() >= FillCap)
+					{
+						bCapped = true;
+						break;
+					}
+					const FIntVector Current = Queue[Head];
+					for (const FIntVector& Step : Steps)
+					{
+						const FIntVector Next = Current + Step;
+						if (Seen.Contains(Next))
+						{
+							continue;
+						}
+						const FVoxelData* Voxel = FillVoxel(Next);
+						if (!Voxel || Voxel->IsSolid())
+						{
+							continue;
+						}
+						const bool bOutside = FromAxis(Next) > Tube;
+						if (bOutside && !Voxel->HasUndergroundFlag())
+						{
+							continue;
+						}
+						Seen.Add(Next);
+						Queue.Add(Next);
+						Beyond += bOutside ? 1 : 0;
+					}
+				}
+				JoinedUnder50 += Beyond < 50 ? 1 : 0;
+				JoinedUnder200 += Beyond < 200 ? 1 : 0;
+				JoinedCapped += bCapped ? 1 : 0;
+				JoinedTotal += Beyond;
+				if (Beyond < 50)
+				{
+					SmallJoins.Add(FString::Printf(TEXT("cell (%d, %d) mouth (%.0f, %.0f, %.0f): %d voxels of cave air beyond the tube (fill %d%s)"),
+						Site.Cell.X, Site.Cell.Y, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z, Beyond, Queue.Num(), bCapped ? TEXT(", capped") : TEXT("")));
+				}
+				if (Beyond == 0)
+				{
+					Failures.Add(FString::Printf(TEXT("%s (mouth %.0f, %.0f, %.0f): with the store the tube's air joins no cave air beyond R + 2V of its axis (fill %d voxels from the arrival)"),
+						*Label, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z, Queue.Num()));
+				}
+			}
 			if (!bAirWithout)
 			{
 				// What the rule saw at the arrival, and how far the nearest air of the chunk without the store lies
@@ -1808,7 +1923,8 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 				{
 					const FIntVector Global = Nearest + FIntVector(Neighbour % 9 - 4, (Neighbour / 9) % 9 - 4, Neighbour / 81 - 4);
 					const double Distance = FVector::Dist(Grid.Origin + FVector(Global) * Grid.VoxelSize, Site.Arrival);
-					if (!VoxelAt(Wide, Grid, Global)->IsSolid() && (Air < 0.0 || Distance < Air))
+					const FVoxelData* Voxel = VoxelAt(Wide, Grid, Global);
+					if (!Voxel->IsSolid() && Voxel->HasUndergroundFlag() && (Air < 0.0 || Distance < Air))
 					{
 						Air = Distance;
 					}
@@ -1860,6 +1976,12 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 	}
 	AddInfo(FString::Printf(TEXT("ReachesCave: %d sites; arrival open with the store %d; air in the arrival's neighbourhood without it %d (and %d more within the tube's radius); the step before the arrival without it: rock on its corners %d, its nearest voxel solid %d, its interpolated field solid %d, of %d"),
 		Sites.Num(), Open, CaveWithout, CaveWithinRadius, StepSolid, StepNearestSolid, StepFieldSolid, StepAsked));
+	AddInfo(FString::Printf(TEXT("ReachesCave: cave air the tube joins beyond R + 2V of its axis (a fill capped at %d voxels): under 50 voxels at %d sites, under 200 at %d, the cap reached at %d, of %d; %lld voxels in all"),
+		FillCap, JoinedUnder50, JoinedUnder200, JoinedCapped, Sites.Num(), JoinedTotal));
+	for (const FString& Small : SmallJoins)
+	{
+		AddInfo(FString::Printf(TEXT("ReachesCave: a small join: %s"), *Small));
+	}
 	TestEqual(TEXT("sites whose tunnel does not reach its cave in the chunks"), Failures.Count, 0);
 	return true;
 }
@@ -1881,7 +2003,8 @@ bool FVoxelCaveEntranceDryTest::RunTest(const FString& Parameters)
 	const double V = S.V();
 
 	// The sea level that puts the most tunnels of the window (at the world's own sea) partly under it with their mouths
-	// over it by the margin: each site allows the levels from its arrival plus two radii to its mouth less 400
+	// over it by the margin: each site allows the levels from its arrival plus two radii to its mouth less 400. The level
+	// is chosen, not raised: it may lie under the world's own
 	const TArray<FCellRef> Natural = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
 	TArray<TPair<double, int32>> Events;
 	for (const FCellRef& Cell : Natural)
@@ -1906,16 +2029,21 @@ bool FVoxelCaveEntranceDryTest::RunTest(const FString& Parameters)
 		}
 	}
 
-	// The cells computed again under the raised sea, the chunks made with it
-	const FVoxelCaveEntranceContext Raised = MakeEntranceContext(S.Config(), FVoxelConditioning(), FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(Level)));
+	// The cells computed again under the chosen sea, the chunks made with it. The requests carry no water bodies
+	// (FillGenerationRequest attaches none), so the water fill uses the request's one level, this one
+	const FVoxelCaveEntranceContext Chosen = MakeEntranceContext(S.Config(), FVoxelConditioning(), FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(Level)));
 	const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(S.Config());
-	const TArray<FCellRef> Cells = ComputeWindow(Raised, WindowMin, WindowCells, WindowCells);
+	const TArray<FCellRef> Cells = ComputeWindow(Chosen, WindowMin, WindowCells, WindowCells);
 	StoreAll(*Store, Cells);
 	const float WaterLevel = static_cast<float>(Level);
-	const TFunction<void(FVoxelNoiseGenerationRequest&)> Sea = [WaterLevel](FVoxelNoiseGenerationRequest& Request)
+	std::atomic<int32> WithBodies{0};
+	std::atomic<int32> Requests{0};
+	const TFunction<void(FVoxelNoiseGenerationRequest&)> Sea = [WaterLevel, &WithBodies, &Requests](FVoxelNoiseGenerationRequest& Request)
 	{
 		Request.bEnableWaterLevel = true;
 		Request.WaterLevel = WaterLevel;
+		++Requests;
+		WithBodies += Request.WaterBodies.IsValid() ? 1 : 0;
 	};
 
 	const FGrid Grid(S.Config());
@@ -1932,7 +2060,7 @@ bool FVoxelCaveEntranceDryTest::RunTest(const FString& Parameters)
 			continue;
 		}
 		const FVoxelCaveEntranceSite& Site = Cell->Site;
-		Failures.Expect(Site.Mouth.Z >= Level + VoxelCaveEntranceRules::WaterMargin, FString::Printf(TEXT("cell (%d, %d): the mouth %.0f is not over the raised sea %.0f"),
+		Failures.Expect(Site.Mouth.Z >= Level + VoxelCaveEntranceRules::WaterMargin, FString::Printf(TEXT("cell (%d, %d): the mouth %.0f is not over the chosen sea %.0f"),
 			Site.Cell.X, Site.Cell.Y, Site.Mouth.Z, Level));
 		if (Site.Bounds.Min.Z + R >= Level)
 		{
@@ -1951,7 +2079,7 @@ bool FVoxelCaveEntranceDryTest::RunTest(const FString& Parameters)
 		}
 		FChunks With;
 		FChunks Without;
-		GeneratePairs(S, Store, Raised, Coords, With, Without, Sea);
+		GeneratePairs(S, Store, Chosen, Coords, With, Without, Sea);
 		const TArray<FVoxelCaveEntranceSite> All = AllSites(*Store);
 		int64 SiteUnder = 0;
 		for (const FIntVector& Coord : Coords)
@@ -1998,8 +2126,9 @@ bool FVoxelCaveEntranceDryTest::RunTest(const FString& Parameters)
 		SitesUnder += SiteUnder > 0 ? 1 : 0;
 		TubeUnder += SiteUnder;
 	}
-	AddInfo(FString::Printf(TEXT("Dry: the sea raised to %.0f (the world's at %.0f; %d sites of the natural window fit it); %d sites' tubes cross %d chunks under the level (%lld tube voxels under it); %lld voxels compared away from the tubes, %lld with water without the store"),
-		Level, S.Config().WaterLevel, Best, SitesUnder, ChunksUnder, TubeUnder, Compared, WaterWithout));
+	AddInfo(FString::Printf(TEXT("Dry: the sea set to %.0f, the level the water fill used (the world's own at %.0f; %d sites of the window at the world's sea fit it); %d of %d requests carried water bodies; %d sites' tubes cross %d chunks under the level (%lld tube voxels under it); %lld voxels compared away from the tubes, %lld with water without the store"),
+		Level, S.Config().WaterLevel, Best, WithBodies.load(), Requests.load(), SitesUnder, ChunksUnder, TubeUnder, Compared, WaterWithout));
+	TestEqual(TEXT("requests carrying water bodies (the fill would use their levels, not the one set)"), WithBodies.load(), 0);
 	TestTrue(TEXT("at least 3 sites' tunnels cross chunks under the water level"), SitesUnder >= 3);
 	TestEqual(TEXT("tube voxels holding water, or water moved away from the tubes"), Failures.Count, 0);
 	return true;
@@ -2036,6 +2165,7 @@ bool FVoxelCaveEntranceWallMaterialTest::RunTest(const FString& Parameters)
 	int64 WallAtMouths = 0;
 	int32 MouthsWithWall = 0;
 	int64 OffCompared = 0;
+	int64 Kept = 0;
 	for (const FVoxelCaveEntranceSite* Site : Sites)
 	{
 		TSet<FIntVector> Set;
@@ -2065,18 +2195,20 @@ bool FVoxelCaveEntranceWallMaterialTest::RunTest(const FString& Parameters)
 			}
 		}
 
-		// On: every solid voxel within 1.5 voxels of the tube takes the wall material
+		// On: every solid voxel within 1.5 voxels of the tube takes the wall material, and a solid voxel between 1.5 and 2
+		// voxels of it keeps the material it has in the chunk without the store (the band ends at 1.5 voxels, not at the carve's 2)
 		Caves->bOverrideCaveWallMaterial = true;
 		Caves->CaveWallMaterialID = WallID;
 		{
 			FChunks With;
-			FChunks Unused;
-			GeneratePairs(S, S.Store, S.Context, Coords, With, Unused, TFunction<void(FVoxelNoiseGenerationRequest&)>(), false);
+			FChunks Without;
+			GeneratePairs(S, S.Store, S.Context, Coords, With, Without);
 			const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
 			int64 SiteMouth = 0;
 			for (const FIntVector& Coord : Coords)
 			{
 				const TArray<FVoxelData>& A = With[Coord];
+				const TArray<FVoxelData>& B = Without[Coord];
 				const FSiteList Near = SitesNear(All, Grid.ChunkBox(Coord), 3.0 * V);
 				for (int32 Z = 0; Z < Grid.ChunkSize; ++Z)
 				{
@@ -2089,7 +2221,21 @@ bool FVoxelCaveEntranceWallMaterialTest::RunTest(const FString& Parameters)
 							const FVector P = Grid.Position(Coord, Local);
 							const double D = AxisDistance(Near, P, 3.0 * V);
 							// Half a unit off the band's edge: the carve's single precision distance and this double one agree to far less
-							if (!A[Index].IsSolid() || D - R >= 1.5 * V - 0.5)
+							if (!A[Index].IsSolid())
+							{
+								continue;
+							}
+							if (D - R >= 1.5 * V + 0.5 && D - R <= 2.0 * V)
+							{
+								++Kept;
+								if (A[Index].MaterialID != B[Index].MaterialID)
+								{
+									Failures.Add(FString::Printf(TEXT("%s: chunk %s voxel %s, %.1f from the tube (past the band), has material %d, not its own %d"), *Label,
+										*Coord.ToString(), *Local.ToString(), D - R, A[Index].MaterialID, B[Index].MaterialID));
+								}
+								continue;
+							}
+							if (D - R >= 1.5 * V - 0.5)
 							{
 								continue;
 							}
@@ -2110,9 +2256,10 @@ bool FVoxelCaveEntranceWallMaterialTest::RunTest(const FString& Parameters)
 		}
 	}
 	Caves->bOverrideCaveWallMaterial = false;
-	AddInfo(FString::Printf(TEXT("WallMaterial: %d sites; %lld solid voxels within 1.5 voxels of a tube, %lld of them at %d mouths; %lld voxels compared with the override off"),
-		Sites.Num(), Wall, WallAtMouths, MouthsWithWall, OffCompared));
+	AddInfo(FString::Printf(TEXT("WallMaterial: %d sites; %lld solid voxels within 1.5 voxels of a tube, %lld of them at %d mouths; %lld solid voxels between 1.5 and 2 voxels of a tube kept their material; %lld voxels compared with the override off"),
+		Sites.Num(), Wall, WallAtMouths, MouthsWithWall, Kept, OffCompared));
 	TestTrue(TEXT("solid voxels lie in the wall band"), Wall > 0);
+	TestTrue(TEXT("solid voxels lie past the wall band within the carve"), Kept > 0);
 	TestTrue(TEXT("the wall band reaches the mouths"), MouthsWithWall > 0);
 	TestEqual(TEXT("voxels off the wall material's rule"), Failures.Count, 0);
 	return true;

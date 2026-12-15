@@ -648,7 +648,7 @@ void FVoxelChunkEntranceSegments::BuildForBox(const FVoxelCaveEntrances& Entranc
 		{
 			if (Unstored == EVoxelCaveEntranceUnstored::Error && !Entrances.bReportedUnstored.exchange(true))
 			{
-				UE_LOG(LogVoxelGeneration, Error, TEXT("Cave entrances: cell (%d, %d) in the reach of the box %s is not stored; its tunnel is left out of the chunk (logged once a world)"),
+				UE_LOG(LogVoxelGeneration, Error, TEXT("Cave entrances: cell (%d, %d) in the reach of the box %s is not stored; its tunnel is left out of the chunk (logged once a store)"),
 					CellCoord.X, CellCoord.Y, *Box.ToString());
 			}
 			continue;
