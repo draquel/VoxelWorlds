@@ -136,6 +136,20 @@ struct FVoxelCaveEntranceContext
 };
 
 /**
+ * What the shallow-step probe (FVoxelCaveEntrances::ProbeShallowSteps) found along one site's walk: a check for tests and
+ * surveys, not part of the rule.
+ */
+struct FVoxelCaveEntranceShallowProbe
+{
+	/** The steps looked at: every point of the walk after the lifted mouth */
+	int32 Steps = 0;
+	/** The steps whose cover (the column's ground less the step's Z and the radius) is under VoxelCaveEntranceRules::ShallowCover */
+	int32 Shallow = 0;
+	/** One line for each shallow step whose column fails a column rule: the step (1 the first), its cover and the rule */
+	TArray<FString> Violations;
+};
+
+/**
  * Cave entrances (D227, D241): seeded tunnels from the surface that end in a cave, on the heightmap worlds meshed smooth
  * (the infinite plane and the island) whose caves are on with an enabled layer. The settings are on the cave
  * configuration (FVoxelCaveEntranceSettings); this is where the worlds they apply to are decided, the save
@@ -203,4 +217,41 @@ public:
 	 * @return The cell's result; no site when the context has no world mode
 	 */
 	static TSharedRef<const FVoxelCaveEntranceCell> ComputeCell(const FVoxelCaveEntranceContext& Context, const FIntPoint& Cell);
+
+	/**
+	 * Where a cell's candidate stands: hashed from the seed, the cell and the candidate's index into the cell's inner 80 %,
+	 * as ComputeCell places it.
+	 *
+	 * @param Settings The sanitised settings
+	 * @param Seed The world's noise seed
+	 * @param Cell The cell
+	 * @param Candidate The candidate's index k (0 for the first)
+	 * @return The candidate's world X and Y
+	 */
+	static FVector2D CandidatePoint(const FVoxelCaveEntranceSettings& Settings, int32 Seed, const FIntPoint& Cell, int32 Candidate);
+
+	/**
+	 * A check for tests and surveys, not part of the rule: the column rules at a column, conditioning looked for on a 100 uu
+	 * grid over the disc of the tunnel's radius plus VoxelCaveEntranceRules::ConditioningClearance (a line's profile over 0,
+	 * a cleared point, a heightmap zone's weight over 0), independent of the rule's own reach computation.
+	 *
+	 * @param Context The cell's context
+	 * @param X World X of the column
+	 * @param Y World Y of the column
+	 * @param Ground The column's ground
+	 * @return Empty when the column passes, else the first rule it fails: "(a)" the ground under the water plus the margin,
+	 *         "(b)" a water body within the clearance, "(c)" conditioning in the disc, with where
+	 */
+	static FString ProbeColumn(const FVoxelCaveEntranceContext& Context, double X, double Y, double Ground);
+
+	/**
+	 * A check for tests and surveys, not part of the rule: every step of a site's walk whose cover (its column's ground, asked
+	 * directly, less the step's Z and the radius) is under VoxelCaveEntranceRules::ShallowCover must pass ProbeColumn. The
+	 * rule computes the same test its own way; this one shares none of that computation.
+	 *
+	 * @param Context The context the site's cell was computed from
+	 * @param Site The site
+	 * @return The steps looked at, the shallow ones, and a line for each shallow step that fails (none on a correct rule)
+	 */
+	static FVoxelCaveEntranceShallowProbe ProbeShallowSteps(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);
 };

@@ -34,6 +34,18 @@ namespace VoxelCaveEntrancesPrivate
 		return static_cast<float>(H >> 8) * (1.0f / 16777216.0f);
 	}
 
+	/** A candidate's hash: the cell's for the candidate's salt */
+	uint32 CandidateHash(int32 Seed, const FIntPoint& Cell, int32 K)
+	{
+		return CellHash(Seed, Cell.X, Cell.Y, 11u + 101u * static_cast<uint32>(K));
+	}
+
+	/** A candidate's X and Y from its hash: the cell's inner 80 % */
+	FVector2D CandidateXY(uint32 Hash, const FIntPoint& Cell, double CellSize)
+	{
+		return FVector2D((Cell.X + 0.1 + 0.8 * U01(Mix(Hash ^ 0x3C6EF372u))) * CellSize, (Cell.Y + 0.1 + 0.8 * U01(Mix(Hash ^ 0xA54FF53Au))) * CellSize);
+	}
+
 	/** What one cell's computation holds while it runs: the context's parts read on every column */
 	struct FCellRun
 	{
@@ -335,9 +347,10 @@ TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const 
 	TArray<FCellRun::FCandidate, TInlineAllocator<32>> Valid;
 	for (int32 K = 0; K < Count; ++K)
 	{
-		const uint32 Hash = CellHash(Seed, Cell.X, Cell.Y, 11u + 101u * static_cast<uint32>(K));
-		const double X = (Cell.X + 0.1 + 0.8 * U01(Mix(Hash ^ 0x3C6EF372u))) * CellSize;
-		const double Y = (Cell.Y + 0.1 + 0.8 * U01(Mix(Hash ^ 0xA54FF53Au))) * CellSize;
+		const uint32 Hash = CandidateHash(Seed, Cell, K);
+		const FVector2D XY = CandidateXY(Hash, Cell, CellSize);
+		const double X = XY.X;
+		const double Y = XY.Y;
 		const double Ground = Run.GroundAt(X, Y);
 		const EVoxelCaveEntranceReject Column = Run.ColumnRules(X, Y, Ground);
 		if (Column != EVoxelCaveEntranceReject::None)
@@ -374,6 +387,102 @@ TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const 
 			Out->bHasSite = true;
 			Out->Site.Cell = Cell;
 			break;
+		}
+	}
+	return Out;
+}
+
+FVector2D FVoxelCaveEntrances::CandidatePoint(const FVoxelCaveEntranceSettings& Settings, int32 Seed, const FIntPoint& Cell, int32 Candidate)
+{
+	using namespace VoxelCaveEntrancesPrivate;
+	return CandidateXY(CandidateHash(Seed, Cell, Candidate), Cell, Settings.CellSize);
+}
+
+FString FVoxelCaveEntrances::ProbeColumn(const FVoxelCaveEntranceContext& Context, double X, double Y, double Ground)
+{
+	using namespace VoxelCaveEntranceRules;
+	const FVector Column(X, Y, Ground);
+	FVoxelWaterSample Sample;
+	if (Context.Water.Sample(Column, Sample) && Sample.bWater && Ground < Sample.SurfaceLevel + WaterMargin)
+	{
+		return FString::Printf(TEXT("(a) the ground %.1f is under the water %.1f plus the margin"), Ground, Sample.SurfaceLevel);
+	}
+	const float BodyDistance = Context.Water.GetDistanceToBodies(Column, WaterBodyClearance);
+	if (BodyDistance < WaterBodyClearance)
+	{
+		return FString::Printf(TEXT("(b) a water body %.1f away"), BodyDistance);
+	}
+
+	// The disc on a 100 uu grid: every grid point within the radius plus the clearance
+	const FVoxelConditioning& Conditioning = Context.Conditioning;
+	if (Conditioning.IsEmpty())
+	{
+		return FString();
+	}
+	const double Radius = 0.5 * Context.Settings.Width + ConditioningClearance;
+	const int32 N = FMath::FloorToInt32(Radius / 100.0);
+	for (int32 J = -N; J <= N; ++J)
+	{
+		for (int32 I = -N; I <= N; ++I)
+		{
+			if (static_cast<double>(I * I + J * J) * 10000.0 > Radius * Radius)
+			{
+				continue;
+			}
+			const double QX = X + 100.0 * I;
+			const double QY = Y + 100.0 * J;
+			if (Conditioning.Lines.Num() > 0)
+			{
+				if (Conditioning.GetLineProfileAt(QX, QY) > 0.0f)
+				{
+					return FString::Printf(TEXT("(c) a line's profile at (%.0f, %.0f)"), QX, QY);
+				}
+				if (Conditioning.IsClearedAt(QX, QY))
+				{
+					return FString::Printf(TEXT("(c) a cleared point at (%.0f, %.0f)"), QX, QY);
+				}
+			}
+			for (const FVoxelConditioningZone& Zone : Conditioning.Zones)
+			{
+				if (!Zone.IsRadial() && Zone.GetWeightAt(QX, QY) > 0.0f)
+				{
+					return FString::Printf(TEXT("(c) a zone's weight at (%.0f, %.0f)"), QX, QY);
+				}
+			}
+		}
+	}
+	return FString();
+}
+
+FVoxelCaveEntranceShallowProbe FVoxelCaveEntrances::ProbeShallowSteps(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site)
+{
+	FVoxelCaveEntranceShallowProbe Out;
+	if (!Context.WorldMode.IsValid())
+	{
+		return Out;
+	}
+	const IVoxelWorldMode& Mode = *Context.WorldMode;
+	const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
+	const double Radius = 0.5 * Context.Settings.Width;
+	const TArray<FVector>& Points = Site.Points;
+	for (int32 Index = 1; Index < Points.Num(); ++Index)
+	{
+		++Out.Steps;
+		const FVector& Step = Points[Index];
+		// The ground asked directly at every step: the relief's top where the world has the relief, else the generated height
+		const double Ground = Mode.GetRelief3D()
+			? FVoxelSurfaceQuery::GetReliefTop(Mode, Step.X, Step.Y, Context.VoxelSize, Context.Noise, Conditioning, Context.Water, Context.GridOriginZ).Z
+			: FVoxelSurfaceQuery::GetGeneratedSurface(Mode, FVector(Step.X, Step.Y, 0.0), Context.Noise, Conditioning).Position.Z;
+		const double Cover = Ground - (Step.Z + Radius);
+		if (Cover >= VoxelCaveEntranceRules::ShallowCover)
+		{
+			continue;
+		}
+		++Out.Shallow;
+		const FString Failure = ProbeColumn(Context, Step.X, Step.Y, Ground);
+		if (!Failure.IsEmpty())
+		{
+			Out.Violations.Add(FString::Printf(TEXT("step %d (cover %.0f): %s"), Index, Cover, *Failure));
 		}
 	}
 	return Out;

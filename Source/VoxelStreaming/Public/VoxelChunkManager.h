@@ -46,6 +46,8 @@ struct FVoxelBenchConfig;
 struct FVoxelSurfaceSample;
 struct FVoxelClimateSample;
 struct FVoxelReliefTop;
+struct FVoxelCaveEntranceContext;
+struct FVoxelCaveEntranceSettings;
 enum class EVoxelSurfaceLayer : uint8;
 struct FVoxelTreeInstance;
 struct FVoxelTreeVoxel;
@@ -1638,6 +1640,20 @@ public:
 	{
 		BuildChunkGenerationRequest(ChunkCoord, 0, OutRequest);
 	}
+
+	/**
+	 * What a cave entrance cell's computation reads (FVoxelCaveEntrances::ComputeCell), filled from this world: the world
+	 * mode, the noise, the voxel size, the biomes' switch, the caves, the settings sanitised, the voxel grid's origin Z (as
+	 * GetGeneratedReliefTop passes it), the world's floor, and the conditioning and the water gathered complete over the
+	 * cell's gather bounds (FVoxelCaveEntrances::GetCellGatherBounds) through the world's whole height, the water's box
+	 * grown as the 3D relief asks (FVoxelRelief3D::GrowWaterGatherBox). The result is a value: a worker may compute the cell
+	 * from it. Game thread. Before Initialize the context has no world mode (the cell then has no site).
+	 *
+	 * @param Cell The lattice cell
+	 * @param Settings The entrance settings (sanitised here for the world's voxel size)
+	 * @param Out The context, replaced
+	 */
+	void MakeCaveEntranceContext(const FIntPoint& Cell, const FVoxelCaveEntranceSettings& Settings, FVoxelCaveEntranceContext& Out) const;
 
 	/**
 	 * Get the scatter manager.

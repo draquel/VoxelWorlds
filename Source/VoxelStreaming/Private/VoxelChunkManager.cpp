@@ -16,6 +16,7 @@
 #include "VoxelCubeSphere.h"
 #include "VoxelBiomeConfiguration.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveEntrances.h"
 #include "Algo/BinarySearch.h"
 #include "Async/Async.h"
 #include "Tasks/Task.h"
@@ -3677,6 +3678,32 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 		++LineConditionedRequests;
 	}
 	++GenerationRequestsBuilt;
+}
+
+void UVoxelChunkManager::MakeCaveEntranceContext(const FIntPoint& Cell, const FVoxelCaveEntranceSettings& Settings, FVoxelCaveEntranceContext& Out) const
+{
+	Out = FVoxelCaveEntranceContext();
+	if (!bIsInitialized || !Configuration || !WorldMode.IsValid())
+	{
+		Out.Settings = Settings;
+		return;
+	}
+	Out.WorldMode = WorldMode;
+	Out.Noise = Configuration->GetNoiseParams();
+	Out.VoxelSize = Configuration->VoxelSize;
+	Out.bEnableBiomes = Configuration->bEnableBiomes;
+	Out.Caves = Configuration->bEnableCaves ? Configuration->CaveConfiguration.Get() : nullptr;
+	Out.Settings = Settings.Sanitized(Configuration->VoxelSize);
+	// The voxel grid's Z origin is the configuration's, as GetGeneratedReliefTop passes it
+	Out.GridOriginZ = Configuration->WorldOrigin.Z;
+	Out.FloorZ = WorldMode->GetWorldBounds().MinZ;
+
+	// The conditioning and the water over the cell's gather bounds, complete, through the world's whole height: every column
+	// the cell's rule reads lies inside. The water's box grows as the 3D relief asks, as a chunk's request grows it
+	const FBox2D Bounds = FVoxelCaveEntrances::GetCellGatherBounds(Out.Settings, Out.VoxelSize, Cell);
+	const FBox Box(FVector(Bounds.Min.X, Bounds.Min.Y, -UE_LARGE_WORLD_MAX), FVector(Bounds.Max.X, Bounds.Max.Y, UE_LARGE_WORLD_MAX));
+	GatherConditioning(Box, EVoxelConditioningGather::Complete, Out.Conditioning);
+	Out.Water = GatherWaterLevels(FVoxelRelief3D::GrowWaterGatherBox(Box, WorldMode->GetRelief3D()), EVoxelConditioningGather::Complete);
 }
 
 // ==================== World Bounds and Local Frame (WM-A2) ====================

@@ -44,7 +44,7 @@ bool FVoxelCaveEntranceSettingsTest::RunTest(const FString& Parameters)
 	const FVoxelCaveEntranceSettings Defaults;
 	TestFalse(TEXT("entrances are off by default"), Defaults.bEnableEntrances);
 	TestEqual(TEXT("CellSize"), Defaults.CellSize, 30000.0f);
-	TestEqual(TEXT("Candidates"), Defaults.Candidates, 8);
+	TestEqual(TEXT("Candidates"), Defaults.Candidates, 16);
 	TestEqual(TEXT("Probability"), Defaults.Probability, 1.0f);
 	TestEqual(TEXT("DescentAngle"), Defaults.DescentAngle, 30.0f);
 	TestEqual(TEXT("MaxLength"), Defaults.MaxLength, 20000.0f);
@@ -107,7 +107,7 @@ bool FVoxelCaveEntranceSettingsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Describe is empty when entrances are off"), A.Describe().IsEmpty());
 	A.bEnableEntrances = true;
 	TestEqual(TEXT("the format with the defaults on"), A.Describe(),
-		FString(TEXT("Cell=30000.0;Candidates=8;Probability=1.0000;Angle=30.00;Length=20000.0;Width=400.0;Slope=0.00-90.00;Into=10.00")));
+		FString(TEXT("Cell=30000.0;Candidates=16;Probability=1.0000;Angle=30.00;Length=20000.0;Width=400.0;Slope=0.00-90.00;Into=10.00")));
 	FVoxelCaveEntranceSettings B;
 	B.bEnableEntrances = true;
 	B.Candidates = 100;
@@ -189,7 +189,7 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	const FString Many = FVoxelCaveEntrances::GetFingerprintTerm(*Config);
 	Caves->Entrances.Candidates = 32;
 	TestEqual(TEXT("a setting held to the same value gives the same term"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), Many);
-	Caves->Entrances.Candidates = 8;
+	Caves->Entrances.Candidates = FVoxelCaveEntranceSettings().Candidates;
 
 	// A planet and a block world ignore them: no term, one warning each
 	Config->WorldMode = EWorldMode::SphericalPlanet;
@@ -354,76 +354,6 @@ namespace VoxelCaveEntranceTestUtil
 			bCaves ? Context.Caves : nullptr, Context.Water, Context.bEnableBiomes).IsSolid();
 	}
 
-	/**
-	 * The conditioning rule probed on a 100 uu grid over a disc: a line's profile over 0, a cleared point, or a heightmap
-	 * zone's weight over 0 at any grid point.
-	 * @return Empty when nothing is found, else what and where
-	 */
-	FString ProbeConditioning(const FVoxelConditioning& Conditioning, double X, double Y, double Radius)
-	{
-		if (Conditioning.IsEmpty())
-		{
-			return FString();
-		}
-		const int32 N = FMath::FloorToInt32(Radius / 100.0);
-		for (int32 J = -N; J <= N; ++J)
-		{
-			for (int32 I = -N; I <= N; ++I)
-			{
-				if (static_cast<double>(I * I + J * J) * 10000.0 > Radius * Radius)
-				{
-					continue;
-				}
-				const double QX = X + 100.0 * I;
-				const double QY = Y + 100.0 * J;
-				if (Conditioning.Lines.Num() > 0)
-				{
-					if (Conditioning.GetLineProfileAt(QX, QY) > 0.0f)
-					{
-						return FString::Printf(TEXT("(c) a line's profile at (%.0f, %.0f)"), QX, QY);
-					}
-					if (Conditioning.IsClearedAt(QX, QY))
-					{
-						return FString::Printf(TEXT("(c) a cleared point at (%.0f, %.0f)"), QX, QY);
-					}
-				}
-				for (const FVoxelConditioningZone& Zone : Conditioning.Zones)
-				{
-					if (!Zone.IsRadial() && Zone.GetWeightAt(QX, QY) > 0.0f)
-					{
-						return FString::Printf(TEXT("(c) a zone's weight at (%.0f, %.0f)"), QX, QY);
-					}
-				}
-			}
-		}
-		return FString();
-	}
-
-	/**
-	 * The column rules (a), (b) and (c) at a column, conditioning probed on a 100 uu grid.
-	 * @return Empty when the column passes, else the first rule it fails
-	 */
-	FString ColumnFailure(const FVoxelCaveEntranceContext& Context, double X, double Y, double Ground)
-	{
-		const FVector Column(X, Y, Ground);
-		FVoxelWaterSample Sample;
-		if (Context.Water.Sample(Column, Sample) && Sample.bWater && Ground < Sample.SurfaceLevel + VoxelCaveEntranceRules::WaterMargin)
-		{
-			return FString::Printf(TEXT("(a) the ground %.1f is under the water %.1f plus the margin"), Ground, Sample.SurfaceLevel);
-		}
-		const float BodyDistance = Context.Water.GetDistanceToBodies(Column, VoxelCaveEntranceRules::WaterBodyClearance);
-		if (BodyDistance < VoxelCaveEntranceRules::WaterBodyClearance)
-		{
-			return FString::Printf(TEXT("(b) a water body %.1f away"), BodyDistance);
-		}
-		const FString Conditioning = ProbeConditioning(Context.Conditioning, X, Y, 0.5 * Context.Settings.Width + VoxelCaveEntranceRules::ConditioningClearance);
-		if (!Conditioning.IsEmpty())
-		{
-			return Conditioning;
-		}
-		return FString();
-	}
-
 	/** The ground's slope at a column as the rule takes it: central differences two voxels either way */
 	float SlopeAt(const FVoxelCaveEntranceContext& Context, double X, double Y)
 	{
@@ -569,7 +499,7 @@ namespace VoxelCaveEntranceTestUtil
 		// The mouth: on the ground, its column passing the rules, its slope in the range
 		const double Ground = GroundAt(Context, Site.Mouth.X, Site.Mouth.Y);
 		Failures.Expect(FMath::Abs(Ground - Site.Mouth.Z) < 1.0e-3, FString::Printf(TEXT("%s: the mouth's Z %.3f is not the ground %.3f"), *Label, Site.Mouth.Z, Ground));
-		const FString Column = ColumnFailure(Context, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z);
+		const FString Column = FVoxelCaveEntrances::ProbeColumn(Context, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z);
 		Failures.Expect(Column.IsEmpty(), FString::Printf(TEXT("%s: the mouth's column fails: %s"), *Label, *Column));
 		const float Slope = SlopeAt(Context, Site.Mouth.X, Site.Mouth.Y);
 		Failures.Expect(FMath::Abs(Slope - Site.SlopeDegrees) < 1.0e-3f, FString::Printf(TEXT("%s: the slope %.4f is not the ground's %.4f"), *Label, Site.SlopeDegrees, Slope));
@@ -635,14 +565,13 @@ namespace VoxelCaveEntranceTestUtil
 	}
 
 	/**
-	 * Every step of every site whose cover (the ground, asked directly, less the step's Z and the radius) is under 500 must
-	 * pass the column rules by the probe.
+	 * Every step of every site whose cover is under 500 must pass the column rules by the probe
+	 * (FVoxelCaveEntrances::ProbeShallowSteps).
 	 * @param OutProbed The steps looked at
 	 * @return The steps under 500 of cover
 	 */
 	int32 ProbeShallowSteps(FFailures& Failures, const FVoxelCaveEntranceContext& Context, const TArray<FCellRef>& Cells, const TCHAR* Label, int32& OutProbed)
 	{
-		const double R = 0.5 * Context.Settings.Width;
 		int32 Shallow = 0;
 		OutProbed = 0;
 		for (const FCellRef& Cell : Cells)
@@ -651,20 +580,12 @@ namespace VoxelCaveEntranceTestUtil
 			{
 				continue;
 			}
-			const TArray<FVector>& P = Cell->Site.Points;
-			for (int32 Index = 1; Index < P.Num(); ++Index)
+			const FVoxelCaveEntranceShallowProbe Probe = FVoxelCaveEntrances::ProbeShallowSteps(Context, Cell->Site);
+			OutProbed += Probe.Steps;
+			Shallow += Probe.Shallow;
+			for (const FString& Violation : Probe.Violations)
 			{
-				++OutProbed;
-				const double Ground = GroundAt(Context, P[Index].X, P[Index].Y);
-				const double Cover = Ground - (P[Index].Z + R);
-				if (Cover >= VoxelCaveEntranceRules::ShallowCover)
-				{
-					continue;
-				}
-				++Shallow;
-				const FString Column = ColumnFailure(Context, P[Index].X, P[Index].Y, Ground);
-				Failures.Expect(Column.IsEmpty(), FString::Printf(TEXT("%s cell (%d, %d) step %d (cover %.0f): %s"), Label, Cell->Cell.X, Cell->Cell.Y, Index,
-					Cover, *Column));
+				Failures.Add(FString::Printf(TEXT("%s cell (%d, %d) %s"), Label, Cell->Cell.X, Cell->Cell.Y, *Violation));
 			}
 		}
 		return Shallow;
@@ -730,7 +651,7 @@ namespace VoxelCaveEntranceTestUtil
 			Out.Cover = Ground - (Position.Z + R);
 			if (Out.Cover < 500.0)
 			{
-				Out.Why = ColumnFailure(Context, Position.X, Position.Y, Ground);
+				Out.Why = FVoxelCaveEntrances::ProbeColumn(Context, Position.X, Position.Y, Ground);
 				if (!Out.Why.IsEmpty())
 				{
 					Out.Reject = EReject::ShallowStep;
@@ -908,7 +829,7 @@ bool FVoxelCaveEntranceRulesTest::RunTest(const FString& Parameters)
 	using namespace VoxelCaveEntranceTestUtil;
 	FHeldWorld World = MakeEntranceWorld();
 	const FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
-	TestEqual(TEXT("the fixture's entrances are on at the defaults"), Context.Settings.Candidates, 8);
+	TestEqual(TEXT("the fixture's entrances are on at the defaults"), Context.Settings.Candidates, 16);
 
 	// The window: every cell's invariants
 	const TArray<FCellRef> Cells = ComputeWindow(Context, WindowMin, WindowCells, WindowCells);
@@ -1234,7 +1155,8 @@ bool FVoxelCaveEntranceSteepestTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveEntranceTestUtil;
 	FHeldWorld World = MakeEntranceWorld();
-	const FVoxelCaveEntranceContext Eight = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+	FVoxelCaveEntranceContext Eight = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+	Eight.Settings.Candidates = 8;
 	FVoxelCaveEntranceContext One = Eight;
 	One.Settings.Candidates = 1;
 

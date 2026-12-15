@@ -143,7 +143,7 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 
 	/** How many places a cell tries for its entrance, the steepest first (held to 1 .. 32) */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "1", ClampMax = "32", EditCondition = "bEnableEntrances"))
-	int32 Candidates = 8;
+	int32 Candidates = 16;
 
 	/** Chance that a cell has an entrance at all, 0 to 1 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "1", EditCondition = "bEnableEntrances"))
