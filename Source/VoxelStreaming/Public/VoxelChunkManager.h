@@ -1697,7 +1697,8 @@ public:
 
 	/**
 	 * The cave entrances' sites whose mouth lies in some bounds: the cells meeting the bounds are computed on the calling
-	 * thread where they are not stored, then the store's FVoxelCaveEntrances::ListSites. Empty on a world without
+	 * thread where they are not stored, then the store's FVoxelCaveEntrances::ListSites. The bounds are not capped: the
+	 * caller pays for every missing cell they meet, on its own thread (about 0.1 ms a cell). Empty on a world without
 	 * entrances. Game thread.
 	 *
 	 * @param Bounds The bounds in world XY (inclusive)
@@ -3611,8 +3612,17 @@ private:
 	/** Each tick on a world with entrances, before the generation queue: the cells the store now holds leave the in-flight set, and the tick's job count starts over */
 	void UpdateCaveEntranceCellJobs();
 
-	/** Starts a cell's job: its context made here (timed), its computation and its store on a worker */
-	void StartCaveEntranceCellJob(const FIntPoint& Cell);
+	/** Whether a cell's context can be made (a store, a configuration, a world mode); if not, a Warning once a store */
+	bool CanMakeCaveEntranceCells() const;
+
+	/** Whether CanMakeCaveEntranceCells has warned since Initialize */
+	mutable bool bWarnedCaveEntranceCells = false;
+
+	/**
+	 * Starts a cell's job: its context made here (timed) with the store's own settings, its computation and its store on a
+	 * worker. @return False when no context can be made (CanMakeCaveEntranceCells): no job started
+	 */
+	bool StartCaveEntranceCellJob(const FIntPoint& Cell);
 
 	/** Computes and stores on the calling thread the cells of a list the store does not hold */
 	void ComputeCaveEntranceCellsHere(const TArray<FIntPoint>& Cells) const;

@@ -480,6 +480,15 @@ namespace VoxelCaveEntranceConsole
 			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.CaveEntrances.List [%s]: no cave entrances on this world"), *Config.GetName());
 			return;
 		}
+		// The square's missing cells are computed here on the game thread: at most about 400 of them (a side of 19 cells
+		// meets at most 20 a row), so a large radius cannot hitch the game for long
+		const double MaxRadius = 9.5 * Store->GetSettings().CellSize;
+		if (Radius > MaxRadius)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.CaveEntrances.List [%s]: radius %.0f uu capped to %.0f uu (about 400 cells of %.0f uu)"),
+				*Config.GetName(), Radius, MaxRadius, Store->GetSettings().CellSize);
+			Radius = MaxRadius;
+		}
 		TArray<FVoxelCaveEntranceSite> Sites;
 		Manager.ListCaveEntrances(FBox2D(Centre - FVector2D(Radius), Centre + FVector2D(Radius)), Sites);
 		Sites.RemoveAll([&Centre, Radius](const FVoxelCaveEntranceSite& Site) { return FVector2D::Distance(FVector2D(Site.Mouth), Centre) > Radius; });
@@ -509,7 +518,7 @@ namespace VoxelCaveEntranceConsole
 static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceListCmd(
 	TEXT("voxel.World.CaveEntrances.List"),
 	TEXT("The cave entrances' sites within a radius of a point, nearest first (the cells there computed on the game thread where they are not stored): ")
-	TEXT("voxel.World.CaveEntrances.List [x y | pawn] [radius=80000]. Without a point, the pawn (else the origin). ")
+	TEXT("voxel.World.CaveEntrances.List [x y | pawn] [radius=80000]. Without a point, the pawn (else the origin). The radius is capped at 9.5 cells (about 400 cells computed at most; a Warning says so). ")
 	TEXT("Logs each site's mouth, slope, heading, arrival, its depth and the tunnel's length, then the store's cell count and size and the chunk manager's counts ")
 	TEXT("(requests put back for their cells, cell jobs, cells stored, the game thread's context time)."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)

@@ -1439,6 +1439,7 @@ void UVoxelChunkManager::Initialize(
 	CaveEntranceCellsInFlight.Reset();
 	CaveEntranceJobsStartedThisTick = 0;
 	CaveEntranceStats = FVoxelCaveEntranceStats();
+	bWarnedCaveEntranceCells = false;
 #if WITH_DEV_AUTOMATION_TESTS
 	bCaveEntranceJobsHeldForTest = false;
 	HeldCaveEntranceJobs.Reset();
@@ -3844,17 +3845,38 @@ bool UVoxelChunkManager::RequestCaveEntranceCells(const FBox& Box)
 		{
 			break;
 		}
-		StartCaveEntranceCellJob(Cell);
+		if (!StartCaveEntranceCellJob(Cell))
+		{
+			break;
+		}
 	}
 	return bReady;
 }
 
-void UVoxelChunkManager::StartCaveEntranceCellJob(const FIntPoint& Cell)
+bool UVoxelChunkManager::CanMakeCaveEntranceCells() const
 {
-	check(CaveEntrances.IsValid() && Configuration && Configuration->CaveConfiguration);
+	if (CaveEntrances.IsValid() && bIsInitialized && Configuration && WorldMode.IsValid())
+	{
+		return true;
+	}
+	if (CaveEntrances.IsValid() && !bWarnedCaveEntranceCells)
+	{
+		bWarnedCaveEntranceCells = true;
+		UE_LOG(LogVoxelStreaming, Warning, TEXT("Cave entrances: a cell was asked for with no world to compute it in (configuration or world mode missing); it is left uncomputed (logged once a store)"));
+	}
+	return false;
+}
+
+bool UVoxelChunkManager::StartCaveEntranceCellJob(const FIntPoint& Cell)
+{
+	if (!CanMakeCaveEntranceCells())
+	{
+		return false;
+	}
 	const double Start = FPlatformTime::Seconds();
 	FVoxelCaveEntranceContext Context;
-	MakeCaveEntranceContext(Cell, Configuration->CaveConfiguration->Entrances, Context);
+	// The store's own settings, not the asset's: a cell is computed with the settings its store was made with
+	MakeCaveEntranceContext(Cell, CaveEntrances->GetSettings(), Context);
 	const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0;
 	CaveEntranceStats.ContextMsMax = FMath::Max(CaveEntranceStats.ContextMsMax, Ms);
 	CaveEntranceStats.ContextMsTotal += Ms;
@@ -3873,15 +3895,16 @@ void UVoxelChunkManager::StartCaveEntranceCellJob(const FIntPoint& Cell)
 		{
 			VoxelChunkManagerCaveEntrances::Launch(Jobs, Store, Cell, MoveTemp(Context));
 		});
-		return;
+		return true;
 	}
 #endif
 	VoxelChunkManagerCaveEntrances::Launch(WorkerJobs, Store, Cell, MoveTemp(Context));
+	return true;
 }
 
 void UVoxelChunkManager::ComputeCaveEntranceCellsHere(const TArray<FIntPoint>& Cells) const
 {
-	if (!CaveEntrances.IsValid() || !Configuration || !Configuration->CaveConfiguration)
+	if (!CanMakeCaveEntranceCells())
 	{
 		return;
 	}
@@ -3892,7 +3915,8 @@ void UVoxelChunkManager::ComputeCaveEntranceCellsHere(const TArray<FIntPoint>& C
 			continue;
 		}
 		FVoxelCaveEntranceContext Context;
-		MakeCaveEntranceContext(Cell, Configuration->CaveConfiguration->Entrances, Context);
+		// The store's own settings, as the cell jobs take them
+		MakeCaveEntranceContext(Cell, CaveEntrances->GetSettings(), Context);
 		CaveEntrances->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Cell));
 		++CaveEntranceStats.CellsComputedHere;
 	}

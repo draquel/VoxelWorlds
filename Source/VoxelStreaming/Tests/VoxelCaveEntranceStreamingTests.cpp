@@ -35,8 +35,9 @@
 // The streamed tests run the entrance world headless (CPU generation, no collision, scatter or LOD, a view of one chunk
 // width, the surface slab off) and take their tunnels from the cells MakeEntranceContext gives with the world's sea.
 // - Streaming.CaveEntrances.Wait: with the cell jobs held (SetCaveEntranceJobsHeldForTest), ten ticks with the viewer on
-//   a tunnel's chunk launch no generation: the chunk stays PendingGeneration in the queue, requests are put back, jobs
-//   are gathered and no cell is stored. Released, the chunk generates and its voxels are, byte for byte, the CPU
+//   a tunnel's chunk build no generation request in the world (the count unchanged: with no cell stored no chunk may
+//   generate), the chunk is PendingGeneration from the tick it is queued on, the put-back count rises, jobs are gathered and no cell
+//   is stored. Released, the chunk generates and its voxels are, byte for byte, the CPU
 //   generator's for the manager's request with a store filled directly by ComputeCell and StoreCell; the tunnel carves it.
 // - Streaming.CaveEntrances.Order: the chunks along the window's first 5 tunnels that cross a chunk border, streamed in two
 //   worlds, one visiting the tunnels' chunks in order and one in the reverse order, hold the same voxels byte for byte;
@@ -451,22 +452,32 @@ bool FVoxelCaveEntranceStreamingWaitTest::RunTest(const FString& Parameters)
 		return false;
 	}
 
-	// Held: the jobs are gathered and queued, not started
+	// Held: the jobs are gathered and queued, not started. No cell is stored, and every chunk's box lies in the reach of
+	// its own cell, so no chunk of this world may generate: the requests built stay as they were, exactly
 	Manager.SetCaveEntranceJobsHeldForTest(true);
+	const int64 BuiltBefore = Manager.GetNumGenerationRequestsBuilt();
+	const int64 PutBackBefore = Manager.GetCaveEntranceStats().RequestsHeld;
 	S.ViewChunk(Chunk);
-	int64 GeneratedWhileHeld = 0;
+	// The streaming decides the chunk's load in a few ticks; from the first tick it is PendingGeneration it must stay so
+	int32 FirstPending = INDEX_NONE, TicksLeftPending = 0;
 	for (int32 Tick = 0; Tick < 10; ++Tick)
 	{
 		S.World.Tick();
-		GeneratedWhileHeld += Manager.GetAsyncGenerationInProgressCount();
+		const bool bPending = Manager.GetChunkState(Chunk) == EChunkState::PendingGeneration;
+		if (bPending && FirstPending == INDEX_NONE)
+		{
+			FirstPending = Tick;
+		}
+		TicksLeftPending += FirstPending != INDEX_NONE && !bPending ? 1 : 0;
 	}
 	const FVoxelCaveEntranceStats Held = Manager.GetCaveEntranceStats();
-	AddInfo(FString::Printf(TEXT("Wait: chunk %s; held for 10 ticks: %lld requests put back, %lld cell jobs started, %lld cells stored, %d in flight, %d queued"),
-		*Chunk.ToString(), Held.RequestsHeld, Held.CellJobsStarted, Held.CellsStored, Held.CellJobsInFlight, Manager.GetPendingGenerationCount()));
-	TestEqual(TEXT("no generation launched while the cells are held"), GeneratedWhileHeld, static_cast<int64>(0));
-	TestTrue(TEXT("the tunnel's chunk stays PendingGeneration"), Manager.GetChunkState(Chunk) == EChunkState::PendingGeneration);
-	TestTrue(TEXT("the queue keeps the held requests"), Manager.GetPendingGenerationCount() > 0);
-	TestTrue(TEXT("requests are put back for their cells"), Held.RequestsHeld > 0);
+	const int64 BuiltWhileHeld = Manager.GetNumGenerationRequestsBuilt() - BuiltBefore;
+	AddInfo(FString::Printf(TEXT("Wait: chunk %s; held for 10 ticks: %lld requests built (%lld before), the chunk PendingGeneration from tick %d (left it %d times), %lld requests put back (%lld before), %lld cell jobs started, %lld cells stored, %d in flight"),
+		*Chunk.ToString(), BuiltWhileHeld, BuiltBefore, FirstPending, TicksLeftPending, Held.RequestsHeld, PutBackBefore, Held.CellJobsStarted, Held.CellsStored, Held.CellJobsInFlight));
+	TestEqual(TEXT("no generation request is built while the cells are held"), BuiltWhileHeld, static_cast<int64>(0));
+	TestTrue(TEXT("the tunnel's chunk is queued (PendingGeneration) within the held ticks"), FirstPending != INDEX_NONE);
+	TestEqual(TEXT("once queued, the tunnel's chunk stays PendingGeneration through every held tick"), TicksLeftPending, 0);
+	TestTrue(TEXT("requests are put back for their cells while held"), Held.RequestsHeld > PutBackBefore);
 	TestTrue(TEXT("cell jobs are gathered"), Held.CellJobsStarted > 0);
 	TestTrue(TEXT("no more cell jobs than voxel.World.CaveEntrances.MaxCellJobs's default"), Held.CellJobsInFlight <= 4 && Held.MaxCellJobsInFlight <= 4);
 	TestEqual(TEXT("no cell is stored while the jobs are held"), Manager.GetCaveEntrances()->NumCells(), 0);
