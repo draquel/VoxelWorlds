@@ -1976,7 +1976,7 @@ namespace VoxelGenerationTestRequests
 	};
 
 	/**
-	 * The cave configuration of the entrance tests: the four layers of the cave spike's T5_Deep_CaveConfig (written out
+	 * The cave configuration of the entrance tests: the four layers of the cave configuration asset T5_Deep_CaveConfig (written out
 	 * from its `caves_spec_final.json`: a noodle layer 4 to 33 voxels down, a spaghetti layer 20 to 120, a cheese layer
 	 * 80 to 293 and a wide cheese layer from 240 down), no biome override, no underwater minimum depth, no wall
 	 * material, and the entrances on at the settings' defaults.

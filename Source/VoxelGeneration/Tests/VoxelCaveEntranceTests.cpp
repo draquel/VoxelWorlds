@@ -32,7 +32,7 @@
 //   gather gives the same result bit for bit.
 // - Generation.CaveEntrances.Steepest: eight candidates put more sites on ground of 15 degrees or more than one, and a
 //   site is the steepest valid candidate whose walk reached.
-// - Generation.CaveEntrances.Candidate0: with one candidate a site's mouth is the cave spike's hashed point.
+// - Generation.CaveEntrances.Candidate0: with one candidate a site's mouth is the first candidate's hashed point.
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceSettingsTest,
@@ -380,18 +380,18 @@ namespace VoxelCaveEntranceTestUtil
 				{
 					if (Conditioning.GetLineProfileAt(QX, QY) > 0.0f)
 					{
-						return FString::Printf(TEXT("a line's profile at (%.0f, %.0f)"), QX, QY);
+						return FString::Printf(TEXT("(c) a line's profile at (%.0f, %.0f)"), QX, QY);
 					}
 					if (Conditioning.IsClearedAt(QX, QY))
 					{
-						return FString::Printf(TEXT("a cleared point at (%.0f, %.0f)"), QX, QY);
+						return FString::Printf(TEXT("(c) a cleared point at (%.0f, %.0f)"), QX, QY);
 					}
 				}
 				for (const FVoxelConditioningZone& Zone : Conditioning.Zones)
 				{
 					if (!Zone.IsRadial() && Zone.GetWeightAt(QX, QY) > 0.0f)
 					{
-						return FString::Printf(TEXT("a zone's weight at (%.0f, %.0f)"), QX, QY);
+						return FString::Printf(TEXT("(c) a zone's weight at (%.0f, %.0f)"), QX, QY);
 					}
 				}
 			}
@@ -409,12 +409,12 @@ namespace VoxelCaveEntranceTestUtil
 		FVoxelWaterSample Sample;
 		if (Context.Water.Sample(Column, Sample) && Sample.bWater && Ground < Sample.SurfaceLevel + VoxelCaveEntranceRules::WaterMargin)
 		{
-			return FString::Printf(TEXT("the ground %.1f is under the water %.1f plus the margin"), Ground, Sample.SurfaceLevel);
+			return FString::Printf(TEXT("(a) the ground %.1f is under the water %.1f plus the margin"), Ground, Sample.SurfaceLevel);
 		}
 		const float BodyDistance = Context.Water.GetDistanceToBodies(Column, VoxelCaveEntranceRules::WaterBodyClearance);
 		if (BodyDistance < VoxelCaveEntranceRules::WaterBodyClearance)
 		{
-			return FString::Printf(TEXT("a water body %.1f away"), BodyDistance);
+			return FString::Printf(TEXT("(b) a water body %.1f away"), BodyDistance);
 		}
 		const FString Conditioning = ProbeConditioning(Context.Conditioning, X, Y, 0.5 * Context.Settings.Width + VoxelCaveEntranceRules::ConditioningClearance);
 		if (!Conditioning.IsEmpty())
@@ -632,6 +632,118 @@ namespace VoxelCaveEntranceTestUtil
 			Open = 0;
 			Failures.Expect(IsSolidAt(Context, P[Index], true), FString::Printf(TEXT("%s: step %d is in a cave before the arrival"), *Label, Index));
 		}
+	}
+
+	/**
+	 * Every step of every site whose cover (the ground, asked directly, less the step's Z and the radius) is under 500 must
+	 * pass the column rules by the probe.
+	 * @param OutProbed The steps looked at
+	 * @return The steps under 500 of cover
+	 */
+	int32 ProbeShallowSteps(FFailures& Failures, const FVoxelCaveEntranceContext& Context, const TArray<FCellRef>& Cells, const TCHAR* Label, int32& OutProbed)
+	{
+		const double R = 0.5 * Context.Settings.Width;
+		int32 Shallow = 0;
+		OutProbed = 0;
+		for (const FCellRef& Cell : Cells)
+		{
+			if (!Cell->bHasSite)
+			{
+				continue;
+			}
+			const TArray<FVector>& P = Cell->Site.Points;
+			for (int32 Index = 1; Index < P.Num(); ++Index)
+			{
+				++OutProbed;
+				const double Ground = GroundAt(Context, P[Index].X, P[Index].Y);
+				const double Cover = Ground - (P[Index].Z + R);
+				if (Cover >= VoxelCaveEntranceRules::ShallowCover)
+				{
+					continue;
+				}
+				++Shallow;
+				const FString Column = ColumnFailure(Context, P[Index].X, P[Index].Y, Ground);
+				Failures.Expect(Column.IsEmpty(), FString::Printf(TEXT("%s cell (%d, %d) step %d (cover %.0f): %s"), Label, Cell->Cell.X, Cell->Cell.Y, Index,
+					Cover, *Column));
+			}
+		}
+		return Shallow;
+	}
+
+	/** How the test's own walk of a candidate ended: the reject, the step (1 the first) and why a shallow step failed */
+	struct FWalkTrace
+	{
+		EReject Reject = EReject::None;
+		int32 Step = 0;
+		double Cover = 0.0;
+		FString Why;
+	};
+
+	/**
+	 * A candidate's walk recomputed by the test from the rule as written (the hash, the heading, the wander, the steps), with
+	 * the ground asked at every step and the conditioning probed on the 100 uu grid.
+	 */
+	FWalkTrace TraceWalk(const FVoxelCaveEntranceContext& Context, const FIntPoint& Cell, int32 K)
+	{
+		const FVoxelCaveEntranceSettings& S = Context.Settings;
+		const uint32 H = CellHash(Context.Noise.Seed, Cell.X, Cell.Y, 11u + 101u * static_cast<uint32>(K));
+		const FVector2D XY = CandidatePoint(Context.Noise.Seed, Cell, K, S.CellSize);
+		const double D = 2.0 * Context.VoxelSize;
+		const FVector2D Grad((GroundAt(Context, XY.X + D, XY.Y) - GroundAt(Context, XY.X - D, XY.Y)) / (2.0 * D),
+			(GroundAt(Context, XY.X, XY.Y + D) - GroundAt(Context, XY.X, XY.Y - D)) / (2.0 * D));
+		const float Slope = FMath::RadiansToDegrees(FMath::Atan(static_cast<float>(Grad.Size())));
+		float Heading = 360.0f * U01(Mix(H ^ 0x2545F491u));
+		if (Slope >= S.IntoSlopeMinAngle && Grad.SizeSquared() > 0.0)
+		{
+			Heading = FMath::RadiansToDegrees(FMath::Atan2(static_cast<float>(Grad.Y), static_cast<float>(Grad.X))) + 30.0f * (U01(Mix(H ^ 0x68E31DA4u)) - 0.5f);
+		}
+		const float Phase = 1000.0f * U01(Mix(H ^ 0x1B56C4E9u));
+		const float Pitch = FMath::DegreesToRadians(S.DescentAngle);
+		const double R = 0.5 * S.Width;
+		FVector Position(XY.X, XY.Y, GroundAt(Context, XY.X, XY.Y));
+		FWalkTrace Out;
+		int32 Open = 0;
+		for (double T = 150.0; T <= static_cast<double>(S.MaxLength) + 1.0; T += 150.0)
+		{
+			++Out.Step;
+			const float Hd = FMath::DegreesToRadians(Heading + 20.0f * FMath::PerlinNoise1D(Phase + static_cast<float>(T / 4000.0)));
+			Position += 150.0 * FVector(FMath::Cos(Pitch) * FMath::Cos(Hd), FMath::Cos(Pitch) * FMath::Sin(Hd), -FMath::Sin(Pitch));
+			if (Position.Z < Context.FloorZ)
+			{
+				Out.Reject = EReject::Floor;
+				return Out;
+			}
+			const bool bBase = IsSolidAt(Context, Position, false);
+			if (!bBase)
+			{
+				if (T > 300.0 && ++Open >= 3)
+				{
+					Out.Reject = EReject::Surfaced;
+					return Out;
+				}
+			}
+			else
+			{
+				Open = 0;
+			}
+			const double Ground = GroundAt(Context, Position.X, Position.Y);
+			Out.Cover = Ground - (Position.Z + R);
+			if (Out.Cover < 500.0)
+			{
+				Out.Why = ColumnFailure(Context, Position.X, Position.Y, Ground);
+				if (!Out.Why.IsEmpty())
+				{
+					Out.Reject = EReject::ShallowStep;
+					return Out;
+				}
+			}
+			if (bBase && Context.Caves && !IsSolidAt(Context, Position, true))
+			{
+				return Out;
+			}
+		}
+		Out.Reject = EReject::TooLong;
+		return Out;
 	}
 
 	/** A lake's record over a rectangle of whole cells, its level given */
@@ -944,6 +1056,28 @@ bool FVoxelCaveEntranceRulesTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("relief: a mouth stands on a column with relief"), OnRelief > 0);
 	}
 
+	// One entry a candidate on every path: a cell with no world mode (every candidate None, no site, one warning) and a
+	// cell the probability leaves empty (every candidate Probability)
+	{
+		FVoxelCaveEntranceContext NoMode = Context;
+		NoMode.WorldMode.Reset();
+		AddExpectedMessagePlain(TEXT("asked for with no world mode"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+		const TSharedRef<const FVoxelCaveEntranceCell> Cell = FVoxelCaveEntrances::ComputeCell(NoMode, FIntPoint(0, 0));
+		TestFalse(TEXT("no world mode: no site"), Cell->bHasSite);
+		TestEqual(TEXT("no world mode: one reject a candidate"), Cell->CandidateRejects.Num(), Context.Settings.Candidates);
+		TestEqual(TEXT("no world mode: one slope a candidate"), Cell->CandidateSlopes.Num(), Context.Settings.Candidates);
+		TestTrue(TEXT("no world mode: every candidate None"), !Cell->CandidateRejects.ContainsByPredicate([](EReject Reject) { return Reject != EReject::None; }));
+
+		FVoxelCaveEntranceContext Never = Context;
+		Never.Settings.Probability = 0.0f;
+		const TSharedRef<const FVoxelCaveEntranceCell> Empty = FVoxelCaveEntrances::ComputeCell(Never, FIntPoint(0, 0));
+		TestFalse(TEXT("probability 0: no site"), Empty->bHasSite);
+		TestEqual(TEXT("probability 0: one reject a candidate"), Empty->CandidateRejects.Num(), Context.Settings.Candidates);
+		TestEqual(TEXT("probability 0: one slope a candidate"), Empty->CandidateSlopes.Num(), Context.Settings.Candidates);
+		TestTrue(TEXT("probability 0: every candidate Probability"),
+			!Empty->CandidateRejects.ContainsByPredicate([](EReject Reject) { return Reject != EReject::Probability; }));
+	}
+
 	TestEqual(TEXT("invariants broken"), Failures.Count, 0);
 	return true;
 }
@@ -980,30 +1114,28 @@ bool FVoxelCaveEntranceShallowStepsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("not vacuous: at least 5 candidates dropped as ShallowStep, Conditioning or WaterBody"), Dropped[0] + Dropped[1] + Dropped[2] >= 5);
 
 	FFailures Failures(*this);
-	const double R = 0.5 * Context.Settings.Width;
-	int32 ShallowSteps = 0;
-	for (const FCellRef& Cell : Cells)
-	{
-		if (!Cell->bHasSite)
-		{
-			continue;
-		}
-		const TArray<FVector>& P = Cell->Site.Points;
-		for (int32 Index = 1; Index < P.Num(); ++Index)
-		{
-			const double Ground = GroundAt(Context, P[Index].X, P[Index].Y);
-			if (Ground - (P[Index].Z + R) >= VoxelCaveEntranceRules::ShallowCover)
-			{
-				continue;
-			}
-			++ShallowSteps;
-			const FString Column = ColumnFailure(Context, P[Index].X, P[Index].Y, Ground);
-			Failures.Expect(Column.IsEmpty(), FString::Printf(TEXT("cell (%d, %d) step %d (cover %.0f): %s"), Cell->Cell.X, Cell->Cell.Y, Index,
-				Ground - (P[Index].Z + R), *Column));
-		}
-	}
-	AddInfo(FString::Printf(TEXT("ShallowSteps: %d steps under 500 of cover probed"), ShallowSteps));
+	int32 Probed = 0;
+	const int32 ShallowSteps = ProbeShallowSteps(Failures, Context, Cells, TEXT("plane"), Probed);
+	AddInfo(FString::Printf(TEXT("ShallowSteps: %d steps of %d probed are under 500 of cover"), ShallowSteps, Probed));
 	TestTrue(TEXT("steps under 500 of cover were probed"), ShallowSteps > 0);
+
+	// The relief world's 3 by 3 km: the ground of every step is the relief's top asked directly (not through the rule's
+	// shortcut), so a step the shortcut wrongly let pass would fail here
+	{
+		FHeldWorld Relief = MakeEntranceReliefWorld();
+		const FVoxelCaveEntranceContext ReliefContext = MakeEntranceContext(*Relief.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*Relief.Config));
+		const TArray<FCellRef> ReliefCells = ComputeWindow(ReliefContext, FIntPoint(-5, -5), 10, 10);
+		const int32 ReliefSites = CountSites(ReliefCells);
+		int32 ReliefProbed = 0;
+		const int32 ReliefShallow = ProbeShallowSteps(Failures, ReliefContext, ReliefCells, TEXT("relief"), ReliefProbed);
+		AddInfo(FString::Printf(TEXT("ShallowSteps relief: %d sites in %d cells; %d steps of %d probed are under 500 of cover; candidates by reject: %s"),
+			ReliefSites, ReliefCells.Num(), ReliefShallow, ReliefProbed, *DescribeRejects(ReliefCells)));
+		if (ReliefSites < MinSites)
+		{
+			AddError(FString::Printf(TEXT("vacuous: %d sites in the relief window"), ReliefSites));
+		}
+		TestTrue(TEXT("relief: steps under 500 of cover were probed"), ReliefShallow > 0);
+	}
 	TestEqual(TEXT("shallow steps failing a column rule"), Failures.Count, 0);
 	return true;
 }
@@ -1024,11 +1156,11 @@ bool FVoxelCaveEntranceRegionsTest::RunTest(const FString& Parameters)
 		return GatherFor(*World.Config, Fixture, FVoxelCaveEntrances::GetCellGatherBounds(Settings, VoxelSize, Cell));
 	};
 
-	// The cells about the origin, crossed by the road, and the lake's to the north
+	// The window's 400 cells, crossed by the road, with the lake's to the north
 	TArray<FIntPoint> Targets;
-	for (int32 Y = -1; Y < 4; ++Y)
+	for (int32 Y = WindowMin.Y; Y < WindowMin.Y + WindowCells; ++Y)
 	{
-		for (int32 X = -2; X < 2; ++X)
+		for (int32 X = WindowMin.X; X < WindowMin.X + WindowCells; ++X)
 		{
 			Targets.Add(FIntPoint(X, Y));
 		}
@@ -1086,7 +1218,10 @@ bool FVoxelCaveEntranceRegionsTest::RunTest(const FString& Parameters)
 		}
 	}
 	AddInfo(FString::Printf(TEXT("Regions: %d cells, %d with a site, %d comparisons"), Targets.Num(), Sites, Compared));
-	TestTrue(TEXT("the cells compared hold sites"), Sites > 0);
+	if (Sites < MinSites)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites));
+	}
 	TestEqual(TEXT("comparisons that differ"), Differ, 0);
 	return true;
 }
@@ -1189,7 +1324,7 @@ bool FVoxelCaveEntranceCandidate0Test::RunTest(const FString& Parameters)
 	const double CellSize = Context.Settings.CellSize;
 	const int32 Seed = Context.Noise.Seed;
 
-	// Every site of the window stands at its cell's candidate 0, the spike's hashed point
+	// Every site of the window stands at its cell's candidate 0, the first candidate's hashed point
 	const TArray<FCellRef> Cells = ComputeWindow(Context, WindowMin, WindowCells, WindowCells);
 	const int32 Sites = CountSites(Cells);
 	if (Sites < MinSites)
@@ -1210,27 +1345,37 @@ bool FVoxelCaveEntranceCandidate0Test::RunTest(const FString& Parameters)
 				Cell->Site.Mouth.X, Cell->Site.Mouth.Y, Expected.X, Expected.Y));
 	}
 
-	// The spike's nine sites (T5A_CAVE_SPIKE.md section 4.14; sites 2 and 7 share a mouth): each is its cell's hashed
-	// point, and a site here wherever the rule keeps one there
-	const FVector2D Spike[] = { { 5000.0, -66211.0 }, { -79562.0, 124469.0 }, { 39068.0, -66156.0 }, { -85139.0, 11608.0 }, { 153642.0, 5901.0 },
+	// The recorded mouths (T5A record, section 4.14; mouths 2 and 7 are one place): each is its cell's first candidate's
+	// hashed point, and a site here wherever the rule keeps one there. A mouth that is not a site is named with its
+	// reject, and for a shallow step with the step and the column rule, from the test's own walk.
+	const FVector2D Recorded[] = { { 5000.0, -66211.0 }, { -79562.0, 124469.0 }, { 39068.0, -66156.0 }, { -85139.0, 11608.0 }, { 153642.0, 5901.0 },
 		{ 46071.0, -130142.0 }, { -79562.0, 124469.0 }, { 12131.0, 6531.0 }, { -51552.0, -50771.0 } };
 	int32 Kept = 0;
-	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Spike); ++Index)
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Recorded); ++Index)
 	{
-		const FIntPoint Cell = FVoxelCaveEntrances::CellAt(Context.Settings, Spike[Index].X, Spike[Index].Y);
+		const FIntPoint Cell = FVoxelCaveEntrances::CellAt(Context.Settings, Recorded[Index].X, Recorded[Index].Y);
 		const FVector2D Expected = CandidatePoint(Seed, Cell, 0, CellSize);
-		TestTrue(FString::Printf(TEXT("spike site %d (%.0f, %.0f) is its cell's hashed point (%.2f, %.2f)"), Index + 1, Spike[Index].X, Spike[Index].Y, Expected.X, Expected.Y),
-			FVector2D::Distance(Expected, Spike[Index]) < 1.0);
+		TestTrue(FString::Printf(TEXT("recorded mouth %d (%.0f, %.0f) is its cell's hashed point (%.2f, %.2f)"), Index + 1, Recorded[Index].X, Recorded[Index].Y,
+			Expected.X, Expected.Y), FVector2D::Distance(Expected, Recorded[Index]) < 1.0);
 		const TSharedRef<const FVoxelCaveEntranceCell> Result = FVoxelCaveEntrances::ComputeCell(Context, Cell);
 		if (Result->bHasSite)
 		{
 			++Kept;
-			TestTrue(FString::Printf(TEXT("spike site %d is the site here"), Index + 1), FVector2D::Distance(FVector2D(Result->Site.Mouth), Expected) < 1.0e-6);
+			TestTrue(FString::Printf(TEXT("recorded mouth %d is the site here"), Index + 1), FVector2D::Distance(FVector2D(Result->Site.Mouth), Expected) < 1.0e-6);
+			AddInfo(FString::Printf(TEXT("recorded mouth %d: cell (%d, %d), a site here"), Index + 1, Cell.X, Cell.Y));
+			continue;
 		}
-		AddInfo(FString::Printf(TEXT("spike site %d: cell (%d, %d), %s here"), Index + 1, Cell.X, Cell.Y,
-			Result->bHasSite ? TEXT("a site") : RejectName(Result->CandidateRejects.Num() ? Result->CandidateRejects[0] : EReject::None)));
+		const EReject Reject = Result->CandidateRejects.Num() ? Result->CandidateRejects[0] : EReject::None;
+		FString Detail;
+		if (Reject == EReject::ShallowStep)
+		{
+			const FWalkTrace Trace = TraceWalk(Context, Cell, 0);
+			TestEqual(FString::Printf(TEXT("recorded mouth %d: the test's walk ends as the rule's"), Index + 1), RejectName(Trace.Reject), RejectName(Reject));
+			Detail = FString::Printf(TEXT(" at step %d (cover %.0f): %s"), Trace.Step, Trace.Cover, *Trace.Why);
+		}
+		AddInfo(FString::Printf(TEXT("recorded mouth %d: cell (%d, %d), not a site here: %s%s"), Index + 1, Cell.X, Cell.Y, RejectName(Reject), *Detail));
 	}
-	AddInfo(FString::Printf(TEXT("Candidate0: %d sites in the window; %d of the spike's nine are sites here"), Sites, Kept));
+	AddInfo(FString::Printf(TEXT("Candidate0: %d sites in the window; %d of the nine recorded mouths are sites here"), Sites, Kept));
 	TestEqual(TEXT("mouths off the hashed point"), Failures.Count, 0);
 	return true;
 }

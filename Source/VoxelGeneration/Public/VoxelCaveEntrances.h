@@ -97,7 +97,10 @@ struct FVoxelCaveEntranceCell
 	bool bHasSite = false;
 	/** The site, valid while bHasSite */
 	FVoxelCaveEntranceSite Site;
-	/** One entry a candidate, in k's order: why it is not the site (None for the site and for a candidate not walked) */
+	/**
+	 * One entry a candidate, in k's order, on every cell: why it is not the site (None for the site and for a candidate
+	 * not walked; None for every candidate of a cell computed with no world mode, which has no site)
+	 */
 	TArray<EVoxelCaveEntranceReject> CandidateRejects;
 	/** One entry a candidate, in k's order: its ground's slope in degrees (0 where a column rule or the probability rejected it before the slope was taken) */
 	TArray<float> CandidateSlopes;

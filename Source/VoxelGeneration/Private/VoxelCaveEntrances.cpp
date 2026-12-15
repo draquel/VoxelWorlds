@@ -73,7 +73,8 @@ namespace VoxelCaveEntrancesPrivate
 		 * Whether any conditioning lies within a distance of a column: a heightmap line whose reach comes that near (its
 		 * profile or its clear width at some point of the disc), or a heightmap zone whose weight does. A line's reach is
 		 * its widest half width plus its falloff, or its clear width where wider, so the test is exact for a line of one
-		 * width and errs toward clear elsewhere.
+		 * width and errs toward rejecting elsewhere: near a line that narrows it rejects columns the written rule would
+		 * pass, never the reverse.
 		 */
 		bool ConditioningWithin(double X, double Y, double Distance) const
 		{
@@ -309,15 +310,15 @@ TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const 
 	using namespace VoxelCaveEntrancesPrivate;
 	TSharedRef<FVoxelCaveEntranceCell> Out = MakeShared<FVoxelCaveEntranceCell>();
 	Out->Cell = Cell;
+	const FVoxelCaveEntranceSettings& S = Context.Settings;
+	const int32 Count = FMath::Max(S.Candidates, 0);
+	Out->CandidateRejects.Init(EVoxelCaveEntranceReject::None, Count);
+	Out->CandidateSlopes.Init(0.0f, Count);
 	if (!Context.WorldMode.IsValid())
 	{
 		UE_LOG(LogVoxelGeneration, Warning, TEXT("Cave entrances: cell (%d, %d) asked for with no world mode in its context: no site"), Cell.X, Cell.Y);
 		return Out;
 	}
-	const FVoxelCaveEntranceSettings& S = Context.Settings;
-	const int32 Count = FMath::Max(S.Candidates, 0);
-	Out->CandidateRejects.Init(EVoxelCaveEntranceReject::None, Count);
-	Out->CandidateSlopes.Init(0.0f, Count);
 
 	// The probability thins the cells: one number a cell, from candidate 0's hash
 	const int32 Seed = Context.Noise.Seed;
