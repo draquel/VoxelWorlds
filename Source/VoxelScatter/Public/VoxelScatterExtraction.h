@@ -11,6 +11,7 @@
 class IVoxelWorldMode;
 class UVoxelCaveConfiguration;
 class FVoxelMaterialTable;
+class FVoxelCaveEntrances;
 struct FVoxelConditioning;
 
 /**
@@ -69,6 +70,14 @@ struct FScatterExtractionContext
 	 */
 	const UVoxelCaveConfiguration* CaveConfiguration = nullptr;
 
+	/**
+	 * The world's store of cave entrance cells when a stored tunnel comes within reach of the voxels the extraction reads
+	 * past the chunk (the chunk's columns grown by two voxels, at any height), so those voxels carry the tunnel's carve as
+	 * the chunk does (GetVoxelOutsideChunk). Null: no tunnel there, or a world without entrances (the voxel is then what it
+	 * was, and no voxel pays for the store's lookups).
+	 */
+	TSharedPtr<const FVoxelCaveEntrances> CaveEntrances;
+
 	/** Whether the world's biomes are on (bEnableBiomes): which biome generation gives a planet voxel, for the cave
 	 *  configuration's biome overrides (GetVoxelOutsideChunk). */
 	bool bEnableBiomes = false;
@@ -112,7 +121,8 @@ struct FScatterExtractionContext
 	/**
 	 * A voxel just outside the chunk that its extraction reads, which the chunk's own data cannot show, as generation
 	 * makes it (FVoxelSurfaceQuery::GenerateVoxelAt: the signed distance to the generated surface, the cave carve where it
-	 * is solid under the ground, CaveConfiguration), with the neighbour's edit there applied (OutsideEdits). On a heightmap
+	 * is solid under the ground, CaveConfiguration, then the cave entrances' tubes, CaveEntrances), with the neighbour's
+	 * edit there applied (OutsideEdits). On a heightmap
 	 * world the voxel over a column's top layer (the chunk above's bottom voxel; world modes review G26, G28), on a planet
 	 * a voxel past the chunk's +X, +Y or +Z face (G29, G72). Only Density and MaterialID are meaningful. The one
 	 * outside-voxel source (code review CR2, SCAT-16).

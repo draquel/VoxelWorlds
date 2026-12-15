@@ -16,6 +16,7 @@ class UVoxelScatterRenderer;
 class IVoxelWorldMode;
 class FVoxelMaterialTable;
 class UVoxelCaveConfiguration;
+class FVoxelCaveEntrances;
 struct FVoxelConditioning;
 struct FVoxelTickBudget;
 
@@ -727,6 +728,13 @@ public:
 	}
 
 	/**
+	 * The world's store of cave entrance cells (UVoxelChunkManager::GetCaveEntrances), so the voxels a chunk's extraction
+	 * reads past its data carry the tunnels (FScatterExtractionContext::CaveEntrances). Set before the first extraction.
+	 * @param InCaveEntrances The store, or null for a world without entrances
+	 */
+	void SetCaveEntrances(TSharedPtr<const FVoxelCaveEntrances> InCaveEntrances) { CaveEntrances = MoveTemp(InCaveEntrances); }
+
+	/**
 	 * Where a chunk's edit layer lives (the chunk manager's edit manager), so a heightmap chunk's extraction knows the
 	 * voxel over its top layer, the chunk above's bottom voxel (world modes review G26): MakeExtractionContext copies the
 	 * chunk above's edits on that layer into FScatterExtractionContext::OutsideEdits (keyed at Z = ChunkSize). On a planet
@@ -847,6 +855,9 @@ protected:
 
 	/** The chunk's water levels (see SetWaterGatherer). */
 	TFunction<FVoxelWaterLevels(const FBox&)> WaterGatherer;
+
+	/** The world's store of cave entrance cells (see SetCaveEntrances). */
+	TSharedPtr<const FVoxelCaveEntrances> CaveEntrances;
 
 	/** A chunk's edit layer (see SetEditLayerSource). */
 	TFunction<const FChunkEditLayer*(const FIntVector&)> EditLayerSource;

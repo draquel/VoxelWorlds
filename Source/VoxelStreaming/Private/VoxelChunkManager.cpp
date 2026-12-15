@@ -616,6 +616,38 @@ static TAutoConsoleVariable<int32> CVarFarCompressionCodec(
 	     "Buffers written by any codec still decode (codec id is stored in the buffer header)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarCaveEntranceCellsPerFrame(
+	TEXT("voxel.World.CaveEntrances.CellsPerFrame"),
+	2,
+	TEXT("How many cave entrance cell jobs the generation queue may start a tick (at least 1): each makes its cell's context "
+	     "on the game thread and computes the cell on a worker. A chunk in reach of a cell not stored waits in the queue."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCaveEntranceMaxCellJobs(
+	TEXT("voxel.World.CaveEntrances.MaxCellJobs"),
+	4,
+	TEXT("How many cave entrance cell jobs may be in flight at once (at least 1)."),
+	ECVF_Default);
+
+namespace VoxelChunkManagerCaveEntrances
+{
+	/**
+	 * A cell's computation on a worker: ComputeCell from the context, then StoreCell into the store. The job holds the
+	 * context (with its world mode, which holds the valley network, and its gathered conditioning and water), the store and
+	 * a count in the manager's worker jobs, which Shutdown waits for (the context's cave configuration is the world's
+	 * asset, as a generation request's is); it never touches the chunk manager.
+	 */
+	void Launch(const TSharedRef<std::atomic<int32>, ESPMode::ThreadSafe>& Jobs, const TSharedRef<const FVoxelCaveEntrances>& Store,
+		const FIntPoint& Cell, FVoxelCaveEntranceContext&& Context)
+	{
+		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(Jobs), Store, Cell, Context = MoveTemp(Context)]()
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_CaveEntranceCell);
+			Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Cell));
+		});
+	}
+}
+
 /** A mesh job's own far-compressed chunk: its snapshot, decoded on a worker, copied into the request on the job's worker (G65). */
 static void TakeDeferredMeshVoxels(TSharedPtr<const TArray<FVoxelData>>& DeferredVoxels, UE::Tasks::FTask& DeferredDecode,
 	TArray<FVoxelData>& OutVoxels)
@@ -969,6 +1001,10 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	SectionStart = FPlatformTime::Seconds();
 	const float TimeSlice = Configuration ? Configuration->StreamingTimeSliceMS : 2.0f;
 	double SubStart = SectionStart;
+	if (CaveEntrances.IsValid())
+	{
+		UpdateCaveEntranceCellJobs();
+	}
 	ProcessGenerationQueue(TimeSlice * 0.4f);
 	double SubEnd = FPlatformTime::Seconds();
 	Timing.GenLaunchMs = VoxelTickTiming::MsBetween(SubStart, SubEnd);
@@ -1397,6 +1433,23 @@ void UVoxelChunkManager::Initialize(
 	// context set, so its continentalness-modulated height matches generation.
 	WorldMode = FVoxelWorldModeFactory::Create(*Configuration);
 
+	// The cave entrances' store (D241): null unless the world's caves turn entrances on where they apply, and then no
+	// request carries one and the generation queue holds nothing back
+	CaveEntrances = FVoxelCaveEntrances::Create(*Configuration);
+	CaveEntranceCellsInFlight.Reset();
+	CaveEntranceJobsStartedThisTick = 0;
+	CaveEntranceStats = FVoxelCaveEntranceStats();
+#if WITH_DEV_AUTOMATION_TESTS
+	bCaveEntranceJobsHeldForTest = false;
+	HeldCaveEntranceJobs.Reset();
+#endif
+	if (CaveEntrances.IsValid())
+	{
+		const FVoxelCaveEntranceSettings& Entrances = CaveEntrances->GetSettings();
+		UE_LOG(LogVoxelStreaming, Log, TEXT("Cave entrances on: cells of %.0f uu, %d candidates, tunnels to %.0f uu, %.0f uu wide"),
+			Entrances.CellSize, Entrances.Candidates, Entrances.MaxLength, Entrances.Width);
+	}
+
 	// Select the voxel data generator. Every world mode generates on the GPU when allowed: planets too since spherical
 	// Phase 2 (SP-B4). -VoxelForceCPU (headless and benchmark runs) and the cvar voxel.Stream.GPUGeneration 0 force the
 	// CPU by hand; a process that cannot run the GPU path (a dedicated server process: no renderer, no global shader map)
@@ -1569,6 +1622,8 @@ void UVoxelChunkManager::Initialize(
 		{
 			return GatherWaterLevelsForChunkReader(ChunkBox);
 		});
+		// The cave entrances' store, so the voxels a chunk's extraction reads past its data carry the tunnels (null: none)
+		ScatterManager->SetCaveEntrances(CaveEntrances);
 		// The edit layers, so a heightmap chunk's extraction knows the voxel over its top layer, the chunk above's bottom
 		// voxel with that chunk's edits applied (world modes review G26).
 		ScatterManager->SetEditLayerSource([this](const FIntVector& ChunkCoord) -> const FChunkEditLayer*
@@ -1933,6 +1988,12 @@ void UVoxelChunkManager::Shutdown()
 			UE_LOG(LogVoxelStreaming, Log, TEXT("Shutdown: waited %.0f ms for the jobs on workers."), Waited * 1000.0);
 		}
 	}
+
+	// The cave entrances' store goes with the world: a cell job still to come (only a test's held one) holds its own
+	// reference and stores there; nothing here looks at it again
+	CaveEntrances.Reset();
+	CaveEntranceCellsInFlight.Reset();
+	CaveEntranceStats.CellJobsInFlight = 0;
 
 	// Shutdown and cleanup generation components
 	if (Mesher)
@@ -2828,8 +2889,9 @@ bool UVoxelChunkManager::IsUnderGeneratedGround(const FVector& WorldPos) const
 	}
 	const FVoxelWaterLevels Water = GatherWaterLevelsForChunkReader(FBox(At, At));
 	const UVoxelCaveConfiguration* Caves = Configuration->bEnableCaves ? Configuration->CaveConfiguration.Get() : nullptr;
+	// The cave entrances' tubes where their cells are stored (a reader computes no cell; null without entrances)
 	const FVoxelData Voxel = FVoxelSurfaceQuery::GenerateVoxelAt(*WM, At, VoxelSize, Configuration->GetNoiseParams(),
-		!Conditioning.IsEmpty() ? &Conditioning : nullptr, Caves, Water, Configuration->bEnableBiomes);
+		!Conditioning.IsEmpty() ? &Conditioning : nullptr, Caves, Water, Configuration->bEnableBiomes, -1, nullptr, 0.0f, CaveEntrances.Get());
 	return Voxel.IsSolid();
 }
 
@@ -3573,8 +3635,12 @@ void UVoxelChunkManager::ProcessGenerationQueue(float TimeSliceMS)
 	// Dropping them (the old behaviour) left the chunk in PendingGeneration with no queue entry for
 	// good. Unloads and the stuck-job watchdog release the slot, so this should not occur; it is a
 	// guard, bounded per frame so a queue of such requests cannot spin.
+	// On a world with cave entrances a request whose chunk's cells are not all stored is put back with them too (its state
+	// left PendingGeneration, not counted against the frame's chunks): a chunk never generates before the tunnels that can
+	// reach it are known, whatever the order the chunks come in. Without a store this test is false and nothing else runs.
 	TArray<FChunkLODRequest> DeferredInFlight;
 	constexpr int32 MaxDeferredInFlight = 48;
+	const bool bHoldForCaveEntrances = CaveEntrances.IsValid();
 
 	while (GenerationQueue.Num() > 0 && ProcessedCount < MaxChunks && DeferredInFlight.Num() < MaxDeferredInFlight &&
 	       AsyncGenerationInProgress.Num() < EffectiveMaxAsyncGenerationTasks)
@@ -3600,6 +3666,15 @@ void UVoxelChunkManager::ProcessGenerationQueue(float TimeSliceMS)
 		// Skip if state changed
 		if (GetChunkState(Request.ChunkCoord) != EChunkState::PendingGeneration)
 		{
+			continue;
+		}
+
+		// The cave entrance cells in the chunk's reach not all stored: their jobs are asked for (the nearest chunks' first,
+		// in the queue's order) and the request waits, without blocking the ones behind it whose cells are stored
+		if (bHoldForCaveEntrances && !RequestCaveEntranceCells(GetCaveEntranceHoldBox(Request.ChunkCoord)))
+		{
+			DeferredInFlight.Add(Request);
+			++CaveEntranceStats.RequestsHeld;
 			continue;
 		}
 
@@ -3641,6 +3716,9 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	// Cave parameters
 	OutRequest.bEnableCaves = Configuration->bEnableCaves;
 	OutRequest.CaveConfiguration = Configuration->CaveConfiguration;
+	// The cave entrances' store (null without entrances): the generators build the chunk's tube rows from it, its cells
+	// stored before the request was built (the queue's hold, or EnsureCaveEntranceCells)
+	OutRequest.CaveEntrances = CaveEntrances;
 
 	// The water over this chunk: the levels' range over the chunk's bounds, which the request copies as one level (the
 	// range is uniform with the sea alone; the per-column form comes with lakes). A level is world Z on a heightmap
@@ -3706,6 +3784,174 @@ void UVoxelChunkManager::MakeCaveEntranceContext(const FIntPoint& Cell, const FV
 	GatherConditioning(Box, EVoxelConditioningGather::Complete, Out.Conditioning);
 	Out.Water = GatherWaterLevels(FVoxelRelief3D::GrowWaterGatherBox(Box, WorldMode->GetRelief3D()), EVoxelConditioningGather::Complete);
 }
+
+void UVoxelChunkManager::GetGenerationRequestForChunk(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest& OutRequest) const
+{
+	if (CaveEntrances.IsValid())
+	{
+		EnsureCaveEntranceCells(GetCaveEntranceHoldBox(ChunkCoord));
+	}
+	BuildChunkGenerationRequest(ChunkCoord, 0, OutRequest);
+}
+
+FBox UVoxelChunkManager::GetCaveEntranceHoldBox(const FIntVector& ChunkCoord) const
+{
+	return GetChunkWorldBox(ChunkCoord).ExpandBy(Configuration ? 2.0 * Configuration->VoxelSize : 0.0);
+}
+
+void UVoxelChunkManager::UpdateCaveEntranceCellJobs()
+{
+	CaveEntranceJobsStartedThisTick = 0;
+	if (!CaveEntrances.IsValid())
+	{
+		return;
+	}
+	// A job is over when the store holds its cell: nothing waits on a job, and a manager that has shut down never looks
+	for (auto It = CaveEntranceCellsInFlight.CreateIterator(); It; ++It)
+	{
+		if (CaveEntrances->FindCell(*It).IsValid())
+		{
+			It.RemoveCurrent();
+			++CaveEntranceStats.CellsStored;
+		}
+	}
+	CaveEntranceStats.CellJobsInFlight = CaveEntranceCellsInFlight.Num();
+}
+
+bool UVoxelChunkManager::RequestCaveEntranceCells(const FBox& Box)
+{
+	if (!CaveEntrances.IsValid())
+	{
+		return true;
+	}
+	TArray<FIntPoint> Cells;
+	CaveEntrances->GetCellsInReach(Box, Cells);
+	const int32 PerTick = FMath::Max(1, CVarCaveEntranceCellsPerFrame.GetValueOnGameThread());
+	const int32 MaxJobs = FMath::Max(1, CVarCaveEntranceMaxCellJobs.GetValueOnGameThread());
+	bool bReady = true;
+	for (const FIntPoint& Cell : Cells)
+	{
+		if (CaveEntrances->FindCell(Cell).IsValid())
+		{
+			continue;
+		}
+		bReady = false;
+		if (CaveEntranceCellsInFlight.Contains(Cell))
+		{
+			continue;
+		}
+		if (CaveEntranceJobsStartedThisTick >= PerTick || CaveEntranceCellsInFlight.Num() >= MaxJobs)
+		{
+			break;
+		}
+		StartCaveEntranceCellJob(Cell);
+	}
+	return bReady;
+}
+
+void UVoxelChunkManager::StartCaveEntranceCellJob(const FIntPoint& Cell)
+{
+	check(CaveEntrances.IsValid() && Configuration && Configuration->CaveConfiguration);
+	const double Start = FPlatformTime::Seconds();
+	FVoxelCaveEntranceContext Context;
+	MakeCaveEntranceContext(Cell, Configuration->CaveConfiguration->Entrances, Context);
+	const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0;
+	CaveEntranceStats.ContextMsMax = FMath::Max(CaveEntranceStats.ContextMsMax, Ms);
+	CaveEntranceStats.ContextMsTotal += Ms;
+
+	CaveEntranceCellsInFlight.Add(Cell);
+	++CaveEntranceJobsStartedThisTick;
+	++CaveEntranceStats.CellJobsStarted;
+	CaveEntranceStats.CellJobsInFlight = CaveEntranceCellsInFlight.Num();
+	CaveEntranceStats.MaxCellJobsInFlight = FMath::Max(CaveEntranceStats.MaxCellJobsInFlight, CaveEntranceStats.CellJobsInFlight);
+
+	const TSharedRef<const FVoxelCaveEntrances> Store = CaveEntrances.ToSharedRef();
+#if WITH_DEV_AUTOMATION_TESTS
+	if (bCaveEntranceJobsHeldForTest)
+	{
+		HeldCaveEntranceJobs.Add([Jobs = WorkerJobs, Store, Cell, Context = MoveTemp(Context)]() mutable
+		{
+			VoxelChunkManagerCaveEntrances::Launch(Jobs, Store, Cell, MoveTemp(Context));
+		});
+		return;
+	}
+#endif
+	VoxelChunkManagerCaveEntrances::Launch(WorkerJobs, Store, Cell, MoveTemp(Context));
+}
+
+void UVoxelChunkManager::ComputeCaveEntranceCellsHere(const TArray<FIntPoint>& Cells) const
+{
+	if (!CaveEntrances.IsValid() || !Configuration || !Configuration->CaveConfiguration)
+	{
+		return;
+	}
+	for (const FIntPoint& Cell : Cells)
+	{
+		if (CaveEntrances->FindCell(Cell).IsValid())
+		{
+			continue;
+		}
+		FVoxelCaveEntranceContext Context;
+		MakeCaveEntranceContext(Cell, Configuration->CaveConfiguration->Entrances, Context);
+		CaveEntrances->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Cell));
+		++CaveEntranceStats.CellsComputedHere;
+	}
+}
+
+void UVoxelChunkManager::EnsureCaveEntranceCells(const FBox& Box) const
+{
+	if (!CaveEntrances.IsValid())
+	{
+		return;
+	}
+	TArray<FIntPoint> Cells;
+	CaveEntrances->GetCellsInReach(Box, Cells);
+	ComputeCaveEntranceCellsHere(Cells);
+}
+
+void UVoxelChunkManager::ListCaveEntrances(const FBox2D& Bounds, TArray<FVoxelCaveEntranceSite>& Out) const
+{
+	Out.Reset();
+	if (!CaveEntrances.IsValid() || !Bounds.bIsValid)
+	{
+		return;
+	}
+	// A site's mouth lies in its own cell: the cells meeting the bounds, by Y then X
+	const FVoxelCaveEntranceSettings& Settings = CaveEntrances->GetSettings();
+	const FIntPoint Low = FVoxelCaveEntrances::CellAt(Settings, Bounds.Min.X, Bounds.Min.Y);
+	const FIntPoint High = FVoxelCaveEntrances::CellAt(Settings, Bounds.Max.X, Bounds.Max.Y);
+	TArray<FIntPoint> Cells;
+	for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+	{
+		for (int32 X = Low.X; X <= High.X; ++X)
+		{
+			Cells.Add(FIntPoint(X, Y));
+		}
+	}
+	ComputeCaveEntranceCellsHere(Cells);
+	CaveEntrances->ListSites(Bounds, Out);
+}
+
+FVoxelCaveEntranceStats UVoxelChunkManager::GetCaveEntranceStats() const
+{
+	return CaveEntranceStats;
+}
+
+#if WITH_DEV_AUTOMATION_TESTS
+void UVoxelChunkManager::SetCaveEntranceJobsHeldForTest(bool bHeld)
+{
+	bCaveEntranceJobsHeldForTest = bHeld;
+	if (!bHeld)
+	{
+		TArray<TUniqueFunction<void()>> Release = MoveTemp(HeldCaveEntranceJobs);
+		HeldCaveEntranceJobs.Reset();
+		for (TUniqueFunction<void()>& Launch : Release)
+		{
+			Launch();
+		}
+	}
+}
+#endif
 
 // ==================== World Bounds and Local Frame (WM-A2) ====================
 

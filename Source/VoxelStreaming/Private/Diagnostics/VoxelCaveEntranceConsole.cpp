@@ -107,12 +107,14 @@ namespace VoxelCaveEntranceConsole
 	}
 
 	/**
-	 * The request the check generates a chunk from: the ground with its caves and without tunnels, as the streaming builds
-	 * a chunk's request today.
+	 * The request the check generates a chunk from: the streaming's request for the chunk with its store of cave entrance
+	 * cells taken off, so the ground has its caves and no tunnel. The check compares the walk with the terrain before any
+	 * tunnel: the walk found its arrival in the caves alone, and a carved tunnel would open the step before it.
 	 */
 	void MakeCheckRequest(UVoxelChunkManager& Manager, const FIntVector& Chunk, FVoxelNoiseGenerationRequest& OutRequest)
 	{
 		Manager.GetGenerationRequestForChunk(Chunk, OutRequest);
+		OutRequest.CaveEntrances.Reset();
 	}
 
 	/** The voxels of the chunks the check reads, each generated once by the CPU generator */
@@ -462,6 +464,94 @@ namespace VoxelCaveEntranceConsole
 		}
 	}
 }
+
+namespace VoxelCaveEntranceConsole
+{
+	/**
+	 * The sites within a radius of a centre on one world, nearest first (ListCaveEntrances: the cells there computed where
+	 * they are not stored), then the store's cell count and size and the manager's counts.
+	 */
+	void List(UVoxelChunkManager& Manager, const FVector2D& Centre, double Radius)
+	{
+		const UVoxelWorldConfiguration& Config = *Manager.GetConfiguration();
+		const TSharedPtr<const FVoxelCaveEntrances> Store = Manager.GetCaveEntrances();
+		if (!Store.IsValid())
+		{
+			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.CaveEntrances.List [%s]: no cave entrances on this world"), *Config.GetName());
+			return;
+		}
+		TArray<FVoxelCaveEntranceSite> Sites;
+		Manager.ListCaveEntrances(FBox2D(Centre - FVector2D(Radius), Centre + FVector2D(Radius)), Sites);
+		Sites.RemoveAll([&Centre, Radius](const FVoxelCaveEntranceSite& Site) { return FVector2D::Distance(FVector2D(Site.Mouth), Centre) > Radius; });
+		Sites.StableSort([&Centre](const FVoxelCaveEntranceSite& A, const FVoxelCaveEntranceSite& B)
+		{
+			return FVector2D::DistSquared(FVector2D(A.Mouth), Centre) < FVector2D::DistSquared(FVector2D(B.Mouth), Centre);
+		});
+		UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.CaveEntrances.List [%s]: %d sites within %.0f uu of (%.0f, %.0f), nearest first"),
+			*Config.GetName(), Sites.Num(), Radius, Centre.X, Centre.Y);
+		for (const FVoxelCaveEntranceSite& Site : Sites)
+		{
+			UE_LOG(LogVoxelStreaming, Log,
+				TEXT("  cell (%d, %d) at %.0f uu: mouth (%.0f, %.0f, %.0f), slope %.1f deg, heading %.1f deg, arrival (%.0f, %.0f, %.0f) %.1f m deep, %.1f m long"),
+				Site.Cell.X, Site.Cell.Y, FVector2D::Distance(FVector2D(Site.Mouth), Centre), Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z, Site.SlopeDegrees,
+				Site.HeadingDegrees, Site.Arrival.X, Site.Arrival.Y, Site.Arrival.Z, Site.ArrivalDepth / 100.0f, Site.Length / 100.0f);
+		}
+		const FVoxelCaveEntranceStats Stats = Manager.GetCaveEntranceStats();
+		UE_LOG(LogVoxelStreaming, Log,
+			TEXT("voxel.World.CaveEntrances.List [%s]: the store holds %d cells, %.1f KB; requests put back %lld, cell jobs started %lld, cells stored by jobs %lld, ")
+			TEXT("cells computed here %lld, jobs in flight %d (most %d), context ms max %.3f total %.1f"),
+			*Config.GetName(), Store->NumCells(), Store->GetAllocatedSize() / 1024.0, Stats.RequestsHeld, Stats.CellJobsStarted, Stats.CellsStored,
+			Stats.CellsComputedHere, Stats.CellJobsInFlight, Stats.MaxCellJobsInFlight, Stats.ContextMsMax, Stats.ContextMsTotal);
+	}
+}
+
+// Console: voxel.World.CaveEntrances.List [x y | pawn] [radius=80000]
+static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceListCmd(
+	TEXT("voxel.World.CaveEntrances.List"),
+	TEXT("The cave entrances' sites within a radius of a point, nearest first (the cells there computed on the game thread where they are not stored): ")
+	TEXT("voxel.World.CaveEntrances.List [x y | pawn] [radius=80000]. Without a point, the pawn (else the origin). ")
+	TEXT("Logs each site's mouth, slope, heading, arrival, its depth and the tunnel's length, then the store's cell count and size and the chunk manager's counts ")
+	TEXT("(requests put back for their cells, cell jobs, cells stored, the game thread's context time)."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);
+		if (!TargetWorld)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.CaveEntrances.List: no PIE/Game world found (start PIE first)"));
+			return;
+		}
+		TArray<FString> Positional;
+		double Radius = 80000.0;
+		for (const FString& Arg : Args)
+		{
+			FString Key, Value;
+			if (Arg.Split(TEXT("="), &Key, &Value) && Key.Equals(TEXT("radius"), ESearchCase::IgnoreCase))
+			{
+				Radius = FMath::Max(100.0, FCString::Atod(*Value));
+			}
+			else
+			{
+				Positional.Add(Arg);
+			}
+		}
+		FVector2D Centre = FVector2D::ZeroVector;
+		const APlayerController* PC = TargetWorld->GetFirstPlayerController();
+		if (Positional.Num() >= 2)
+		{
+			Centre = FVector2D(FCString::Atod(*Positional[0]), FCString::Atod(*Positional[1]));
+		}
+		else if (PC && PC->GetPawn())
+		{
+			Centre = FVector2D(PC->GetPawn()->GetActorLocation());
+		}
+		for (UVoxelChunkManager* CM : UVoxelChunkManager::FindAll(TargetWorld))
+		{
+			if (CM && CM->GetConfiguration())
+			{
+				VoxelCaveEntranceConsole::List(*CM, Centre, Radius);
+			}
+		}
+	}));
 
 // Console: voxel.World.CaveEntrances.Survey [x y | pawn] [half=400000] [tag] [sites] [key=value ...]
 static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
