@@ -14,6 +14,7 @@ class UVoxelBiomeConfiguration;
 class UVoxelCaveConfiguration;
 class FVoxelWaterLevels;
 class FVoxelValleyNetwork;
+class FVoxelCaveEntrances;
 
 // Re-export EVoxelNoiseType and FVoxelNoiseParams from VoxelCoreTypes.h
 // These are defined in VoxelCore to avoid circular dependencies with VoxelWorldConfiguration
@@ -142,6 +143,13 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	 * thread); the world mode's own network.
 	 */
 	TSharedPtr<const FVoxelValleyNetwork> Valleys;
+
+	/**
+	 * The world's store of cave entrance cells (D241; FVoxelCaveEntrances::Create), or null for a world without
+	 * entrances: the generators build the chunk's tube rows from it (FVoxelChunkEntranceSegments::Build) and carve the
+	 * tunnels after the caves. Not a UPROPERTY, like Valleys. Null by default, and a request without it generates what it did.
+	 */
+	TSharedPtr<const FVoxelCaveEntrances> CaveEntrances;
 
 	/**
 	 * The density ramps across a steep face, not straight up (the terrain variety plan, D222): the world mode's flag,

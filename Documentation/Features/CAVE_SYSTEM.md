@@ -1,6 +1,7 @@
 # Cave System
 
-> State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-12-15 (the terrain variety plan's T5b: "Entrances"; the rest as of code review CR5, 2026-11-02).
+> Terms: `Documentation/GLOSSARY.md`.
 
 ## Overview
 
@@ -26,6 +27,8 @@ Per voxel, in the CPU generator (`FVoxelCPUNoiseGenerator`) and the density shad
 6. Height material rules.
 7. The cave-wall material override (optional).
 8. Ore veins (only voxels still solid: a carved voxel is air).
+9. On a world with cave entrances, a chunk a tunnel reaches: the tube's carve and its wall material ("Entrances",
+   below), then the flags.
 
 ## Cave Types (`ECaveType`)
 
@@ -112,6 +115,205 @@ overrides, a cave scale of 0.5, a chunk under the sea with and without `Underwat
 **Readers past a chunk.** Scatter extraction reads the voxels just past a chunk's faces from the generator, and carves
 them the same way: the voxel over a heightmap chunk's top layer at any depth (G28) and a planet chunk's voxels past its
 +X, +Y and +Z faces (G72), so cave floors at chunk faces get their points (`SCATTER_SYSTEM.md`).
+
+## Entrances
+
+Cave entrances (the terrain variety plan's T5b, D227 and D241; `Documentation/TERRAIN_VARIETY_PLAN.md`, section 6.6) are
+seeded tunnels from the surface, each ending in a cave of the layers: at most one a cell of a lattice, placed on the
+steepest ground the cell offers. The tunnel is a carve of its own beside the caves: the cave math above is not
+changed, and inside the tube the layers' minimum depth and the 3D relief's cave depth shift do not apply, so a mouth
+opens at the surface on plain and on relief ground. `FVoxelCaveEntrances` (`VoxelGeneration`) holds the rule, a world's
+store of cells and a chunk's rows. Off by default: a world that has not turned them on generates the voxels, digests
+and parity lines it did, and its save fingerprint has no new term.
+
+### The settings and the worlds they apply to
+
+`UVoxelCaveConfiguration::Entrances` (`FVoxelCaveEntranceSettings`, category "Caves|Entrances"). Every value is read
+through `Sanitized`, which holds it in range (the last column) and swaps a slope range given upside down:
+
+| Property | Default | Held to | Description |
+|----------|---------|---------|-------------|
+| `bEnableEntrances` | false | | the switch |
+| `CellSize` | 30000 | 5000 to 400000 | the side of a lattice cell, in uu: a cell holds at most one entrance |
+| `Candidates` | 16 | 1 to 32 | how many places a cell tries, the steepest first |
+| `Probability` | 1 | 0 to 1 | the chance that a cell has an entrance at all |
+| `DescentAngle` | 30 | 10 to 60 | how steeply a tunnel descends, in degrees under the horizontal |
+| `MaxLength` | 20000 | 600 to 60000 | the longest a tunnel runs before it reaches a cave, in uu |
+| `Width` | 400 | two voxels to 1600 | the tunnel's width (its radius R is half) |
+| `SlopeMin`, `SlopeMax` | 0, 90 | 0 to 90 | the slopes, in degrees, a mouth may open on |
+| `IntoSlopeMinAngle` | 10 | 0 to 90 | from this slope a tunnel heads up the slope, into the rising ground |
+
+How the cost scales away from the defaults (arithmetic from `GetCellsInReach`, not measured): a chunk waits for the
+cells within its reach, a span on each axis of the chunk's side and four voxels plus twice (`MaxLength` + R + two
+voxels), so about (that span / `CellSize`) squared cells, rounded up to whole cells: 4 to 9 at the defaults (a chunk of
+3200 uu, voxels of 100 uu), 81 to 100 at a `CellSize` of 5000, and 625 to 676 with a `MaxLength` of 60000 as well.
+Each cell is a context gathered on the game thread, `voxel.World.CaveEntrances.CellsPerFrame` a tick, and each chunk's
+rows and each single-voxel read walk the cells in reach.
+
+The default of `Candidates` is 16, measured on the plan's two candidate worlds (8 by 8 km, 715 cells; section 9 of the
+plan): the share of entrances on ground of 15 degrees or more rises from 5.5 % at 1 candidate to 24.0 % at 16 on plain
+land and from 27.8 % to 72.1 % on relief, and the entrances per km² of land from 10.6 and 10.4 to 13.7 and 13.8, as
+more cells find a candidate on land whose tunnel reaches a cave. A cell's rule then takes 0.08 ms at the median on
+plain land and 0.47 ms on relief.
+
+They apply (`FVoxelCaveEntrances::AppliesToWorld`) to an infinite plane or an island meshed smooth whose caves are on
+(the world's `bEnableCaves`, a cave configuration whose own `bEnableCaves` is set, at least one enabled layer). A planet
+and a block world ignore them, and so does a world with no enabled cave layer: `CollectSettingsWarnings` gives one
+warning for each case, and the world has no store and no term. Where they apply and are on, the save fingerprint gets
+the term `CaveEntrances=1:<crc>` (`GetFingerprintTerm`: the version and a CRC of the sanitised settings' `Describe`), so
+a save made without them, or with other settings, is refused. The cave layers are not in the fingerprint (no cave
+setting is): a world that changes its layers moves its mouths, as it moves its caves, without the fingerprint moving.
+
+### A cell's site
+
+The lattice is squares of `CellSize` in world X and Y from the world's zero (not from `WorldOrigin`). A cell's site is a
+pure function of the seed, the settings, the generated ground and caves, and the conditioning and water gathered over
+the cell's gather bounds (`GetCellGatherBounds`: the square grown by `MaxLength`, 2000 uu, R and two voxels); never of
+another cell, of the order cells are computed or chunks generate in, or of the thread (`ComputeCell`). The fixed
+values are in `VoxelCaveEntranceRules`.
+
+- **Candidates.** Candidate k (0 to `Candidates` - 1) is hashed from the world's noise seed, the cell and k into the
+  cell's inner 80 % (`CandidatePoint`). A cell has no site when a number hashed from candidate 0 is at or over
+  `Probability`.
+- **The ground** of a column is the relief's top (`FVoxelSurfaceQuery::GetReliefTop`) on a world with the 3D relief
+  and the generated height elsewhere; under water it is the bed.
+- **The column rules**, for a candidate's column and for every shallow step's (below): (a) where the column has water
+  (any body, the sea included), its ground stands at least 200 uu over the water's surface (`UnderWater`); (b) no water
+  body's footprint lies within 2000 uu (`FVoxelWaterLevels::GetDistanceToBodies`, `WaterBody`); (c) no conditioning
+  lies within R + 500 uu: no non-radial zone of strength over 0 whose weight reaches that near, and no line whose reach
+  (its widest half width plus its falloff, or its clear width where wider) comes that near (`Conditioning`). Rule (c)
+  takes a line at its widest reach, so beside a line that narrows it rejects columns a per-point test of the line's
+  profile would pass, never the reverse. The sea counts as water over every column of a plane, so rule (a) keeps every
+  mouth and every shallow step 200 uu over sea level.
+- **The slope** is taken from central differences of the ground two voxels either way in X and Y; a candidate outside
+  `SlopeMin` to `SlopeMax` is rejected (`Slope`).
+- **The order.** The candidates that pass are walked from the steepest down (ties by the lower k); the first whose walk
+  reaches a cave is the cell's site. A cell none of whose candidates reaches one has no site.
+- **The heading** is seeded (`360 x` a hashed number); where the slope is `IntoSlopeMinAngle` or more it is the uphill
+  direction of the ground's gradient with a seeded jitter of 15 degrees either way, so the tunnel goes down into the
+  rising ground. It is computed in single precision: the gradient is cast to float before the arctangent.
+- **The walk.** From the mouth, steps of 150 uu at `DescentAngle` under the horizontal, the heading wandering up to 20
+  degrees either way by `FMath::PerlinNoise1D` of a seeded phase plus the length walked over 4000 uu (the quotient
+  taken in single precision), while the length is at most `MaxLength` + 1. At each step, in order: under the world's floor
+  (`GetWorldBounds().MinZ`) the candidate is dropped (`Floor`); the voxel there without caves and entrances is asked
+  (`GenerateVoxelAt` with no caves), and three steps in the open in a row, counted from the third step, drop it
+  (`Surfaced`); a step with less than 500 uu of ground over its tube's roof must pass the column rules at its column
+  (`ShallowStep`), so a tunnel may pass 5 m or more under a road, a pad, a lake's bed or the sea's, never nearer; a step
+  that is solid without the caves and air with them is the arrival. A walk that reaches none is `TooLong`. Tunnels do
+  not see each other.
+- **The site** (`FVoxelCaveEntranceSite`): the mouth, its slope and heading, the arrival, its depth under the generated
+  height, the length, and the tube's axis (`Points`: the mouth lifted by R, then each step to the arrival). A cell's
+  result (`FVoxelCaveEntranceCell`) also keeps each candidate's reject and slope for the survey.
+
+A tunnel reaches a cave at the first step whose point is air with the caves: on the test fixture 1 tunnel in 290
+opens into a pocket of 41 voxels of cave air and 3 into pockets under 200 voxels, and in a played world a tunnel can
+cut into a cave whose ceiling comes within its carve, leaving a gap across its floor (G395).
+
+### The store, and a chunk held for its cells
+
+`UVoxelChunkManager::Initialize` makes the world's store after the world mode (`FVoxelCaveEntrances::Create`: null on
+every world the settings do not apply to or turn off) and puts it on every generation request
+(`FVoxelNoiseGenerationRequest::CaveEntrances`) and on the scatter manager; `Shutdown` drops it. On a world without a
+store nothing below runs: the request's pointer is null, no cell is gathered or computed and the queue holds nothing.
+
+- **The hold.** `ProcessGenerationQueue` asks, before it marks a chunk generating, whether every cell in the reach of
+  the chunk's box grown by two voxels is stored (`RequestCaveEntranceCells`; a cell's reach is its square grown by
+  `MaxLength`, R and two voxels). If not, the request is put back with the queue's other deferred requests and the
+  chunk stays `PendingGeneration`. The loop goes on to the requests behind it, but it stops once 48 requests are put
+  back in a tick (a limit shared with the requests deferred for a generation still in flight), and the put-back
+  requests are inserted again in the queue's sorted order, so the same front is popped first the next tick: with 48
+  or more held at the front, ready requests behind them wait until the front's cells are stored. So a chunk never
+  generates before the tunnels that can reach it are known, whatever the order chunks come in. It is latency, not
+  starvation: every job started stores its cell, and the front clears as they land.
+- **A cell's job.** For a missing cell with no job in flight the game thread makes its context
+  (`MakeCaveEntranceContext`: the world mode, the noise, the caves, the store's own sanitised settings, the conditioning
+  and the water gathered whole over the cell's gather bounds through the world's height, the water's box grown as the
+  3D relief asks) and a worker computes the cell and stores it. `voxel.World.CaveEntrances.CellsPerFrame` (2) jobs start
+  a tick at most (a count a tick, not a rate in time) and `voxel.World.CaveEntrances.MaxCellJobs` (4) run at once; the
+  nearest chunks' cells start first because the queue asks in its own order. The jobs start only from the queue's
+  loop, so none starts on a tick when generation is saturated (`ProcessGenerationQueue` returns before the loop when
+  the generation jobs in flight are at their limit). A cell computed twice gives the same result and the first stored
+  is kept. The job holds the store and its context, never the chunk manager, and `Shutdown` waits for it.
+- **The synchronous request.** `GetGenerationRequestForChunk` (the diagnostics' request) computes the missing cells on
+  the calling thread first (`EnsureCaveEntranceCells`), and so does `ListCaveEntrances` for the cells meeting its bounds.
+- **The counts.** `GetCaveEntranceStats` (`FVoxelCaveEntranceStats`): the requests put back, the cell jobs started and
+  seen stored, the cells computed on the calling thread, the longest and the summed game-thread milliseconds of the
+  jobs' contexts, and the jobs in flight now and at most. `voxel.World.CaveEntrances.List` prints them.
+- **The store is never emptied** during a world's life. After a flight of 20.4 km over the plan's candidate it held
+  330 cells in 272.3 KB, 845 bytes a cell; a cell's computation took 0.035 ms at the median and 0.158 ms at most
+  (headless, 100 cells).
+- **What a site depends on.** The conditioning and the water bodies registered before the cell's context was
+  gathered. On a world with entrances the first contexts are gathered before any generation request is built (the
+  first requests wait for their cells), and a stored cell is kept for the world's life: a source registered after a
+  cell job started or a cell was computed on the calling thread is not in those cells, and a mouth or a tunnel may
+  stand in it. The chunk manager warns of such a source and counts it late (`GetNumLateConditioningSources`) as it
+  does a source registered after the first generation request, and its warning then names the cells; nothing computes
+  the cells again. A world without a store warns as before, on the requests alone
+  (`Streaming.CaveEntrances.LateSource`).
+
+### A chunk's rows and the carve
+
+Each generator builds the chunk's rows from the request's store (`FVoxelChunkEntranceSegments::Build`), as it builds a
+chunk's conditioning-line rows: two `FVector4f` a segment of a tube's axis, `[A - ChunkOrigin, R]` and
+`[B - ChunkOrigin, 0]` relative to the request's `GetChunkWorldPosition()`, kept when the segment's box grown by R and
+two voxels meets the chunk's box, by cell (Y, then X) and then along the tunnel. A cell in the chunk's reach that is not
+stored is left out with an error, logged once a store; the hold makes that a bug, and none was logged in the plan's
+streamed sessions, suites and gates. A chunk with no row does none of what follows.
+
+At a voxel, with P its position less the chunk's origin in single precision, `VoxelCaveEntranceCarve::SegmentDistance`
+takes for each segment `AB = B - A`, `T = saturate(dot(P - A, AB) / max(dot(AB, AB), 1e-6))` and
+`length(P - (A + AB * T)) - R`, and the distance is the least over the rows. Where it is under two voxels the density
+becomes the lesser of itself and the tube's (`VoxelCaveEntranceCarve::Apply`: the terrain's own
+`SignedDistanceToDensity` of the distance). The voxel size in the carve is the world's base voxel size at every LOD.
+The carve sits after the cave carve of every material path and before the flags are derived, so a voxel solid before
+the caves and air after the tube carries the cave and underground flags as a cave's does, and the water fill keeps a
+tunnel under the water level dry, on the CPU and the GPU (`Generation.CaveEntrances.Dry`; the parity test's
+`under_level` case).
+
+**The wall material.** After the carve a voxel still solid within 1.5 voxels of the tube takes `CaveWallMaterialID`
+when the request has caves on and the cave configuration has `bOverrideCaveWallMaterial`, after the ores and with no
+minimum depth (the lip is at the surface), on both generators. Without the override the tube's wall keeps the material
+the column's depth gives it, which near the mouth is the surface's (G398: the island's tubes showed grass).
+
+**On the GPU** the carve is a variant of the density shader of its own (`FGenerateVoxelDensityCS::FCaveEntrances`,
+`VOXELGEN_CAVE_ENTRANCES`, `CaveEntrances.ush`), chosen for every chunk of a world with a store
+(`GPU_PIPELINE.md`). Pinned by `Generation.GPUvsCPUCaveEntranceParity`.
+
+### Who reads a tunnel
+
+- The two generators, from the chunk's rows.
+- The single-voxel reader, `FVoxelSurfaceQuery::GenerateVoxelAt` with the store: the rows of the stored cells near the
+  point, the point as their origin, the same carve after the caves. It answers the density only: a tunnel's wall
+  material is the chunk's. Its readers: `UVoxelChunkManager::IsUnderGeneratedGround` (an arrow's stop over ground not
+  yet cooked, which the character plugin takes on a world with the 3D relief or with cave entrances; `CHARACTER_SYSTEM.md`),
+  and scatter's voxels past a chunk (`FScatterExtractionContext::CaveEntrances`, set only where a stored tunnel reaches
+  the chunk's columns grown by two voxels).
+- A reader sees a tunnel only where its cells are stored: nothing computes a cell for a reader. The cells in reach of a
+  loaded chunk are stored; an arrow over ground whose cells no request has asked for yet stops at the generated ground.
+- The tunnel's own walk asks for the voxel without caves and without entrances.
+- The far field beyond the voxel window carves none; a chunk of the window shows the tunnel at every LOD.
+- The map shows no mouth, and no POI or marker reads the sites yet.
+
+### What it costs
+
+Measured on the plan's candidate with entrances on against the same world with them off (the plan's section 9):
+the GPU generator, which a played world uses, showed no difference in the chord bench (its P95 26.70 against 26.66 ms;
+the bench resolves about 10 %), the start was no slower (3.0 against 2.95 s), and scatter's extraction a chunk was the
+same. The CPU generator takes 20.3 % longer on a chunk a tunnel crosses (131.78 to 158.62 ms; 13.7 rows a chunk), over
+the plan's 15 %, because the distance is taken over every row at every voxel (G393, likely, not confirmed), and 0.2 %
+on a chunk no tunnel reaches. The single-voxel reader costs 0.66 µs more a call near tunnels and 0.32 µs more far from
+them (G393). After a teleport far away the landing came about 0.1 s later in the median (not significant over four
+pairs) and a cell's context took 25 to 50 ms of the game thread once (G394).
+
+### Tests and consoles
+
+Headless: `VoxelWorlds.Generation.CaveEntrances.*` (`VoxelCaveEntranceTests.cpp`: the settings and the fingerprint,
+the rule over a window and at its edges, the carve, a tunnel reaching a cave, the dry tube, the wall, a chunk's border,
+the reader, a world without sites, a timing measure) and `VoxelWorlds.Streaming.CaveEntrances.*`
+(`VoxelCaveEntranceStreamingTests.cpp`: the context, the hold, two orders of chunks, the synchronous request, the
+readers, the listing, a world without entrances, a teardown with a job in flight); each file's header lists its tests.
+In the editor: `Generation.GPUvsCPUCaveEntranceParity` (`TESTING_STRATEGY.md`). The consoles:
+`voxel.World.CaveEntrances.List` and `voxel.World.CaveEntrances.Survey` (`Documentation/EDITOR_CONSOLE_GUIDE.md`).
 
 ## Tuning Guide
 

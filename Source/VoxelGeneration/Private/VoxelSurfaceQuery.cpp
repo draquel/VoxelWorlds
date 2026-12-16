@@ -10,6 +10,7 @@
 #include "VoxelNoise.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveEntrances.h"
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelBiomeRegistry.h"
 #include "VoxelBiomeBlendDither.h"
@@ -507,7 +508,8 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 	bool bEnableBiomes,
 	int32 BiomeHint,
 	const FVoxelTerrainSurfacePoint* Surface,
-	float Continentalness)
+	float Continentalness,
+	const FVoxelCaveEntrances* Entrances)
 {
 	FVoxelTerrainSurfacePoint Sampled;
 	if (!Surface)
@@ -671,6 +673,18 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 		if (Carve > 0.0f)
 		{
 			Density = static_cast<uint8>(FMath::Clamp(FMath::Max(0.0f, static_cast<float>(Density) - Carve * 255.0f), 0.0f, 255.0f));
+		}
+	}
+
+	// The cave entrances' tubes after the caves, as the chunk carves them: rows of the stored tunnels near the point, with
+	// the point as their origin (so P is zero). A cell not stored yet is left out without a word.
+	if (Entrances)
+	{
+		FVoxelChunkEntranceSegments Rows;
+		FVoxelChunkEntranceSegments::BuildForBox(*Entrances, WorldPos, FBox(WorldPos, WorldPos), Rows, EVoxelCaveEntranceUnstored::Skip);
+		if (Rows.Num() > 0)
+		{
+			VoxelCaveEntranceCarve::Apply(Rows.DistanceAt(FVector3f::ZeroVector), VoxelSize, Density);
 		}
 	}
 	return FVoxelData(0, Density);

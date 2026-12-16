@@ -46,6 +46,8 @@ struct FVoxelBenchConfig;
 struct FVoxelSurfaceSample;
 struct FVoxelClimateSample;
 struct FVoxelReliefTop;
+struct FVoxelCaveEntranceContext;
+struct FVoxelCaveEntranceSettings;
 enum class EVoxelSurfaceLayer : uint8;
 struct FVoxelTreeInstance;
 struct FVoxelTreeVoxel;
@@ -55,6 +57,32 @@ class UProceduralMeshComponent;
 class UVoxelFarFieldPatchComponent;
 struct FIslandBowlParams;
 enum class EEditSource : uint8;
+class FVoxelCaveEntrances;
+struct FVoxelCaveEntranceSite;
+
+/**
+ * What a chunk manager's cave entrance cells have done and cost since Initialize (UVoxelChunkManager::GetCaveEntranceStats):
+ * plain counts, written and read on the game thread. All zero on a world without entrances.
+ */
+struct FVoxelCaveEntranceStats
+{
+	/** Generation requests put back in the queue because a cell in their chunk's reach was not stored yet (each put-back counts) */
+	int64 RequestsHeld = 0;
+	/** Cell jobs started: a cell's context made on the game thread and its computation queued for a worker */
+	int64 CellJobsStarted = 0;
+	/** Cell jobs seen over: the store held their cell when the game thread looked again (the job's result, or the same cell stored first by the synchronous path) */
+	int64 CellsStored = 0;
+	/** Cells computed and stored on the calling thread by EnsureCaveEntranceCells and ListCaveEntrances (the synchronous request, the listing) */
+	int64 CellsComputedHere = 0;
+	/** The longest MakeCaveEntranceContext call made for a cell job, in ms of the game thread */
+	double ContextMsMax = 0.0;
+	/** The summed ms of the game thread's MakeCaveEntranceContext calls made for cell jobs */
+	double ContextMsTotal = 0.0;
+	/** The most cell jobs in flight at once (a held job counts) */
+	int32 MaxCellJobsInFlight = 0;
+	/** The cell jobs in flight now (a held job counts) */
+	int32 CellJobsInFlight = 0;
+};
 
 /**
  * Where a chunk manager generates its chunks, and why: the first rule that keeps it off the GPU names the CPU (G289).
@@ -929,7 +957,8 @@ public:
 	/**
 	 * Whether a position is inside the ground generation makes there: the single-voxel reader
 	 * (FVoxelSurfaceQuery::GenerateVoxelAt, with this world's conditioning, caves and water at the point) gives a density
-	 * at or over the surface threshold. Caves are air; edits and voxel trees are not read (the loaded voxels answer for
+	 * at or over the surface threshold. Caves are air, and so are the cave entrances' tunnels whose cells are stored (none
+	 * is computed here: GetCaveEntrances); edits and voxel trees are not read (the loaded voxels answer for
 	 * those). Any world mode; on a block world the position reads the block holding it (the voxel at its lower corner on
 	 * the grid). Reads the voxel generation makes whatever voxel.Relief.ReadersOnHeight says. On a heightmap world the
 	 * cave carve takes biome 0, as GenerateVoxelAt does there without a hint. Game thread.
@@ -1629,15 +1658,84 @@ public:
 	 * The generation request the streaming sends for a chunk at LOD 0 (world mode, biomes, caves, the water bodies and the
 	 * conditioning gathered over it): a diagnostic reads the voxels the world would fill the chunk with from it. It builds
 	 * the request as the streaming does, so it counts as a request: the request counters (GetNumWaterColumnRequests and
-	 * the requests built) go up with each call. Game thread.
+	 * the requests built) go up with each call. On a world with cave entrances the cells in the chunk's reach are computed
+	 * first on this thread where they are not stored (EnsureCaveEntranceCells), so the request's store holds every tunnel
+	 * that can reach the chunk. Game thread.
 	 *
 	 * @param ChunkCoord The chunk
 	 * @param OutRequest The filled request
 	 */
-	void GetGenerationRequestForChunk(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest& OutRequest) const
-	{
-		BuildChunkGenerationRequest(ChunkCoord, 0, OutRequest);
-	}
+	void GetGenerationRequestForChunk(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest& OutRequest) const;
+
+	/**
+	 * @return The world's store of cave entrance cells (FVoxelCaveEntrances::Create at Initialize), or null on a world
+	 *         without entrances and after Shutdown
+	 */
+	TSharedPtr<const FVoxelCaveEntrances> GetCaveEntrances() const { return CaveEntrances; }
+
+	/**
+	 * Whether the cave entrance cells in a box's reach (FVoxelCaveEntrances::GetCellsInReach) are stored; where one is not,
+	 * a job is started for each missing cell that has none in flight: its context made here (MakeCaveEntranceContext), its
+	 * computation and its store on a worker. At most voxel.World.CaveEntrances.CellsPerFrame new jobs a tick and
+	 * voxel.World.CaveEntrances.MaxCellJobs in flight; the nearest chunks' cells start first because the generation queue
+	 * asks in its own order. Game thread.
+	 *
+	 * @param Box The box, in world units (its Z is not read)
+	 * @return True when every cell in the box's reach is stored (always on a world without entrances)
+	 */
+	bool RequestCaveEntranceCells(const FBox& Box);
+
+	/**
+	 * Computes and stores, on the calling thread, the cave entrance cells in a box's reach that are not stored: the
+	 * synchronous request's path (GetGenerationRequestForChunk). A cell with a job in flight may be computed twice; the
+	 * store keeps the first, and both are the same (FVoxelCaveEntrances::ComputeCell is pure). Nothing on a world without
+	 * entrances. Game thread.
+	 *
+	 * @param Box The box, in world units (its Z is not read)
+	 */
+	void EnsureCaveEntranceCells(const FBox& Box) const;
+
+	/**
+	 * The cave entrances' sites whose mouth lies in some bounds: the cells meeting the bounds are computed on the calling
+	 * thread where they are not stored, then the store's FVoxelCaveEntrances::ListSites. The bounds are not capped: the
+	 * caller pays for every missing cell they meet, on its own thread (about 0.1 ms a cell). Empty on a world without
+	 * entrances. Game thread.
+	 *
+	 * @param Bounds The bounds in world XY (inclusive)
+	 * @param Out Set to the sites, by cell Y then X
+	 */
+	void ListCaveEntrances(const FBox2D& Bounds, TArray<FVoxelCaveEntranceSite>& Out) const;
+
+	/**
+	 * @return What this world's cave entrance cells have done and cost since Initialize (zeros on a world without entrances)
+	 */
+	FVoxelCaveEntranceStats GetCaveEntranceStats() const;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	/**
+	 * Tests only: holds the cave entrance cell jobs. While held, a job's context is made and it counts as in flight, but
+	 * its computation is queued here instead of started; released, the queued jobs start (after a Shutdown too: they
+	 * hold everything they read and store into the store they hold, never into this manager).
+	 *
+	 * @param bHeld Whether to hold them
+	 */
+	void SetCaveEntranceJobsHeldForTest(bool bHeld);
+#endif
+
+	/**
+	 * What a cave entrance cell's computation reads (FVoxelCaveEntrances::ComputeCell), filled from this world: the world
+	 * mode, the noise, the voxel size, the biomes' switch, the caves, the settings sanitised, the voxel grid's origin Z (as
+	 * GetGeneratedReliefTop passes it), the world's floor, and the conditioning and the water gathered complete over the
+	 * cell's gather bounds (FVoxelCaveEntrances::GetCellGatherBounds) through the world's whole height, the water's box
+	 * grown as the 3D relief asks (FVoxelRelief3D::GrowWaterGatherBox). The result is a value: a worker may compute the cell
+	 * from it. Game thread. Before Initialize the context has no world mode (the cell then has no site) and its settings are
+	 * sanitised for the context's default voxel size.
+	 *
+	 * @param Cell The lattice cell
+	 * @param Settings The entrance settings (sanitised here for the world's voxel size)
+	 * @param Out The context, replaced
+	 */
+	void MakeCaveEntranceContext(const FIntPoint& Cell, const FVoxelCaveEntranceSettings& Settings, FVoxelCaveEntranceContext& Out) const;
 
 	/**
 	 * Get the scatter manager.
@@ -3489,6 +3587,49 @@ private:
 	/** Generation requests built since Initialize (BuildChunkGenerationRequest) */
 	mutable int64 GenerationRequestsBuilt = 0;
 
+	/**
+	 * The world's store of cave entrance cells (D241): made at Initialize (FVoxelCaveEntrances::Create, null on a world
+	 * without entrances), put on every generation request, dropped at Shutdown. A cell job holds its own reference.
+	 */
+	TSharedPtr<const FVoxelCaveEntrances> CaveEntrances;
+
+	/** The cells with a job in flight (held ones too): game thread only; a job never touches it, the tick's sweep removes a cell once the store holds it */
+	TSet<FIntPoint> CaveEntranceCellsInFlight;
+
+	/** Cell jobs started this tick (voxel.World.CaveEntrances.CellsPerFrame bounds it; the sweep resets it) */
+	int32 CaveEntranceJobsStartedThisTick = 0;
+
+	/** GetCaveEntranceStats' counts (mutable: the synchronous path counts from const callers) */
+	mutable FVoxelCaveEntranceStats CaveEntranceStats;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	/** Whether the cell jobs are held (SetCaveEntranceJobsHeldForTest) */
+	bool bCaveEntranceJobsHeldForTest = false;
+	/** The held jobs' launches, each holding its context, the store and the job counter */
+	TArray<TUniqueFunction<void()>> HeldCaveEntranceJobs;
+#endif
+
+	/** Each tick on a world with entrances, before the generation queue: the cells the store now holds leave the in-flight set, and the tick's job count starts over */
+	void UpdateCaveEntranceCellJobs();
+
+	/** Whether a cell's context can be made (a store, a configuration, a world mode); if not, a Warning once a store */
+	bool CanMakeCaveEntranceCells() const;
+
+	/** Whether CanMakeCaveEntranceCells has warned since Initialize */
+	mutable bool bWarnedCaveEntranceCells = false;
+
+	/**
+	 * Starts a cell's job: its context made here (timed) with the store's own settings, its computation and its store on a
+	 * worker. @return False when no context can be made (CanMakeCaveEntranceCells): no job started
+	 */
+	bool StartCaveEntranceCellJob(const FIntPoint& Cell);
+
+	/** Computes and stores on the calling thread the cells of a list the store does not hold */
+	void ComputeCaveEntranceCellsHere(const TArray<FIntPoint>& Cells) const;
+
+	/** The box whose cells a chunk's generation waits for: the chunk's world box grown by two voxels (the readers' margin) */
+	FBox GetCaveEntranceHoldBox(const FIntVector& ChunkCoord) const;
+
 	/** Conditioning sources registered after a generation request was built (GetNumLateConditioningSources) */
 	int32 LateConditioningSources = 0;
 
@@ -3497,7 +3638,8 @@ private:
 
 	/**
 	 * A conditioning source is being registered: warn, and count it, when generation requests were already built (the
-	 * chunks requested so far generated without it).
+	 * chunks requested so far generated without it) or, on a world with cave entrances, a cell's context was already
+	 * gathered (a cell job started or a cell computed on the calling thread: the stored cells do not know it).
 	 * @param What The source, for the warning ("a conditioning line", "the terrain conditioner")
 	 */
 	void NoteConditioningSourceRegistered(const TCHAR* What);

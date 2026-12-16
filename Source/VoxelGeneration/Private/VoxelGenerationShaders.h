@@ -46,7 +46,12 @@ public:
 	// a world without ravines keeps its GPU output (code skipped at run time can still move it through a rounding, G379)
 	// and two chunks of a world with ravines never differ by a variant's rounding.
 	class FRavines : SHADER_PERMUTATION_BOOL("VOXELGEN_RAVINES");
-	using FPermutationDomain = TShaderPermutationDomain<FTerrainRegions, FRavines>;
+	// The cave entrances' tubes (D241; CaveEntrances.ush) as a variant of their own: true compiles the tube globals and the
+	// carve after the caves and the material, false compiles neither (VOXELGEN_CAVE_ENTRANCES 0). Chosen per world, not
+	// per chunk (the request has the world's store), so a world without entrances keeps its GPU output (G379) and two
+	// chunks of a world with them never differ by a variant's rounding.
+	class FCaveEntrances : SHADER_PERMUTATION_BOOL("VOXELGEN_CAVE_ENTRANCES");
+	using FPermutationDomain = TShaderPermutationDomain<FTerrainRegions, FRavines, FCaveEntrances>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER(FVector3f, ChunkWorldPosition)
@@ -161,6 +166,11 @@ public:
 		// none reaches. Declared and read only by the variant with ravines (FRavines): null in the variant without
 		SHADER_PARAMETER(int32, RavineSegmentCount)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, RavineData)
+		// The chunk's tube rows (FVoxelChunkEntranceSegments): 2 float4s a segment of a tunnel's axis relative to the chunk's
+		// origin, [A, radius] [B, 0]; a count of 0 and one zero row for a chunk no tunnel reaches. Declared and read only by
+		// the variant with cave entrances (FCaveEntrances): null in the variant without
+		SHADER_PARAMETER(int32, CaveEntranceSegmentCount)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, CaveEntranceData)
 		// The steep-face density (FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity), 1 or 0: on a heightmap world,
 		// within VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's
 		// four neighbours' heights (SlopeDensityDivisor); 0 leaves the density the vertical distance

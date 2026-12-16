@@ -123,3 +123,34 @@ bool UVoxelCaveConfiguration::AnyLayerReachesDepth(float DepthBelowSurface) cons
 	}
 	return false;
 }
+
+FVoxelCaveEntranceSettings FVoxelCaveEntranceSettings::Sanitized(float VoxelSize) const
+{
+	FVoxelCaveEntranceSettings Held = *this;
+	Held.CellSize = FMath::Clamp(CellSize, 5000.0f, 400000.0f);
+	Held.Candidates = FMath::Clamp(Candidates, 1, 32);
+	Held.Probability = FMath::Clamp(Probability, 0.0f, 1.0f);
+	Held.DescentAngle = FMath::Clamp(DescentAngle, 10.0f, 60.0f);
+	Held.MaxLength = FMath::Clamp(MaxLength, 600.0f, 60000.0f);
+	const float LeastWidth = 2.0f * FMath::Max(VoxelSize, 0.0f);
+	Held.Width = FMath::Clamp(Width, LeastWidth, FMath::Max(LeastWidth, 1600.0f));
+	Held.SlopeMin = FMath::Clamp(SlopeMin, 0.0f, 90.0f);
+	Held.SlopeMax = FMath::Clamp(SlopeMax, 0.0f, 90.0f);
+	if (Held.SlopeMin > Held.SlopeMax)
+	{
+		Swap(Held.SlopeMin, Held.SlopeMax);
+	}
+	Held.IntoSlopeMinAngle = FMath::Clamp(IntoSlopeMinAngle, 0.0f, 90.0f);
+	return Held;
+}
+
+FString FVoxelCaveEntranceSettings::Describe() const
+{
+	if (!bEnableEntrances)
+	{
+		return FString();
+	}
+	return FString::Printf(
+		TEXT("Cell=%.1f;Candidates=%d;Probability=%.4f;Angle=%.2f;Length=%.1f;Width=%.1f;Slope=%.2f-%.2f;Into=%.2f"),
+		CellSize, Candidates, Probability, DescentAngle, MaxLength, Width, SlopeMin, SlopeMax, IntoSlopeMinAngle);
+}

@@ -1,7 +1,8 @@
 # GPU Compute Pipeline
 
 > State as of 2026-11-15 (the hydrology plan's H2: the water over a column, the column kernels; the rest as of code
-> review CR5, 2026-11-02). Terms: `Documentation/GLOSSARY.md`.
+> review CR5, 2026-11-02), with the terrain variety plan's variants since (the last, T5b's cave entrances, 2026-12-15).
+> Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
 **Dependencies**: VoxelCore
@@ -187,6 +188,27 @@ the CPU). Per voxel, in the CPU generator's order:
      the two variants compiled at the first launch with `Ravines.ush` took 0.80 to 0.88 s each, 0.84 s on average (the
      other two came from the cache; all four together were not timed).
 
+   **Cave entrances** (`CaveEntrances.ush`; `CAVE_SYSTEM.md`, "Entrances"). The chunk's tube rows, built on the render
+   thread with the function the CPU generator uses (`FVoxelChunkEntranceSegments::Build`, from the request's store of
+   cells), are uploaded as `CaveEntranceSegmentCount` and `CaveEntranceData`, a `StructuredBuffer<float4>` of 2 float4s
+   a segment of a tunnel's axis relative to the chunk's origin: `[A, radius] [B, 0]`. After the caves and the material
+   (both material paths) and before the flags, `GpuCaveEntranceDistance` takes the least distance over the rows with the
+   CPU's operations in the CPU's order (`VoxelCaveEntranceCarve::SegmentDistance`) at the voxel's offset from the chunk's
+   origin; under two voxels the density becomes the lesser of itself and `SignedDistanceToDensity` of the distance, and a
+   voxel still solid within 1.5 voxels takes `CaveWallMaterialID` where `CaveWallOverrideEnabled` is set (the CPU's
+   condition: caves on and the configuration's override). The voxel size is the base voxel size at every LOD
+   (`EffectiveVoxelSize`). The cave and underground flags then follow from the density before the caves, so the
+   post-passes keep a tunnel under the water level dry.
+   - **The variant.** The carve is a permutation of its own, `FGenerateVoxelDensityCS::FCaveEntrances`
+     (`VOXELGEN_CAVE_ENTRANCES`), beside `FTerrainRegions` and `FRavines`: eight variants. The dispatch takes the true
+     variant for every chunk of a world whose requests carry a store (`UsesGpuCaveEntrances`), whether a tunnel reaches
+     the chunk or not, so two chunks of one world never differ by a variant's rounding; there the two parameters are
+     bound for every chunk (a count of 0 and one zero row when no tunnel reaches it). A world without entrances takes the
+     false variant, which declares neither and compiles from the text it compiled from before (G379), and builds,
+     binds and uploads no entrance buffer (`CaveEntranceData` is null). In the gate editor the four new variants
+     compiled at the first launch with `CaveEntrances.ush` in about 0.92 s each (0.86 to 1.00 s); the four without it
+     came from the cache, so their text had not changed. No base figure exists to set this against.
+
    The same walk leaves the surface under the lines at the voxel's column (`ConditioningLineSurface`, the CPU's
    `FVoxelChunkLineSurface`; `WORLD_MODES.md`, "The surface under a line"): the band's material and depth where the
    voxel's column lies on a line's band (the later line's where two overlap) and the largest of the lines' minimum
@@ -297,7 +319,7 @@ server process"). `-VoxelForceCPU` and
 
 Generation on the GPU must equal the CPU's within float rounding. The `VoxelWorlds.Generation.GPUvsCPU*Parity` tests
 (`Material`, `BlendDither`, `IslandBowl`, `Caves`, `NoiseType`, `Water`, `OreVariant`, `Spherical`, `ClimateShaping`,
-`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, `Relief3D`, `TerrainRegions`, `Ravine`, `GPUvsCPURavineBrookParity`, and `GPUvsCPUValleyPlanetParity`) and
+`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, `Relief3D`, `TerrainRegions`, `Ravine`, `GPUvsCPURavineBrookParity`, `GPUvsCPUCaveEntranceParity`, and `GPUvsCPUValleyPlanetParity`) and
 `Generation.GPUNoiseGeneratorAsync` compare whole chunks and log a CRC per case. They need a real RHI: under
 `-nullrhi` they skip themselves, so run them in the editor (the project `CLAUDE.md`, "Running correctness tests").
 `GPUvsCPUSlopeDensityParity` holds the steep-face density to the CPU's at LOD 0, 1 and 2: the steep plane at voxel
@@ -346,6 +368,18 @@ the reach's bed among the chunk's lines and its body among its water levels, eac
 change 50 voxels or more and hold 20 water voxels or more; the thresholds are `GPUvsCPUWaterBodiesParity`'s. With the
 `wall_layers` case its 6 lines and 3 more made the record
 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-14_t4c.txt` (417 lines, 48 tests).
+`GPUvsCPUCaveEntranceParity` holds the cave entrances' tube to the CPU's at LOD 0, 1 and 2 (the terrain variety plan's
+T5b, D241) on ten cases of a plane with entrances on and every cell in a case's reach stored: a chunk holding a mouth,
+one holding two joints of a tunnel's axis, one holding an arrival, the two chunks either side of a face a segment
+crosses, the wall material on, a chunk wholly under a water level whose top layer the tube carves (no tube voxel holds
+water on either generator, and a CPU control with the cave flags cleared floods them), a mouth on the 3D relief, a chunk
+a ravine cuts (the variant with ravines and entrances) and a chunk far from the origin. Each is non-vacuous (the tube
+carves at least 50 of its voxels; the wall case gives 20 or more the wall material; the ravines change 50 or more) and
+held tighter than the thresholds: no voxel's density differs by more than 2 steps, and of the voxels the tube changes on
+the CPU none differs on the GPU in density by more than 2 and at most 32 in any byte. Six more, `off_demo_a` to `_f`,
+are VoxelDemo's terrain without a store at `GPUvsCPURavineParity`'s six chunks (the variant without entrances), whose
+lines equal that test's apart from the name. Its 48 lines and the 417 before them make the record
+`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5b.txt` (465 lines, 49 tests).
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;

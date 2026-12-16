@@ -4,6 +4,7 @@
 #include "VoxelHydrology.h"
 #include "VoxelValleyNetwork.h"
 #include "VoxelTerrainShape.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelRelief3D.h"
 #include "VoxelGeneration.h"
@@ -197,6 +198,13 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 		{
 			Params.Add(FString::Printf(TEXT("TerrainRegions=1:%08X"), FCrc::StrCrc32(*Regions)));
 		}
+	}
+	// Cave entrances (the terrain variety plan's D227, D241): a world whose caves have tunnels from the surface has other
+	// voxels, so a save made without them, or with other settings, is refused. A world with them off, a planet and a block
+	// world have no term. The cave layers themselves are not in the fingerprint.
+	if (const FString Entrances = FVoxelCaveEntrances::GetFingerprintTerm(Config); !Entrances.IsEmpty())
+	{
+		Params.Add(Entrances);
 	}
 
 	FVoxelWorldFingerprint Fingerprint;

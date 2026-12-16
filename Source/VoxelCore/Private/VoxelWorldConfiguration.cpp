@@ -4,6 +4,7 @@
 #include "VoxelCore.h"
 #include "VoxelMaterialRegistry.h"
 #include "VoxelBiomeConfiguration.h"
+#include "VoxelCaveConfiguration.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelTreeTypes.h"
 #include "VoxelValleyConfiguration.h"
@@ -293,6 +294,27 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 		Warnings.Add(FString::Printf(
 			TEXT("the island's edge (IslandEdgeHeight %.0f) is not under the water (WaterLevel %.0f): the far ocean meets a dry rim at the world's edge"),
 			IslandEdgeHeight, WaterLevel));
+	}
+
+	// Cave entrances (D227, D241) tunnel from the surface of a heightmap world meshed smooth: a planet and a block world
+	// ignore them (the same test as FVoxelCaveEntrances::AppliesToWorld, which VoxelCore cannot call), and with caves off
+	// or no enabled layer no tunnel can reach a cave
+	if (CaveConfiguration && CaveConfiguration->Entrances.bEnableEntrances)
+	{
+		const TCHAR* Ignores = WorldMode == EWorldMode::SphericalPlanet ? TEXT("a planet")
+			: MeshingMode == EMeshingMode::Cubic ? TEXT("a block world (cubic meshing)") : nullptr;
+		if (Ignores)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the cave configuration %s turns on cave entrances, but %s ignores them: the caves generate without entrances"),
+				*CaveConfiguration->GetName(), Ignores));
+		}
+		else if (!bEnableCaves || !CaveConfiguration->bEnableCaves || !CaveConfiguration->HasEnabledLayers())
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the cave configuration %s turns on cave entrances, but the world has no enabled cave layer: no tunnel can reach a cave"),
+				*CaveConfiguration->GetName()));
+		}
 	}
 
 	return Warnings;

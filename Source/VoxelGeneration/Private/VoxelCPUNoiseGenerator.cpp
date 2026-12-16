@@ -14,6 +14,7 @@
 #include "VoxelBiomeConfiguration.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelMaterialRegistry.h"
 #include "VoxelSeaSurface.h"
 #include "VoxelDownLines.h"
@@ -346,6 +347,17 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	// (FVoxelChunkWaterColumns: the level its terrain is compared with, a lake's minimum cave depth).
 	const bool bWaterColumns = !WaterColumns.IsEmpty();
 
+	// The cave entrances' tubes (D241): the chunk's rows from the request's store, built once. A chunk with no row (every
+	// world without entrances, and every chunk no tunnel reaches) does none of the carve. V in the carve is VoxelSize, the
+	// voxel size the terrain's own density conversion takes here.
+	FVoxelChunkEntranceSegments EntranceSegments;
+	FVoxelChunkEntranceSegments::Build(Request, EntranceSegments);
+	const bool bEntrances = EntranceSegments.Num() > 0;
+	// The tube's wall rule (VoxelCaveEntranceCarve): the cave configuration's wall material with caves on, as the shader's
+	// CaveWallOverrideEnabled
+	const bool bEntranceWall = bEntrances && Request.bEnableCaves && Request.CaveConfiguration && Request.CaveConfiguration->bOverrideCaveWallMaterial;
+	const uint8 EntranceWallID = bEntranceWall ? Request.CaveConfiguration->CaveWallMaterialID : 0;
+
 	// The climate and the biome blend once per column: temperature and moisture are
 	// sampled at the column's (X, Y) with Z = 0, and the temperature's lapse reads the column's height, so the blend and
 	// its dominant biome depend on the column alone. Each column's are worked out here, by the biome configuration when
@@ -611,6 +623,20 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 							float NewDensity = FMath::Max(0.0f, static_cast<float>(Density) - CaveDensity * 255.0f);
 							Density = static_cast<uint8>(FMath::Clamp(NewDensity, 0.0f, 255.0f));
 						}
+					}
+				}
+
+				// The tube's carve, after the caves of every path and before the flags: a voxel solid before the caves and
+				// air after the tube carries the cave and underground flags as a cave's does, so the water fill keeps it dry.
+				// Then the voxels still solid within 1.5 voxels of the tube take the cave wall material, after the ores and
+				// with no minimum depth (the lip is at the surface). P is the voxel less the chunk's origin, in single precision.
+				if (bEntrances)
+				{
+					const float EntranceDistance = EntranceSegments.DistanceAt(FVector3f(X * VoxelSize, Y * VoxelSize, Z * VoxelSize));
+					if (VoxelCaveEntranceCarve::Apply(EntranceDistance, VoxelSize, Density)
+						&& bEntranceWall && Density >= VOXEL_SURFACE_THRESHOLD && EntranceDistance < 1.5f * VoxelSize)
+					{
+						MaterialID = EntranceWallID;
 					}
 				}
 

@@ -122,6 +122,75 @@ struct VOXELCORE_API FCaveLayerConfig
 };
 
 /**
+ * The settings of cave entrances (D227, D241): seeded tunnels from the surface that end in a cave, one site a cell of a
+ * lattice, placed on the steepest ground the cell offers. Heightmap worlds with smooth meshing and caves on only; a
+ * planet and a block world ignore them. Off by default: a world that has not turned them on generates what it did.
+ * Held on UVoxelCaveConfiguration (Entrances). Every value is read through Sanitized, so an odd setting is held in range
+ * and the fingerprint term hashes the held values.
+ */
+USTRUCT(BlueprintType)
+struct VOXELCORE_API FVoxelCaveEntranceSettings
+{
+	GENERATED_BODY()
+
+	/** Whether the world's caves have entrances: tunnels from the surface down to a cave */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances")
+	bool bEnableEntrances = false;
+
+	/** Side of a lattice cell, in world units: a cell holds at most one entrance (held to 5000 .. 400000) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "5000", ClampMax = "400000", EditCondition = "bEnableEntrances"))
+	float CellSize = 30000.0f;
+
+	/** How many places a cell tries for its entrance, the steepest first (held to 1 .. 32) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "1", ClampMax = "32", EditCondition = "bEnableEntrances"))
+	int32 Candidates = 16;
+
+	/** Chance that a cell has an entrance at all, 0 to 1 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "1", EditCondition = "bEnableEntrances"))
+	float Probability = 1.0f;
+
+	/** How steeply a tunnel descends, in degrees under the horizontal (held to 10 .. 60) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "10", ClampMax = "60", EditCondition = "bEnableEntrances"))
+	float DescentAngle = 30.0f;
+
+	/** The longest a tunnel may run before it reaches a cave, in world units (held to 600 .. 60000) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "600", ClampMax = "60000", EditCondition = "bEnableEntrances"))
+	float MaxLength = 20000.0f;
+
+	/** Width of a tunnel, in world units (held to two voxels .. 1600) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "1600", EditCondition = "bEnableEntrances"))
+	float Width = 400.0f;
+
+	/** The gentlest ground, in degrees, a mouth may open on */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "90", EditCondition = "bEnableEntrances"))
+	float SlopeMin = 0.0f;
+
+	/** The steepest ground, in degrees, a mouth may open on (a range given upside down is swapped) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "90", EditCondition = "bEnableEntrances"))
+	float SlopeMax = 90.0f;
+
+	/** From this slope, in degrees, a tunnel heads up the slope, into the rising ground, rather than where its seed points */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "90", EditCondition = "bEnableEntrances"))
+	float IntoSlopeMinAngle = 10.0f;
+
+	/**
+	 * These settings held in their ranges.
+	 *
+	 * @param VoxelSize The world's voxel size in world units (the least width is two voxels)
+	 * @return The settings with every value clamped, the slope range swapped when upside down
+	 */
+	FVoxelCaveEntranceSettings Sanitized(float VoxelSize) const;
+
+	/**
+	 * A text of the values that shape the entrances, for the save fingerprint. Call it on the sanitised settings: two
+	 * settings that sanitise alike then describe alike.
+	 *
+	 * @return Empty when entrances are off, else the values in a fixed format
+	 */
+	FString Describe() const;
+};
+
+/**
  * Per-biome override for cave generation.
  * Allows scaling or disabling caves in specific biomes.
  */

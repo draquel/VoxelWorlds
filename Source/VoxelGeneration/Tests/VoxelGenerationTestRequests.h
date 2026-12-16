@@ -17,6 +17,7 @@
 #include "VoxelBiomeConfiguration.h"
 #include "VoxelMaterialRegistry.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelValleyNetwork.h"
@@ -1936,6 +1937,212 @@ namespace VoxelGenerationTestRequests
 	{
 		FHeldRequest Held;
 		Held.Request = MakeAllRegionsRequest(Held.Hold(MakeAllRegionsBiomes()), FVector::ZeroVector, bOutFound);
+		return Held;
+	}
+
+	// ---- Cave entrances (VoxelCaveEntranceTests.cpp) ----
+
+	/**
+	 * A world configuration with the objects it points at, each rooted while the holder lives and removed from the root
+	 * when it goes. Move-only, as FHeldRequest.
+	 */
+	struct FHeldWorld
+	{
+		/** The world */
+		UVoxelWorldConfiguration* Config = nullptr;
+		/** The rooted objects: the world and the configurations it names */
+		TArray<UObject*> Rooted;
+
+		FHeldWorld() = default;
+		FHeldWorld(const FHeldWorld&) = delete;
+		FHeldWorld& operator=(const FHeldWorld&) = delete;
+		FHeldWorld(FHeldWorld&& Other)
+			: Config(Other.Config), Rooted(MoveTemp(Other.Rooted))
+		{
+			Other.Config = nullptr;
+			Other.Rooted.Reset();
+		}
+		FHeldWorld& operator=(FHeldWorld&&) = delete;
+		~FHeldWorld()
+		{
+			for (UObject* Object : Rooted)
+			{
+				if (Object)
+				{
+					Object->RemoveFromRoot();
+				}
+			}
+		}
+	};
+
+	/**
+	 * The cave configuration of the entrance tests: the four layers of the cave configuration asset T5_Deep_CaveConfig (written out
+	 * from its `caves_spec_final.json`: a noodle layer 4 to 33 voxels down, a spaghetti layer 20 to 120, a cheese layer
+	 * 80 to 293 and a wide cheese layer from 240 down), no biome override, no underwater minimum depth, no wall
+	 * material, and the entrances on at the settings' defaults.
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeEntranceCaves()
+	{
+		UVoxelCaveConfiguration* Caves = NewObject<UVoxelCaveConfiguration>();
+		Caves->AddToRoot();
+		Caves->bEnableCaves = true;
+		Caves->BiomeOverrides.Empty();
+		Caves->UnderwaterMinDepth = 0.0f;
+		Caves->bOverrideCaveWallMaterial = false;
+		Caves->CaveLayers.Empty();
+		auto AddLayer = [Caves](ECaveType Type, int32 Seed, float Frequency, int32 Octaves, float Threshold, float Falloff, float MinDepth,
+			float MaxDepth, float Fade, float VerticalScale, int32 Seed2, float Frequency2)
+		{
+			FCaveLayerConfig Layer;
+			Layer.bEnabled = true;
+			Layer.CaveType = Type;
+			Layer.SeedOffset = Seed;
+			Layer.Frequency = Frequency;
+			Layer.Octaves = Octaves;
+			Layer.Persistence = 0.5f;
+			Layer.Lacunarity = 2.0f;
+			Layer.Threshold = Threshold;
+			Layer.CarveStrength = 1.0f;
+			Layer.CarveFalloff = Falloff;
+			Layer.MinDepth = MinDepth;
+			Layer.MaxDepth = MaxDepth;
+			Layer.DepthFadeWidth = Fade;
+			Layer.VerticalScale = VerticalScale;
+			Layer.SecondNoiseSeedOffset = Seed2;
+			Layer.SecondNoiseFrequencyScale = Frequency2;
+			Caves->CaveLayers.Add(Layer);
+		};
+		AddLayer(ECaveType::Noodle, 6001, 0.0003f, 2, 0.12f, 0.06f, 4.0f, 33.0f, 3.0f, 0.45f, 8888, 1.5f);
+		AddLayer(ECaveType::Spaghetti, 6101, 0.0002f, 3, 0.15f, 0.1f, 20.0f, 120.0f, 4.0f, 0.5f, 7777, 1.2f);
+		AddLayer(ECaveType::Cheese, 6201, 0.00025f, 3, 0.33f, 0.2f, 80.0f, 293.0f, 6.0f, 0.6f, 7777, 1.2f);
+		AddLayer(ECaveType::Cheese, 6301, 0.00008f, 3, 0.3f, 0.2f, 240.0f, 0.0f, 8.0f, 0.8f, 7777, 1.2f);
+		Caves->Entrances = FVoxelCaveEntranceSettings();
+		Caves->Entrances.bEnableEntrances = true;
+		return Caves;
+	}
+
+	/**
+	 * The entrance tests' world: MakeDemoTerrainWorld()'s plane (voxel 75, chunk 64, its sea at -1500) with the caves on
+	 * (MakeEntranceCaves).
+	 * @return The world and its biomes and caves, rooted
+	 */
+	inline FHeldWorld MakeEntranceWorld()
+	{
+		FHeldWorld Held;
+		UVoxelBiomeConfiguration* Biomes = nullptr;
+		Held.Config = MakeDemoTerrainWorld(Biomes);
+		Held.Rooted.Add(Held.Config);
+		Held.Rooted.Add(Biomes);
+		UVoxelCaveConfiguration* Caves = MakeEntranceCaves();
+		Held.Rooted.Add(Caves);
+		Held.Config->bEnableCaves = true;
+		Held.Config->CaveConfiguration = Caves;
+		return Held;
+	}
+
+	/**
+	 * MakeEntranceWorld() with MakeReliefPlane()'s 3D relief (amplitude 1800, wavelength 3300, 3 octaves, the region mask
+	 * off, the slope weight off with its floor at 0.25).
+	 * @return The world and its biomes, caves and terrain shape, rooted
+	 */
+	inline FHeldWorld MakeEntranceReliefWorld()
+	{
+		FHeldWorld Held = MakeEntranceWorld();
+		UVoxelTerrainShapeConfiguration* Shape = NewObject<UVoxelTerrainShapeConfiguration>();
+		Shape->AddToRoot();
+		Held.Rooted.Add(Shape);
+		Shape->Settings.Relief3D.bEnabled = true;
+		Shape->Settings.Relief3D.Amplitude = 1800.0f;
+		Shape->Settings.Relief3D.Wavelength = 3300.0f;
+		Shape->Settings.Relief3D.Octaves = 3;
+		Shape->Settings.Relief3D.bRegionMask = false;
+		Shape->Settings.Relief3D.bSlopeWeight = false;
+		Shape->Settings.Relief3D.MinSlopeWeight = 0.25f;
+		Held.Config->TerrainShapeConfiguration = Shape;
+		return Held;
+	}
+
+	/**
+	 * A context for FVoxelCaveEntrances::ComputeCell from a world, as the chunk manager fills one: the world mode from the
+	 * factory, the world's noise, voxel size, biomes and caves, its sanitised entrance settings, its grid origin's Z and
+	 * its floor, with the conditioning and the water given.
+	 * @param World The world
+	 * @param Conditioning The conditioning the cells read
+	 * @param Water The water levels the cells read (FVoxelWaterLevels::FromConfig for the world's sea alone)
+	 * @return The context
+	 */
+	inline FVoxelCaveEntranceContext MakeEntranceContext(const UVoxelWorldConfiguration& World, FVoxelConditioning Conditioning, FVoxelWaterLevels Water)
+	{
+		FVoxelCaveEntranceContext Context;
+		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(World);
+		Context.WorldMode = Mode;
+		Context.Noise = World.GetNoiseParams();
+		Context.VoxelSize = World.VoxelSize;
+		Context.bEnableBiomes = World.bEnableBiomes;
+		Context.Caves = World.bEnableCaves ? World.CaveConfiguration.Get() : nullptr;
+		Context.Settings = World.CaveConfiguration ? World.CaveConfiguration->Entrances.Sanitized(World.VoxelSize) : FVoxelCaveEntranceSettings();
+		Context.Conditioning = MoveTemp(Conditioning);
+		Context.Water = MoveTemp(Water);
+		Context.GridOriginZ = World.WorldOrigin.Z;
+		Context.FloorZ = Mode->GetWorldBounds().MinZ;
+		return Context;
+	}
+
+	/**
+	 * "entrances" (VoxelWorlds.Generation.DigestExtra): MakeEntranceWorld()'s chunk at the middle point of the first tunnel
+	 * of at least 6 points among the cells (-3, -3) to (2, 2) in Y then X order, with the world's store
+	 * (FVoxelCaveEntrances::Create) on the request holding every cell in the reach of the digest's four chunks (the
+	 * request's, +1 X, +1 Z and -1 Z), each computed with the world's sea and no conditioning.
+	 * @param bOutFound Whether such a tunnel was found
+	 * @return The request and the world's objects, rooted; the store is held by the request
+	 */
+	inline FHeldRequest MakeEntrances(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		FHeldWorld World = MakeEntranceWorld();
+		Held.Rooted = MoveTemp(World.Rooted);
+		World.Rooted.Reset();
+		bOutFound = false;
+		const UVoxelWorldConfiguration& Config = *World.Config;
+		const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(Config);
+		if (!Store.IsValid())
+		{
+			return Held;
+		}
+		const FVoxelCaveEntranceContext Context = MakeEntranceContext(Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(Config));
+		FVector Middle = FVector::ZeroVector;
+		for (int32 Y = -3; Y <= 2 && !bOutFound; ++Y)
+		{
+			for (int32 X = -3; X <= 2 && !bOutFound; ++X)
+			{
+				const TSharedRef<const FVoxelCaveEntranceCell> Cell = Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, FIntPoint(X, Y)));
+				if (Cell->bHasSite && Cell->Site.Points.Num() >= 6)
+				{
+					Middle = Cell->Site.Points[Cell->Site.Points.Num() / 2];
+					bOutFound = true;
+				}
+			}
+		}
+		if (!bOutFound)
+		{
+			return Held;
+		}
+		const float ChunkWorldSize = Config.ChunkSize * Config.VoxelSize;
+		const FVector Chunk = (Middle - Config.WorldOrigin) / ChunkWorldSize;
+		Held.Request = MakeWorldRequest(Config, FIntVector(FMath::FloorToInt32(Chunk.X), FMath::FloorToInt32(Chunk.Y), FMath::FloorToInt32(Chunk.Z)));
+		Held.Request.CaveEntrances = Store;
+		const FVector Origin = Held.Request.GetChunkWorldPosition();
+		const FBox Box(Origin - FVector(0.0, 0.0, ChunkWorldSize), Origin + FVector(2.0 * ChunkWorldSize, ChunkWorldSize, 2.0 * ChunkWorldSize));
+		TArray<FIntPoint> Cells;
+		Store->GetCellsInReach(Box, Cells);
+		for (const FIntPoint& Cell : Cells)
+		{
+			if (!Store->FindCell(Cell).IsValid())
+			{
+				Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Cell));
+			}
+		}
 		return Held;
 	}
 }

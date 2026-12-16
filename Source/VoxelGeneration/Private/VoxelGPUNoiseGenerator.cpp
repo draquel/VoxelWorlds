@@ -14,6 +14,7 @@
 #include "VoxelChunkLineSegments.h"
 #include "VoxelChunkValleySegments.h"
 #include "VoxelValleyNetwork.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelChunkReliefColumns.h"
 #include "VoxelRelief3D.h"
 #include "VoxelGenerationShared.ush"
@@ -404,6 +405,18 @@ static bool UsesGpuRavines(const FVoxelNoiseGenerationRequest& Request)
 	return Request.Valleys.IsValid() && Request.Valleys->HasRavines();
 }
 
+/**
+ * Whether the density shader carves a request's cave entrances (D241): the request carries its world's store of cells,
+ * which a world has when its entrances are on (FVoxelCaveEntrances::Create), not a chunk, so every chunk of the world
+ * takes the same variant of the shader, whether a tunnel reaches it or not.
+ * @param Request The chunk's generation request
+ * @return Whether the request's world has cave entrances
+ */
+static bool UsesGpuCaveEntrances(const FVoxelNoiseGenerationRequest& Request)
+{
+	return Request.CaveEntrances.IsValid();
+}
+
 // ==================== Shared Shader Parameter Setup ====================
 
 /**
@@ -610,7 +623,7 @@ static FRDGBufferSRVRef CreateFloat4StructuredSRV(FRDGBuilder& GraphBuilder, con
  * where the request uses one of them, the same conditions that set ErosionEnabled and NoiseShapeEnabled; otherwise the
  * variant whose height step and biome gate are the ones from before the terms, so a world without them keeps its GPU output.
  * The ravines' cut likewise only where the request's world has ravines (UsesGpuRavines), so a world without them
- * compiles none of its code.
+ * compiles none of its code, and the cave entrances' tubes only where it has entrances (UsesGpuCaveEntrances).
  *
  * @param Request The generation request
  * @return The permutation vector to fetch FGenerateVoxelDensityCS with
@@ -620,6 +633,7 @@ static FGenerateVoxelDensityCS::FPermutationDomain DensityShaderPermutation(cons
 	FGenerateVoxelDensityCS::FPermutationDomain Permutation;
 	Permutation.Set<FGenerateVoxelDensityCS::FTerrainRegions>(UsesGpuErosion(Request) || UsesGpuNoiseShape(Request));
 	Permutation.Set<FGenerateVoxelDensityCS::FRavines>(UsesGpuRavines(Request));
+	Permutation.Set<FGenerateVoxelDensityCS::FCaveEntrances>(UsesGpuCaveEntrances(Request));
 	return Permutation;
 }
 
@@ -943,6 +957,17 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	// uploads none per chunk.
 	Parameters->RavineSegmentCount = ValleySegments.NumRavines();
 	Parameters->RavineData = UsesGpuRavines(Request) ? CreateFloat4StructuredSRV(GraphBuilder, ValleySegments.RavineData, TEXT("VoxelRavineData")) : nullptr;
+	// The cave entrances: the chunk's tube rows from the request's store (FVoxelChunkEntranceSegments, the same float4s
+	// the CPU generator carves with), carved by GpuCaveEntranceDistance (CaveEntrances.ush) in the variant with cave
+	// entrances, which alone declares them: there they are bound (the one zero row when no tunnel reaches the chunk); a
+	// world without entrances builds, binds and uploads none.
+	FVoxelChunkEntranceSegments EntranceSegments;
+	if (UsesGpuCaveEntrances(Request))
+	{
+		FVoxelChunkEntranceSegments::Build(Request, EntranceSegments);
+	}
+	Parameters->CaveEntranceSegmentCount = EntranceSegments.Num();
+	Parameters->CaveEntranceData = UsesGpuCaveEntrances(Request) ? CreateFloat4StructuredSRV(GraphBuilder, EntranceSegments.Data, TEXT("VoxelCaveEntranceData")) : nullptr;
 
 	// The steep-face density, as the CPU generator reads it (FVoxelColumnHeights::Build): with the flag the line and valley
 	// segment lists above were gathered one voxel wider, so a column one voxel outside the chunk sees what reaches it.

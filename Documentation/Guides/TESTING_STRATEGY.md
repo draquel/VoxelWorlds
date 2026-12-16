@@ -84,6 +84,7 @@ without running them:
 | `VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity` | GPU generation (relief per region: the fine bake, the erosion field's terms, the shape curve and its weight, a biome's erosion range in the density shader against the CPU's, on 20 cases, a planet's that ignores them among them, and six of VoxelDemo's terrain with every setting off, whose lines are the base's) | yes |
 | `VoxelWorlds.Generation.GPUvsCPURavineParity` | GPU generation (the ravines' cut in the density shader's variant with ravines against the CPU's, on ten ravine cases: a floor, a wall, a head in its taper, an end, a tile's border, a valley's side, the island, the 3D relief, relief per region, far from the origin; since T4c a wall's material with three biome layers, `wall_layers`; and six of VoxelDemo's terrain without ravines, whose lines are `GPUvsCPUTerrainRegionsParity`'s) | yes |
 | `VoxelWorlds.Generation.GPUvsCPURavineBrookParity` | GPU generation (a brook the hydrology lays down a ravine's wall and onto its floor, its bed among the chunk's lines and its body among its water levels, in the density shader's variant with ravines against the CPU's: a chunk across the wall and one on the floor, at LOD 0/1/2) | yes |
+| `VoxelWorlds.Generation.GPUvsCPUCaveEntranceParity` | GPU generation (the cave entrances' tube in the density shader's variant with entrances against the CPU's: a mouth, a joint, an arrival, the two sides of a chunk's face, the wall material, a chunk under a water level, the 3D relief, a ravine, far from the origin; and six of VoxelDemo's terrain without a store, whose lines are `GPUvsCPURavineParity`'s) | yes |
 | `VoxelWorlds.Rendering.Crossfade.SwapReachesProxy` | a scene proxy | yes |
 | `VoxelWorlds.Rendering.RayTracing.ChunkGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not allowed) | yes |
 | `VoxelWorlds.Rendering.RayTracing.FarFieldGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not enabled) | yes |
@@ -141,18 +142,20 @@ GPU against the CPU:
    `Rendering.ChunkPrimitives.FittedCards` that also run headless, and the game module's two replication tests (a
    dedicated server and a client in PIE: `Replication.Framework`, the framework plugins' flows, and
    `Replication.TerrainBase`, a pawn on voxel terrain on `VoxelDemo`, G215), **30 results** at the hydrology plan's
-   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **48**
-   since the terrain variety plan's T4c added `Generation.GPUvsCPURavineBrookParity` (47 since its T4b added
+   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **49**
+   since the terrain variety plan's T5b added `Generation.GPUvsCPUCaveEntranceParity` (48 since its T4c added
+   `Generation.GPUvsCPURavineBrookParity`, 47 since its T4b added
    `Generation.GPUvsCPURavineParity`, 46 since its T3 added `Generation.GPUvsCPUTerrainRegionsParity`)
    (29 before the water bodies' parity test, 28 before `Replication.TerrainBase`, 27 before the conditioning lines' parity test, 19 before F3.3's `Rendering.RayTracing.ChunkGeometry`, 20 before G121's `Rendering.RayTracing.FarFieldGeometry`, 21 before G116's three `Rendering.ChunkPrimitives` tests, 24 before step 4's, 25 before the fitted cards', 26 before the climate shaping's),
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's T4c `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-14_t4c.txt` in the parent repository
-   (417 lines: T3's 360, `GPUvsCPURavineParity`'s 51, 17 cases at three LODs, which today give one result per case,
+   variety plan's T5b `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5b.txt` in the parent repository
+   (465 lines: T4c's 417 unchanged and `GPUvsCPUCaveEntranceParity`'s 48, 16 cases at three LODs). T4c's record,
+   `gpu_parity_lines_2026-12-14_t4c.txt`, had 417 lines: T3's 360, `GPUvsCPURavineParity`'s 51, 17 cases at three LODs, which today give one result per case,
    the same crc at each: G382, and `GPUvsCPURavineBrookParity`'s 6; T4b's record,
    `gpu_parity_lines_2026-12-13_t4b.txt`, had 408, and T4c's wall material moved the GPU crc of its 30 ravine lines
-   alone). The lines cover their own
+   alone. The lines cover their own
    cases only. In T3 the code of the region terms moved VoxelDemo's GPU density by one step in a few voxels with every
    setting off. The parity lines passed, and VoxelDemo's scatter digest (`digest_gate.py`) caught it. That test's
    `off_demo` cases now hold the chunks that moved. At the hydrology plan's H2
@@ -212,6 +215,30 @@ chunk generated and that each setting changes the chunks, and nothing about a ti
 the ravines of the valleys' parity plane with ravines off and on, each chunk off and on in turn (even chunks off first,
 odd ones on first), five passes, and logs `[RavineTiming]` lines with the median ms a chunk of each; it asserts only
 that the ravines change the chunks' voxels.
+`VoxelWorlds.Generation.CaveEntrances.Timing` (`Source/VoxelGeneration/Tests/VoxelCaveEntranceTests.cpp`) logs
+`[EntranceTiming]` lines: the CPU generator's ms a chunk without and with the cave entrances' store on 64 chunks tunnels
+cross and on 64 surface chunks no tunnel reaches (five passes, the median pass), `ComputeCell`'s ms over 100 cells,
+and the single-voxel reader's µs a call without and with the store near tunnels and far from them; it asserts no time,
+only that the crossed chunks differ with the store and the unreached ones neither differ nor hold a row. Never compare a crossed chunk's time with an unreached one's: they are
+different chunks.
+
+Cave entrances (the terrain variety plan's T5b) are tested headless by `VoxelWorlds.Generation.CaveEntrances.*`
+(`VoxelCaveEntranceTests.cpp`) and `VoxelWorlds.Streaming.CaveEntrances.*` (`VoxelCaveEntranceStreamingTests.cpp`),
+whose headers list each: the settings' ranges and the fingerprint with a planet's and a block world's warning
+(`.Settings`, `.Fingerprint`); the rule's invariants over every site of a window, with a lake, a line, a zone and a
+raised sea each dropping a candidate for their reason and a dense lattice (`.Rules`); every shallow step probed on a
+100 uu grid independent of the rule's own reach (`.ShallowSteps`, through `FVoxelCaveEntrances::ProbeShallowSteps`); a
+cell the same alone, after its neighbours, twice, on a worker and from a wider gather (`.Regions`); the steepest
+candidate and candidate 0 (`.Steepest`, `.Candidate0`); the carve, a tunnel ending in cave air, the dry tube, the wall
+material, a chunk's border, the single-voxel reader and a store with no site (`.Carve`, `.ReachesCave`, `.Dry`,
+`.WallMaterial`, `.Border`, `.Reader`, `.Off`); and in the chunk manager the context (`.Context`, `.ContextRelief`),
+the hold (`.Wait`: with the cell jobs held, `SetCaveEntranceJobsHeldForTest`, no request is built), two orders of
+chunks (`.Order`), the synchronous request (`.SyncRequest`), the readers (`.Readers`), the listing (`.List`), a world
+without entrances (`.Off`), a teardown with a job in flight (`.Teardown`) and a source registered after cells were
+gathered, warned of with no request built (`.LateSource`). A test that walks sites fails as vacuous
+when its window holds fewer than 20. The extra digest's case `entrances` (`VoxelWorlds.Generation.DigestExtra`) holds a
+chunk a tunnel crosses. The arrow over uncooked ground at a mouth is the character plugin's
+`VoxelCharacter.Combat.Arrow.UncookedCaveEntrance`.
 
 Ravines (the terrain variety plan's T4b) are tested headless by `VoxelWorlds.Generation.Ravines.*` and
 `VoxelWorlds.Generation.HeightParity.Ravines` (`VoxelRavineTests.cpp`, whose header lists each): the fingerprint and

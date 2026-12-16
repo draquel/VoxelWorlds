@@ -16,6 +16,7 @@
 #include "VoxelTerrainConditioning.h"
 #include "VoxelRelief3D.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelNoise.h"
 #include "VoxelMaterialRegistry.h"
@@ -3100,7 +3101,7 @@ FVoxelData FScatterExtractionContext::GetVoxelOutsideChunk(const FIntVector& Loc
 		Surface = &ColumnSurface;
 	}
 	const FVoxelData Generated = FVoxelSurfaceQuery::GenerateVoxelAt(*WorldMode, WorldPos, VoxelSize, NoiseParams,
-		Conditioning.IsValid() ? Conditioning.Get() : nullptr, CaveConfiguration, Water, bEnableBiomes, BiomeHint, Surface);
+		Conditioning.IsValid() ? Conditioning.Get() : nullptr, CaveConfiguration, Water, bEnableBiomes, BiomeHint, Surface, 0.0f, CaveEntrances.Get());
 	if (OutsideEdits.IsValid())
 	{
 		if (const FVoxelEdit* Edit = OutsideEdits->Find(LocalCoord))
@@ -3752,6 +3753,22 @@ FScatterExtractionContext UVoxelScatterManager::MakeExtractionContext(const FInt
 		// The voxels a chunk's extraction reads past its own data are carved as generation carves them (G28, G72).
 		Context.CaveConfiguration = Configuration->bEnableCaves ? Configuration->CaveConfiguration.Get() : nullptr;
 		Context.bEnableBiomes = Configuration->bEnableBiomes;
+		// The cave entrances' tunnels in those voxels: the store only where a stored tunnel's rows reach the chunk's columns
+		// grown by two voxels at any height (every voxel the extraction reads past the chunk lies there; the chunk generated
+		// once the cells in that reach were stored), so a chunk no tunnel comes near pays nothing a voxel
+		if (CaveEntrances.IsValid())
+		{
+			const FVector Min = GetChunkWorldOrigin(ChunkCoord);
+			const FVector Margin(2.0 * Configuration->VoxelSize);
+			const FVector Max = Min + FVector(Configuration->GetChunkWorldSize());
+			const FBox Columns(FVector(Min.X - Margin.X, Min.Y - Margin.Y, -UE_LARGE_WORLD_MAX), FVector(Max.X + Margin.X, Max.Y + Margin.Y, UE_LARGE_WORLD_MAX));
+			FVoxelChunkEntranceSegments Rows;
+			FVoxelChunkEntranceSegments::BuildForBox(*CaveEntrances, Min, Columns, Rows, EVoxelCaveEntranceUnstored::Skip);
+			if (Rows.Num() > 0)
+			{
+				Context.CaveEntrances = CaveEntrances;
+			}
+		}
 		// The conditioning over the chunk, so the analytic surface is the generated one: the buried-chunk test's
 		// height on a heightmap (G23), the voxels past a planet chunk's faces (spherical SP-B10).
 		if (ConditioningGatherer)
