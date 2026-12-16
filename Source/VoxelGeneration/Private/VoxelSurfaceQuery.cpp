@@ -634,12 +634,12 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 	}
 
 	// The voxel's height over the world's floor in voxels (D228), as the request's floor gives it to the generators: the world
-	// mode's GetWorldBounds().MinZ where its underground depth is over 0. Worked out only where a cave or a tube can carve;
-	// without a floor it is the default, which changes nothing.
+	// mode's GetFloorZ() (its GetWorldBounds().MinZ, kept by the mode) where its underground depth is over 0. Worked out only
+	// where a cave or a tube can carve; without a floor it is the default, which changes nothing.
 	auto GetVoxelsAboveFloor = [&WorldMode, &WorldPos, VoxelSize]()
 	{
 		return WorldMode.GetUndergroundDepth() > 0.0
-			? static_cast<float>((WorldPos.Z - static_cast<double>(WorldMode.GetWorldBounds().MinZ)) / VoxelSize)
+			? static_cast<float>((WorldPos.Z - WorldMode.GetFloorZ()) / VoxelSize)
 			: TNumericLimits<float>::Max();
 	};
 

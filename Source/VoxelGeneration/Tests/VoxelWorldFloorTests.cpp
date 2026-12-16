@@ -5,6 +5,7 @@
 #include "IVoxelWorldMode.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
+#include "VoxelRelief3D.h"
 #include "VoxelTerrainShapeConfiguration.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -15,7 +16,8 @@
 // - WorldModes.Floor.Bounds: on a plane, an island and a plane with the 3D relief, at depths of 0, 1, 200, 1000 and 5000 m
 //   (5000 clamped to 1000): GetWorldBounds().MinZ is the depth-0 world's less the clamped depth in uu, MaxZ and the
 //   footprint are the depth-0 world's; GetSurfaceMinZ and both altitude bounds are the depth-0 world's at every depth; a
-//   depth of 0 set on the asset is the asset built without it. A planet and a block world with a depth of 200 have the
+//   depth of 0 set on the asset is the asset built without it. The floor the mode keeps (GetFloorZ) is GetWorldBounds().MinZ
+//   at every depth, and again after a setter whose state the bounds read (the depth, the 3D relief) runs. A planet and a block world with a depth of 200 have the
 //   bounds of the same world at 0, a depth of 0 from the factory and one settings warning each; a smooth plane has none.
 // ---------------------------------------------------------------------------
 
@@ -128,6 +130,7 @@ bool FVoxelWorldFloorBoundsTest::RunTest(const FString& Parameters)
 			TestTrue(At + TEXT(": the bounds' minimum is under the depth-0 world's by the depth (within a float's step)"),
 				FMath::IsNearlyEqual(static_cast<double>(BaseBounds.MinZ) - Bounds.MinZ, DepthUU, 0.05));
 			TestEqual(At + TEXT(": the bounds' maximum is the depth-0 world's"), Bounds.MaxZ, BaseBounds.MaxZ);
+			TestEqual(At + TEXT(": the floor the mode keeps is the bounds' minimum"), Mode->GetFloorZ(), static_cast<double>(Bounds.MinZ));
 			TestTrue(At + TEXT(": the footprint is the depth-0 world's"), Bounds.Shape == BaseBounds.Shape
 				&& Bounds.Center == BaseBounds.Center && Bounds.HalfExtent == BaseBounds.HalfExtent && Bounds.OuterRadius == BaseBounds.OuterRadius);
 			TestEqual(At + TEXT(": the lowest ground is the depth-0 world's"), Mode->GetSurfaceMinZ(), Base->GetSurfaceMinZ());
@@ -143,6 +146,27 @@ bool FVoxelWorldFloorBoundsTest::RunTest(const FString& Parameters)
 		const FVoxelWorldBounds Zero = FVoxelWorldModeFactory::Create(*Config)->GetWorldBounds();
 		TestTrue(FString::Printf(TEXT("%s: a depth set to 0 gives the bounds built without it"), Case.Name),
 			Zero.MinZ == BaseBounds.MinZ && Zero.MaxZ == BaseBounds.MaxZ);
+
+		// The kept floor follows a setter whose state the bounds read, on a mode already built
+		const TSharedRef<IVoxelWorldMode> Changed = FVoxelWorldModeFactory::Create(*Config);
+		TestEqual(FString::Printf(TEXT("%s: built untouched, the floor the mode keeps is the bounds' minimum"), Case.Name),
+			Changed->GetFloorZ(), static_cast<double>(Changed->GetWorldBounds().MinZ));
+		Changed->SetUndergroundDepth(30000.0);
+		TestEqual(FString::Printf(TEXT("%s: after a new depth, the floor the mode keeps is the bounds' minimum"), Case.Name),
+			Changed->GetFloorZ(), static_cast<double>(Changed->GetWorldBounds().MinZ));
+		FVoxelRelief3DParams Relief;
+		if (!Case.bRelief)
+		{
+			Relief.bEnabled = true;
+			Relief.Amplitude = 1500.0f;
+		}
+		Changed->SetRelief3D(Relief);
+		float ReachBelow = 0.0f, ReachAbove = 0.0f;
+		Changed->GetReliefReach(ReachBelow, ReachAbove);
+		TestTrue(FString::Printf(TEXT("%s: the new relief changes the reach under the height (non-vacuous)"), Case.Name),
+			Case.bRelief ? ReachBelow == 0.0f : ReachBelow > 0.0f);
+		TestEqual(FString::Printf(TEXT("%s: after a new relief, the floor the mode keeps is the bounds' minimum"), Case.Name),
+			Changed->GetFloorZ(), static_cast<double>(Changed->GetWorldBounds().MinZ));
 		Config->RemoveFromRoot();
 	}
 

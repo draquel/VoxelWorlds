@@ -182,6 +182,20 @@ namespace VerticalWindowTestHelpers
 		OutMin = FMath::Max(OutMin, BoundsMin);
 		OutMax = FMath::Min(OutMax, BoundsMax);
 	}
+
+	/**
+	 * The chunks in one set and not in the other, both ways.
+	 * @param A One set of chunks
+	 * @param B The other set
+	 * @return The count of chunks of A not in B plus the count of chunks of B not in A
+	 */
+	int32 CountDiffering(const TSet<FIntVector>& A, const TSet<FIntVector>& B)
+	{
+		int32 Differ = 0;
+		for (const FIntVector& C : A) { Differ += B.Contains(C) ? 0 : 1; }
+		for (const FIntVector& C : B) { Differ += A.Contains(C) ? 0 : 1; }
+		return Differ;
+	}
 }
 
 /**
@@ -597,9 +611,7 @@ bool FLODVerticalWindowFloorTest::RunTest(const FString& Parameters)
 			const FLODQueryContext Context = MakeContext(Mode, Layer);
 			const TSet<FIntVector> Got = Visible(ZeroStrategy, Context);
 			const TSet<FIntVector> Expected = ExpectedWindow(*Zero, *ZeroWorld, Context.ViewerPosition, ZeroMin, ZeroMax);
-			int32 Differ = 0;
-			for (const FIntVector& C : Expected) { Differ += Got.Contains(C) ? 0 : 1; }
-			for (const FIntVector& C : Got) { Differ += Expected.Contains(C) ? 0 : 1; }
+			const int32 Differ = CountDiffering(Expected, Got);
 			TestEqual(*FString::Printf(TEXT("%s at 0 m, viewer on layer %d: chunks that differ from FromTerrain's window"), ModeName, Layer), Differ, 0);
 			TestTrue(*FString::Printf(TEXT("%s at 0 m, viewer on layer %d: candidates (%d)"), ModeName, Layer, Got.Num()), Got.Num() > 500);
 		}
@@ -640,9 +652,7 @@ bool FLODVerticalWindowFloorTest::RunTest(const FString& Parameters)
 		TestTrue(*FString::Printf(TEXT("%s at 200 m: the layer under the viewer is streamed"), ModeName),
 			AtFloor.Contains(FIntVector(0, 0, ViewerLayer - 1)));
 		const TSet<FIntVector> Expected = ExpectedWindow(*Floor, *FloorWorld, Deep.ViewerPosition, FloorMin, FloorMax, true);
-		int32 Differ = 0;
-		for (const FIntVector& C : Expected) { Differ += AtFloor.Contains(C) ? 0 : 1; }
-		for (const FIntVector& C : AtFloor) { Differ += Expected.Contains(C) ? 0 : 1; }
+		const int32 Differ = CountDiffering(Expected, AtFloor);
 		AddInfo(FString::Printf(TEXT("%s at 200 m: layers %d..%d, %d chunks streamed, %d expected"), ModeName, FloorMin, FloorMax, AtFloor.Num(), Expected.Num()));
 		TestEqual(*FString::Printf(TEXT("%s at 200 m: chunks that differ from the terrain window clipped to the lowered bounds, with the column above"), ModeName), Differ, 0);
 	}
@@ -724,9 +734,7 @@ bool FLODVerticalWindowColumnAboveTest::RunTest(const FString& Parameters)
 		const TSet<FIntVector> Got = Visible(Strategy, Deep);
 		const TSet<FIntVector> Expected = ExpectedWindow(*Floor, *FloorWorld, Deep.ViewerPosition, BoundsMin, BoundsMax, true);
 		const TSet<FIntVector> Today = ExpectedWindow(*Floor, *FloorWorld, Deep.ViewerPosition, BoundsMin, BoundsMax, false);
-		int32 Differ = 0;
-		for (const FIntVector& C : Expected) { Differ += Got.Contains(C) ? 0 : 1; }
-		for (const FIntVector& C : Got) { Differ += Expected.Contains(C) ? 0 : 1; }
+		const int32 Differ = CountDiffering(Expected, Got);
 		AddInfo(FString::Printf(TEXT("%s: %d chunks streamed with the rule, %d without"), ModeName, Got.Num(), Today.Num()));
 		TestEqual(*FString::Printf(TEXT("%s: chunks that differ from the terrain window with the column above"), ModeName), Differ, 0);
 		TestTrue(*FString::Printf(TEXT("%s: the rule adds chunks"), ModeName), Got.Num() > Today.Num());
@@ -740,9 +748,7 @@ bool FLODVerticalWindowColumnAboveTest::RunTest(const FString& Parameters)
 			const FLODQueryContext Context = MakeContext(Mode, Layer);
 			const TSet<FIntVector> AtLayer = Visible(Strategy, Context);
 			const TSet<FIntVector> TodayAtLayer = ExpectedWindow(*Floor, *FloorWorld, Context.ViewerPosition, BoundsMin, BoundsMax, false);
-			int32 LayerDiffer = 0;
-			for (const FIntVector& C : TodayAtLayer) { LayerDiffer += AtLayer.Contains(C) ? 0 : 1; }
-			for (const FIntVector& C : AtLayer) { LayerDiffer += TodayAtLayer.Contains(C) ? 0 : 1; }
+			const int32 LayerDiffer = CountDiffering(TodayAtLayer, AtLayer);
 			TestEqual(*FString::Printf(TEXT("%s at 400 m, viewer on layer %d: chunks that differ from today's window"), ModeName, Layer), LayerDiffer, 0);
 		}
 
@@ -756,9 +762,7 @@ bool FLODVerticalWindowColumnAboveTest::RunTest(const FString& Parameters)
 			const FLODQueryContext Context = MakeContext(Mode, Layer);
 			const TSet<FIntVector> AtLayer = Visible(ZeroStrategy, Context);
 			const TSet<FIntVector> TodayAtLayer = ExpectedWindow(*Zero, *ZeroWorld, Context.ViewerPosition, ZeroMin, ZeroMax, false);
-			int32 LayerDiffer = 0;
-			for (const FIntVector& C : TodayAtLayer) { LayerDiffer += AtLayer.Contains(C) ? 0 : 1; }
-			for (const FIntVector& C : AtLayer) { LayerDiffer += TodayAtLayer.Contains(C) ? 0 : 1; }
+			const int32 LayerDiffer = CountDiffering(TodayAtLayer, AtLayer);
 			TestEqual(*FString::Printf(TEXT("%s at 0 m, viewer on layer %d: chunks that differ from today's window"), ModeName, Layer), LayerDiffer, 0);
 		}
 	}
@@ -911,9 +915,7 @@ bool FLODVerticalWindowColumnAboveWithoutFloorTest::RunTest(const FString& Param
 		const TSet<FIntVector> Got = Visible(Strategy, Context);
 		const TSet<FIntVector> Expected = ExpectedWindow(*Config, *World, Context.ViewerPosition, BoundsMin, BoundsMax, true);
 		const TSet<FIntVector> Today = ExpectedWindow(*Config, *World, Context.ViewerPosition, BoundsMin, BoundsMax, false);
-		int32 Differ = 0;
-		for (const FIntVector& C : Expected) { Differ += Got.Contains(C) ? 0 : 1; }
-		for (const FIntVector& C : Got) { Differ += Expected.Contains(C) ? 0 : 1; }
+		const int32 Differ = CountDiffering(Expected, Got);
 		AddInfo(FString::Printf(TEXT("%s at 0 m: %d chunks streamed with the rule, %d without"), ModeName, Got.Num(), Today.Num()));
 		TestEqual(*FString::Printf(TEXT("%s: chunks that differ from the terrain window with the column above"), ModeName), Differ, 0);
 		TestTrue(*FString::Printf(TEXT("%s: the rule adds chunks"), ModeName), Got.Num() > Today.Num());

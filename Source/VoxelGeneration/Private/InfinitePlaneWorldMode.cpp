@@ -9,11 +9,13 @@
 FInfinitePlaneWorldMode::FInfinitePlaneWorldMode()
 	: TerrainParams()
 {
+	RefreshFloorZ();
 }
 
 FInfinitePlaneWorldMode::FInfinitePlaneWorldMode(const FWorldModeTerrainParams& InTerrainParams)
 	: TerrainParams(InTerrainParams)
 {
+	RefreshFloorZ();
 }
 
 float FInfinitePlaneWorldMode::GetDensityAt(

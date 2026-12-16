@@ -9,6 +9,7 @@ FIslandBowlWorldMode::FIslandBowlWorldMode()
 	: TerrainParams()
 	, IslandParams()
 {
+	RefreshFloorZ();
 }
 
 FIslandBowlWorldMode::FIslandBowlWorldMode(
@@ -17,6 +18,7 @@ FIslandBowlWorldMode::FIslandBowlWorldMode(
 	: TerrainParams(InTerrainParams)
 	, IslandParams(InIslandParams)
 {
+	RefreshFloorZ();
 }
 
 float FIslandBowlWorldMode::GetDensityAt(

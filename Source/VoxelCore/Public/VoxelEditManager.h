@@ -209,7 +209,10 @@ public:
 	void ClearWorldFloor();
 
 	/**
-	 * Whether a position is under the world's floor.
+	 * Whether a position is under the world's floor. The predicate asks at the position it is given: the game layer asks at
+	 * the target voxel's centre, while a smooth brush is centred on a voxel corner and the floor is in general not on a
+	 * voxel boundary, so a brush near the floor is trimmed voxel by voxel by the edit paths (the brush is the stricter of
+	 * the two; no hole opens under the floor).
 	 * @param WorldPos World-space position (an edit's voxel centre)
 	 * @return True where WorldPos.Z is less than the floor's Z; false on a manager without a floor
 	 */

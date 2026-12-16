@@ -327,8 +327,8 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 		if (Ignores)
 		{
 			Warnings.Add(FString::Printf(
-				TEXT("the world names an underground depth (UndergroundDepth %.0f m), but %s ignores it: the world's bounds stay at its lowest ground"),
-				UndergroundDepth, Ignores));
+				TEXT("the world names an underground depth (UndergroundDepth %s m), but %s ignores it: the world's bounds stay at its lowest ground"),
+				*FString::SanitizeFloat(UndergroundDepth), Ignores));
 		}
 	}
 

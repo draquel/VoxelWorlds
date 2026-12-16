@@ -113,8 +113,9 @@ struct VOXELGENERATION_API FVoxelWorldModeFactory
 
 	/**
 	 * Fill a generation request's world-mode fields: WorldMode, WorldOrigin, the terrain params (the planet's for a
-	 * planet), the island or planet params, and the floor (D228): bCaveFloor where GetUndergroundDepth(Config) is over 0,
-	 * with CaveFloorZ the world mode's GetWorldBounds().MinZ; false and 0 otherwise. Leaves every other field alone.
+	 * planet), the island or planet params, and the floor (D228): bCaveFloor where the world mode's GetUndergroundDepth()
+	 * is over 0 (GetUndergroundDepth(Config) when no mode is given), with CaveFloorZ the world mode's GetWorldBounds().MinZ;
+	 * false and 0 otherwise. Leaves every other field alone.
 	 *
 	 * @param Config World configuration
 	 * @param Request Generation request to fill

@@ -36,6 +36,9 @@ public:
 	/**
 	 * Cave layers to compose. Each layer generates a different type of cave.
 	 * Layers are composited via union (max carve density) — overlapping caves merge naturally.
+	 * A world generates the first VOXELGEN_MAX_GPU_CAVE_LAYERS enabled layers (GetGeneratedLayers; D243). A configuration
+	 * over that limit is reported once, at a world's start: a layer enabled while the world runs changes the chunks
+	 * generated after it without a new report.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves")
 	TArray<FCaveLayerConfig> CaveLayers;

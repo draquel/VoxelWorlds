@@ -292,14 +292,13 @@ void FVoxelWorldModeFactory::FillGenerationRequest(const UVoxelWorldConfiguratio
 	}
 
 	// The floor (D228): where the world goes an underground depth under its lowest ground, the caves end above its world
-	// mode's GetWorldBounds().MinZ. The caller's world mode when it has one (the chunk manager's), else a mode made for
-	// its bounds alone.
-	Request.bCaveFloor = GetUndergroundDepth(Config) > 0.0;
+	// mode's GetWorldBounds().MinZ. The caller's world mode when it has one (the chunk manager's): whether there is a floor
+	// and where both come from that mode, so a request never mixes the live configuration with the mode's snapshot. Without
+	// one, the configuration says whether there is a floor and a mode made for its bounds alone says where.
+	Request.bCaveFloor = WorldMode ? WorldMode->GetUndergroundDepth() > 0.0 : GetUndergroundDepth(Config) > 0.0;
 	Request.CaveFloorZ = 0.0;
 	if (Request.bCaveFloor)
 	{
-		Request.CaveFloorZ = WorldMode
-			? static_cast<double>(WorldMode->GetWorldBounds().MinZ)
-			: static_cast<double>(MakeFactoryWorldMode(Config, true)->GetWorldBounds().MinZ);
+		Request.CaveFloorZ = WorldMode ? WorldMode->GetFloorZ() : MakeFactoryWorldMode(Config, true)->GetFloorZ();
 	}
 }

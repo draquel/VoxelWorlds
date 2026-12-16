@@ -233,6 +233,15 @@ public:
 	virtual double GetUndergroundDepth() const { return 0.0; }
 
 	/**
+	 * The world's floor, world Z: GetWorldBounds().MinZ, the Z a world whose GetUndergroundDepth() is over 0 has its floor
+	 * at (D228). The plane and the island keep the value, worked out again by every setter whose state their bounds read,
+	 * so a reader that asks per voxel (the single-voxel reader, a generation request) does not scan the bounds each call.
+	 *
+	 * @return GetWorldBounds().MinZ
+	 */
+	virtual double GetFloorZ() const { return static_cast<double>(GetWorldBounds().MinZ); }
+
+	/**
 	 * The lowest ground's world Z: GetWorldBounds().MinZ without the underground depth (GetWorldBounds().MinZ +
 	 * GetUndergroundDepth()), the bound a world without a depth has. What means "the surface's lowest point" reads it
 	 * (GetAltitudeBounds, the map's heightmap shading, the island's boundary wall); the streaming window reads
