@@ -1,6 +1,6 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
-// The voxel world's console commands: the world, far-field and far-ocean reports, the viewer's layers, the biome
+// The voxel world's console commands: the world, far-field and far-ocean reports, the viewer's layers, the generation times, the biome
 // coverage, the residency audit and the in-place re-mesh. Each reads a chunk manager through its public API; none holds state of its own.
 
 #include "VoxelChunkManager.h"
@@ -108,6 +108,50 @@ static FAutoConsoleCommandWithWorld GVoxelStreamViewerLayersCmd(
 				Mem.RendererGPUBytes / MB, Mem.TotalBytes / MB);
 		}
 	}));
+
+#if !UE_BUILD_SHIPPING
+static FAutoConsoleCommandWithWorldAndArgs GVoxelStreamGenTimesReportCmd(
+	TEXT("voxel.Stream.GenTimes.Report"),
+	TEXT("voxel.Stream.GenTimes.Report [reset]: log, for every live chunk manager in a play world, the generation times voxel.Stream.GenTimes 1 ")
+	TEXT("recorded (dispatch to result), by generator (CPU, GPU) and depth class under the column's generated ground (above, 0-50, 50-100, 100-200, 200+ m): ")
+	TEXT("the count, the median, the 90th percentile and the greatest (the percentiles over the latest 4096 a class). reset empties the census after the report."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld*)
+	{
+		using FCensus = UVoxelChunkManager::FGenerationTimeCensus;
+		const bool bReset = Args.Num() > 0 && Args[0].Equals(TEXT("reset"), ESearchCase::IgnoreCase);
+		const IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(TEXT("voxel.Stream.GenTimes"));
+		for (TObjectIterator<UVoxelChunkManager> It; It; ++It)
+		{
+			const UWorld* World = It->GetWorld();
+			if (!World || !World->IsGameWorld())
+			{
+				continue;
+			}
+			const FCensus& Census = It->GetGenerationTimeCensus();
+			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Stream.GenTimes.Report: %lld records (voxel.Stream.GenTimes %d)"), Census.GetTotalCount(),
+				Variable ? Variable->GetInt() : 0);
+			for (int32 Generator = 0; Generator < FCensus::NumGenerators; ++Generator)
+			{
+				for (int32 DepthClass = 0; DepthClass < FCensus::NumDepthClasses; ++DepthClass)
+				{
+					const FCensus::FBucket& Bucket = Census.Buckets[Generator][DepthClass];
+					if (Bucket.Count == 0)
+					{
+						continue;
+					}
+					UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Stream.GenTimes.Report: %s %s: count %lld, median %.2f ms, p90 %.2f ms, max %.2f ms, min %.2f ms, mean %.2f ms"),
+						FCensus::GetGeneratorName(Generator), FCensus::GetDepthClassName(DepthClass), Bucket.Count, Bucket.GetPercentile(0.5),
+						Bucket.GetPercentile(0.9), Bucket.MaxMs, Bucket.MinMs, Bucket.TotalMs / Bucket.Count);
+				}
+			}
+			if (bReset)
+			{
+				It->ResetGenerationTimeCensus();
+				UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Stream.GenTimes.Report: census reset"));
+			}
+		}
+	}));
+#endif // !UE_BUILD_SHIPPING
 
 static FAutoConsoleCommandWithWorld GVoxelFarOceanStatsCmd(
 	TEXT("voxel.World.FarOceanStats"),

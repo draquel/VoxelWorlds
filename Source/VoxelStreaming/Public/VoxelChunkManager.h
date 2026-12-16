@@ -2376,6 +2376,90 @@ public:
 	 */
 	FViewerLayerCensus GetViewerLayerCensus() const;
 
+	/**
+	 * The generation times (voxel.Stream.GenTimes, 0 by default): for every chunk generation stored while the variable was
+	 * 1, the time from the request's dispatch to its result (the worker's end on the CPU, the readback's landing and the
+	 * post-passes on the GPU; the stamps the manager already takes, not the game thread's wait to apply it), by generator
+	 * and by the chunk's depth class under its column's generated ground (the chunk's centre against the generated surface
+	 * at its column, the relief's top on a relief world). Bounded: a bucket keeps its count, its least, greatest and total
+	 * and the latest SampleCap times, from which the median and the 90th percentile are read.
+	 */
+	struct FGenerationTimeCensus
+	{
+		/** The depth classes: above the ground, 0-50 m, 50-100 m, 100-200 m, 200 m and more */
+		static constexpr int32 NumDepthClasses = 5;
+		/** The generators: 0 the CPU, 1 the GPU */
+		static constexpr int32 NumGenerators = 2;
+		/** The most times a bucket keeps for its percentiles (the latest; older ones are overwritten in turn) */
+		static constexpr int32 SampleCap = 4096;
+
+		/** One generator's times in one depth class */
+		struct FBucket
+		{
+			/** Every time recorded in the bucket */
+			int64 Count = 0;
+			/** The least time, ms */
+			double MinMs = 0.0;
+			/** The greatest time, ms */
+			double MaxMs = 0.0;
+			/** The sum of the times, ms */
+			double TotalMs = 0.0;
+			/** The latest times, ms, at most SampleCap */
+			TArray<float> Samples;
+			/** Where the next time goes in Samples once it is full */
+			int32 NextSample = 0;
+
+			/**
+			 * Record one time.
+			 * @param Ms The time, ms
+			 */
+			void Add(double Ms);
+
+			/**
+			 * A percentile of the kept times.
+			 * @param Share 0.5 for the median, 0.9 for the 90th percentile
+			 * @return The time at that share of the sorted kept times, ms; 0 with none
+			 */
+			double GetPercentile(double Share) const;
+		};
+
+		/** The buckets, [generator][depth class] */
+		FBucket Buckets[NumGenerators][NumDepthClasses];
+
+		/**
+		 * @param DepthMetres The chunk centre's depth under its column's ground, m (under 0: above it)
+		 * @return The depth class: 0 above, 1 to 4 the classes from 0-50 m to 200 m and more
+		 */
+		static int32 GetDepthClass(double DepthMetres);
+
+		/**
+		 * @param DepthClass A depth class
+		 * @return Its name: above, 0-50, 50-100, 100-200, 200+
+		 */
+		static const TCHAR* GetDepthClassName(int32 DepthClass);
+
+		/**
+		 * @param Generator 0 or 1
+		 * @return CPU or GPU
+		 */
+		static const TCHAR* GetGeneratorName(int32 Generator);
+
+		/** @return The times recorded over every bucket */
+		int64 GetTotalCount() const;
+
+		/** Empty every bucket */
+		void Reset();
+	};
+
+	/**
+	 * The generation times recorded with voxel.Stream.GenTimes at 1 (voxel.Stream.GenTimes.Report prints them).
+	 * @return The census; empty while the variable has stayed 0
+	 */
+	const FGenerationTimeCensus& GetGenerationTimeCensus() const { return GenerationTimeCensus; }
+
+	/** Empty the generation times' census (voxel.Stream.GenTimes.Report reset); turning the variable off keeps it. */
+	void ResetGenerationTimeCensus();
+
 	/** Get per-system timing stats from last frame */
 	const FVoxelTimingStats& GetTimingStats() const { return LastTimingStats; }
 
@@ -3808,8 +3892,10 @@ private:
 	 * Accept a completed result if it belongs to the dispatch that owns ChunkCoord's in-flight slot:
 	 * removes the entry, records dispatch-to-complete time into WorstSeconds, returns true. Returns
 	 * false (entry untouched) for a superseded result.
+	 * @param OutDispatchedAtSeconds When given and the result is accepted, receives the dispatch's stamp (FPlatformTime::Seconds)
 	 */
-	bool AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InFlight, const FIntVector& ChunkCoord, uint32 Serial, double& WorstSeconds);
+	bool AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InFlight, const FIntVector& ChunkCoord, uint32 Serial, double& WorstSeconds,
+		double* OutDispatchedAtSeconds = nullptr);
 
 	/** Release ChunkCoord's in-flight generation slot (and its pending GPU readback, if any); a late result is then rejected. */
 	void CancelInFlightGeneration(const FIntVector& ChunkCoord);
@@ -3828,6 +3914,20 @@ private:
 	/** Worst dispatch-to-complete time seen this session (seconds), generation and meshing. */
 	double WorstGenerationAsyncSeconds = 0.0;
 	double WorstMeshAsyncSeconds = 0.0;
+
+	/** The generation times recorded with voxel.Stream.GenTimes at 1 (GetGenerationTimeCensus). */
+	FGenerationTimeCensus GenerationTimeCensus;
+
+	/** Each chunk column's generated ground, world Z, by the column's chunk X and Y: the depth class's ground on a heightmap
+	 *  world, worked out once a column while voxel.Stream.GenTimes is 1 (emptied past a few thousand columns and on reset). */
+	TMap<FIntPoint, double> GenerationTimeGroundByColumn;
+
+	/**
+	 * Record one stored generation in the census (voxel.Stream.GenTimes at 1; game thread).
+	 * @param ChunkCoord The chunk generated
+	 * @param Seconds The time from its dispatch to its result, s
+	 */
+	void RecordGenerationTime(const FIntVector& ChunkCoord, double Seconds);
 
 	/** Jobs the stuck watchdog re-queued this session. */
 	int64 TotalStuckGenerationRequeues = 0;
