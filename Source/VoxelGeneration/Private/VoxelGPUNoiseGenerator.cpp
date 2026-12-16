@@ -1057,9 +1057,12 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	// the CPU's CalculateCaveDensity does (GpuCaveCarve).
 	TArray<FVector4f> CaveOverrideData;
 	Parameters->CaveUnderwaterMinDepth = 0.0f;
+	Parameters->CaveOverridesOnlyDeepen = 0;
 	if (Request.bEnableCaves && Request.CaveConfiguration)
 	{
 		Parameters->CaveUnderwaterMinDepth = Request.CaveConfiguration->UnderwaterMinDepth;
+		// An override only raises a layer's own minimum depth (D244)
+		Parameters->CaveOverridesOnlyDeepen = Request.CaveConfiguration->bOverridesOnlyDeepen ? 1 : 0;
 		for (const FBiomeCaveOverride& Override : Request.CaveConfiguration->BiomeOverrides)
 		{
 			CaveOverrideData.Add(FVector4f(static_cast<float>(Override.BiomeID), Override.CaveScale, Override.MinDepthOverride, 0.0f));

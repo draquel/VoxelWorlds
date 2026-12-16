@@ -521,7 +521,8 @@ bool FVoxelGPUvsCPUIslandBowlParityTest::RunTest(const FString& Parameters)
 // Phase D + G18: GPU==CPU parity for cave carving (cheese + tunnel layers + cave-wall material override), at
 // LOD 0/1/2: the core carving (no biome overrides, no water), the cave configuration's biome overrides (a cave
 // scale above 1 with a minimum-depth override, a scale of 0, a scale of 0.5), a chunk under the sea with the
-// underwater minimum depth, and five enabled layers of which both take the first four (D243). Verifies the GPU cave block (GpuCaveCarve in GenerateVoxelDensity.usf + CaveGeneration.ush)
+// underwater minimum depth, five enabled layers of which both take the first four (D243), and overrides that only deepen
+// a layer's minimum depth under a biome override and under the sea (D244). Verifies the GPU cave block (GpuCaveCarve in GenerateVoxelDensity.usf + CaveGeneration.ush)
 // matches the CPU's CalculateCaveDensity/SampleCaveLayer path in the heightmap branch, overrides and underwater
 // suppression included (G18, WORLD_MODES_REVIEW_PLAN.md §14.1).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUCavesParityTest, "VoxelWorlds.Generation.GPUvsCPUCavesParity",
@@ -715,6 +716,78 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 	const bool bFiveLayersPass = bFoundFifth
 		&& VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, FiveRequest, TEXT("Caves five layers"));
 
+	// Overrides that only deepen (D244): the cheese layer from 30 voxels down, deeper than the chunk biome's override of 8,
+	// with bOverridesOnlyDeepen on, so the cheese opens from 30 down where the flag off opens it from 8. Each case is probed
+	// to hold cave air with the flag on and to differ from its flag-off twin, so a GPU that ignored the flag would differ
+	// from the CPU here.
+	CaveConfig->CaveLayers[0].MinDepth = 30.0f;
+	SetOverrides(1.25f, 8.0f);
+	auto ProbeDeepen = [&GenerateProbe, CaveConfig](const FVoxelNoiseGenerationRequest& InRequest, int32& OutCaveAir, int32& OutDiffering)
+	{
+		CaveConfig->bOverridesOnlyDeepen = false;
+		const TArray<FVoxelData> Off = GenerateProbe(InRequest);
+		CaveConfig->bOverridesOnlyDeepen = true;
+		const TArray<FVoxelData> On = GenerateProbe(InRequest);
+		OutCaveAir = 0;
+		OutDiffering = 0;
+		for (int32 i = 0; i < Off.Num() && i < On.Num(); ++i)
+		{
+			OutCaveAir += (On[i].IsAir() && On[i].HasUndergroundFlag()) ? 1 : 0;
+			OutDiffering += FMemory::Memcmp(&Off[i], &On[i], sizeof(FVoxelData)) != 0 ? 1 : 0;
+		}
+	};
+
+	// Under the biome override, the water off: the chunk searched from the first request's
+	bool bFoundDeepen = false;
+	FVoxelNoiseGenerationRequest DeepenRequest = VoxelGenerationTestRequests::MakeCavesParityRequest(BiomeConfig, CaveConfig);
+	{
+		CaveConfig->UnderwaterMinDepth = 0.0f;
+		const FIntVector First = DeepenRequest.ChunkCoord;
+		for (int32 Z = 0; Z >= -2 && !bFoundDeepen; --Z)
+		{
+			for (int32 Y = 0; Y < 4 && !bFoundDeepen; ++Y)
+			{
+				for (int32 X = 0; X < 8 && !bFoundDeepen; ++X)
+				{
+					DeepenRequest.ChunkCoord = (X == 0 && Y == 0 && Z == 0) ? First : FIntVector(X, Y, Z);
+					int32 CaveAir = 0;
+					int32 Differing = 0;
+					ProbeDeepen(DeepenRequest, CaveAir, Differing);
+					if (CaveAir > 0 && Differing > 50)
+					{
+						AddInfo(FString::Printf(TEXT("Caves overrides deepen: chunk %s, %d underground-air voxels with the flag on, %d voxels differ from the flag off"),
+							*DeepenRequest.ChunkCoord.ToString(), CaveAir, Differing));
+						bFoundDeepen = true;
+					}
+				}
+			}
+		}
+	}
+	TestTrue(TEXT("A chunk where the flag on holds cave air and differs from the flag off under the biome override (non-vacuous)"), bFoundDeepen);
+	CaveConfig->bOverridesOnlyDeepen = true;
+	const bool bDeepenPass = bFoundDeepen
+		&& VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, DeepenRequest, TEXT("Caves overrides deepen"));
+
+	// Under the sea: the sea case's chunk, the underwater minimum depth 25 with the override 8 (so 25 replaces the cheese's
+	// 30 with the flag off, and the flag on keeps 30)
+	bool bFoundDeepenUnderSea = false;
+	if (bFoundUnderSea)
+	{
+		CaveConfig->UnderwaterMinDepth = UnderwaterMinDepth;
+		int32 CaveAir = 0;
+		int32 Differing = 0;
+		ProbeDeepen(Request, CaveAir, Differing);
+		AddInfo(FString::Printf(TEXT("Caves deepen under the sea: chunk %s, %d underground-air voxels with the flag on, %d voxels differ from the flag off"),
+			*Request.ChunkCoord.ToString(), CaveAir, Differing));
+		bFoundDeepenUnderSea = CaveAir > 0 && Differing > 0;
+	}
+	TestTrue(TEXT("Under the sea the flag on holds cave air and differs from the flag off (non-vacuous)"), bFoundDeepenUnderSea);
+	CaveConfig->bOverridesOnlyDeepen = true;
+	const bool bDeepenUnderSeaPass = bFoundDeepenUnderSea
+		&& VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Request, TEXT("Caves deepen under the sea"));
+	CaveConfig->bOverridesOnlyDeepen = false;
+	CaveConfig->CaveLayers[0].MinDepth = 4.0f;
+
 	GPUGenerator.Shutdown();
 	FiveCaves->RemoveFromRoot();
 	CaveConfig->RemoveFromRoot();
@@ -725,6 +798,8 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("GPU==CPU caves parity with a biome cave scale of 0.5 across LOD 0/1/2"), bHalfScalePass);
 	TestTrue(TEXT("GPU==CPU caves parity under the sea with the underwater minimum depth across LOD 0/1/2"), bUnderSeaPass);
 	TestTrue(TEXT("GPU==CPU caves parity with five enabled layers (the first four generated) across LOD 0/1/2"), bFiveLayersPass);
+	TestTrue(TEXT("GPU==CPU caves parity with overrides that only deepen under a biome override across LOD 0/1/2"), bDeepenPass);
+	TestTrue(TEXT("GPU==CPU caves parity with overrides that only deepen under the sea across LOD 0/1/2"), bDeepenUnderSeaPass);
 	return true;
 }
 
@@ -2076,6 +2151,66 @@ bool FVoxelGPUvsCPUSphericalParityTest::RunTest(const FString& Parameters)
 		{
 			bAllPass = false;
 		}
+	}
+
+	// Overrides that only deepen on a planet (D244): the cheese layer from 12 voxels down, deeper than Plains' override of
+	// 6, with bOverridesOnlyDeepen on. The site is the first, the cave site tried first, where the flag on holds cave air
+	// and differs from the flag off on the CPU, so a GPU that ignored the flag in the planet branch would differ here.
+	{
+		CaveConfig->CaveLayers[0].MinDepth = 12.0f;
+		FVoxelCPUNoiseGenerator DeepenCPU;
+		DeepenCPU.Initialize();
+		TArray<const FSite*> Tried;
+		for (const FSite& Site : Sites)
+		{
+			if (Site.Name == TEXT("Cave"))
+			{
+				Tried.Insert(&Site, 0);
+			}
+			else
+			{
+				Tried.Add(&Site);
+			}
+		}
+		const FSite* Found = nullptr;
+		for (const FSite* Site : Tried)
+		{
+			FVoxelNoiseGenerationRequest Request = MakeRequest(Site->Chunk);
+			Request.Conditioning = Site->Zones;
+			TArray<FVoxelData> Off;
+			TArray<FVoxelData> On;
+			CaveConfig->bOverridesOnlyDeepen = false;
+			DeepenCPU.GenerateChunkCPU(Request, Off);
+			CaveConfig->bOverridesOnlyDeepen = true;
+			DeepenCPU.GenerateChunkCPU(Request, On);
+			CaveConfig->bOverridesOnlyDeepen = false;
+			int32 CaveAir = 0;
+			int32 Differing = 0;
+			for (int32 i = 0; i < Off.Num() && i < On.Num(); ++i)
+			{
+				CaveAir += (On[i].IsAir() && On[i].HasUndergroundFlag()) ? 1 : 0;
+				Differing += FMemory::Memcmp(&Off[i], &On[i], sizeof(FVoxelData)) != 0 ? 1 : 0;
+			}
+			if (CaveAir > 0 && Differing > 50)
+			{
+				AddInfo(FString::Printf(TEXT("Planet overrides deepen: the site %s, chunk (%d, %d, %d), %d underground-air voxels with the flag on, %d voxels differ from the flag off"),
+					*Site->Name, Site->Chunk.X, Site->Chunk.Y, Site->Chunk.Z, CaveAir, Differing));
+				Found = Site;
+				break;
+			}
+		}
+		DeepenCPU.Shutdown();
+		TestTrue(TEXT("A planet site where the flag on holds cave air and differs from the flag off (non-vacuous)"), Found != nullptr);
+		if (Found)
+		{
+			FVoxelNoiseGenerationRequest Request = MakeRequest(Found->Chunk);
+			Request.Conditioning = Found->Zones;
+			CaveConfig->bOverridesOnlyDeepen = true;
+			TestTrue(TEXT("GPU==CPU planet parity with overrides that only deepen across LOD 0/1/2"),
+				VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Request, TEXT("Planet overrides deepen"), PlanetThresholds));
+		}
+		CaveConfig->bOverridesOnlyDeepen = false;
+		CaveConfig->CaveLayers[0].MinDepth = 4.0f;
 	}
 	GPUGenerator.Shutdown();
 

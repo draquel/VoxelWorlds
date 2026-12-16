@@ -101,8 +101,13 @@ bool UVoxelCaveConfiguration::HasEnabledLayers() const
 	return false;
 }
 
-bool UVoxelCaveConfiguration::AnyLayerReachesDepth(float DepthBelowSurface) const
+float UVoxelCaveConfiguration::GetLowestMinDepth(const FCaveLayerConfig& Layer) const
 {
+	// With the flag on an override only raises the layer's own minimum, so that is the least (D244)
+	if (bOverridesOnlyDeepen)
+	{
+		return Layer.MinDepth;
+	}
 	float ShallowestOverride = UnderwaterMinDepth > 0.0f ? UnderwaterMinDepth : TNumericLimits<float>::Max();
 	for (const FBiomeCaveOverride& Override : BiomeOverrides)
 	{
@@ -111,12 +116,17 @@ bool UVoxelCaveConfiguration::AnyLayerReachesDepth(float DepthBelowSurface) cons
 			ShallowestOverride = FMath::Min(ShallowestOverride, Override.MinDepthOverride);
 		}
 	}
+	return FMath::Min(Layer.MinDepth, ShallowestOverride);
+}
+
+bool UVoxelCaveConfiguration::AnyLayerReachesDepth(float DepthBelowSurface) const
+{
 	TArray<int32, TInlineAllocator<4>> Generated;
 	GetGeneratedLayers(Generated);
 	for (const int32 LayerIndex : Generated)
 	{
 		const FCaveLayerConfig& Layer = CaveLayers[LayerIndex];
-		const float MinDepth = FMath::Min(Layer.MinDepth, ShallowestOverride);
+		const float MinDepth = GetLowestMinDepth(Layer);
 		if (DepthBelowSurface < MinDepth - Layer.DepthFadeWidth)
 		{
 			continue;

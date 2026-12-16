@@ -13,6 +13,7 @@
 #include "VoxelNoiseTypes.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelBiomeConfiguration.h"
+#include "VoxelCaveConfiguration.h"
 
 FWorldModeTerrainParams FVoxelWorldModeFactory::MakeTerrainParams(const UVoxelWorldConfiguration& Config)
 {
@@ -205,6 +206,14 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 	if (const FString Entrances = FVoxelCaveEntrances::GetFingerprintTerm(Config); !Entrances.IsEmpty())
 	{
 		Params.Add(Entrances);
+	}
+	// Overrides that only deepen a cave layer (the terrain variety plan's D244): a world whose caves are on and whose cave
+	// configuration has the flag opens its caves deeper under a shallow override, so a save made without it is refused.
+	// A world with the flag off, or with caves off, has no term.
+	if (Config.bEnableCaves && Config.CaveConfiguration && Config.CaveConfiguration->bEnableCaves
+		&& Config.CaveConfiguration->bOverridesOnlyDeepen)
+	{
+		Params.Add(TEXT("CaveOverridesDeepen=1"));
 	}
 
 	FVoxelWorldFingerprint Fingerprint;

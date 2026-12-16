@@ -230,6 +230,9 @@ float PlanetAnchorAltitude;   // that distance minus PlanetRadius, formed in dou
 // as FVoxelCPUNoiseGenerator::CalculateCaveDensity does. CaveBiomeOverrideData: 1 float4 per override,
 // [BiomeID, CaveScale, MinDepthOverride, 0] in the cave configuration's order (the first match wins).
 float CaveUnderwaterMinDepth;
+// The cave configuration's bOverridesOnlyDeepen (D244): 1, a minimum-depth override only raises a layer's own MinDepth;
+// 0, it replaces it (UVoxelCaveConfiguration::CombineMinDepth).
+int CaveOverridesOnlyDeepen;
 int CaveBiomeOverrideCount;
 StructuredBuffer<float4> CaveBiomeOverrideData;
 
@@ -459,7 +462,11 @@ float GpuCaveCarve(float3 VoxelOffset, PlanetVoxelFrame Planet, float DepthBelow
     {
         const float FadeWidth = CaveLayerDepthFadeWidth[ci];
         const float MaxDepth = CaveLayerMaxDepth[ci];
-        float EffectiveMinDepth = (MinDepthOverride >= 0.0f) ? MinDepthOverride : CaveLayerMinDepth[ci];
+        // The layer's own minimum depth, replaced by the override or (overrides only deepen) raised to it
+        // (UVoxelCaveConfiguration::CombineMinDepth, D244).
+        float EffectiveMinDepth = (MinDepthOverride >= 0.0f)
+            ? ((CaveOverridesOnlyDeepen != 0) ? max(MinDepthOverride, CaveLayerMinDepth[ci]) : MinDepthOverride)
+            : CaveLayerMinDepth[ci];
         // Under a conditioning line no cave opens above the line's minimum depth: it only ever deepens the layer's.
         if (MinDepthUnderLines > 0.0f)
         {

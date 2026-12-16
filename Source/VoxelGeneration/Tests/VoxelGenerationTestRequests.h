@@ -316,6 +316,24 @@ namespace VoxelGenerationTestRequests
 	}
 
 	/**
+	 * One deep cave layer for the deepen-only flag (D244, Caves.OverridesDeepen): MakeCavesParityCaves()'s cheese layer alone,
+	 * from 60 voxels down with a fade of 4 and no maximum depth, its threshold under 0 so it carves about half of the rock.
+	 * No biome override, no underwater minimum depth and the flag off: the caller sets them.
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeCavesDeepLayerCaves()
+	{
+		UVoxelCaveConfiguration* CaveConfig = MakeCavesParityCaves();
+		CaveConfig->CaveLayers.SetNum(1);
+		FCaveLayerConfig& Cheese = CaveConfig->CaveLayers[0];
+		Cheese.Threshold = -0.1f;
+		Cheese.MinDepth = 60.0f;
+		Cheese.MaxDepth = 0.0f;
+		Cheese.DepthFadeWidth = 4.0f;
+		return CaveConfig;
+	}
+
+	/**
 	 * GPUvsCPUCavesParity's first request: the material test's chunk (3, 1, 0) with the caves on and the water off.
 	 * @param BiomeConfig The biomes (MakeDefaultParityBiomes)
 	 * @param CaveConfig The caves (MakeCavesParityCaves)

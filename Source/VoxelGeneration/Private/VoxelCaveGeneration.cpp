@@ -154,8 +154,8 @@ float FVoxelCPUNoiseGenerator::CalculateCaveDensity(
 		}
 		++LayersTaken;
 
-		// Determine effective min depth (biome override or layer default)
-		float EffectiveMinDepth = (BiomeMinDepthOverride >= 0.0f) ? BiomeMinDepthOverride : Layer.MinDepth;
+		// The effective minimum depth: the layer's own, replaced by the override or (overrides only deepen) raised to it (D244)
+		float EffectiveMinDepth = UVoxelCaveConfiguration::CombineMinDepth(Layer.MinDepth, BiomeMinDepthOverride, CaveConfig->bOverridesOnlyDeepen);
 
 		// Under a conditioning line no cave opens above the line's minimum depth: it only ever deepens the layer's.
 		if (MinDepthUnderLines > 0.0f)

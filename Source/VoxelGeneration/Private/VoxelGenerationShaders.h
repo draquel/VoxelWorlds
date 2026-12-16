@@ -243,6 +243,8 @@ public:
 		// The cave configuration's underwater minimum depth and biome overrides (GpuCaveCarve), 1 float4 each:
 		// [BiomeID, CaveScale, MinDepthOverride, 0].
 		SHADER_PARAMETER(float, CaveUnderwaterMinDepth)
+		// The cave configuration's bOverridesOnlyDeepen, 0 or 1 (D244): an override only raises a layer's minimum depth.
+		SHADER_PARAMETER(int32, CaveOverridesOnlyDeepen)
 		SHADER_PARAMETER(int32, CaveBiomeOverrideCount)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, CaveBiomeOverrideData)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutputVoxelData)

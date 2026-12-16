@@ -49,6 +49,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Caves|Biome Overrides")
 	TArray<FBiomeCaveOverride> BiomeOverrides;
 
+	/**
+	 * When on, a minimum-depth override (a biome's MinDepthOverride, the UnderwaterMinDepth under the sea) only ever deepens
+	 * a layer's own MinDepth: a layer opens at the greater of the two. When off (the default), an override replaces the
+	 * layer's minimum depth, so a shallow override lets a deep layer open near the ground (D244).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves")
+	bool bOverridesOnlyDeepen = false;
+
 	// ==================== Underwater Suppression ====================
 
 	/**
@@ -61,9 +69,10 @@ public:
 
 	/**
 	 * Whether any generated layer (GetGeneratedLayers) can carve at a depth under the ground (voxels) for some biome, under
-	 * the sea or not: its depth window (MinDepth less the fade, MaxDepth plus it), the minimum depth the shallowest of the layer's own, a biome
-	 * override's and the underwater one (CalculateCaveDensity replaces the layer's with those). Outside every layer's window
-	 * the carve is 0 for any biome, so a reader need not find the biome first (world modes review G72).
+	 * the sea or not: its depth window (MinDepth less the fade, MaxDepth plus it), the minimum depth GetLowestMinDepth's (the
+	 * shallowest of the layer's own, a biome override's and the underwater one, or the layer's own when overrides only
+	 * deepen). Outside every layer's window the carve is 0 for any biome, so a reader need not find the biome first (world
+	 * modes review G72).
 	 *
 	 * @param DepthBelowSurface Depth under the generated ground, in voxels
 	 * @return True when a layer's window holds the depth
@@ -111,6 +120,35 @@ public:
 	 * @return MinDepth override, or -1 if no override
 	 */
 	float GetBiomeMinDepthOverride(uint8 BiomeID) const;
+
+	/**
+	 * A layer's effective minimum depth under a minimum-depth override, before a conditioning line's minimum raises it
+	 * (D244). Without an override it is the layer's own; with one, the override replaces the layer's (bOnlyDeepen false)
+	 * or is raised to it (bOnlyDeepen true). GpuCaveCarve forms the same value in the shader.
+	 *
+	 * @param LayerMinDepth The layer's own MinDepth, in voxels
+	 * @param Override The override in voxels (a biome's, raised to or replaced by UnderwaterMinDepth under the sea); under 0: none
+	 * @param bOnlyDeepen The configuration's bOverridesOnlyDeepen
+	 * @return The effective minimum depth, in voxels
+	 */
+	static FORCEINLINE float CombineMinDepth(float LayerMinDepth, float Override, bool bOnlyDeepen)
+	{
+		if (Override < 0.0f)
+		{
+			return LayerMinDepth;
+		}
+		return bOnlyDeepen ? FMath::Max(Override, LayerMinDepth) : Override;
+	}
+
+	/**
+	 * The least effective minimum depth a layer can have at any voxel of any biome, under the sea or not, before a
+	 * conditioning line's minimum: with bOverridesOnlyDeepen off the least of the layer's MinDepth, every biome override of
+	 * 0 or more and UnderwaterMinDepth when over 0; with it on the layer's MinDepth (D244).
+	 *
+	 * @param Layer The layer
+	 * @return The least effective minimum depth, in voxels
+	 */
+	float GetLowestMinDepth(const FCaveLayerConfig& Layer) const;
 
 	/** Check if any cave layers are enabled */
 	bool HasEnabledLayers() const;
