@@ -317,6 +317,17 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 		}
 	}
 
+	// A world generates the first VOXELGEN_MAX_GPU_CAVE_LAYERS enabled cave layers on the CPU and the GPU alike: an enabled
+	// layer after them is left out (D243). The chunk manager also logs this sentence as an error at the world's start.
+	if (CaveConfiguration)
+	{
+		const FString OverLimit = CaveConfiguration->DescribeLayersOverLimit();
+		if (!OverLimit.IsEmpty())
+		{
+			Warnings.Add(OverLimit);
+		}
+	}
+
 	return Warnings;
 }
 

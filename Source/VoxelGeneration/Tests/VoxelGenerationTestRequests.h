@@ -267,6 +267,54 @@ namespace VoxelGenerationTestRequests
 		return CaveConfig;
 	}
 
+	/** The index in MakeCavesFiveLayersCaves' CaveLayers of its fifth enabled layer, the one over the generated layers' limit */
+	constexpr int32 FifthCaveLayer = 4;
+
+	/**
+	 * Five enabled cave layers, one over the generated layers' limit (VOXELGEN_MAX_GPU_CAVE_LAYERS, D243):
+	 * MakeCavesParityCaves()'s cheese and tunnel layers, then a noodle layer 6 to 30 voxels down, a tunnel layer 10 to 60
+	 * down, and last (FifthCaveLayer) a wide cheese layer from 4 voxels down whose threshold under 0 carves about half of the
+	 * rock, so it carves where the first four do not. Both generators take the first four and leave the fifth out
+	 * (GPUvsCPUCavesParity's "Caves five layers", Caves.LayerLimit).
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeCavesFiveLayersCaves()
+	{
+		UVoxelCaveConfiguration* CaveConfig = MakeCavesParityCaves();
+		{
+			FCaveLayerConfig Noodle;
+			Noodle.bEnabled = true;
+			Noodle.CaveType = ECaveType::Noodle;
+			Noodle.SeedOffset = 6001;
+			Noodle.Frequency = 0.015f; Noodle.Octaves = 2; Noodle.Persistence = 0.5f; Noodle.Lacunarity = 2.0f;
+			Noodle.Threshold = 0.12f; Noodle.CarveStrength = 1.0f; Noodle.CarveFalloff = 0.06f;
+			Noodle.MinDepth = 6.0f; Noodle.MaxDepth = 30.0f; Noodle.DepthFadeWidth = 3.0f; Noodle.VerticalScale = 0.45f;
+			Noodle.SecondNoiseSeedOffset = 8888; Noodle.SecondNoiseFrequencyScale = 1.5f;
+			CaveConfig->CaveLayers.Add(Noodle);
+
+			FCaveLayerConfig Tunnel;
+			Tunnel.bEnabled = true;
+			Tunnel.CaveType = ECaveType::Spaghetti;
+			Tunnel.SeedOffset = 6101;
+			Tunnel.Frequency = 0.01f; Tunnel.Octaves = 3; Tunnel.Persistence = 0.5f; Tunnel.Lacunarity = 2.0f;
+			Tunnel.Threshold = 0.15f; Tunnel.CarveStrength = 1.0f; Tunnel.CarveFalloff = 0.1f;
+			Tunnel.MinDepth = 10.0f; Tunnel.MaxDepth = 60.0f; Tunnel.DepthFadeWidth = 4.0f; Tunnel.VerticalScale = 0.5f;
+			Tunnel.SecondNoiseSeedOffset = 7777; Tunnel.SecondNoiseFrequencyScale = 1.2f;
+			CaveConfig->CaveLayers.Add(Tunnel);
+
+			FCaveLayerConfig Wide;
+			Wide.bEnabled = true;
+			Wide.CaveType = ECaveType::Cheese;
+			Wide.SeedOffset = 9101;
+			Wide.Frequency = 0.008f; Wide.Octaves = 3; Wide.Persistence = 0.5f; Wide.Lacunarity = 2.0f;
+			Wide.Threshold = -0.1f; Wide.CarveStrength = 1.0f; Wide.CarveFalloff = 0.2f;
+			Wide.MinDepth = 4.0f; Wide.MaxDepth = 0.0f; Wide.DepthFadeWidth = 4.0f; Wide.VerticalScale = 0.6f;
+			CaveConfig->CaveLayers.Add(Wide);
+		}
+		check(CaveConfig->CaveLayers.Num() == FifthCaveLayer + 1);
+		return CaveConfig;
+	}
+
 	/**
 	 * GPUvsCPUCavesParity's first request: the material test's chunk (3, 1, 0) with the caves on and the water off.
 	 * @param BiomeConfig The biomes (MakeDefaultParityBiomes)

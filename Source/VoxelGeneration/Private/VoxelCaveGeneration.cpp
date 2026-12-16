@@ -139,12 +139,20 @@ float FVoxelCPUNoiseGenerator::CalculateCaveDensity(
 
 	float MaxCarveDensity = 0.0f;
 
+	// The generated layers are the first VOXELGEN_MAX_GPU_CAVE_LAYERS enabled ones, as the GPU packs them
+	// (UVoxelCaveConfiguration::GetGeneratedLayers, D243): counted here so no array is built a voxel
+	int32 LayersTaken = 0;
 	for (const FCaveLayerConfig& Layer : CaveConfig->CaveLayers)
 	{
 		if (!Layer.bEnabled)
 		{
 			continue;
 		}
+		if (LayersTaken >= VOXELGEN_MAX_GPU_CAVE_LAYERS)
+		{
+			break;
+		}
+		++LayersTaken;
 
 		// Determine effective min depth (biome override or layer default)
 		float EffectiveMinDepth = (BiomeMinDepthOverride >= 0.0f) ? BiomeMinDepthOverride : Layer.MinDepth;

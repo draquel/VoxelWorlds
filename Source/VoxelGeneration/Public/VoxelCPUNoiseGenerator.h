@@ -140,7 +140,8 @@ private:
 
 public:
 	/**
-	 * Calculate total cave carve density at a position from all enabled layers.
+	 * Calculate total cave carve density at a position from the generated layers: the first VOXELGEN_MAX_GPU_CAVE_LAYERS
+	 * enabled ones, as the GPU takes them (UVoxelCaveConfiguration::GetGeneratedLayers, D243).
 	 * Applies depth constraints, biome scaling, and union composition (max).
 	 *
 	 * Public + static + state-free so FVoxelCaveQuery (the chunk-independent cave sampling facade)

@@ -1331,10 +1331,19 @@ void UVoxelChunkManager::Initialize(
 	MaterialTable = Atlas ? TSharedPtr<const FVoxelMaterialTable>(Atlas->MakeMaterialTable()) : nullptr;
 
 	// Settings that run but give wrong results (tree template material ids, ...): say so at world start too,
-	// since an editor session loads the asset long before Play.
+	// since an editor session loads the asset long before Play. Cave layers over the generated layers' limit are an error,
+	// logged once here (D243): their sentence is the one the warnings carry, so it is not logged twice.
+	const FString CaveLayersOverLimit = Configuration->CaveConfiguration ? Configuration->CaveConfiguration->DescribeLayersOverLimit() : FString();
+	if (!CaveLayersOverLimit.IsEmpty())
+	{
+		UE_LOG(LogVoxelStreaming, Error, TEXT("World configuration %s: %s"), *Configuration->GetName(), *CaveLayersOverLimit);
+	}
 	for (const FString& Warning : Configuration->GetSettingsWarningsAgainst(MaterialTable.IsValid() ? *MaterialTable : FVoxelMaterialTable::Defaults()))
 	{
-		UE_LOG(LogVoxelStreaming, Warning, TEXT("World configuration %s: %s"), *Configuration->GetName(), *Warning);
+		if (Warning != CaveLayersOverLimit)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("World configuration %s: %s"), *Configuration->GetName(), *Warning);
+		}
 	}
 
 	// Benchmark scheduler overrides (command line) — pin specific concurrency limits for A/B runs.

@@ -520,8 +520,8 @@ bool FVoxelGPUvsCPUIslandBowlParityTest::RunTest(const FString& Parameters)
 
 // Phase D + G18: GPU==CPU parity for cave carving (cheese + tunnel layers + cave-wall material override), at
 // LOD 0/1/2: the core carving (no biome overrides, no water), the cave configuration's biome overrides (a cave
-// scale above 1 with a minimum-depth override, a scale of 0, a scale of 0.5), and a chunk under the sea with the
-// underwater minimum depth. Verifies the GPU cave block (GpuCaveCarve in GenerateVoxelDensity.usf + CaveGeneration.ush)
+// scale above 1 with a minimum-depth override, a scale of 0, a scale of 0.5), a chunk under the sea with the
+// underwater minimum depth, and five enabled layers of which both take the first four (D243). Verifies the GPU cave block (GpuCaveCarve in GenerateVoxelDensity.usf + CaveGeneration.ush)
 // matches the CPU's CalculateCaveDensity/SampleCaveLayer path in the heightmap branch, overrides and underwater
 // suppression included (G18, WORLD_MODES_REVIEW_PLAN.md §14.1).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUCavesParityTest, "VoxelWorlds.Generation.GPUvsCPUCavesParity",
@@ -667,7 +667,56 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 	const bool bUnderSeaPass = bFoundUnderSea
 		&& VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Request, TEXT("Caves under the sea"));
 
+	// Five enabled layers, one over the generated layers' limit (D243): both generators take the first four and leave the
+	// fifth out. The chunk is searched, from the first request's, for one where the fifth layer alone opens cave air in rock
+	// the first four leave solid, so a CPU that took the fifth layer would differ from the GPU here.
+	UVoxelCaveConfiguration* FiveCaves = VoxelGenerationTestRequests::MakeCavesFiveLayersCaves();
+	FVoxelNoiseGenerationRequest FiveRequest = VoxelGenerationTestRequests::MakeCavesParityRequest(BiomeConfig, FiveCaves);
+	bool bFoundFifth = false;
+	{
+		const auto SetOnly = [FiveCaves](int32 OnlyLayer, int32 OffLayer)
+		{
+			for (int32 Index = 0; Index < FiveCaves->CaveLayers.Num(); ++Index)
+			{
+				FiveCaves->CaveLayers[Index].bEnabled = (OnlyLayer < 0 || Index == OnlyLayer) && Index != OffLayer;
+			}
+		};
+		const FIntVector First = FiveRequest.ChunkCoord;
+		for (int32 Z = 0; Z >= -2 && !bFoundFifth; --Z)
+		{
+			for (int32 Y = 0; Y < 4 && !bFoundFifth; ++Y)
+			{
+				for (int32 X = 0; X < 8 && !bFoundFifth; ++X)
+				{
+					FiveRequest.ChunkCoord = (X == 0 && Y == 0 && Z == 0) ? First : FIntVector(X, Y, Z);
+					SetOnly(-1, VoxelGenerationTestRequests::FifthCaveLayer);
+					const TArray<FVoxelData> FirstFour = GenerateProbe(FiveRequest);
+					SetOnly(VoxelGenerationTestRequests::FifthCaveLayer, -1);
+					const TArray<FVoxelData> FifthAlone = GenerateProbe(FiveRequest);
+					SetOnly(-1, -1);
+					int32 FifthOnly = 0;
+					for (int32 i = 0; i < FirstFour.Num() && i < FifthAlone.Num(); ++i)
+					{
+						FifthOnly += (FifthAlone[i].IsAir() && FifthAlone[i].HasUndergroundFlag() && FirstFour[i].IsSolid()) ? 1 : 0;
+					}
+					const int32 FiveCaveAir = CountCaveAir(FiveRequest);
+					if (FifthOnly > 50 && FiveCaveAir > 0)
+					{
+						AddInfo(FString::Printf(TEXT("Caves five layers: chunk %s, %d voxels of cave air the fifth layer alone opens in rock the first four leave solid, %d underground-air voxels with the five"),
+							*FiveRequest.ChunkCoord.ToString(), FifthOnly, FiveCaveAir));
+						bFoundFifth = true;
+					}
+				}
+			}
+		}
+		SetOnly(-1, -1);
+	}
+	TestTrue(TEXT("A chunk where the fifth layer alone carves rock the first four leave solid (non-vacuous)"), bFoundFifth);
+	const bool bFiveLayersPass = bFoundFifth
+		&& VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, FiveRequest, TEXT("Caves five layers"));
+
 	GPUGenerator.Shutdown();
+	FiveCaves->RemoveFromRoot();
 	CaveConfig->RemoveFromRoot();
 	BiomeConfig->RemoveFromRoot();
 	TestTrue(TEXT("GPU==CPU caves parity (cheese + tunnel + cave-wall) across LOD 0/1/2"), bAllPass);
@@ -675,6 +724,7 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("GPU==CPU caves parity with a biome cave scale of 0 across LOD 0/1/2"), bZeroScalePass);
 	TestTrue(TEXT("GPU==CPU caves parity with a biome cave scale of 0.5 across LOD 0/1/2"), bHalfScalePass);
 	TestTrue(TEXT("GPU==CPU caves parity under the sea with the underwater minimum depth across LOD 0/1/2"), bUnderSeaPass);
+	TestTrue(TEXT("GPU==CPU caves parity with five enabled layers (the first four generated) across LOD 0/1/2"), bFiveLayersPass);
 	return true;
 }
 
