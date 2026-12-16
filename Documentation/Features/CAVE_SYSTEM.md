@@ -143,6 +143,13 @@ through `Sanitized`, which holds it in range (the last column) and swaps a slope
 | `SlopeMin`, `SlopeMax` | 0, 90 | 0 to 90 | the slopes, in degrees, a mouth may open on |
 | `IntoSlopeMinAngle` | 10 | 0 to 90 | from this slope a tunnel heads up the slope, into the rising ground |
 
+How the cost scales away from the defaults (arithmetic from `GetCellsInReach`, not measured): a chunk waits for the
+cells within its reach, a span on each axis of the chunk's side and four voxels plus twice (`MaxLength` + R + two
+voxels), so about (that span / `CellSize`) squared cells, rounded up to whole cells: 4 to 9 at the defaults (a chunk of
+3200 uu, voxels of 100 uu), 81 to 100 at a `CellSize` of 5000, and 625 to 676 with a `MaxLength` of 60000 as well.
+Each cell is a context gathered on the game thread, `voxel.World.CaveEntrances.CellsPerFrame` a tick, and each chunk's
+rows and each single-voxel read walk the cells in reach.
+
 The default of `Candidates` is 16, measured on the plan's two candidate worlds (8 by 8 km, 715 cells; section 9 of the
 plan): the share of entrances on ground of 15 degrees or more rises from 5.5 % at 1 candidate to 24.0 % at 16 on plain
 land and from 27.8 % to 72.1 % on relief, and the entrances per km² of land from 10.6 and 10.4 to 13.7 and 13.8, as
@@ -211,16 +218,22 @@ store nothing below runs: the request's pointer is null, no cell is gathered or 
 
 - **The hold.** `ProcessGenerationQueue` asks, before it marks a chunk generating, whether every cell in the reach of
   the chunk's box grown by two voxels is stored (`RequestCaveEntranceCells`; a cell's reach is its square grown by
-  `MaxLength`, R and two voxels). If not, the request is put back with the queue's other deferred requests (they share
-  the limit of 48 a frame) and the chunk stays `PendingGeneration`; the requests behind it whose cells are stored go
-  on. So a chunk never generates before the tunnels that can reach it are known, whatever the order chunks come in.
+  `MaxLength`, R and two voxels). If not, the request is put back with the queue's other deferred requests and the
+  chunk stays `PendingGeneration`. The loop goes on to the requests behind it, but it stops once 48 requests are put
+  back in a tick (a limit shared with the requests deferred for a generation still in flight), and the put-back
+  requests are inserted again in the queue's sorted order, so the same front is popped first the next tick: with 48
+  or more held at the front, ready requests behind them wait until the front's cells are stored. So a chunk never
+  generates before the tunnels that can reach it are known, whatever the order chunks come in. It is latency, not
+  starvation: every job started stores its cell, and the front clears as they land.
 - **A cell's job.** For a missing cell with no job in flight the game thread makes its context
   (`MakeCaveEntranceContext`: the world mode, the noise, the caves, the store's own sanitised settings, the conditioning
   and the water gathered whole over the cell's gather bounds through the world's height, the water's box grown as the
   3D relief asks) and a worker computes the cell and stores it. `voxel.World.CaveEntrances.CellsPerFrame` (2) jobs start
-  a tick at most and `voxel.World.CaveEntrances.MaxCellJobs` (4) run at once; the nearest chunks' cells start first
-  because the queue asks in its own order. A cell computed twice gives the same result and the first stored is kept.
-  The job holds the store and its context, never the chunk manager, and `Shutdown` waits for it.
+  a tick at most (a count a tick, not a rate in time) and `voxel.World.CaveEntrances.MaxCellJobs` (4) run at once; the
+  nearest chunks' cells start first because the queue asks in its own order. The jobs start only from the queue's
+  loop, so none starts on a tick when generation is saturated (`ProcessGenerationQueue` returns before the loop when
+  the generation jobs in flight are at their limit). A cell computed twice gives the same result and the first stored
+  is kept. The job holds the store and its context, never the chunk manager, and `Shutdown` waits for it.
 - **The synchronous request.** `GetGenerationRequestForChunk` (the diagnostics' request) computes the missing cells on
   the calling thread first (`EnsureCaveEntranceCells`), and so does `ListCaveEntrances` for the cells meeting its bounds.
 - **The counts.** `GetCaveEntranceStats` (`FVoxelCaveEntranceStats`): the requests put back, the cell jobs started and
@@ -229,9 +242,14 @@ store nothing below runs: the request's pointer is null, no cell is gathered or 
 - **The store is never emptied** during a world's life. After a flight of 20.4 km over the plan's candidate it held
   330 cells in 272.3 KB, 845 bytes a cell; a cell's computation took 0.035 ms at the median and 0.158 ms at most
   (headless, 100 cells).
-- **What a site depends on.** The conditioning and the water bodies registered before the first generation request,
-  as the terrain does: a source registered later can move a cell's mouth as it leaves terrain stale, and the chunk
-  manager's existing warning covers both.
+- **What a site depends on.** The conditioning and the water bodies registered before the cell's context was
+  gathered. On a world with entrances the first contexts are gathered before any generation request is built (the
+  first requests wait for their cells), and a stored cell is kept for the world's life: a source registered after a
+  cell job started or a cell was computed on the calling thread is not in those cells, and a mouth or a tunnel may
+  stand in it. The chunk manager warns of such a source and counts it late (`GetNumLateConditioningSources`) as it
+  does a source registered after the first generation request, and its warning then names the cells; nothing computes
+  the cells again. A world without a store warns as before, on the requests alone
+  (`Streaming.CaveEntrances.LateSource`).
 
 ### A chunk's rows and the carve
 

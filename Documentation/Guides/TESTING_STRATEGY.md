@@ -234,7 +234,8 @@ material, a chunk's border, the single-voxel reader and a store with no site (`.
 `.WallMaterial`, `.Border`, `.Reader`, `.Off`); and in the chunk manager the context (`.Context`, `.ContextRelief`),
 the hold (`.Wait`: with the cell jobs held, `SetCaveEntranceJobsHeldForTest`, no request is built), two orders of
 chunks (`.Order`), the synchronous request (`.SyncRequest`), the readers (`.Readers`), the listing (`.List`), a world
-without entrances (`.Off`) and a teardown with a job in flight (`.Teardown`). A test that walks sites fails as vacuous
+without entrances (`.Off`), a teardown with a job in flight (`.Teardown`) and a source registered after cells were
+gathered, warned of with no request built (`.LateSource`). A test that walks sites fails as vacuous
 when its window holds fewer than 20. The extra digest's case `entrances` (`VoxelWorlds.Generation.DigestExtra`) holds a
 chunk a tunnel crosses. The arrow over uncooked ground at a mouth is the character plugin's
 `VoxelCharacter.Combat.Arrow.UncookedCaveEntrance`.

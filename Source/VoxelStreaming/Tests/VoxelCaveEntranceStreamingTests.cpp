@@ -58,6 +58,10 @@
 //   run, store into the store they hold (not the manager's, which is gone), and the manager's counters and its store stay
 //   as the shutdown left them; a second world shut down at once after its jobs were released waits for them and does not
 //   crash.
+// - Streaming.CaveEntrances.LateSource: a conditioning zone registered on an entrance world after cells were gathered
+//   and before any generation request was built (the cell jobs held and ticked; or cells computed on the calling thread
+//   by EnsureCaveEntranceCells) is warned of, with the cells named, and counted late; the same zone registered before
+//   any cell is asked for, and on the world with the entrances off after the same calls, is neither.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveEntranceStreamingTest
@@ -872,6 +876,82 @@ bool FVoxelCaveEntranceStreamingTeardownTest::RunTest(const FString& Parameters)
 		Manager.Shutdown();
 		TestEqual(TEXT("the shutdown waited for the jobs on the workers"), Manager.GetWorkerJobs()->load(), 0);
 		TestTrue(TEXT("the jobs stored their cells before the shutdown returned"), Store.IsValid() && Store->NumCells() == Held && Held > 0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceStreamingLateSourceTest,
+	"VoxelWorlds.Streaming.CaveEntrances.LateSource",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceStreamingLateSourceTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceStreamingTest;
+	// The warning's words for the cells; given exactly twice in this test (the two late cases), never by the controls
+	AddExpectedMessagePlain(TEXT("the cave entrance cells gathered before it do not know it"), ELogVerbosity::Warning,
+		EAutomationExpectedMessageFlags::Contains, 2);
+	const FVoxelConditioningZone Zone(FVector2D(30000.0, -20000.0), 3000.0f, 2000.0f, 0.0f, 1.0f);
+	// A box at the origin whose reach holds a few cells
+	const FBox Box(FVector(-1000.0, -1000.0, -1000.0), FVector(1000.0, 1000.0, 1000.0));
+
+	// Late, by the cell jobs: held, ticked with a viewer; no request is built (each waits for its cells), cells are gathered
+	{
+		FStreamWorld S(MakeEntranceWorld(), TEXT("CaveEntranceLateSourceJobs"));
+		UVoxelChunkManager& Manager = S.Manager();
+		if (!TestTrue(TEXT("jobs: the entrance world has a store"), Manager.GetCaveEntrances().IsValid()))
+		{
+			return false;
+		}
+		Manager.SetCaveEntranceJobsHeldForTest(true);
+		S.World.SetViewer(FVector(0.0, 0.0, Manager.GetGeneratedSurfacePoint(FVector::ZeroVector).Z));
+		for (int32 Tick = 0; Tick < 5; ++Tick)
+		{
+			S.World.Tick();
+		}
+		const FVoxelCaveEntranceStats Stats = Manager.GetCaveEntranceStats();
+		TestEqual(TEXT("jobs: no generation request was built"), Manager.GetNumGenerationRequestsBuilt(), static_cast<int64>(0));
+		TestTrue(TEXT("jobs: cell jobs were started (their contexts gathered)"), Stats.CellJobsStarted > 0);
+		Manager.AddConditioningZone(Zone);
+		AddInfo(FString::Printf(TEXT("LateSource: jobs: %lld cell jobs started, %lld requests built; %d late source(s)"),
+			Stats.CellJobsStarted, Manager.GetNumGenerationRequestsBuilt(), Manager.GetNumLateConditioningSources()));
+		TestEqual(TEXT("jobs: the zone is counted as late"), Manager.GetNumLateConditioningSources(), 1);
+		Manager.SetCaveEntranceJobsHeldForTest(false);
+	}
+
+	// Late, by cells computed on the calling thread: no tick, no request
+	{
+		FStreamWorld S(MakeEntranceWorld(), TEXT("CaveEntranceLateSourceHere"));
+		UVoxelChunkManager& Manager = S.Manager();
+		Manager.EnsureCaveEntranceCells(Box);
+		const FVoxelCaveEntranceStats Stats = Manager.GetCaveEntranceStats();
+		TestEqual(TEXT("here: no generation request was built"), Manager.GetNumGenerationRequestsBuilt(), static_cast<int64>(0));
+		TestTrue(TEXT("here: cells were computed on the calling thread"), Stats.CellsComputedHere > 0);
+		Manager.AddConditioningZone(Zone);
+		TestEqual(TEXT("here: the zone is counted as late"), Manager.GetNumLateConditioningSources(), 1);
+	}
+
+	// The control: the same zone before any cell is asked for
+	{
+		FStreamWorld S(MakeEntranceWorld(), TEXT("CaveEntranceLateSourceEarly"));
+		UVoxelChunkManager& Manager = S.Manager();
+		const FVoxelCaveEntranceStats Stats = Manager.GetCaveEntranceStats();
+		TestEqual(TEXT("early: no cell gathered yet"), Stats.CellJobsStarted + Stats.CellsComputedHere, static_cast<int64>(0));
+		Manager.AddConditioningZone(Zone);
+		Manager.EnsureCaveEntranceCells(Box);
+		TestEqual(TEXT("early: the zone is not late"), Manager.GetNumLateConditioningSources(), 0);
+	}
+
+	// The entrances off: the same calls gather nothing and the zone is not late
+	{
+		FHeldWorld Off = MakeEntranceWorld();
+		Off.Config->CaveConfiguration->Entrances.bEnableEntrances = false;
+		FStreamWorld S(MoveTemp(Off), TEXT("CaveEntranceLateSourceOff"));
+		UVoxelChunkManager& Manager = S.Manager();
+		TestFalse(TEXT("off: no store"), Manager.GetCaveEntrances().IsValid());
+		Manager.EnsureCaveEntranceCells(Box);
+		TestEqual(TEXT("off: no generation request was built"), Manager.GetNumGenerationRequestsBuilt(), static_cast<int64>(0));
+		Manager.AddConditioningZone(Zone);
+		TestEqual(TEXT("off: the zone is not late"), Manager.GetNumLateConditioningSources(), 0);
 	}
 	return true;
 }

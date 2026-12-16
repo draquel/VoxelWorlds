@@ -1982,7 +1982,7 @@ void UVoxelChunkManager::Shutdown()
 		const double Waited = FPlatformTime::Seconds() - WaitStart;
 		if (WorkerJobs->load() > 0)
 		{
-			UE_LOG(LogVoxelStreaming, Warning, TEXT("Shutdown: %d mesh, seam, generation or collision jobs still on workers after %.1f s; the meshers and the generator go regardless."), WorkerJobs->load(), Waited);
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("Shutdown: %d mesh, seam, generation, collision or cave entrance cell jobs still on workers after %.1f s; the meshers and the generator go regardless."), WorkerJobs->load(), Waited);
 		}
 		else if (Waited > 0.05)
 		{
@@ -5616,15 +5616,26 @@ FString UVoxelChunkManager::GetFarOceanDebugString() const
 
 void UVoxelChunkManager::NoteConditioningSourceRegistered(const TCHAR* What)
 {
-	if (GenerationRequestsBuilt == 0)
+	// On a world with cave entrances a cell's context (its conditioning and water) is gathered before any request is built
+	// (the first requests wait for their cells), and the stored cell is kept for the world's life: a cell job started or
+	// a cell computed on the calling thread makes the source late too. Without a store this is the request count alone.
+	const int64 CellsGathered = CaveEntrances.IsValid() ? CaveEntranceStats.CellJobsStarted + CaveEntranceStats.CellsComputedHere : 0;
+	if (GenerationRequestsBuilt == 0 && CellsGathered == 0)
 	{
 		return;
 	}
 	++LateConditioningSources;
 	RequestsBeforeLastLateSource = GenerationRequestsBuilt;
+	if (CellsGathered == 0)
+	{
+		UE_LOG(LogVoxelStreaming, Warning,
+			TEXT("%s was registered after this world had built %lld generation request(s): the chunks requested before it generated without it and are not generated again (they keep the natural terrain until they unload and load). Register conditioning and water bodies on UVoxelChunkManager::OnInitialized, before the first tick."),
+			What, GenerationRequestsBuilt);
+		return;
+	}
 	UE_LOG(LogVoxelStreaming, Warning,
-		TEXT("%s was registered after this world had built %lld generation request(s): the chunks requested before it generated without it and are not generated again (they keep the natural terrain until they unload and load). Register conditioning and water bodies on UVoxelChunkManager::OnInitialized, before the first tick."),
-		What, GenerationRequestsBuilt);
+		TEXT("%s was registered after this world had built %lld generation request(s) and gathered %lld cave entrance cell(s): the chunks requested before it generated without it and are not generated again (they keep the natural terrain until they unload and load), and the cave entrance cells gathered before it do not know it and are kept for the world's life (a mouth or a tunnel may stand in it). Register conditioning and water bodies on UVoxelChunkManager::OnInitialized, before the first tick."),
+		What, GenerationRequestsBuilt, CellsGathered);
 }
 
 void UVoxelChunkManager::AddTerrainConditioner(IVoxelTerrainConditioner* InConditioner)

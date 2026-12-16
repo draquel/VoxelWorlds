@@ -3638,7 +3638,8 @@ private:
 
 	/**
 	 * A conditioning source is being registered: warn, and count it, when generation requests were already built (the
-	 * chunks requested so far generated without it).
+	 * chunks requested so far generated without it) or, on a world with cave entrances, a cell's context was already
+	 * gathered (a cell job started or a cell computed on the calling thread: the stored cells do not know it).
 	 * @param What The source, for the warning ("a conditioning line", "the terrain conditioner")
 	 */
 	void NoteConditioningSourceRegistered(const TCHAR* What);
