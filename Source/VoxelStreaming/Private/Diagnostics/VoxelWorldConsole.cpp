@@ -1,7 +1,7 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
-// The voxel world's console commands: the world, far-field and far-ocean reports, the biome coverage, the residency
-// audit and the in-place re-mesh. Each reads a chunk manager through its public API; none holds state of its own.
+// The voxel world's console commands: the world, far-field and far-ocean reports, the viewer's layers, the biome
+// coverage, the residency audit and the in-place re-mesh. Each reads a chunk manager through its public API; none holds state of its own.
 
 #include "VoxelChunkManager.h"
 #include "VoxelStreaming.h"
@@ -70,6 +70,42 @@ static FAutoConsoleCommandWithWorld GVoxelWorldViewersCmd(
 					UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.Viewers: net=%s %s"), Net, *Line);
 				}
 			}
+		}
+	}));
+
+static FAutoConsoleCommandWithWorld GVoxelStreamViewerLayersCmd(
+	TEXT("voxel.Stream.ViewerLayers"),
+	TEXT("Log, for every live chunk manager, the loaded chunks of the streaming viewer's nine columns (its own and the eight around it) by layer offset from -4 to +8 (a chunk's layer less the viewer's, positive above): the loaded of 9, the tracked of 9 and the loaded ones' LODs; then the loaded and tracked totals and the memory (voxels, collision, scatter, renderer). Whether a viewer underground has the ground at its own level loaded."),
+	FConsoleCommandWithWorldDelegate::CreateLambda([](UWorld*)
+	{
+		constexpr double MB = 1024.0 * 1024.0;
+		for (TObjectIterator<UVoxelChunkManager> It; It; ++It)
+		{
+			const UWorld* World = It->GetWorld();
+			if (!World || !World->IsGameWorld())
+			{
+				continue;
+			}
+			const UVoxelChunkManager::FViewerLayerCensus Census = It->GetViewerLayerCensus();
+			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Stream.ViewerLayers: viewer (%.0f, %.0f, %.0f) in chunk %s"),
+				Census.Viewer.X, Census.Viewer.Y, Census.Viewer.Z, *Census.ViewerChunk.ToString());
+			for (const UVoxelChunkManager::FViewerLayerCensus::FLayer& Layer : Census.Layers)
+			{
+				FString LODs;
+				for (int32 LOD = 0; LOD < Layer.LoadedByLOD.Num(); ++LOD)
+				{
+					if (Layer.LoadedByLOD[LOD] > 0)
+					{
+						LODs += FString::Printf(TEXT(" LOD%d=%d"), LOD, Layer.LoadedByLOD[LOD]);
+					}
+				}
+				UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Stream.ViewerLayers: layer %+d (Z %d): loaded %d of 9, tracked %d of 9%s"),
+					Layer.Offset, Census.ViewerChunk.Z + Layer.Offset, Layer.Loaded, Layer.Tracked, *LODs);
+			}
+			const UVoxelChunkManager::FVoxelMemoryStats& Mem = Census.Memory;
+			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Stream.ViewerLayers: total loaded %d, tracked %d; memory voxels %.1f MB, collision %.1f MB, scatter %.1f MB, renderer %.1f MB, all %.1f MB"),
+				Census.TotalLoaded, Census.TotalTracked, Mem.VoxelDataBytes / MB, Mem.CollisionBytes / MB, Mem.ScatterBytes / MB,
+				Mem.RendererGPUBytes / MB, Mem.TotalBytes / MB);
 		}
 	}));
 

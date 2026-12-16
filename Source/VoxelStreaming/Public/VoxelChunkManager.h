@@ -2320,6 +2320,62 @@ public:
 	/** Get voxel-specific memory usage breakdown */
 	FVoxelMemoryStats GetVoxelMemoryStats() const;
 
+	/**
+	 * The loaded chunks about the streaming viewer by layer (voxel.Stream.ViewerLayers): for each layer offset from
+	 * MinLayerOffset to MaxLayerOffset (a chunk's Z less the viewer chunk's, positive above), the chunks loaded in the nine
+	 * columns about the viewer's (its own and the eight around it) and their LODs; the loaded total; the memory figures.
+	 * It shows whether a viewer underground has the ground at its own level and how much of the column above it is held.
+	 */
+	struct FViewerLayerCensus
+	{
+		/** The lowest layer offset counted */
+		static constexpr int32 MinLayerOffset = -4;
+		/** The highest layer offset counted */
+		static constexpr int32 MaxLayerOffset = 8;
+
+		/** One layer of the nine columns */
+		struct FLayer
+		{
+			/** The layer's offset from the viewer's chunk (positive above) */
+			int32 Offset = 0;
+			/** Of the nine chunks at this offset, those loaded */
+			int32 Loaded = 0;
+			/** Of the nine chunks at this offset, those the streaming tracks (loaded or on their way) */
+			int32 Tracked = 0;
+			/** The loaded chunks by LOD level (index = the chunk's LOD level) */
+			TArray<int32> LoadedByLOD;
+		};
+
+		/** The streaming viewer the census is about */
+		FVector Viewer = FVector::ZeroVector;
+		/** The chunk holding the viewer */
+		FIntVector ViewerChunk = FIntVector::ZeroValue;
+		/** The layers from MinLayerOffset to MaxLayerOffset, in that order */
+		TArray<FLayer> Layers;
+		/** The loaded chunks of the whole world */
+		int32 TotalLoaded = 0;
+		/** The tracked chunks of the whole world (all states) */
+		int32 TotalTracked = 0;
+		/** GetVoxelMemoryStats at the census */
+		FVoxelMemoryStats Memory;
+
+		/**
+		 * @param Offset A layer offset
+		 * @return The layer at that offset; null outside MinLayerOffset .. MaxLayerOffset
+		 */
+		const FLayer* FindLayer(int32 Offset) const
+		{
+			const int32 Index = Offset - MinLayerOffset;
+			return Layers.IsValidIndex(Index) ? &Layers[Index] : nullptr;
+		}
+	};
+
+	/**
+	 * The census of the loaded chunks about the streaming viewer (GetStreamingViewerPosition), by layer.
+	 * @return The census; empty layers before Initialize
+	 */
+	FViewerLayerCensus GetViewerLayerCensus() const;
+
 	/** Get per-system timing stats from last frame */
 	const FVoxelTimingStats& GetTimingStats() const { return LastTimingStats; }
 
