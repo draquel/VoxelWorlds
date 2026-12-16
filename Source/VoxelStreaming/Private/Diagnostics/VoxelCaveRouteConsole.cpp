@@ -44,8 +44,14 @@ namespace VoxelCaveRouteConsole
 		double UpM = 50.0;
 		/** Cells popped before the search gives up */
 		int32 Max = 4000000;
-		/** The longest climb a path may hold, m (rounded down to cells); 0: no limit */
+		/** The longest climb a path may hold, m (rounded down to cells, at least one when over 0); 0: no limit */
 		double RiseM = 0.0;
+		/** How far under a cell's clearance cube a floor must lie for the cell to be grounded, m; 0: no support rule */
+		double SupportM = 1.5;
+		/** The longest run of steps down a path may hold, m; 0: no limit */
+		double FallM = 0.0;
+		/** With the support rule, the widest gap (level steps over cells that are not grounded) a path strides over, m; at least one cell */
+		double GapM = 1.5;
 		/** Whether a column under water is closed */
 		bool bDry = true;
 		/** The depth under the ground that ends the search, m; 0: the deepest cell */
@@ -61,7 +67,7 @@ namespace VoxelCaveRouteConsole
 
 	/**
 	 * One key=value applied to the options: grid=<m>, clear=<cells>, half=<m>, down=<m>, up=<m>, max=<cells>, rise=<m>,
-	 * dry=0|1, target=<m>, check=<cells>, tag=<name>, mouth=<x>,<y> (uu).
+	 * support=<m>, fall=<m>, gap=<m>, dry=0|1, target=<m>, check=<cells>, tag=<name>, mouth=<x>,<y> (uu).
 	 * @return False for a key it does not know or a mouth point it cannot read
 	 */
 	bool ApplyKey(const FString& Key, const FString& Value, FOptions& Options)
@@ -74,6 +80,9 @@ namespace VoxelCaveRouteConsole
 		else if (Key == TEXT("up")) { Options.UpM = FMath::Max(0.0, F); }
 		else if (Key == TEXT("max")) { Options.Max = FMath::Max(1, FCString::Atoi(*Value)); }
 		else if (Key == TEXT("rise")) { Options.RiseM = FMath::Max(0.0, F); }
+		else if (Key == TEXT("support")) { Options.SupportM = FMath::Max(0.0, F); }
+		else if (Key == TEXT("fall")) { Options.FallM = FMath::Max(0.0, F); }
+		else if (Key == TEXT("gap")) { Options.GapM = FMath::Max(0.0, F); }
 		else if (Key == TEXT("dry")) { Options.bDry = FCString::Atoi(*Value) != 0; }
 		else if (Key == TEXT("target")) { Options.TargetM = FMath::Max(0.0, F); }
 		else if (Key == TEXT("check")) { Options.Check = FMath::Max(0, FCString::Atoi(*Value)); }
@@ -94,6 +103,18 @@ namespace VoxelCaveRouteConsole
 		}
 		return true;
 	}
+
+	/** @return A length in metres as whole cells: rounded down, but at least one cell when it is over 0; 0 stays 0 */
+	int32 CellsOf(double Metres, double GridM)
+	{
+		return Metres > 0.0 ? FMath::Max(1, FMath::FloorToInt32(Metres / GridM + 1.0e-6)) : 0;
+	}
+
+	/** How far down the floor search under a path cell looks, cells */
+	constexpr int32 FloorSearchCells = 40;
+
+	/** How far OpenCube looks about a path cell, cells */
+	constexpr int32 CubeReachCells = 4;
 
 	/** @return The JSON array of a vector's components */
 	FString JsonVector(const FVector& V)
@@ -297,9 +318,14 @@ namespace VoxelCaveRouteConsole
 			Starts.Add(Point);
 		}
 
-		// The pieces the reader takes, gathered once over every start's box grown by the clearance's cube
+		// The pieces the reader takes, gathered once over every start's box grown by the farthest cell read from a cell in
+		// the box: the clearance's cube and the support cells under it, the floor search under a path cell and OpenCube's reach
 		const double T0 = FPlatformTime::Seconds();
-		const double Pad = Grid * (Options.Clear + 2) + 2.0 * Config.VoxelSize;
+		const int32 SupportCells = CellsOf(Options.SupportM, Options.GridM);
+		const int32 FallCells = CellsOf(Options.FallM, Options.GridM);
+		const int32 GapCells = FMath::Max(1, CellsOf(Options.GapM, Options.GridM));
+		const int32 PadCells = FMath::Max3(Options.Clear + SupportCells, FloorSearchCells, CubeReachCells) + 2;
+		const double Pad = Grid * PadCells + 2.0 * Config.VoxelSize;
 		FBox Box(ForceInit);
 		for (const FVector& Start : Starts)
 		{
@@ -328,7 +354,10 @@ namespace VoxelCaveRouteConsole
 		Params.BoxMin = FIntVector(-HalfCells, -HalfCells, -FMath::CeilToInt32(Options.DownM / Options.GridM));
 		Params.BoxMax = FIntVector(HalfCells, HalfCells, FMath::CeilToInt32(Options.UpM / Options.GridM));
 		Params.MaxNodes = Options.Max;
-		Params.MaxRiseCells = FMath::FloorToInt32(Options.RiseM / Options.GridM + 1.0e-6);
+		Params.MaxRiseCells = CellsOf(Options.RiseM, Options.GridM);
+		Params.SupportCells = SupportCells;
+		Params.MaxFallCells = FallCells;
+		Params.MaxGapCells = GapCells;
 		const double T1 = FPlatformTime::Seconds();
 		FVoxelCaveRouteResult Result;
 		FIntVector StartCell = FIntVector::ZeroValue;
@@ -358,10 +387,26 @@ namespace VoxelCaveRouteConsole
 		const int32 N = Result.Path.Num();
 		TArray<int32> Cubes;
 		Cubes.SetNum(N);
+		TArray<int32> GroundedFlags;
+		GroundedFlags.SetNum(N);
+		TArray<double> FloorM;
+		FloorM.SetNum(N);
 		int32 Narrowest = INDEX_NONE;
 		for (int32 Index = 0; Index < N; ++Index)
 		{
-			Cubes[Index] = FVoxelCaveRoute::OpenCube(StartCell + Result.Path[Index], 4, IsOpenAbsolute);
+			const FIntVector Abs = StartCell + Result.Path[Index];
+			Cubes[Index] = FVoxelCaveRoute::OpenCube(Abs, CubeReachCells, IsOpenAbsolute);
+			GroundedFlags[Index] = SupportCells > 0 && FVoxelCaveRoute::IsGrounded(Abs, Options.Clear, SupportCells, IsOpenAbsolute) ? 1 : 0;
+			// The floor: from the cell's centre down to the top of the first cell under it that is not open
+			FloorM[Index] = -1.0;
+			for (int32 Below = 1; Below <= FloorSearchCells; ++Below)
+			{
+				if (!Reader.IsOpen(Abs - FIntVector(0, 0, Below)))
+				{
+					FloorM[Index] = (Below - 0.5) * Options.GridM;
+					break;
+				}
+			}
 			if (Narrowest == INDEX_NONE || Cubes[Index] < Cubes[Narrowest])
 			{
 				Narrowest = Index;
@@ -410,8 +455,9 @@ namespace VoxelCaveRouteConsole
 		{
 			const FIntVector Abs = StartCell + Result.Path[Index];
 			const FVector At = Reader.PositionOf(Abs);
-			PathJson += FString::Printf(TEXT("%s  {\"i\": %d, \"x\": %.1f, \"y\": %.1f, \"z\": %.1f, \"depth\": %.2f, \"along\": %.2f, \"cube\": %d, \"wet\": %d}"),
-				Index ? TEXT(",\n") : TEXT(""), Index, At.X, At.Y, At.Z, Reader.DepthOf(Abs), Index * Options.GridM, Cubes[Index], Reader.ColumnOf(Abs).bWet ? 1 : 0);
+			PathJson += FString::Printf(TEXT("%s  {\"i\": %d, \"x\": %.1f, \"y\": %.1f, \"z\": %.1f, \"depth\": %.2f, \"along\": %.2f, \"cube\": %d, \"wet\": %d, \"g\": %d, \"floor\": %.2f}"),
+				Index ? TEXT(",\n") : TEXT(""), Index, At.X, At.Y, At.Z, Reader.DepthOf(Abs), Index * Options.GridM, Cubes[Index], Reader.ColumnOf(Abs).bWet ? 1 : 0,
+				GroundedFlags[Index], FloorM[Index]);
 		}
 		FString DifferingJson;
 		for (const FString& Line : DifferingLines)
@@ -426,37 +472,46 @@ namespace VoxelCaveRouteConsole
 		const FString Json = FString::Printf(
 			TEXT("{\n \"world\": \"%s\", \"tag\": \"%s\", \"world_origin\": %s, \"voxel_size\": %.1f, \"floor_z\": %.1f,\n")
 			TEXT(" \"params\": {\"grid\": %.3f, \"clear\": %d, \"half\": %.1f, \"down\": %.1f, \"up\": %.1f, \"max\": %d, \"rise\": %.2f, \"rise_cells\": %d, \"dry\": %d, \"target\": %.1f, \"check\": %d},\n")
+			TEXT(" \"support_m\": %.2f, \"support_cells\": %d, \"fall_m\": %.2f, \"fall_cells\": %d, \"gap_m\": %.2f, \"gap_cells\": %d,\n")
 			TEXT(" \"asked\": %s,\n%s")
-			TEXT(" \"start_found\": %s, \"goal_reached\": %s, \"capped\": %s, \"nodes\": %d, \"nodes_all_starts\": %d, \"reached\": %d,\n")
+			TEXT(" \"start_found\": %s, \"goal_reached\": %s, \"capped\": %s, \"path_too_large\": %s, \"nodes\": %d, \"nodes_all_starts\": %d, \"reached\": %d, \"grounded\": %d,\n")
 			TEXT(" \"seconds\": %.2f, \"gather_seconds\": %.2f, \"check_seconds\": %.2f,\n")
-			TEXT(" \"start\": %s,\n \"deepest\": %s,\n \"path_m\": %.2f, \"cells\": %d,\n")
+			TEXT(" \"start\": %s,\n \"deepest\": %s,\n \"path_m\": %.2f, \"cells\": %d, \"longest_fall_m\": %.2f,\n")
 			TEXT(" \"narrowest\": %s,\n \"checked\": %d, \"check_differing\": %d, \"differing\": [%s],\n \"path\": [\n%s\n ]\n}\n"),
 			*Config.GetName(), *Options.Tag, *JsonVector(Config.WorldOrigin), Config.VoxelSize, Reader.FloorZ > -1.0e300 ? Reader.FloorZ : 0.0,
 			Options.GridM, Options.Clear, Options.HalfM, Options.DownM, Options.UpM, Options.Max, Options.RiseM, Params.MaxRiseCells, Options.bDry ? 1 : 0,
-			Options.TargetM, Options.Check,
+			Options.TargetM, Options.Check, Options.SupportM, SupportCells, Options.FallM, FallCells, Options.GapM, GapCells,
 			*JsonVector(Options.bMouth ? FVector(Options.MouthPoint, 0.0) : Point), *SiteJson,
 			Result.bStartFound ? TEXT("true") : TEXT("false"), Result.bGoalReached ? TEXT("true") : TEXT("false"), Result.bCapped ? TEXT("true") : TEXT("false"),
-			Result.NodesPopped, NodesAll, Result.Reached, Seconds, GatherSeconds, CheckSeconds,
-			Result.bStartFound ? *CellJson(Result.Start) : TEXT("null"), Result.bStartFound ? *CellJson(Result.Deepest) : TEXT("null"), PathM, N,
+			Result.bPathTooLarge ? TEXT("true") : TEXT("false"), Result.NodesPopped, NodesAll, Result.Reached, Result.Grounded, Seconds, GatherSeconds, CheckSeconds,
+			Result.bStartFound ? *CellJson(Result.Start) : TEXT("null"), Result.bStartFound ? *CellJson(Result.Deepest) : TEXT("null"), PathM, N, Result.LongestFallCells * Options.GridM,
 			Narrowest != INDEX_NONE ? *FString::Printf(TEXT("{\"i\": %d, \"cube\": %d, \"cell\": %s}"), Narrowest, Cubes[Narrowest], *CellJson(Result.Path[Narrowest])) : TEXT("null"),
 			Checked, Differing, *DifferingJson, *PathJson);
 		const FString Folder = FPaths::ProjectSavedDir() / TEXT("Caves");
 		IFileManager::Get().MakeDirectory(*Folder, true);
 		const FString Path = Folder / FString::Printf(TEXT("%s_%s.json"), *Config.GetName(), *Options.Tag);
-		FFileHelper::SaveStringToFile(Json, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+		if (!FFileHelper::SaveStringToFile(Json, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.Caves.Route [%s] %s: could not write %s"), *Config.GetName(), *Options.Tag, *Path);
+		}
+		if (Result.bPathTooLarge)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.Caves.Route [%s] %s: the shortest-path pass would need more than 400 million states (%d reached cells): no path taken"),
+				*Config.GetName(), *Options.Tag, Result.Reached);
+		}
 
 		const FVector StartAt = Reader.PositionOf(StartCell + Result.Start);
 		const FVector DeepestAt = Reader.PositionOf(StartCell + Result.Deepest);
 		UE_LOG(LogVoxelStreaming, Log,
-			TEXT("voxel.World.Caves.Route [%s] %s: grid %.2f m clear %d dry %d rise %d cells target %.0f m; start found %d%s at (%.0f, %.0f, %.0f) %.1f m deep; ")
-			TEXT("goal reached %d, capped %d, %d nodes, %d reached; deepest (%.0f, %.0f, %.0f) %.1f m deep; path %.1f m (%d cells), narrowest cube %d at cell %d %.1f m deep; ")
+			TEXT("voxel.World.Caves.Route [%s] %s: grid %.2f m clear %d dry %d rise %d cells support %d cells fall %d cells gap %d cells target %.0f m; start found %d%s at (%.0f, %.0f, %.0f) %.1f m deep; ")
+			TEXT("goal reached %d, capped %d, %d nodes, %d reached, %d grounded; deepest (%.0f, %.0f, %.0f) %.1f m deep; path %.1f m (%d cells), longest_fall_m %.2f, narrowest cube %d at cell %d %.1f m deep; ")
 			TEXT("checked %d, %d differing; %.2f s (gather %.2f s, check %.2f s) -> %s"),
-			*Config.GetName(), *Options.Tag, Options.GridM, Options.Clear, Options.bDry ? 1 : 0, Params.MaxRiseCells, Options.TargetM, Result.bStartFound ? 1 : 0,
+			*Config.GetName(), *Options.Tag, Options.GridM, Options.Clear, Options.bDry ? 1 : 0, Params.MaxRiseCells, SupportCells, FallCells, GapCells, Options.TargetM, Result.bStartFound ? 1 : 0,
 			bSite ? *FString::Printf(TEXT(" (tube point %d of %d)"), StartIndex, Starts.Num()) : TEXT(""),
 			StartAt.X, StartAt.Y, StartAt.Z, Result.bStartFound ? Reader.DepthOf(StartCell + Result.Start) : 0.0,
-			Result.bGoalReached ? 1 : 0, Result.bCapped ? 1 : 0, Result.NodesPopped, Result.Reached,
+			Result.bGoalReached ? 1 : 0, Result.bCapped ? 1 : 0, Result.NodesPopped, Result.Reached, Result.Grounded,
 			DeepestAt.X, DeepestAt.Y, DeepestAt.Z, Result.bStartFound ? Reader.DepthOf(StartCell + Result.Deepest) : 0.0,
-			PathM, N, Narrowest != INDEX_NONE ? Cubes[Narrowest] : -1, Narrowest, Narrowest != INDEX_NONE ? Reader.DepthOf(StartCell + Result.Path[Narrowest]) : 0.0,
+			PathM, N, Result.LongestFallCells * Options.GridM, Narrowest != INDEX_NONE ? Cubes[Narrowest] : -1, Narrowest, Narrowest != INDEX_NONE ? Reader.DepthOf(StartCell + Result.Path[Narrowest]) : 0.0,
 			Checked, Differing, Seconds, GatherSeconds, CheckSeconds, *Path);
 		for (int32 Index = 0; Index < FMath::Min(DifferingLines.Num(), 20); ++Index)
 		{
@@ -466,20 +521,26 @@ namespace VoxelCaveRouteConsole
 }
 
 // Console: voxel.World.Caves.Route <x> <y> <z> | pawn | mouth=<x>,<y> [grid=0.75] [clear=1] [half=300] [down=250] [up=50]
-// [max=4000000] [rise=0] [dry=1] [target=0] [check=0] [tag=route]
+// [max=4000000] [rise=0] [support=1.5] [fall=0] [gap=1.5] [dry=1] [target=0] [check=0] [tag=route]
 static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("voxel.World.Caves.Route"),
 	TEXT("A route through the generated air under the ground of every play world that is a plane or an island meshed smooth with caves on: ")
-	TEXT("voxel.World.Caves.Route <x> <y> <z> | pawn | mouth=<x>,<y> [grid=0.75] [clear=1] [half=300] [down=250] [up=50] [max=4000000] [rise=0] [dry=1] [target=0] [check=0] [tag=route]. ")
+	TEXT("voxel.World.Caves.Route <x> <y> <z> | pawn | mouth=<x>,<y> [grid=0.75] [clear=1] [half=300] [down=250] [up=50] [max=4000000] [rise=0] [support=1.5] [fall=0] [gap=1.5] [dry=1] [target=0] [check=0] [tag=route]. ")
 	TEXT("The start: a point (uu), the pawn, or mouth=<x>,<y> (uu): the site whose mouth is nearest, starting at the first of its tunnel's points, from the mouth on, that is passable. ")
 	TEXT("The start is snapped to the lattice of grid=<m> cells from the world's origin (the voxels' own when grid is the voxel size), then to a passable cell within 4. ")
 	TEXT("A cell is open when the single-voxel reader (with the cave entrances' tunnels) finds air at its centre, more than one voxel under its column's generated ground ")
 	TEXT("(the relief's top), at or above the world's floor and, with dry=1, under no water; passable when the cube of clear=<cells> each way about it is open. ")
 	TEXT("The search floods the box (half=<m> in X and Y, down=<m> and up=<m>) lowest first to the deepest passable cell, or with target=<m> to the first that far under ")
 	TEXT("its ground, and takes a shortest path; rise=<m> limits the climb above the last level step (0: none); max=<cells> caps the cells popped. ")
+	TEXT("support=<m> (default 1.5; 0: off) keeps the route where a player can stand: a cell is grounded when a cell that is not open lies within that far under its ")
+	TEXT("clearance cube; a step down is always taken, a step up only onto a grounded cell, a level step onto a grounded cell or over cells that are not ")
+	TEXT("while the level steps since the last grounded cell are within gap=<m> (default 1.5: a gap strided over; at least one cell, stepping off an edge), ")
+	TEXT("and the route ends on a grounded cell. fall=<m> (default 0: no limit) limits a run of steps down. rise, support, fall and gap are rounded down to ")
+	TEXT("cells, at least one when over 0. ")
 	TEXT("check=<n> compares n path cells, spread evenly, with the voxel nearest each in its chunk generated on the CPU from the streaming's request (the tunnels in it) ")
 	TEXT("and counts the cells the chunk holds solid: at the voxel size's grid and clear=1 it must be 0. Blocks the game thread for its run. ")
-	TEXT("Logs the numbers; the path (each cell's position, depth, distance along, open cube to 4 and water) goes to Saved/Caves/<configuration>_<tag>.json."),
+	TEXT("Logs the numbers (longest_fall_m the tallest drop the path asks); the path (each cell's position, depth, distance along, open cube to 4, water, ")
+	TEXT("g: grounded, floor: metres down to the first cell that is not open, -1 past 40 cells) goes to Saved/Caves/<configuration>_<tag>.json."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);
@@ -498,7 +559,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 				if (!VoxelCaveRouteConsole::ApplyKey(Key.ToLower(), Value, Options))
 				{
 					UE_LOG(LogVoxelStreaming, Warning,
-						TEXT("voxel.World.Caves.Route: the key %s=%s is not known (grid, clear, half, down, up, max, rise, dry, target, check, tag, mouth=<x>,<y>); nothing run"),
+						TEXT("voxel.World.Caves.Route: the key %s=%s is not known (grid, clear, half, down, up, max, rise, support, fall, gap, dry, target, check, tag, mouth=<x>,<y>); nothing run"),
 						*Key, *Value);
 					return;
 				}

@@ -24,6 +24,19 @@ struct VOXELGENERATION_API FVoxelCaveRouteParams
 	int32 MaxRiseCells = 0;
 	/** How far (cells each way, a cube) a blocked start looks for a passable cell */
 	int32 StartSnapCells = 4;
+	/**
+	 * How far under a cell's clearance cube a floor must lie for the cell to count as grounded (IsGrounded); 0 = no
+	 * support rule. With it a step down is always allowed, a step up only onto a grounded cell, a level step onto a
+	 * grounded cell or within MaxGapCells level steps of the last grounded cell, and the search ends on a grounded cell
+	 */
+	int32 SupportCells = 0;
+	/**
+	 * With the support rule, the most level steps over cells that are not grounded a path may take since its last grounded
+	 * cell (steps down between them do not end the count): a gap a walker strides over. 1: only stepping off an edge; 0 is taken as 1
+	 */
+	int32 MaxGapCells = 1;
+	/** The longest unbroken run of steps down (a level or upward step ends it) a path may hold; 0 = no limit */
+	int32 MaxFallCells = 0;
 };
 
 /** What a cave route search found: the start it took, how far it flooded, its deepest (or goal) cell and the path there. */
@@ -41,10 +54,22 @@ struct VOXELGENERATION_API FVoxelCaveRouteResult
 	int32 Reached = 0;
 	/** The start taken, relative to the asked start cell */
 	FIntVector Start = FIntVector::ZeroValue;
-	/** The reached cell of least Z (the first found on a tie), or the cell the goal accepted */
+	/**
+	 * The reached cell of least Z (the first found on a tie), or the cell the goal accepted. With SupportCells over 0 the
+	 * least Z among the grounded reached cells, and the start when no grounded cell was reached
+	 */
 	FIntVector Deepest = FIntVector::ZeroValue;
-	/** From Start to Deepest, each a face neighbour of the one before; empty when no start was found */
+	/** From Start to Deepest, each a face neighbour of the one before; empty when no start was found or the path was too large to find */
 	TArray<FIntVector> Path;
+	/**
+	 * The longest unbroken run of downward steps on the path (a level or upward step ends it) that ends on or passes
+	 * through cells that are not grounded: the tallest drop the path asks of a walker. Without the support rule every run counts
+	 */
+	int32 LongestFallCells = 0;
+	/** How many of the reached cells are grounded (0 without the support rule) */
+	int32 Grounded = 0;
+	/** The shortest-path pass would need more than 400 million states (reached cells times rise and fall runs): no path was taken */
+	bool bPathTooLarge = false;
 };
 
 /**
@@ -57,8 +82,11 @@ struct VOXELGENERATION_API FVoxelCaveRouteResult
  * up adds one to the current run of upward steps, a level step ends the run and a step down takes one off it (never
  * under 0: the run is the cells climbed above the last level step, so stepping down and up again in a shaft does not
  * reset it); a step that would make the run longer than MaxRiseCells is not taken, and a cell reached again by a
- * shorter run is taken again. The path is a shortest one
- * (fewest steps) through the reached cells that obeys the same rule.
+ * shorter run is taken again. With MaxFallCells over 0 a run of steps down longer than it is not taken. With
+ * SupportCells over 0 the steps are directed: a step down is always allowed, a step up only onto a grounded cell, a
+ * level step onto a grounded cell or, over cells that are not, while the level steps since the last grounded cell number
+ * at most MaxGapCells (1: stepping off an edge; more: a gap strided over), and the search ends on a grounded cell. The path is a shortest one (fewest steps) through the reached
+ * cells that obeys the same rules.
  */
 class VOXELGENERATION_API FVoxelCaveRoute
 {
@@ -75,6 +103,18 @@ public:
 	 */
 	static FVoxelCaveRouteResult Search(const FVoxelCaveRouteParams& Params, TFunctionRef<bool(const FIntVector&)> IsOpen,
 		TFunction<bool(const FIntVector&)> IsGoal = nullptr);
+
+	/**
+	 * Whether a cell stands on a floor: in its own column, one of the SupportCells cells directly under its clearance cube
+	 * (Z - Clearance - 1 down to Z - Clearance - SupportCells) is not open.
+	 *
+	 * @param Cell The cell
+	 * @param Clearance Cells each way of the cell's clearance cube
+	 * @param SupportCells How many cells under the cube are looked at; 0: none, the cell is not grounded
+	 * @param IsOpen Whether a cell is open space
+	 * @return True when one of those cells is not open
+	 */
+	static bool IsGrounded(const FIntVector& Cell, int32 Clearance, int32 SupportCells, TFunctionRef<bool(const FIntVector&)> IsOpen);
 
 	/**
 	 * The side, in cells each way (0 to MaxHalf), of the largest open cube about a cell.
