@@ -5,6 +5,7 @@
 #include "Components/BoxComponent.h"
 #include "IVoxelWorldMode.h"
 #include "VoxelChunkManager.h"
+#include "VoxelEditManager.h"
 #include "VoxelWorldComponentOwners.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
@@ -18,6 +19,9 @@
 // - Streaming.Floor.Wall: the island's boundary wall keeps today's bottom. UVoxelChunkManager::GetBoundaryWallBounds of an
 //   island at a depth of 200 m equals the one at 0, while its world bounds' minimum is 20,000 uu lower; the walls
 //   FVoxelWorldBoundaryOwner builds from it in a transient game world have the bottom Z (and the count) they have at 0.
+// - Streaming.Floor.EditManager: a chunk manager started on a plane at a depth of 200 m gives its edit manager a floor at
+//   the world's bounds' minimum (a player's position just under it is under the floor, one at it is not); one started on
+//   the same plane at 0 gives none.
 // ---------------------------------------------------------------------------
 
 namespace VoxelWorldFloorStreamingTests
@@ -84,6 +88,7 @@ bool FVoxelWorldFloorWallTest::RunTest(const FString& Parameters)
 	AActor* DeepActor = World.World->SpawnActor<AActor>();
 	if (!TestNotNull(TEXT("An actor for the walls at 0"), ZeroActor) || !TestNotNull(TEXT("An actor for the walls at 200"), DeepActor))
 	{
+		World.Stop();
 		return false;
 	}
 	FVoxelWorldBoundaryOwner ZeroWalls;
@@ -105,6 +110,61 @@ bool FVoxelWorldFloorWallTest::RunTest(const FString& Parameters)
 	ZeroActor->Destroy();
 	DeepActor->Destroy();
 	World.Stop();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelWorldFloorEditManagerTest, "VoxelWorlds.Streaming.Floor.EditManager",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelWorldFloorEditManagerTest::RunTest(const FString& Parameters)
+{
+	// At 200 m: the edit manager's floor is the world's bounds' minimum
+	{
+		VoxelTesting::FTestChunkWorld World;
+		World.Create(TEXT("VoxelWorldFloorEditManagerDeep"));
+		World.ConfigureSmallPlane();
+		World.Config->UndergroundDepth = 0.0f;
+		const TSharedRef<IVoxelWorldMode> ZeroMode = FVoxelWorldModeFactory::Create(*World.Config);
+		World.Config->UndergroundDepth = 200.0f;
+		World.StartManager();
+		UVoxelEditManager* EditManager = World.Manager->GetEditManager();
+		if (!TestNotNull(TEXT("At 200 m the chunk manager has an edit manager"), EditManager))
+		{
+			World.Stop();
+			return false;
+		}
+		const double MinZ = World.Manager->GetWorldBounds().MinZ;
+		AddInfo(FString::Printf(TEXT("At 200 m the world's MinZ is %.1f (%.1f at 0)"), MinZ, ZeroMode->GetWorldBounds().MinZ));
+		TestEqual(TEXT("At 200 m the bounds are 20,000 uu under the ones at 0 (non-vacuous)"),
+			static_cast<double>(ZeroMode->GetWorldBounds().MinZ) - MinZ, 20000.0, 0.05);
+		TestTrue(TEXT("At 200 m the edit manager has a floor"), EditManager->HasWorldFloor());
+		TestTrue(TEXT("Just under the world's MinZ is under the floor"), EditManager->IsUnderWorldFloor(FVector(0.0, 0.0, MinZ - 1.0)));
+		TestFalse(TEXT("At the world's MinZ is not under the floor"), EditManager->IsUnderWorldFloor(FVector(0.0, 0.0, MinZ)));
+		TestFalse(TEXT("Just over the world's MinZ is not under the floor"), EditManager->IsUnderWorldFloor(FVector(0.0, 0.0, MinZ + 1.0)));
+		TestFalse(TEXT("A player cannot edit just under the floor"), EditManager->CanEditAt(FVector(0.0, 0.0, MinZ - 1.0), EEditSource::Player));
+		World.Stop();
+	}
+
+	// At 0: no floor
+	{
+		VoxelTesting::FTestChunkWorld World;
+		World.Create(TEXT("VoxelWorldFloorEditManagerZero"));
+		World.ConfigureSmallPlane();
+		World.Config->UndergroundDepth = 0.0f;
+		World.StartManager();
+		UVoxelEditManager* EditManager = World.Manager->GetEditManager();
+		if (!TestNotNull(TEXT("At 0 m the chunk manager has an edit manager"), EditManager))
+		{
+			World.Stop();
+			return false;
+		}
+		const double MinZ = World.Manager->GetWorldBounds().MinZ;
+		TestFalse(TEXT("At 0 m the edit manager has no floor"), EditManager->HasWorldFloor());
+		TestFalse(TEXT("At 0 m nothing is under the floor, under the bounds included"),
+			EditManager->IsUnderWorldFloor(FVector(0.0, 0.0, MinZ - 100000.0)));
+		TestTrue(TEXT("At 0 m a player can edit under the bounds"), EditManager->CanEditAt(FVector(0.0, 0.0, MinZ - 100000.0), EEditSource::Player));
+		World.Stop();
+	}
 	return true;
 }
 

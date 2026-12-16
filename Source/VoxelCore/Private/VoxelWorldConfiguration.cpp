@@ -318,11 +318,12 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 	}
 
 	// An underground depth (D228) lowers the bounds of the plane and the island meshed smooth: a planet and a block world
-	// ignore it (the same test as FVoxelWorldModeFactory::GetUndergroundDepth, which VoxelCore cannot call)
+	// ignore it. The same test as FVoxelWorldModeFactory::GetUndergroundDepth, which VoxelCore cannot call: a block world is
+	// FVoxelBlockSurface::UsesBlockSurface's (cubic meshing, not a planet, a voxel size over 0), written out here.
 	if (UndergroundDepth > 0.0f)
 	{
 		const TCHAR* Ignores = WorldMode == EWorldMode::SphericalPlanet ? TEXT("a planet")
-			: MeshingMode == EMeshingMode::Cubic ? TEXT("a block world (cubic meshing)") : nullptr;
+			: (MeshingMode == EMeshingMode::Cubic && VoxelSize > 0.0f) ? TEXT("a block world (cubic meshing)") : nullptr;
 		if (Ignores)
 		{
 			Warnings.Add(FString::Printf(

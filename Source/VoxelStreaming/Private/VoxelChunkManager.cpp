@@ -1577,6 +1577,13 @@ void UVoxelChunkManager::Initialize(
 	EditManager = NewObject<UVoxelEditManager>(this);
 	EditManager->Initialize(Configuration);
 
+	// A world with an underground depth has a floor at its bounds' bottom: a player's edit under it is refused (D228).
+	// A world at a depth of 0 gives the edit manager no floor.
+	if (WorldMode.IsValid() && WorldMode->GetUndergroundDepth() > 0.0)
+	{
+		EditManager->SetWorldFloor(WorldMode->GetWorldBounds().MinZ);
+	}
+
 	// Subscribe to edit events - mark chunks dirty when edited
 	EditManager->OnChunkEdited.AddUObject(this, &UVoxelChunkManager::HandleChunkEdited);
 
