@@ -249,7 +249,7 @@ The floor and the cave layers' rules (the terrain variety plan's T5c) are tested
 `VoxelWorlds.Generation.Caves.*` (`Source/VoxelGeneration/Tests/VoxelCaveRulesTests.cpp`, whose header lists each): the
 layer limit (`.LayerLimit`: five layers generate the first four's bytes on the CPU and in the single-voxel reader, the
 sentence, the warning and the asset's validation), an override that only deepens and the fingerprint's terms
-(`.OverridesDeepen`, `.Fingerprint`), the chunk skip (`.ChunkSkip`: 1948 chunks in named classes, each class asserted
+(`.OverridesDeepen`, `.Fingerprint`), the chunk skip (`.ChunkSkip`: 1950 chunks in named classes, each class asserted
 non-empty and holding cave air, compared byte for byte with the skip off; `.SkipTiming` logs `[CaveSkipTiming]` lines
 and asserts no time), and the floor (`.Floor`: no air at or under it with entrances on too, the fade band, the bytes
 more than 8 voxels up; `.FloorReader`: the single-voxel reader against the chunk in the fade). The bounds are

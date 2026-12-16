@@ -161,7 +161,7 @@ call; the entrance tube, the water fill and the classification passes run as bef
 a chunk does not grow with depth). On VoxelDemo's terrain a chunk 200 m and more down, which today's caves do not
 reach, took 84.2 to 85.0 ms with the skip off and 80.4 to 81.5 ms with it on, the same as with the caves off (80.7 to
 81.3 ms); on the deep draft's chunks the change was -0.9 to +0.3 %, the cost being in the layers that reach. Tests
-`VoxelWorlds.Generation.Caves.ChunkSkip` (1948 chunks of named classes, each compared byte for byte with the skip off)
+`VoxelWorlds.Generation.Caves.ChunkSkip` (1950 chunks of named classes, each compared byte for byte with the skip off)
 and `.SkipTiming` (the times, logged as `[CaveSkipTiming]` lines; no time asserted).
 
 ## The floor
