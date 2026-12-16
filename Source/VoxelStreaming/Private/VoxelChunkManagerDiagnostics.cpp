@@ -391,6 +391,45 @@ UVoxelChunkManager::FVoxelMemoryStats UVoxelChunkManager::GetVoxelMemoryStats() 
 	return Stats;
 }
 
+UVoxelChunkManager::FViewerLayerCensus UVoxelChunkManager::GetViewerLayerCensus() const
+{
+	FViewerLayerCensus Census;
+	Census.TotalLoaded = LoadedChunkCoords.Num();
+	Census.TotalTracked = ChunkStates.Num();
+	Census.Memory = GetVoxelMemoryStats();
+	if (!Configuration)
+	{
+		return Census;
+	}
+	Census.Viewer = CurrentViewerPosition;
+	Census.ViewerChunk = WorldToChunkCoord(CurrentViewerPosition);
+	for (int32 Offset = FViewerLayerCensus::MinLayerOffset; Offset <= FViewerLayerCensus::MaxLayerOffset; ++Offset)
+	{
+		FViewerLayerCensus::FLayer& Layer = Census.Layers.AddDefaulted_GetRef();
+		Layer.Offset = Offset;
+		for (int32 DY = -1; DY <= 1; ++DY)
+		{
+			for (int32 DX = -1; DX <= 1; ++DX)
+			{
+				const FIntVector Coord = Census.ViewerChunk + FIntVector(DX, DY, Offset);
+				const FVoxelChunkState* State = ChunkStates.Find(Coord);
+				Layer.Tracked += State ? 1 : 0;
+				if (State && LoadedChunkCoords.Contains(Coord))
+				{
+					++Layer.Loaded;
+					const int32 LOD = FMath::Max(0, State->LODLevel);
+					if (Layer.LoadedByLOD.Num() <= LOD)
+					{
+						Layer.LoadedByLOD.SetNumZeroed(LOD + 1);
+					}
+					++Layer.LoadedByLOD[LOD];
+				}
+			}
+		}
+	}
+	return Census;
+}
+
 void UVoxelChunkManager::DrawDebugVisualization() const
 {
 #if ENABLE_DRAW_DEBUG

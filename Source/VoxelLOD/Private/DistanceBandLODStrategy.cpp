@@ -1192,6 +1192,18 @@ FDistanceBandLODStrategy::FColumnLayerRange FDistanceBandLODStrategy::GetColumnL
 	{
 		Window.NearMinZ = FMath::Max(ViewerChunk.Z - NearLayers, BoundsMinZ);
 		Window.NearMaxZ = FMath::Min(ViewerChunk.Z + NearLayers, BoundsMaxZ);
+
+		// The columns about a viewer under the slab (a deep cave, D228): the near layers run up to the slab's bottom, so
+		// a tall run of air over the viewer ends at loaded rock instead of at the near layers' top, where the layers up
+		// to the slab would otherwise be cut away. A viewer in or over the slab has no gap under it and nothing changes.
+		// This holds on every heightmap world, with or without an underground depth; a planet returned above, before it.
+		const bool bColumnAbove = FMath::Abs(ChunkX - ViewerChunk.X) <= ColumnAboveRadiusChunks
+			&& FMath::Abs(ChunkY - ViewerChunk.Y) <= ColumnAboveRadiusChunks;
+		if (bColumnAbove && Window.NearMinZ <= Window.NearMaxZ && Window.SlabMinZ <= Window.SlabMaxZ
+			&& Window.NearMaxZ < Window.SlabMinZ - 1)
+		{
+			Window.NearMaxZ = Window.SlabMinZ - 1;
+		}
 	}
 	return Window;
 }

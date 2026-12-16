@@ -348,6 +348,11 @@ public:
 	 * column whose amplitude is over 0 the cave carve reads FVoxelRelief3D::CaveDepthVoxels, in the band and under it,
 	 * with no noise. A world without the relief takes none of this.
 	 *
+	 * On a world with a floor (WorldMode.GetUndergroundDepth() over 0, the floor at GetWorldBounds().MinZ; D228) the cave
+	 * carve and the tube's carve fade out over the VOXELGEN_CAVE_FLOOR_FADE_VOXELS voxels above the floor and carve nothing
+	 * at or under it, with the voxel's height over the floor as (WorldPos.Z - the floor) / VoxelSize, as the generators
+	 * take it from the request (bCaveFloor, CaveFloorZ).
+	 *
 	 * @param WorldMode World mode
 	 * @param WorldPos The voxel's sample position, as generation samples it
 	 * @param VoxelSize Voxel size (depths are in voxels)

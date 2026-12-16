@@ -13,7 +13,8 @@ float FVoxelCaveQuery::SampleCaveDensityAt(
 	int32 WorldSeed,
 	bool bIsUnderwater,
 	float ReliefAmplitude,
-	const FVoxelRelief3DParams* Relief)
+	const FVoxelRelief3DParams* Relief,
+	const double* FloorZ)
 {
 	if (!CaveConfig || VoxelSize <= 0.0f)
 	{
@@ -36,6 +37,11 @@ float FVoxelCaveQuery::SampleCaveDensityAt(
 		? FVoxelRelief3D::CaveDepthVoxels(*Relief, DepthBelowSurface, ReliefAmplitude, VoxelSize)
 		: DepthBelowSurface;
 
+	// Over a world's floor the caves fade out as generation fades them (D228): the voxel's height over it, in voxels
+	const float VoxelsAboveFloor = FloorZ
+		? static_cast<float>((WorldPos.Z - *FloorZ) / VoxelSize)
+		: TNumericLimits<float>::Max();
+
 	return FVoxelCPUNoiseGenerator::CalculateCaveDensity(
-		WorldPos, CaveDepth, BiomeID, CaveConfig, WorldSeed, bIsUnderwater);
+		WorldPos, CaveDepth, BiomeID, CaveConfig, WorldSeed, bIsUnderwater, nullptr, 0.0f, 0, VoxelsAboveFloor);
 }

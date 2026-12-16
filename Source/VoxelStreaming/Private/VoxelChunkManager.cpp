@@ -1331,10 +1331,19 @@ void UVoxelChunkManager::Initialize(
 	MaterialTable = Atlas ? TSharedPtr<const FVoxelMaterialTable>(Atlas->MakeMaterialTable()) : nullptr;
 
 	// Settings that run but give wrong results (tree template material ids, ...): say so at world start too,
-	// since an editor session loads the asset long before Play.
+	// since an editor session loads the asset long before Play. Cave layers over the generated layers' limit are an error,
+	// logged once here (D243): their sentence is the one the warnings carry, so it is not logged twice.
+	const FString CaveLayersOverLimit = Configuration->CaveConfiguration ? Configuration->CaveConfiguration->DescribeLayersOverLimit() : FString();
+	if (!CaveLayersOverLimit.IsEmpty())
+	{
+		UE_LOG(LogVoxelStreaming, Error, TEXT("World configuration %s: %s"), *Configuration->GetName(), *CaveLayersOverLimit);
+	}
 	for (const FString& Warning : Configuration->GetSettingsWarningsAgainst(MaterialTable.IsValid() ? *MaterialTable : FVoxelMaterialTable::Defaults()))
 	{
-		UE_LOG(LogVoxelStreaming, Warning, TEXT("World configuration %s: %s"), *Configuration->GetName(), *Warning);
+		if (Warning != CaveLayersOverLimit)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("World configuration %s: %s"), *Configuration->GetName(), *Warning);
+		}
 	}
 
 	// Benchmark scheduler overrides (command line) — pin specific concurrency limits for A/B runs.
@@ -1567,6 +1576,13 @@ void UVoxelChunkManager::Initialize(
 	// Create edit manager
 	EditManager = NewObject<UVoxelEditManager>(this);
 	EditManager->Initialize(Configuration);
+
+	// A world with an underground depth has a floor at its bounds' bottom: a player's edit under it is refused (D228).
+	// A world at a depth of 0 gives the edit manager no floor.
+	if (WorldMode.IsValid() && WorldMode->GetUndergroundDepth() > 0.0)
+	{
+		EditManager->SetWorldFloor(WorldMode->GetWorldBounds().MinZ);
+	}
 
 	// Subscribe to edit events - mark chunks dirty when edited
 	EditManager->OnChunkEdited.AddUObject(this, &UVoxelChunkManager::HandleChunkEdited);
@@ -3705,8 +3721,9 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	OutRequest.ChunkSize = Configuration->ChunkSize;
 	OutRequest.VoxelSize = Configuration->VoxelSize;
 	OutRequest.NoiseParams = Configuration->GetNoiseParams();
-	// World mode, origin, terrain params and the island / planet params, from the one builder (WM-A1).
-	FVoxelWorldModeFactory::FillGenerationRequest(*Configuration, OutRequest);
+	// World mode, origin, terrain params, the island / planet params and the floor, from the one builder (WM-A1); the
+	// floor from this world mode's bounds (D228)
+	FVoxelWorldModeFactory::FillGenerationRequest(*Configuration, OutRequest, WorldMode.Get());
 	// The valleys: the world mode's network, so the generators and the analytic surface read the same tiles
 	OutRequest.Valleys = WorldMode.IsValid() ? WorldMode->GetValleyNetwork() : nullptr;
 
@@ -4773,8 +4790,16 @@ void UVoxelChunkManager::RebuildWorldBoundary()
 	{
 		return;
 	}
-	WorldBoundary.Build(Owner, WorldMode->GetWorldBounds(), Configuration->GetChunkWorldSize(),
+	WorldBoundary.Build(Owner, GetBoundaryWallBounds(*WorldMode), Configuration->GetChunkWorldSize(),
 		CVarWorldBoundary.GetValueOnGameThread() != 0);
+}
+
+FVoxelWorldBounds UVoxelChunkManager::GetBoundaryWallBounds(const IVoxelWorldMode& WorldMode)
+{
+	// The walls stand on the lowest ground's bound, as they did before a world could go deeper (D228)
+	FVoxelWorldBounds Bounds = WorldMode.GetWorldBounds();
+	Bounds.MinZ = static_cast<float>(WorldMode.GetSurfaceMinZ());
+	return Bounds;
 }
 
 void UVoxelChunkManager::SetWorldBoundaryCollisionEnabled(bool bEnabled)
@@ -5178,8 +5203,9 @@ void UVoxelChunkManager::RebuildFarField(bool bEnabled)
 				: (Settings.Bounds.IsBounded() ? FMath::Max(Settings.Bounds.HalfExtent.X, Settings.Bounds.HalfExtent.Y) : 2.0e6);
 			Settings.RootChunks = FVoxelFarFieldSettings::ComputeHeightmapRootChunks(Reach, Settings.ChunkWorldSize);
 		}
+		// The lowest ground, not the bounds' minimum: a world's underground depth (D228) leaves the far field's heights
 		const FVoxelWorldBounds HeightBounds = WorldMode->GetWorldBounds();
-		Settings.MinAltitude = HeightBounds.MinZ;
+		Settings.MinAltitude = static_cast<float>(WorldMode->GetSurfaceMinZ());
 		Settings.MaxAltitude = HeightBounds.MaxZ;
 		// The sea at its plane wherever the terrain dips near or under it, as the water tiles draw it over the streamed
 		// columns (D37: an island's far ocean keeps its open sea past the bounds and its seabed; its grid water and floor

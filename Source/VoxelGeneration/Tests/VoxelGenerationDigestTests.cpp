@@ -19,12 +19,13 @@
 // as it was: `Scripts/qa/mesh_digest.py <a.log> <b.log> --tag=GenDigest` compares two suite logs. Then the four chunks
 // generated three more times, "[GenTiming] <case> ms=<mean milliseconds a chunk>". Pure CPU; headless.
 //
-// The supplementary digest, VoxelWorlds.Generation.DigestExtra (the terrain variety plan's T1): seven more
+// The supplementary digest, VoxelWorlds.Generation.DigestExtra (the terrain variety plan's T1): eight more
 // worlds in the same form under the tag "[GenDigestExtra]", with no timing: the biomes' static registry fallback (alone,
 // then with the caves and the water), and an island and a plane with the valleys, a line and a zone (the plane also with
 // the caves, a sea and a lake) in the same chunks; and "regions", a plane with the fine continentalness bake, the erosion
 // field and the noise shape (T3); and "ravines", the valleys' plane with ravines on, the chunk at a ravine's floor
-// (T4b); and "entrances", the cave entrances' plane with its store, a chunk a tunnel crosses, carved with the tube. The first four's base
+// (T4b); and "entrances", the cave entrances' plane with its store, a chunk a tunnel crosses, carved with the tube; and
+// "floor", a plane with an underground depth, the chunk its floor crosses, where the caves fade out (D228). The first four's base
 // was recorded on the generator from before the heights were
 // worked out once per column: a suite run of a base build, compared with a change's run with `--tag=GenDigestExtra`.
 // ---------------------------------------------------------------------------
@@ -288,9 +289,19 @@ bool FVoxelGenerationDigestExtraTest::RunTest(const FString& Parameters)
 			D.Run(TEXT("entrances"), Held.Request);
 		}
 	}
+	{
+		bool bFound = false;
+		const FHeldRequest Held = Requests::MakeCavesFloor(bFound);
+		TestTrue(TEXT("floor: a chunk the floor crosses where the caves' fade shows"), bFound);
+		if (bFound)
+		{
+			TestTrue(TEXT("floor: a plane whose requests carry the floor"), Held.Request.WorldMode == EWorldMode::InfinitePlane && Held.Request.bCaveFloor);
+			D.Run(TEXT("floor"), Held.Request);
+		}
+	}
 
 	D.LogTotal();
-	TestEqual(TEXT("cases"), D.NumCases, 7);
+	TestEqual(TEXT("cases"), D.NumCases, 8);
 	return true;
 }
 

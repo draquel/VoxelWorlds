@@ -1,7 +1,8 @@
 # GPU Compute Pipeline
 
 > State as of 2026-11-15 (the hydrology plan's H2: the water over a column, the column kernels; the rest as of code
-> review CR5, 2026-11-02), with the terrain variety plan's variants since (the last, T5b's cave entrances, 2026-12-15).
+> review CR5, 2026-11-02), with the terrain variety plan's variants since (the last, T5b's cave entrances, 2026-12-15)
+> and its T5c's cave rules and floor (2026-12-16).
 > Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
@@ -233,7 +234,14 @@ the CPU). Per voxel, in the CPU generator's order:
    operation. FGenerateVoxelDensityCS compiles in 13.35 s for SM5 (FXC) with the relief.
 2. **Biome blend** from temperature, moisture and continentalness, before the caves (the caves read the leading
    biome's cave overrides).
-3. **Caves**: `GpuCaveCarve` with the biome's overrides and the sea's minimum depth.
+3. **Caves**: `GpuCaveCarve` with the biome's overrides and the sea's minimum depth, over the generated layers (the
+   first four enabled, packed by `BuildNoiseOrigins` and `BuildDensityShaderParameters` from
+   `UVoxelCaveConfiguration::GetGeneratedLayers`; `CaveLayerCount` is their number). `CaveOverridesOnlyDeepen` makes an
+   override only raise a layer's minimum depth (D244). On a world with a floor (D228) `CaveFloorEnabled` is set and
+   `CaveFloorOffsetZ` is the floor's Z less the chunk's origin, in single precision from a difference taken in double;
+   `GpuCaveFloorFade` scales the carve and the entrance tube over the 8 voxels above it
+   (`VOXELGEN_CAVE_FLOOR_FADE_VOXELS`) and nothing carves under it (`CAVE_SYSTEM.md`, "The layers' rules" and "The
+   floor"). No permutation: a world without a floor or the flag binds 0 for both. The GPU has no chunk skip.
 4. **Material**: the blended biome material (dithered in blend zones, G39), underwater materials, height rules, the
    cave-wall override and ore veins.
 
@@ -380,6 +388,15 @@ the CPU none differs on the GPU in density by more than 2 and at most 32 in any 
 are VoxelDemo's terrain without a store at `GPUvsCPURavineParity`'s six chunks (the variant without entrances), whose
 lines equal that test's apart from the name. Its 48 lines and the 417 before them make the record
 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5b.txt` (465 lines, 49 tests).
+The terrain variety plan's T5c added six cases to three tests, 18 lines: `GPUvsCPUCavesParity`'s "Caves five layers"
+(a fifth enabled layer that opens air the first four leave solid: both generators take the first four), "Caves
+overrides deepen" (a biome override shallower than the layer with the flag on) and "Caves deepen under the sea"
+(`UnderwaterMinDepth` shallower than the layer with the flag on), "Caves floor" (a chunk the floor's fade crosses, the
+floor 3.5 voxels over its bottom); `GPUvsCPUSphericalParity`'s "Planet overrides deepen"; and
+`GPUvsCPUCaveEntranceParity`'s "Entrances floor" (an arrival whose tube reaches under a floor set near it: no tube
+voxel at or under the floor on either generator). Each case's chunk is one its setting
+changes. With the 465 before them unchanged they make the record
+`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` (483 lines, 49 tests).
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;

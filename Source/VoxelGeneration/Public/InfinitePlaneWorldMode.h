@@ -117,7 +117,7 @@ public:
 	/**
 	 * Set the terrain parameters.
 	 */
-	void SetTerrainParams(const FWorldModeTerrainParams& InParams) { TerrainParams = InParams; }
+	void SetTerrainParams(const FWorldModeTerrainParams& InParams) { TerrainParams = InParams; RefreshFloorZ(); }
 
 	/**
 	 * Provide the biome configuration used for continentalness height modulation.
@@ -136,6 +136,7 @@ public:
 	virtual void SetBiomeContext(const UVoxelBiomeConfiguration* InBiomeConfig) override
 	{
 		BiomeSnapshot = FVoxelBiomeSnapshot::FromConfig(InBiomeConfig);
+		RefreshFloorZ();
 	}
 
 	/** The world's valley network, carved into GetTerrainHeightAt's height (the valleys plan, section 6.3) */
@@ -147,7 +148,7 @@ public:
 	virtual bool UsesSlopeCorrectedDensity() const override { return bSlopeCorrectedDensity; }
 
 	/** The 3D relief (the terrain variety plan); a params with bEnabled false is stored as none */
-	virtual void SetRelief3D(const FVoxelRelief3DParams& InRelief) override { Relief3D = InRelief; }
+	virtual void SetRelief3D(const FVoxelRelief3DParams& InRelief) override { Relief3D = InRelief; RefreshFloorZ(); }
 	virtual const FVoxelRelief3DParams* GetRelief3D() const override { return Relief3D.bEnabled ? &Relief3D : nullptr; }
 	/**
 	 * How far the ground can lie from the terrain height in a column: the relief's ReachBelow() and ReachAbove() when
@@ -162,6 +163,25 @@ public:
 		OutAbove = Relief3D.bEnabled ? Relief3D.ReachAbove() : 0.0f;
 	}
 
+	/** The underground depth (D228), uu: GetWorldBounds().MinZ is the lowest ground less it; negative or not finite is 0 */
+	virtual void SetUndergroundDepth(double DepthUU) override
+	{
+		UndergroundDepth = FMath::IsFinite(DepthUU) ? FMath::Max(DepthUU, 0.0) : 0.0;
+		RefreshFloorZ();
+	}
+	virtual double GetUndergroundDepth() const override { return UndergroundDepth; }
+
+	/** The world's floor, GetWorldBounds().MinZ, as kept by RefreshFloorZ (D228) */
+	virtual double GetFloorZ() const override { return KeptFloorZ; }
+
+	/**
+	 * The lowest ground's world Z: the bound GetWorldBounds() computes before it lowers MinZ by the underground depth, so
+	 * it is exactly the bound of the same world at a depth of 0.
+	 *
+	 * @return The lowest ground's world Z
+	 */
+	virtual double GetSurfaceMinZ() const override { return static_cast<double>(GetSurfaceWorldBounds().MinZ); }
+
 	/**
 	 * The biome snapshot by value (SetBiomeContext snapshots a configuration): a synthetic continentalness, as the POI
 	 * placement tests give a plane (code review CR2, POI-15).
@@ -170,6 +190,7 @@ public:
 	void SetBiomeSnapshot(const FVoxelBiomeSnapshot& InSnapshot)
 	{
 		BiomeSnapshot = InSnapshot;
+		RefreshFloorZ();
 	}
 
 	/** This mode's vertical-cull bounds (GetWorldBounds' MinZ / MaxZ): the static using this mode's params + biome snapshot. */
@@ -182,7 +203,7 @@ public:
 	// A plane has no edge (IsInsideWorld keeps the default: always inside), up is +Z and the surface coordinate is
 	// (0, X, Y) (the defaults); the datum is SeaLevel.
 
-	/** Unbounded, with the terrain's height bounds and the centre at (0, 0, SeaLevel). */
+	/** Unbounded, with the terrain's height bounds (MinZ lowered by the underground depth) and the centre at (0, 0, SeaLevel). */
 	virtual FVoxelWorldBounds GetWorldBounds() const override;
 
 	/** Z above SeaLevel. */
@@ -471,6 +492,23 @@ private:
 
 	/** The 3D relief's parameters (SetRelief3D) */
 	FVoxelRelief3DParams Relief3D;
+
+	/** How far under the lowest ground the world goes (SetUndergroundDepth; D228), uu; 0: no floor under the ground */
+	double UndergroundDepth = 0.0;
+
+	/** GetWorldBounds().MinZ, kept for GetFloorZ: worked out by the constructors and every setter whose state the bounds read */
+	double KeptFloorZ = 0.0;
+
+	/** Work GetWorldBounds().MinZ out again into KeptFloorZ, after a change to what the bounds read (D228) */
+	void RefreshFloorZ() { KeptFloorZ = static_cast<double>(GetWorldBounds().MinZ); }
+
+	/**
+	 * The world's bounds without the underground depth: the terrain's height bounds, widened by the relief's reach.
+	 * GetWorldBounds lowers its MinZ by the depth; GetSurfaceMinZ reads its MinZ.
+	 *
+	 * @return The bounds with MinZ at the lowest ground
+	 */
+	FVoxelWorldBounds GetSurfaceWorldBounds() const;
 
 	/** Practical vertical limits for chunk generation */
 	static constexpr int32 MIN_Z_CHUNKS = -64;

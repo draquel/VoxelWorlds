@@ -633,6 +633,16 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 		PlanetParams = &Params;
 	}
 
+	// The voxel's height over the world's floor in voxels (D228), as the request's floor gives it to the generators: the world
+	// mode's GetFloorZ() (its GetWorldBounds().MinZ, kept by the mode) where its underground depth is over 0. Worked out only
+	// where a cave or a tube can carve; without a floor it is the default, which changes nothing.
+	auto GetVoxelsAboveFloor = [&WorldMode, &WorldPos, VoxelSize]()
+	{
+		return WorldMode.GetUndergroundDepth() > 0.0
+			? static_cast<float>((WorldPos.Z - WorldMode.GetFloorZ()) / VoxelSize)
+			: TNumericLimits<float>::Max();
+	};
+
 	// The cave carve where the voxel is solid and its cave depth is under the ground, as generation applies it. Without a
 	// biome hint the biome costs two climate fields on a planet, so the depth is checked against the layers' windows first (G72).
 	if (Caves && Density >= VOXEL_SURFACE_THRESHOLD && CaveDepth > 0.0f
@@ -669,7 +679,7 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 				: Conditioning->GetMinCaveDepthAt(WorldPos.X, WorldPos.Y));
 		}
 		const float Carve = FVoxelCPUNoiseGenerator::CalculateCaveDensity(WorldPos, CaveDepth, BiomeID, Caves, NoiseParams.Seed,
-			bUnderwater, PlanetParams, MinDepthUnderLines);
+			bUnderwater, PlanetParams, MinDepthUnderLines, 0, GetVoxelsAboveFloor());
 		if (Carve > 0.0f)
 		{
 			Density = static_cast<uint8>(FMath::Clamp(FMath::Max(0.0f, static_cast<float>(Density) - Carve * 255.0f), 0.0f, 255.0f));
@@ -677,14 +687,17 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 	}
 
 	// The cave entrances' tubes after the caves, as the chunk carves them: rows of the stored tunnels near the point, with
-	// the point as their origin (so P is zero). A cell not stored yet is left out without a word.
+	// the point as their origin (so P is zero). A cell not stored yet is left out without a word. Over a world's floor the
+	// tube fades out as the caves do (D228).
 	if (Entrances)
 	{
 		FVoxelChunkEntranceSegments Rows;
 		FVoxelChunkEntranceSegments::BuildForBox(*Entrances, WorldPos, FBox(WorldPos, WorldPos), Rows, EVoxelCaveEntranceUnstored::Skip);
 		if (Rows.Num() > 0)
 		{
-			VoxelCaveEntranceCarve::Apply(Rows.DistanceAt(FVector3f::ZeroVector), VoxelSize, Density);
+			const float VoxelsAboveFloor = GetVoxelsAboveFloor();
+			const float FloorFade = VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS ? FVoxelCPUNoiseGenerator::GetCaveFloorFade(VoxelsAboveFloor) : 1.0f;
+			VoxelCaveEntranceCarve::Apply(Rows.DistanceAt(FVector3f::ZeroVector), VoxelSize, Density, FloorFade);
 		}
 	}
 	return FVoxelData(0, Density);

@@ -253,6 +253,34 @@ void UVoxelEditManager::CancelEditOperation()
 
 bool UVoxelEditManager::CanEditAt(const FVector& WorldPos, EEditSource Source) const
 {
+	return IsEditLetThrough(WorldPos, Source);
+}
+
+void UVoxelEditManager::SetWorldFloor(double FloorZ)
+{
+	bHasWorldFloor = true;
+	WorldFloorZ = FloorZ;
+	UE_LOG(LogVoxelEdit, Log, TEXT("World floor at Z %.0f: a player's edit under it is refused"), FloorZ);
+}
+
+void UVoxelEditManager::ClearWorldFloor()
+{
+	bHasWorldFloor = false;
+	WorldFloorZ = 0.0;
+}
+
+bool UVoxelEditManager::IsUnderWorldFloor(const FVector& WorldPos) const
+{
+	return bHasWorldFloor && WorldPos.Z < WorldFloorZ;
+}
+
+bool UVoxelEditManager::IsEditLetThrough(const FVector& WorldPos, EEditSource Source) const
+{
+	// The world's floor refuses a player's edit only (D228): a stamp, a flatten and an undo under it still apply.
+	if (Source == EEditSource::Player && IsUnderWorldFloor(WorldPos))
+	{
+		return false;
+	}
 	return !EditValidator || EditValidator->CanApplyEdit(WorldPos, Source);
 }
 
@@ -263,9 +291,9 @@ bool UVoxelEditManager::ApplyEdit(const FVector& WorldPos, const FVoxelData& New
 		return false;
 	}
 
-	// Edit-protection veto (see IVoxelEditValidator).
+	// Edit-protection veto (see IVoxelEditValidator) and the world's floor for a player's edit.
 	LastRejectedEditCount = 0;
-	if (EditValidator && !EditValidator->CanApplyEdit(WorldPos, CurrentEditSource))
+	if (!IsEditLetThrough(WorldPos, CurrentEditSource))
 	{
 		LastRejectedEditCount = 1;
 		UE_LOG(LogVoxelEdit, Verbose, TEXT("ApplyEdit at (%.0f, %.0f, %.0f) rejected by edit protection"),
@@ -434,8 +462,9 @@ int32 UVoxelEditManager::ApplyBrushEdit(const FVector& WorldPos, const FVoxelBru
 
 				// Edit-protection veto (per voxel): a brush overlapping a protected region edits
 				// only the unprotected part. Skipped voxels are counted, not errored — the UI can
-				// message "protected" from GetLastRejectedEditCount.
-				if (EditValidator && !EditValidator->CanApplyEdit(VoxelWorldPos, CurrentEditSource))
+				// message "protected" from GetLastRejectedEditCount. A player's voxel under the world's floor is
+				// refused the same way.
+				if (!IsEditLetThrough(VoxelWorldPos, CurrentEditSource))
 				{
 					++LastRejectedEditCount;
 					continue;
@@ -546,7 +575,7 @@ int32 UVoxelEditManager::ApplySetVoxelsInChunk(const FIntVector& ChunkCoord, TCo
 				++Outside;
 				continue;
 			}
-			if (EditValidator && !EditValidator->CanApplyEdit(LocalToWorldPos(ChunkCoord, Local), CurrentEditSource))
+			if (!IsEditLetThrough(LocalToWorldPos(ChunkCoord, Local), CurrentEditSource))
 			{
 				++Rejected;
 				continue;
@@ -668,11 +697,13 @@ bool UVoxelEditManager::WouldMovePreparedSet(const FIntVector& ChunkCoord, const
 	{
 		return false;
 	}
-	if (EditValidator && !EditValidator->AcceptsEveryEdit(Source))
+	// A player's set on a world with a floor is asked voxel by voxel even when the validator lets everything through.
+	const bool bFloorApplies = bHasWorldFloor && Source == EEditSource::Player;
+	if (bFloorApplies || (EditValidator && !EditValidator->AcceptsEveryEdit(Source)))
 	{
 		for (const TPair<int32, FVoxelEdit>& Pair : Prepared.Edits)
 		{
-			if (!EditValidator->CanApplyEdit(LocalToWorldPos(ChunkCoord, Pair.Value.LocalPosition), Source))
+			if (!IsEditLetThrough(LocalToWorldPos(ChunkCoord, Pair.Value.LocalPosition), Source))
 			{
 				return false;
 			}

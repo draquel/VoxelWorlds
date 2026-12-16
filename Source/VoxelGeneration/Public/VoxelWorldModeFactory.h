@@ -102,13 +102,28 @@ struct VOXELGENERATION_API FVoxelWorldModeFactory
 	static TSharedRef<IVoxelWorldMode> Create(const UVoxelWorldConfiguration& Config);
 
 	/**
+	 * How far under the lowest ground a world goes (D228), in uu: the configuration's UndergroundDepth, clamped to
+	 * 0 .. 1000 m (not finite: 0), on the infinite plane and the island meshed smooth; 0 on a planet and on a block world
+	 * (FVoxelBlockSurface::UsesBlockSurface), which ignore it. Create hands it to the world mode (SetUndergroundDepth).
+	 *
+	 * @param Config World configuration
+	 * @return The depth in uu; over 0 the world has a floor at its world mode's GetWorldBounds().MinZ
+	 */
+	static double GetUndergroundDepth(const UVoxelWorldConfiguration& Config);
+
+	/**
 	 * Fill a generation request's world-mode fields: WorldMode, WorldOrigin, the terrain params (the planet's for a
-	 * planet) and the island or planet params. Leaves every other field alone.
+	 * planet), the island or planet params, and the floor (D228): bCaveFloor where the world mode's GetUndergroundDepth()
+	 * is over 0 (GetUndergroundDepth(Config) when no mode is given), with CaveFloorZ the world mode's GetWorldBounds().MinZ;
+	 * false and 0 otherwise. Leaves every other field alone.
 	 *
 	 * @param Config World configuration
 	 * @param Request Generation request to fill
+	 * @param WorldMode The world mode made from Config (Create), whose bounds give the floor; null: a mode is made from
+	 *        Config for its bounds when the world has a floor
 	 */
-	static void FillGenerationRequest(const UVoxelWorldConfiguration& Config, FVoxelNoiseGenerationRequest& Request);
+	static void FillGenerationRequest(const UVoxelWorldConfiguration& Config, FVoxelNoiseGenerationRequest& Request,
+		const IVoxelWorldMode* WorldMode = nullptr);
 
 	/**
 	 * The world's fingerprint for saves (WM-A4, KI7; SP-G9): the world mode, the mode's shape params (island: shape,

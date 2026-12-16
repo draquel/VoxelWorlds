@@ -517,13 +517,13 @@ static FNoiseOrigins BuildNoiseOrigins(const FVoxelNoiseGenerationRequest& Reque
 
 	if (Request.bEnableCaves && Request.CaveConfiguration && Request.CaveConfiguration->bEnableCaves)
 	{
-		int32 LayerIdx = 0;
-		for (const FCaveLayerConfig& Layer : Request.CaveConfiguration->CaveLayers)
+		// Lane k is the k-th generated layer (UVoxelCaveConfiguration::GetGeneratedLayers, D243), as in
+		// BuildDensityShaderParameters
+		TArray<int32, TInlineAllocator<4>> Generated;
+		Request.CaveConfiguration->GetGeneratedLayers(Generated);
+		for (int32 LayerIdx = 0; LayerIdx < Generated.Num(); ++LayerIdx)
 		{
-			if (!Layer.bEnabled || LayerIdx >= 4)
-			{
-				continue;
-			}
+			const FCaveLayerConfig& Layer = Request.CaveConfiguration->CaveLayers[Generated[LayerIdx]];
 			// The layer's VerticalScale acts along local up on a planet (the altitude scaled), along Z on a heightmap world
 			// (FVoxelCPUNoiseGenerator::SampleCaveLayer)
 			const FVector CaveOrigin = bPlanet
@@ -538,7 +538,6 @@ static FNoiseOrigins BuildNoiseOrigins(const FVoxelNoiseGenerationRequest& Reque
 			reinterpret_cast<int32*>(&Out.Cave)[LayerIdx] = Out.Add(CaveOrigin, Field);
 			Field.Frequency = Layer.Frequency * Layer.SecondNoiseFrequencyScale;
 			Out.Add(CaveOrigin, Field);
-			++LayerIdx;
 		}
 	}
 
@@ -812,13 +811,12 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 		if (CaveConfig->bEnableCaves && CaveConfig->HasEnabledLayers())
 		{
 			Parameters->CaveEnabled = 1;
-			int32 LayerIdx = 0;
-			for (const FCaveLayerConfig& Layer : CaveConfig->CaveLayers)
+			// Lane k is the k-th generated layer (UVoxelCaveConfiguration::GetGeneratedLayers, D243), as in BuildNoiseOrigins
+			TArray<int32, TInlineAllocator<4>> Generated;
+			CaveConfig->GetGeneratedLayers(Generated);
+			for (int32 LayerIdx = 0; LayerIdx < Generated.Num(); ++LayerIdx)
 			{
-				if (!Layer.bEnabled || LayerIdx >= VOXELGEN_MAX_GPU_CAVE_LAYERS)
-				{
-					continue;
-				}
+				const FCaveLayerConfig& Layer = CaveConfig->CaveLayers[Generated[LayerIdx]];
 				// Pack into vector components: [0]=X, [1]=Y, [2]=Z, [3]=W
 				reinterpret_cast<int32*>(&Parameters->CaveLayerType)[LayerIdx] = static_cast<int32>(Layer.CaveType);
 				reinterpret_cast<int32*>(&Parameters->CaveLayerSeed)[LayerIdx] = Request.NoiseParams.Seed + Layer.SeedOffset;
@@ -835,9 +833,8 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 				reinterpret_cast<float*>(&Parameters->CaveLayerMaxDepth)[LayerIdx] = Layer.MaxDepth;
 				reinterpret_cast<float*>(&Parameters->CaveLayerDepthFadeWidth)[LayerIdx] = Layer.DepthFadeWidth;
 				reinterpret_cast<float*>(&Parameters->CaveLayerVerticalScale)[LayerIdx] = Layer.VerticalScale;
-				++LayerIdx;
 			}
-			Parameters->CaveLayerCount = LayerIdx;
+			Parameters->CaveLayerCount = Generated.Num();
 		}
 	}
 
@@ -1060,14 +1057,21 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	// the CPU's CalculateCaveDensity does (GpuCaveCarve).
 	TArray<FVector4f> CaveOverrideData;
 	Parameters->CaveUnderwaterMinDepth = 0.0f;
+	Parameters->CaveOverridesOnlyDeepen = 0;
 	if (Request.bEnableCaves && Request.CaveConfiguration)
 	{
 		Parameters->CaveUnderwaterMinDepth = Request.CaveConfiguration->UnderwaterMinDepth;
+		// An override only raises a layer's own minimum depth (D244)
+		Parameters->CaveOverridesOnlyDeepen = Request.CaveConfiguration->bOverridesOnlyDeepen ? 1 : 0;
 		for (const FBiomeCaveOverride& Override : Request.CaveConfiguration->BiomeOverrides)
 		{
 			CaveOverrideData.Add(FVector4f(static_cast<float>(Override.BiomeID), Override.CaveScale, Override.MinDepthOverride, 0.0f));
 		}
 	}
+	// The world's floor (D228): its Z less the chunk origin's, formed in double as the CPU generator forms it, so the
+	// caves and the tubes fade out over the same voxels (GpuCaveFloorFade)
+	Parameters->CaveFloorEnabled = Request.bCaveFloor ? 1 : 0;
+	Parameters->CaveFloorOffsetZ = Request.bCaveFloor ? static_cast<float>(Request.CaveFloorZ - Request.GetChunkWorldPosition().Z) : 0.0f;
 	Parameters->CaveBiomeOverrideCount = CaveOverrideData.Num();
 	Parameters->CaveBiomeOverrideData = CreateFloat4StructuredSRV(GraphBuilder, CaveOverrideData, TEXT("VoxelCaveBiomeOverrideData"));
 

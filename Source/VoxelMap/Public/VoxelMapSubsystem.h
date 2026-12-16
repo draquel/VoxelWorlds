@@ -200,6 +200,15 @@ public:
 	FVoxelWorldBounds GetWorldBounds() const { return CachedWorldBounds; }
 
 	/**
+	 * The lowest world Z a heightmap world's elevation and depth shading spans (the tile frame's MinAltitude): the lowest
+	 * ground, IVoxelWorldMode::GetSurfaceMinZ, so a world's underground depth (D228) does not move the map's colours.
+	 *
+	 * @param WorldMode The world's mode
+	 * @return The shading's lowest world Z
+	 */
+	static float GetHeightmapShadingMinZ(const IVoxelWorldMode& WorldMode);
+
+	/**
 	 * Every explored tile's coordinate (a planet's atlas coordinate; a chunk column). O(explored): tests and diagnostics.
 	 * @param OutTiles Receives the tiles (emptied first)
 	 */

@@ -45,6 +45,9 @@ public:
 	 * @param bIsUnderwater Whether the surface column is submerged (suppresses caves per config).
 	 * @param ReliefAmplitude The column's 3D relief amplitude in uu (FVoxelSurfaceQuery::GetReliefColumnAmplitude); 0 = no relief there
 	 * @param Relief        The world's relief parameters (IVoxelWorldMode::GetRelief3D); null = no relief. Read only where ReliefAmplitude is over 0
+	 * @param FloorZ        The world's floor, world Z (IVoxelWorldMode::GetWorldBounds().MinZ where its GetUndergroundDepth() is
+	 *                      over 0; D228): the carve fades out over the VOXELGEN_CAVE_FLOOR_FADE_VOXELS voxels above it and is
+	 *                      0 at and under it, as generation carves. Null = no floor
 	 * @return Carve density in [0,1].
 	 */
 	static float SampleCaveDensityAt(
@@ -56,5 +59,6 @@ public:
 		int32 WorldSeed,
 		bool bIsUnderwater = false,
 		float ReliefAmplitude = 0.0f,
-		const FVoxelRelief3DParams* Relief = nullptr);
+		const FVoxelRelief3DParams* Relief = nullptr,
+		const double* FloorZ = nullptr);
 };

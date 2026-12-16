@@ -13,6 +13,8 @@
 #include "VoxelNoiseTypes.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelBiomeConfiguration.h"
+#include "VoxelCaveConfiguration.h"
+#include "VoxelBlockSurface.h"
 
 FWorldModeTerrainParams FVoxelWorldModeFactory::MakeTerrainParams(const UVoxelWorldConfiguration& Config)
 {
@@ -53,20 +55,28 @@ FSphericalPlanetParams FVoxelWorldModeFactory::MakePlanetParams(const UVoxelWorl
 	return Params;
 }
 
-TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConfiguration& Config)
+/**
+ * The world mode of a configuration (FVoxelWorldModeFactory::Create's body). For the bounds alone (bForBounds) the valley
+ * network, which the bounds do not read, is not made and a clamped relief is not warned of: FillGenerationRequest asks
+ * such a mode for the floor of a request built without a world mode.
+ * @param Config World configuration
+ * @param bForBounds Whether only the mode's bounds are read
+ * @return A new world mode of the config's WorldMode (InfinitePlane for an unknown mode)
+ */
+static TSharedRef<IVoxelWorldMode> MakeFactoryWorldMode(const UVoxelWorldConfiguration& Config, bool bForBounds)
 {
 	TSharedPtr<IVoxelWorldMode> Mode;
 	switch (Config.WorldMode)
 	{
 	case EWorldMode::IslandBowl:
-		Mode = MakeShared<FIslandBowlWorldMode>(MakeTerrainParams(Config), MakeIslandParams(Config));
+		Mode = MakeShared<FIslandBowlWorldMode>(FVoxelWorldModeFactory::MakeTerrainParams(Config), FVoxelWorldModeFactory::MakeIslandParams(Config));
 		break;
 	case EWorldMode::SphericalPlanet:
-		Mode = MakeShared<FSphericalPlanetWorldMode>(MakePlanetTerrainParams(Config), MakePlanetParams(Config));
+		Mode = MakeShared<FSphericalPlanetWorldMode>(FVoxelWorldModeFactory::MakePlanetTerrainParams(Config), FVoxelWorldModeFactory::MakePlanetParams(Config));
 		break;
 	case EWorldMode::InfinitePlane:
 	default:
-		Mode = MakeShared<FInfinitePlaneWorldMode>(MakeTerrainParams(Config));
+		Mode = MakeShared<FInfinitePlaneWorldMode>(FVoxelWorldModeFactory::MakeTerrainParams(Config));
 		break;
 	}
 
@@ -76,7 +86,10 @@ TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConf
 	Mode->SetBiomeContext(Config.BiomeConfiguration);
 	// The world's valleys (the valleys plan, D176): a network of its own per mode, a pure function of the
 	// configuration, so every mode made from one configuration carves the same valleys
-	Mode->SetValleyNetwork(FVoxelValleyNetwork::Create(Config));
+	if (!bForBounds)
+	{
+		Mode->SetValleyNetwork(FVoxelValleyNetwork::Create(Config));
+	}
 	// The terrain shape (the terrain variety plan, D220): the steep-face density, on the plane and the island with
 	// smooth meshing only
 	Mode->SetSlopeCorrectedDensity(FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config));
@@ -84,13 +97,39 @@ TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConf
 	// FillGenerationRequest resolves the same parameters for every chunk and stays silent.
 	bool bAmplitudeClamped = false;
 	Mode->SetRelief3D(FVoxelRelief3D::MakeParams(Config, &bAmplitudeClamped));
-	if (bAmplitudeClamped)
+	if (bAmplitudeClamped && !bForBounds)
 	{
 		UE_LOG(LogVoxelGeneration, Warning, TEXT("The 3D relief's reach (amplitude %.0f, bias %.2f) is over %.0f voxels: the amplitude is clamped to %.0f uu"),
 			Config.TerrainShapeConfiguration->Settings.Relief3D.Amplitude, Config.TerrainShapeConfiguration->Settings.Relief3D.Bias,
 			VOXELGEN_RELIEF_MAX_REACH_VOXELS, FVoxelRelief3D::MakeParams(Config).Amplitude);
 	}
+	// The underground depth (D228): the plane and the island meshed smooth lower their bounds by it; 0 elsewhere
+	Mode->SetUndergroundDepth(FVoxelWorldModeFactory::GetUndergroundDepth(Config));
 	return Mode.ToSharedRef();
+}
+
+TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConfiguration& Config)
+{
+	return MakeFactoryWorldMode(Config, false);
+}
+
+namespace VoxelWorldModeFactoryPrivate
+{
+	/** The configuration's underground depth in metres, clamped to 0 .. 1000 (not finite: 0); 0 where the world ignores it */
+	double GetSanitizedUndergroundMetres(const UVoxelWorldConfiguration& Config)
+	{
+		if (Config.WorldMode == EWorldMode::SphericalPlanet || FVoxelBlockSurface::UsesBlockSurface(Config)
+			|| !FMath::IsFinite(Config.UndergroundDepth))
+		{
+			return 0.0;
+		}
+		return FMath::Clamp(static_cast<double>(Config.UndergroundDepth), 0.0, 1000.0);
+	}
+}
+
+double FVoxelWorldModeFactory::GetUndergroundDepth(const UVoxelWorldConfiguration& Config)
+{
+	return VoxelWorldModeFactoryPrivate::GetSanitizedUndergroundMetres(Config) * 100.0;
 }
 
 namespace VoxelWorldModeFactoryPrivate
@@ -206,6 +245,21 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 	{
 		Params.Add(Entrances);
 	}
+	// Overrides that only deepen a cave layer (the terrain variety plan's D244): a world whose caves are on and whose cave
+	// configuration has the flag opens its caves deeper under a shallow override, so a save made without it is refused.
+	// A world with the flag off, or with caves off, has no term.
+	if (Config.bEnableCaves && Config.CaveConfiguration && Config.CaveConfiguration->bEnableCaves
+		&& Config.CaveConfiguration->bOverridesOnlyDeepen)
+	{
+		Params.Add(TEXT("CaveOverridesDeepen=1"));
+	}
+	// The underground depth (D228): a world whose bounds and caves go deeper under the ground has other voxels and
+	// another floor for its edits, so a save made without it, or with another depth, is refused. A world at a depth of
+	// 0, a planet and a block world have no term.
+	if (GetUndergroundDepth(Config) > 0.0)
+	{
+		Params.Add(TEXT("UndergroundDepth=") + Num(GetSanitizedUndergroundMetres(Config)));
+	}
 
 	FVoxelWorldFingerprint Fingerprint;
 	Fingerprint.WorldMode = Config.WorldMode;
@@ -214,7 +268,8 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 	return Fingerprint;
 }
 
-void FVoxelWorldModeFactory::FillGenerationRequest(const UVoxelWorldConfiguration& Config, FVoxelNoiseGenerationRequest& Request)
+void FVoxelWorldModeFactory::FillGenerationRequest(const UVoxelWorldConfiguration& Config, FVoxelNoiseGenerationRequest& Request,
+	const IVoxelWorldMode* WorldMode)
 {
 	Request.WorldMode = Config.WorldMode;
 	Request.WorldOrigin = Config.WorldOrigin;
@@ -234,5 +289,16 @@ void FVoxelWorldModeFactory::FillGenerationRequest(const UVoxelWorldConfiguratio
 	if (bPlanet)
 	{
 		Request.SphericalPlanetParams = MakePlanetParams(Config);
+	}
+
+	// The floor (D228): where the world goes an underground depth under its lowest ground, the caves end above its world
+	// mode's GetWorldBounds().MinZ. The caller's world mode when it has one (the chunk manager's): whether there is a floor
+	// and where both come from that mode, so a request never mixes the live configuration with the mode's snapshot. Without
+	// one, the configuration says whether there is a floor and a mode made for its bounds alone says where.
+	Request.bCaveFloor = WorldMode ? WorldMode->GetUndergroundDepth() > 0.0 : GetUndergroundDepth(Config) > 0.0;
+	Request.CaveFloorZ = 0.0;
+	if (Request.bCaveFloor)
+	{
+		Request.CaveFloorZ = WorldMode ? WorldMode->GetFloorZ() : MakeFactoryWorldMode(Config, true)->GetFloorZ();
 	}
 }

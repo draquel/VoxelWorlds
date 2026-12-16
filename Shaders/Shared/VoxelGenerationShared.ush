@@ -50,6 +50,10 @@
 // The most cave layers the density shader takes (one int4 / float4 per layer parameter).
 #define VOXELGEN_MAX_GPU_CAVE_LAYERS 4
 
+// The voxels over a world's floor in which the caves fade out (D228): a voxel's cave carve, and a cave entrance tube's,
+// is multiplied by smoothstep(0, 1, its voxels over the floor / this); 0 at and under the floor, 1 from this many voxels up.
+#define VOXELGEN_CAVE_FLOOR_FADE_VOXELS 8
+
 // ==================== The curve tables (FVoxelCurveBake, TerrainRegions.ush) ====================
 
 // Samples in a fine curve table, evenly spaced over [-1, 1] (sample i at -1 + 2 i / (N - 1)).

@@ -1,6 +1,7 @@
 # LOD System Architecture
 
-> State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5), with the vertical window under the ground of the terrain variety plan's T5c
+> (2026-12-16). Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelLOD
 **Dependencies**: VoxelCore
@@ -204,7 +205,8 @@ of layers (`FDistanceBandLODStrategy::GetColumnLayerRange`):
 |------|--------|-------|
 | Surface slab | The world mode's surface over the column's footprint (`IVoxelWorldMode::GetSurfaceRange`, five height samples), ± 1.5 chunks, extended up to the water plane | Every column within the horizon, at every distance |
 | Near window | The viewer's own layer ± 2 (`NearLayers`) | Columns within band 0's `MaxDistance` + two chunk widths, horizontally (`GetNearLayersRadius`: 16,600 uu on the demo) |
-| Height bounds | Both parts are clipped to the world mode's `GetTerrainHeightBounds` ± one chunk | Everywhere |
+| Column above | The near window raised to the slab's bottom where the viewer is under it (Load window) | The viewer's column and the eight about it (`ColumnAboveRadiusChunks`, 1) |
+| Height bounds | Both parts are clipped to the world mode's `GetWorldBounds` Z range ± one chunk | Everywhere |
 
 So every column streams its own ground whatever the viewer's altitude: a viewer flying 7,200 uu up or a camera
 48,000 uu up keeps the terrain below it, and the viewer's altitude only adds layers near it (caves, dungeons, digging
@@ -223,8 +225,28 @@ InfinitePlane beyond band 0 only: a viewer above layer 0 lost the ground below i
 of every column (KI5). A planet streams by chunk with the same rules on a sphere (each chunk's surface slab, the
 viewer's altitude ± 2 chunks near it, the horizon along the ground; spherical Phase 6, WM-BP8), below.
 
-**Height Range Calculation**: `IVoxelWorldMode::GetTerrainHeightBounds` (the full noise amplitude and continentalness;
-for an island, also the floor beyond its edge), plus one chunk of buffer on each side.
+**Height Range Calculation**: the world mode's `GetWorldBounds` Z range (the terrain's height bounds with the full
+noise amplitude and continentalness, for an island also the seabed beyond its edge, the 3D relief's reach, and an
+underground depth under the lowest ground), plus one chunk of buffer on each side.
+
+**Under the ground** (the terrain variety plan's T5c, D228; `WORLD_MODES.md`, "The underground depth"). A world's
+underground depth lowers `GetWorldBounds().MinZ`, so the clip follows it with no change to the strategy: a viewer deep
+under the ground holds their own layer and the two either side of it. On the plan's candidate world, the spike's viewer
+350 m down holds their own layer from a depth of 200 m, and a viewer on the surface has the same window at every depth
+(`LOD.VerticalWindow.Floor`). The point measured, Z -36112, is 1.1 m under the 200 m world's floor of -36000, and its
+chunk still holds that floor; at 0 and 100 m the point lies under the world's bound by more than a chunk, and its layer
+is not loaded.
+
+The near window alone left a gap over a viewer deep under the slab: the layers between the near layers' top and the
+slab's bottom were held only where a descent had left them, and a tall run of air over a viewer who arrived by a
+teleport ended at the near layers' top, open to the sky. So in the viewer's column and the eight about it
+(`ColumnAboveRadiusChunks`) the Load window's near layers run up to the slab's bottom when the viewer is under it
+(`GetColumnLayerRange`); the Keep window already holds the whole height there. This holds on every heightmap world, at
+any depth, and never on a planet; a viewer whose nine columns have no gap has the window it had before. At the spike's
+point it adds 18 chunks and 21.5 MB (1278 chunks, 457.0 MB); at the foot of a run of air 221 m tall, 31 chunks
+(`LOD.VerticalWindow.ColumnAbove`, `.ColumnAboveWithoutFloor`). A cavern wider than the nine columns (144 m on the
+demo's chunks) could still meet unloaded rock at its sides; such a cavern was not searched for. `voxel.Stream.ViewerLayers` logs the loaded
+chunks of the nine columns by layer.
 
 ### Island Boundary Culling (Island/Bowl Mode)
 

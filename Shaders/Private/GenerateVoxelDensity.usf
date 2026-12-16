@@ -230,6 +230,14 @@ float PlanetAnchorAltitude;   // that distance minus PlanetRadius, formed in dou
 // as FVoxelCPUNoiseGenerator::CalculateCaveDensity does. CaveBiomeOverrideData: 1 float4 per override,
 // [BiomeID, CaveScale, MinDepthOverride, 0] in the cave configuration's order (the first match wins).
 float CaveUnderwaterMinDepth;
+// The cave configuration's bOverridesOnlyDeepen (D244): 1, a minimum-depth override only raises a layer's own MinDepth;
+// 0, it replaces it (UVoxelCaveConfiguration::CombineMinDepth).
+int CaveOverridesOnlyDeepen;
+// The world's floor (D228): CaveFloorEnabled 1 where the request has one; CaveFloorOffsetZ the floor's Z less the chunk
+// origin's Z. The caves and the cave entrance tubes fade out over the VOXELGEN_CAVE_FLOOR_FADE_VOXELS voxels above it and
+// carve nothing at or under it (GpuCaveFloorFade, the CPU's FVoxelCPUNoiseGenerator::GetCaveFloorFade).
+int CaveFloorEnabled;
+float CaveFloorOffsetZ;
 int CaveBiomeOverrideCount;
 StructuredBuffer<float4> CaveBiomeOverrideData;
 
@@ -419,6 +427,34 @@ void GpuCaveBiomeOverride(uint BiomeID, out float OutCaveScale, out float OutMin
     }
 }
 
+// A voxel's height over the floor when the world has none: over every fade, so nothing changes (the planet's calls).
+#define VOXELGEN_CAVE_NO_FLOOR 1.0e30f
+
+/**
+ * The caves' factor over a world's floor (D228; the CPU's FVoxelCPUNoiseGenerator::GetCaveFloorFade):
+ * smoothstep(0, 1, VoxelsAboveFloor / VOXELGEN_CAVE_FLOOR_FADE_VOXELS), 0 at and under the floor.
+ *
+ * @param VoxelsAboveFloor The voxel's height over the floor, in voxels
+ * @return The factor in [0, 1]
+ */
+float GpuCaveFloorFade(float VoxelsAboveFloor)
+{
+    return smoothstep(0.0f, 1.0f, VoxelsAboveFloor / VOXELGEN_CAVE_FLOOR_FADE_VOXELS);
+}
+
+/**
+ * A heightmap voxel's height over the world's floor, in voxels (D228): (its offset's Z - CaveFloorOffsetZ) / V, as the CPU
+ * generator forms it; VOXELGEN_CAVE_NO_FLOOR without a floor.
+ *
+ * @param VoxelOffsetZ The voxel's Z offset from the chunk's origin
+ * @param VoxelSize The voxel size the depth is measured with
+ * @return The height in voxels
+ */
+float GpuVoxelsAboveFloor(float VoxelOffsetZ, float VoxelSize)
+{
+    return (CaveFloorEnabled != 0) ? (VoxelOffsetZ - CaveFloorOffsetZ) / VoxelSize : VOXELGEN_CAVE_NO_FLOOR;
+}
+
 /**
  * FVoxelCPUNoiseGenerator::CalculateCaveDensity, in every world mode: the biome's cave scale and minimum-depth override,
  * the underwater minimum depth when the column's terrain is under the sea, each layer's depth window and fades, the
@@ -434,11 +470,19 @@ void GpuCaveBiomeOverride(uint BiomeID, out float OutCaveScale, out float OutMin
  *        WorldMode test inlined (and, on FXC, ran) both layer samplers at every call (F2.13)
  * @param MinDepthUnderLines The shallowest depth (voxels) the conditioning lines over the column let a cave open at
  *        (ConditioningLineSurface.MinCaveDepth): each layer's minimum depth is at least this; 0: the layers' own
+ * @param VoxelsAboveFloor The voxel's height over the world's floor in voxels (GpuVoxelsAboveFloor; D228): the carve,
+ *        after the biome's scale and before the clamp, is multiplied by GpuCaveFloorFade of it. VOXELGEN_CAVE_NO_FLOOR: none
  * @return Carve density [0, 1]
  */
 float GpuCaveCarve(float3 VoxelOffset, PlanetVoxelFrame Planet, float DepthBelowSurface, uint BiomeID, bool bUnderwater, bool bPlanetFrame,
-    float MinDepthUnderLines)
+    float MinDepthUnderLines, float VoxelsAboveFloor)
 {
+    // At and under the world's floor no cave carves (D228): the floor's fade is 0 there, so no layer is sampled
+    if (VoxelsAboveFloor <= 0.0f)
+    {
+        return 0.0f;
+    }
+
     float BiomeCaveScale;
     float MinDepthOverride;
     GpuCaveBiomeOverride(BiomeID, BiomeCaveScale, MinDepthOverride);
@@ -459,7 +503,11 @@ float GpuCaveCarve(float3 VoxelOffset, PlanetVoxelFrame Planet, float DepthBelow
     {
         const float FadeWidth = CaveLayerDepthFadeWidth[ci];
         const float MaxDepth = CaveLayerMaxDepth[ci];
-        float EffectiveMinDepth = (MinDepthOverride >= 0.0f) ? MinDepthOverride : CaveLayerMinDepth[ci];
+        // The layer's own minimum depth, replaced by the override or (overrides only deepen) raised to it
+        // (UVoxelCaveConfiguration::CombineMinDepth, D244).
+        float EffectiveMinDepth = (MinDepthOverride >= 0.0f)
+            ? ((CaveOverridesOnlyDeepen != 0) ? max(MinDepthOverride, CaveLayerMinDepth[ci]) : MinDepthOverride)
+            : CaveLayerMinDepth[ci];
         // Under a conditioning line no cave opens above the line's minimum depth: it only ever deepens the layer's.
         if (MinDepthUnderLines > 0.0f)
         {
@@ -501,7 +549,14 @@ float GpuCaveCarve(float3 VoxelOffset, PlanetVoxelFrame Planet, float DepthBelow
         MaxCarveDensity = max(MaxCarveDensity, LayerCarve);
     }
 
-    return clamp(MaxCarveDensity * BiomeCaveScale, 0.0f, 1.0f);
+    // The biome's scale, then the fade over the world's floor (D228; exactly 1 from VOXELGEN_CAVE_FLOOR_FADE_VOXELS up,
+    // where the carve is left as it is)
+    float Carve = MaxCarveDensity * BiomeCaveScale;
+    if (VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS)
+    {
+        Carve *= GpuCaveFloorFade(VoxelsAboveFloor);
+    }
+    return clamp(Carve, 0.0f, 1.0f);
 }
 
 /** Carve a cave out of a solid voxel's density (the CPU's "density - carve * 255", clamped). */
@@ -953,9 +1008,11 @@ void MainCS(
         const bool bUnderwaterColumn = bColumnWater && (TerrainHeight < ColumnWaterLevel);
         uint PreCaveDensity = Density;
         float CaveCarve = 0.0f;
+        // The voxel's height over the world's floor (D228), for the caves and the tube
+        const float VoxelsAboveFloor = GpuVoxelsAboveFloor(VoxelOffset.z, EffectiveVoxelSize);
         if (CaveEnabled != 0 && Density >= 127u && CaveDepth > 0.0f)
         {
-            CaveCarve = GpuCaveCarve(VoxelOffset, (PlanetVoxelFrame)0, CaveDepth, BiomeID, bUnderwaterColumn, false, ColumnMinCaveDepth);
+            CaveCarve = GpuCaveCarve(VoxelOffset, (PlanetVoxelFrame)0, CaveDepth, BiomeID, bUnderwaterColumn, false, ColumnMinCaveDepth, VoxelsAboveFloor);
             Density = ApplyCaveCarve(Density, CaveCarve);
         }
 
@@ -1024,14 +1081,22 @@ void MainCS(
         // The tube's carve (the CPU's VoxelCaveEntranceCarve::Apply), after the caves and the material and before the
         // flags: a voxel solid before the caves and air after the tube carries the cave and underground flags as a cave's
         // does. Then the voxels still solid within 1.5 voxels of the tube take the cave wall material, with no minimum
-        // depth (the lip is at the surface). P is the voxel's offset from the chunk's origin, as the CPU's.
+        // depth (the lip is at the surface). P is the voxel's offset from the chunk's origin, as the CPU's. Over a world's
+        // floor the tube fades toward solid as the caves do and is not there at or under it (D228; the CPU's
+        // VoxelCaveEntranceCarve::Apply with the floor's fade).
         [branch]
         if (CaveEntranceSegmentCount > 0)
         {
             const float EntranceDistance = GpuCaveEntranceDistance(VoxelOffset);
-            if (EntranceDistance < 2.0f * EffectiveVoxelSize)
+            const float EntranceFloorFade = (VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS) ? GpuCaveFloorFade(VoxelsAboveFloor) : 1.0f;
+            if (EntranceDistance < 2.0f * EffectiveVoxelSize && EntranceFloorFade > 0.0f)
             {
-                Density = min(Density, SignedDistanceToDensity(EntranceDistance, EffectiveVoxelSize));
+                uint Tube = SignedDistanceToDensity(EntranceDistance, EffectiveVoxelSize);
+                if (EntranceFloorFade < 1.0f)
+                {
+                    Tube = (uint)(255.0f - (255.0f - float(Tube)) * EntranceFloorFade);
+                }
+                Density = min(Density, Tube);
                 if (CaveWallOverrideEnabled != 0 && Density >= 127u && EntranceDistance < 1.5f * EffectiveVoxelSize)
                 {
                     MaterialID = CaveWallMaterialID;

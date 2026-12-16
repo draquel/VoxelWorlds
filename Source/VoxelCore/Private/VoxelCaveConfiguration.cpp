@@ -2,6 +2,13 @@
 
 #include "VoxelCaveConfiguration.h"
 
+#if WITH_EDITOR
+#include "Misc/DataValidation.h"
+#endif
+
+// The generated layers' inline allocator is the limit: the shader packs one lane of an int4 / float4 a layer
+static_assert(VOXELGEN_MAX_GPU_CAVE_LAYERS == 4, "GetGeneratedLayers holds the generated layers in a TInlineAllocator<4>");
+
 UVoxelCaveConfiguration::UVoxelCaveConfiguration()
 {
 	InitializeDefaults();
@@ -94,8 +101,13 @@ bool UVoxelCaveConfiguration::HasEnabledLayers() const
 	return false;
 }
 
-bool UVoxelCaveConfiguration::AnyLayerReachesDepth(float DepthBelowSurface) const
+float UVoxelCaveConfiguration::GetLowestMinDepth(const FCaveLayerConfig& Layer) const
 {
+	// With the flag on an override only raises the layer's own minimum, so that is the least (D244)
+	if (bOverridesOnlyDeepen)
+	{
+		return Layer.MinDepth;
+	}
 	float ShallowestOverride = UnderwaterMinDepth > 0.0f ? UnderwaterMinDepth : TNumericLimits<float>::Max();
 	for (const FBiomeCaveOverride& Override : BiomeOverrides)
 	{
@@ -104,13 +116,17 @@ bool UVoxelCaveConfiguration::AnyLayerReachesDepth(float DepthBelowSurface) cons
 			ShallowestOverride = FMath::Min(ShallowestOverride, Override.MinDepthOverride);
 		}
 	}
-	for (const FCaveLayerConfig& Layer : CaveLayers)
+	return FMath::Min(Layer.MinDepth, ShallowestOverride);
+}
+
+bool UVoxelCaveConfiguration::AnyLayerReachesDepth(float DepthBelowSurface) const
+{
+	TArray<int32, TInlineAllocator<4>> Generated;
+	GetGeneratedLayers(Generated);
+	for (const int32 LayerIndex : Generated)
 	{
-		if (!Layer.bEnabled)
-		{
-			continue;
-		}
-		const float MinDepth = FMath::Min(Layer.MinDepth, ShallowestOverride);
+		const FCaveLayerConfig& Layer = CaveLayers[LayerIndex];
+		const float MinDepth = GetLowestMinDepth(Layer);
 		if (DepthBelowSurface < MinDepth - Layer.DepthFadeWidth)
 		{
 			continue;
@@ -123,6 +139,74 @@ bool UVoxelCaveConfiguration::AnyLayerReachesDepth(float DepthBelowSurface) cons
 	}
 	return false;
 }
+
+void UVoxelCaveConfiguration::GetGeneratedLayers(TArray<int32, TInlineAllocator<4>>& OutGenerated, TArray<int32>* OutLeftOut) const
+{
+	OutGenerated.Reset();
+	if (OutLeftOut)
+	{
+		OutLeftOut->Reset();
+	}
+	for (int32 LayerIndex = 0; LayerIndex < CaveLayers.Num(); ++LayerIndex)
+	{
+		if (!CaveLayers[LayerIndex].bEnabled)
+		{
+			continue;
+		}
+		if (OutGenerated.Num() < VOXELGEN_MAX_GPU_CAVE_LAYERS)
+		{
+			OutGenerated.Add(LayerIndex);
+		}
+		else if (OutLeftOut)
+		{
+			OutLeftOut->Add(LayerIndex);
+		}
+		else
+		{
+			return;
+		}
+	}
+}
+
+FString UVoxelCaveConfiguration::DescribeLayersOverLimit() const
+{
+	TArray<int32, TInlineAllocator<4>> Generated;
+	TArray<int32> LeftOut;
+	GetGeneratedLayers(Generated, &LeftOut);
+	if (LeftOut.Num() == 0)
+	{
+		return FString();
+	}
+	auto Join = [](const auto& Indices)
+	{
+		FString Out;
+		for (const int32 Index : Indices)
+		{
+			Out += Out.IsEmpty() ? FString::FromInt(Index) : FString::Printf(TEXT(", %d"), Index);
+		}
+		return Out;
+	};
+	return FString::Printf(
+		TEXT("the cave configuration %s enables %d cave layers, but a world generates at most %d: it generates layers %s and leaves out %s %s"),
+		*GetName(), Generated.Num() + LeftOut.Num(), VOXELGEN_MAX_GPU_CAVE_LAYERS, *Join(Generated),
+		LeftOut.Num() > 1 ? TEXT("layers") : TEXT("layer"), *Join(LeftOut));
+}
+
+#if WITH_EDITOR
+EDataValidationResult UVoxelCaveConfiguration::IsDataValid(FDataValidationContext& Context) const
+{
+	EDataValidationResult Result = CombineDataValidationResults(Super::IsDataValid(Context), EDataValidationResult::Valid);
+
+	const FString OverLimit = DescribeLayersOverLimit();
+	if (!OverLimit.IsEmpty())
+	{
+		Context.AddError(FText::FromString(OverLimit));
+		Result = EDataValidationResult::Invalid;
+	}
+
+	return Result;
+}
+#endif
 
 FVoxelCaveEntranceSettings FVoxelCaveEntranceSettings::Sanitized(float VoxelSize) const
 {

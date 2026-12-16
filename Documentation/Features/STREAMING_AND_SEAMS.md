@@ -1,7 +1,7 @@
 # Streaming and Seams
 
 > State as of 2026-11-02 (code review CR5), with later changes dated where they are described (a chunk held for its cave
-> entrance cells: 2026-12-15). Terms: `Documentation/GLOSSARY.md`.
+> entrance cells: 2026-12-15; a viewer under the ground: 2026-12-16). Terms: `Documentation/GLOSSARY.md`.
 
 How `UVoxelChunkManager` (module `VoxelStreaming`) takes a chunk from the LOD strategy's request to a drawn mesh with
 collision, and back out; how the boundaries between chunks are meshed; and how workers read voxels. The voxel window
@@ -213,6 +213,16 @@ buckets with no tracked owner, async jobs past the stuck threshold; it also repo
 time this session. After streaming settles every count is 0 (`findings=0`); non-zero counts right after a teleport
 are expected. `GetResidencySnapshot` (`FVoxelResidencySnapshot`) gives the chunks per LOD and layer and the window's
 reach for `vox.World` and the bench.
+
+**A viewer under the ground** (the terrain variety plan's T5c, 2026-12-16). On a heightmap world the window clips to
+the world's bounds, which an underground depth lowers (`WORLD_MODES.md`, "The underground depth"), and in the viewer's
+column and the eight about it the near layers run up to the surface slab where the viewer is under it (`LOD_SYSTEM.md`,
+"The Vertical Window"). `GetViewerLayerCensus` (`FViewerLayerCensus`, `voxel.Stream.ViewerLayers`) counts what is
+there: the nine columns' loaded and tracked chunks by layer offset from -4 to +8 about the viewer's, their LODs, the
+loaded and tracked totals and the memory. On the plan's candidate world, the spike's point 350 m down at a depth of 200 m
+holds every layer from -1 to +8 in all nine columns (1278 chunks, 457.0 MB); before the column rule a teleport there
+held nothing at +3 and +4. The game module's landing hold, a QA tool's (armed when debug flight stops), waits under
+the ground for the chunk of the first generated ground under the pawn's feet, not for the column's surface chunk.
 
 ## Seams
 
@@ -666,6 +676,7 @@ far compression, §3.7 collision, §3.8 editing). The ones for this system:
 | Command | Shows |
 |---|---|
 | `voxel.Stream.AuditResidency` | residency findings (0 = healthy) |
+| `voxel.Stream.ViewerLayers` | the streaming viewer's nine columns by layer: loaded, tracked, LODs; totals and memory |
 | `voxel.World.Stats`, `vox.World` | the manager's stats; the window's reach and the cut-over |
 | `voxel.World.Viewers` | every world's streaming viewer, a server's further viewers and their ground windows |
 | `voxel.Stream.GroundWindows 0\|1` | 0: the first player only, as before G217 (a comparison) |
