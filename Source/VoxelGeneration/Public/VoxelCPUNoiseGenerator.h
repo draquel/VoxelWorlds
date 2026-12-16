@@ -13,6 +13,47 @@ struct FSphericalPlanetParams;
 struct FVoxelChunkWaterColumns;
 class UVoxelCaveConfiguration;
 struct FCaveLayerConfig;
+struct FVoxelColumnHeights;
+
+/**
+ * The cave layers a heightmap chunk skips (the chunk skip): the generated layers (UVoxelCaveConfiguration::GetGeneratedLayers)
+ * that cannot add anything to any voxel of the chunk, worked out once before the CPU generator's voxel loop from the
+ * chunk's column heights, its voxels' Z range and its columns' relief amplitudes. A layer L of fade F is skipped when
+ * DepthMax < Elow - F - 1, or L.MaxDepth > 0 and DepthMin > L.MaxDepth + F + 1, where Elow is the least minimum depth the
+ * layer can take at any voxel (UVoxelCaveConfiguration::GetLowestMinDepth): one voxel of margin either side. A chunk that
+ * skips every generated layer makes no cave call. The skip changes no byte (voxel.Gen.CaveLayerSkip 0 turns it off).
+ */
+struct VOXELGENERATION_API FVoxelCaveLayerSkip
+{
+	/** Bit k: the k-th generated layer cannot reach any voxel of the chunk */
+	uint8 SkippedLayers = 0;
+
+	/** The number of generated layers (at most VOXELGEN_MAX_GPU_CAVE_LAYERS) */
+	int32 GeneratedLayers = 0;
+
+	/** A bound under the least depth (voxels) the caves read at a voxel of the chunk: the least column height less the
+	 *  chunk's highest voxel Z, over the voxel size, less the greatest relief shift of a column (FVoxelRelief3D::CaveDepthVoxels) */
+	float DepthMin = 0.0f;
+
+	/** A bound over the greatest depth (voxels) the caves read at a voxel of the chunk: the greatest column height less the
+	 *  chunk's lowest voxel Z, over the voxel size (less the least relief shift where that is under 0) */
+	float DepthMax = 0.0f;
+
+	/** @return Whether every generated layer is skipped (true with no generated layer): the chunk makes no cave call */
+	bool SkipsEveryLayer() const
+	{
+		return SkippedLayers == static_cast<uint8>((1u << GeneratedLayers) - 1u);
+	}
+
+	/**
+	 * The chunk skip of a heightmap chunk from its columns.
+	 * @param Request The chunk's request (its cave configuration, its Z range, its voxel size, its relief)
+	 * @param Columns The chunk's columns (FVoxelColumnHeights::Build): their heights and relief amplitudes
+	 * @return The bounds and the mask: GeneratedLayers 0 without a cave configuration, no layer skipped without the
+	 *         chunk's heights
+	 */
+	static FVoxelCaveLayerSkip Compute(const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns);
+};
 
 /**
  * CPU-based noise generator for voxel terrain.
@@ -158,6 +199,8 @@ public:
 	 * @param MinDepthUnderLines The shallowest depth (voxels) the conditioning lines over the column let a cave open at
 	 *        (FVoxelChunkLineSurface::MinCaveDepth, FVoxelConditioning::GetMinCaveDepthAt): each layer's minimum depth is
 	 *        at least this. 0: the layers' own
+	 * @param SkippedLayers Bit k set: the k-th generated layer is not sampled (the chunk skip, FVoxelCaveLayerSkip: the
+	 *        caller has shown it adds nothing at this voxel). 0: every generated layer is sampled
 	 * @return Carve density in range [0, 1]
 	 */
 	static float CalculateCaveDensity(
@@ -168,7 +211,19 @@ public:
 		int32 WorldSeed,
 		bool bIsUnderwater = false,
 		const FSphericalPlanetParams* Planet = nullptr,
-		float MinDepthUnderLines = 0.0f);
+		float MinDepthUnderLines = 0.0f,
+		uint8 SkippedLayers = 0);
+
+	/**
+	 * The chunk skip of a heightmap request (InfinitePlane, IslandBowl), as GenerateChunkHeightmap computes it before its
+	 * voxel loop with voxel.Gen.CaveLayerSkip on (the cvar is not read here): the chunk's column heights worked out as the
+	 * generator works them out, then the bound of FVoxelCaveLayerSkip. For the tests and diagnostics; the generator
+	 * computes it from the columns it already has.
+	 * @param Request The chunk's request
+	 * @return The chunk's bounds and mask: no layer skipped (SkippedLayers 0) on a planet and for a chunk whose column
+	 *         heights cannot be worked out; GeneratedLayers 0 without a cave configuration
+	 */
+	static FVoxelCaveLayerSkip ComputeCaveLayerSkip(const FVoxelNoiseGenerationRequest& Request);
 
 private:
 	// ==================== Ore Vein Helpers ====================

@@ -2042,13 +2042,13 @@ namespace VoxelGenerationTestRequests
 	};
 
 	/**
-	 * The cave configuration of the entrance tests: the four layers of the cave configuration asset T5_Deep_CaveConfig (written out
-	 * from its `caves_spec_final.json`: a noodle layer 4 to 33 voxels down, a spaghetti layer 20 to 120, a cheese layer
-	 * 80 to 293 and a wide cheese layer from 240 down), no biome override, no underwater minimum depth, no wall
-	 * material, and the entrances on at the settings' defaults.
+	 * The deep draft: the four layers of the cave configuration asset T5_Deep_CaveConfig (written out from its
+	 * `caves_spec_final.json`: a noodle layer 4 to 33 voxels down, a spaghetti layer 20 to 120, a cheese layer 80 to 293
+	 * and a wide cheese layer from 240 down), no biome override, no underwater minimum depth, no wall material, the
+	 * deepen-only flag off and the entrances off.
 	 * @return The configuration, rooted
 	 */
-	inline UVoxelCaveConfiguration* MakeEntranceCaves()
+	inline UVoxelCaveConfiguration* MakeCavesDeepDraftCaves()
 	{
 		UVoxelCaveConfiguration* Caves = NewObject<UVoxelCaveConfiguration>();
 		Caves->AddToRoot();
@@ -2084,7 +2084,53 @@ namespace VoxelGenerationTestRequests
 		AddLayer(ECaveType::Cheese, 6201, 0.00025f, 3, 0.33f, 0.2f, 80.0f, 293.0f, 6.0f, 0.6f, 7777, 1.2f);
 		AddLayer(ECaveType::Cheese, 6301, 0.00008f, 3, 0.3f, 0.2f, 240.0f, 0.0f, 8.0f, 0.8f, 7777, 1.2f);
 		Caves->Entrances = FVoxelCaveEntranceSettings();
+		return Caves;
+	}
+
+	/**
+	 * The cave configuration of the entrance tests: the deep draft (MakeCavesDeepDraftCaves) with the entrances on at the
+	 * settings' defaults.
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeEntranceCaves()
+	{
+		UVoxelCaveConfiguration* Caves = MakeCavesDeepDraftCaves();
 		Caves->Entrances.bEnableEntrances = true;
+		return Caves;
+	}
+
+	/**
+	 * Today's caves of VoxelDemo, as `CAVE_SYSTEM.md` ("The demo configuration") gives DemoCaveConfig: the default
+	 * layers (UVoxelCaveConfiguration::InitializeDefaults) with the cheese layer 27 to 60 voxels down (fade 6), the
+	 * spaghetti layer 20 to 45 (threshold 0.15, fade 4, vertical scale 0.5), the noodle layer disabled, an underwater
+	 * minimum depth of 25 and biome 3's cave scale 0. Nothing carves under 66 voxels (49.5 m at a voxel of 75).
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeDemoCaves()
+	{
+		UVoxelCaveConfiguration* Caves = NewObject<UVoxelCaveConfiguration>();
+		Caves->AddToRoot();
+		Caves->InitializeDefaults();
+		check(Caves->CaveLayers.Num() == 3);
+		Caves->bEnableCaves = true;
+		FCaveLayerConfig& Cheese = Caves->CaveLayers[0];
+		Cheese.MinDepth = 27.0f;
+		Cheese.MaxDepth = 60.0f;
+		Cheese.DepthFadeWidth = 6.0f;
+		FCaveLayerConfig& Spaghetti = Caves->CaveLayers[1];
+		Spaghetti.Threshold = 0.15f;
+		Spaghetti.MinDepth = 20.0f;
+		Spaghetti.MaxDepth = 45.0f;
+		Spaghetti.DepthFadeWidth = 4.0f;
+		Spaghetti.VerticalScale = 0.5f;
+		Caves->CaveLayers[2].bEnabled = false;
+		Caves->UnderwaterMinDepth = 25.0f;
+		Caves->BiomeOverrides.Empty();
+		FBiomeCaveOverride Biome3;
+		Biome3.BiomeID = 3;
+		Biome3.CaveScale = 0.0f;
+		Biome3.MinDepthOverride = -1.0f;
+		Caves->BiomeOverrides.Add(Biome3);
 		return Caves;
 	}
 

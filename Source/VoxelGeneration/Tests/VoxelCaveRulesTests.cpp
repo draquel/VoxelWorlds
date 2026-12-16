@@ -8,9 +8,13 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "HAL/IConsoleManager.h"
+#include "HAL/PlatformTime.h"
 #include "IVoxelWorldMode.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelGenerationTestRequests.h"
 #include "VoxelSurfaceQuery.h"
+#include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWaterLevels.h"
 #if WITH_EDITOR
 #include "Misc/DataValidation.h"
@@ -32,6 +36,18 @@
 //   of 80 wins under both; the flag off is the configuration built without touching it.
 // - Generation.Caves.Fingerprint: the flag off adds nothing to a world's fingerprint, the flag on adds
 //   ";CaveOverridesDeepen=1", and a world with caves off has no term.
+// - Generation.Caves.ChunkSkip: the chunk skip (FVoxelCaveLayerSkip) changes no byte. Every chunk of a set is generated
+//   with voxel.Gen.CaveLayerSkip 0 and 1 and compared byte for byte, flags included. The set holds, by construction, the
+//   classes of the plan's review focus, each of at least 8 chunks, at least one of them with cave air: chunks the surface
+//   crosses; chunks straddling each layer's minimum and maximum fade (the deep draft's four layers); a sea with an
+//   underwater minimum of 5 over layers of 40, and a biome override of 3 over layers of 40, the deepen-only flag off and
+//   on; a world with the 3D relief; layers with no maximum depth (the deep draft's last, MakeCavesParityCaves' two);
+//   chunks at LOD 1 and 2; chunks a cave entrance's tunnel crosses (a world with entrances on). Over the set some chunk
+//   skips a layer and some chunk skips every layer (the mask read through FVoxelCPUNoiseGenerator::ComputeCaveLayerSkip).
+// - Generation.Caves.SkipTiming: a measure, no time asserted. "[CaveSkipTiming] <class> ..." lines: the CPU generator's
+//   milliseconds a chunk, the median of five passes alternating the cvar 0 and 1 and the caves off per chunk, on 64
+//   chunks 200 m and more under VoxelDemo's terrain with today's caves (nothing carves under 50 m: the class no layer
+//   reaches) and 64 chunks of the deep draft, 16 at each of four depths; the bytes with the cvar 0 and 1 compared.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRulesTests
@@ -101,6 +117,134 @@ namespace VoxelCaveRulesTests
 			Out += Out.IsEmpty() ? FString::FromInt(Index) : FString::Printf(TEXT(", %d"), Index);
 		}
 		return Out;
+	}
+
+	/** voxel.Gen.CaveLayerSkip, set on demand while the holder lives and put back when it goes */
+	struct FScopedCaveLayerSkip
+	{
+		IConsoleVariable* Var = nullptr;
+		int32 Previous = 1;
+
+		FScopedCaveLayerSkip()
+		{
+			Var = IConsoleManager::Get().FindConsoleVariable(TEXT("voxel.Gen.CaveLayerSkip"));
+			if (Var)
+			{
+				Previous = Var->GetInt();
+			}
+		}
+
+		~FScopedCaveLayerSkip()
+		{
+			if (Var)
+			{
+				Var->Set(Previous, ECVF_SetByConsole);
+			}
+		}
+
+		/**
+		 * Sets the cvar.
+		 * @param Value 1: the chunk skip on; 0: off
+		 */
+		void Set(int32 Value)
+		{
+			if (Var)
+			{
+				Var->Set(Value, ECVF_SetByConsole);
+			}
+		}
+	};
+
+	/**
+	 * Whether a chunk holds cave air: an air voxel with the underground flag.
+	 * @param Voxels The chunk
+	 * @return Whether one voxel is such
+	 */
+	bool HoldsCaveAir(const TArray<FVoxelData>& Voxels)
+	{
+		for (const FVoxelData& Voxel : Voxels)
+		{
+			if (Voxel.IsAir() && Voxel.HasUndergroundFlag())
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** A class of chunks of Caves.ChunkSkip: what its chunks held */
+	struct FSkipClass
+	{
+		/** Chunks in the class */
+		int32 Chunks = 0;
+		/** Of them, chunks with cave air */
+		int32 WithCaveAir = 0;
+		/** Of them, chunks that skip at least one generated layer */
+		int32 SomeSkipped = 0;
+		/** Of them, chunks that skip every generated layer */
+		int32 AllSkipped = 0;
+	};
+
+	/**
+	 * The classes a chunk's bounds put it in for a cave configuration: "surface" where its depth range holds 0,
+	 * "<Prefix>min fade L<k>" where it meets the k-th generated layer's fade at its lowest minimum depth (with a voxel and
+	 * more of margin either side), "<Prefix>max fade L<k>" the same at its maximum depth, and "no maximum depth" where a
+	 * layer with none reaches the whole chunk.
+	 * @param Caves The configuration
+	 * @param Skip The chunk's bounds
+	 * @param Prefix The prefix of the fade classes' names
+	 * @param OutClasses The classes, added to
+	 * @return Whether the chunk is in a fade class or the surface class
+	 */
+	bool AddEdgeClasses(const UVoxelCaveConfiguration& Caves, const FVoxelCaveLayerSkip& Skip, const FString& Prefix, TArray<FString>& OutClasses)
+	{
+		bool bNearEdge = false;
+		if (Skip.DepthMin <= 0.0f && Skip.DepthMax >= 0.0f)
+		{
+			OutClasses.AddUnique(TEXT("surface"));
+			bNearEdge = true;
+		}
+		TArray<int32, TInlineAllocator<4>> Generated;
+		Caves.GetGeneratedLayers(Generated);
+		for (int32 K = 0; K < Generated.Num(); ++K)
+		{
+			const FCaveLayerConfig& Layer = Caves.CaveLayers[Generated[K]];
+			const float Low = Caves.GetLowestMinDepth(Layer);
+			const float Fade = Layer.DepthFadeWidth;
+			if (Skip.DepthMin <= Low + 1.0f && Skip.DepthMax >= Low - Fade - 2.0f)
+			{
+				OutClasses.Add(FString::Printf(TEXT("%smin fade L%d"), *Prefix, K));
+				bNearEdge = true;
+			}
+			if (Layer.MaxDepth > 0.0f && Skip.DepthMax >= Layer.MaxDepth - 1.0f && Skip.DepthMin <= Layer.MaxDepth + Fade + 2.0f)
+			{
+				OutClasses.Add(FString::Printf(TEXT("%smax fade L%d"), *Prefix, K));
+				bNearEdge = true;
+			}
+			if (Layer.MaxDepth <= 0.0f && Skip.DepthMin > Low + Fade + 1.0f)
+			{
+				OutClasses.AddUnique(TEXT("no maximum depth"));
+			}
+		}
+		return bNearEdge;
+	}
+
+	/**
+	 * A world of VoxelDemo's terrain (MakeDemoTerrainWorld: voxel 75, chunk 64) with the caves on.
+	 * @param Caves The caves, rooted (held by the result)
+	 * @return The world and its objects, rooted
+	 */
+	FHeldWorld MakeDemoWorldWithCaves(UVoxelCaveConfiguration* Caves)
+	{
+		FHeldWorld Held;
+		UVoxelBiomeConfiguration* Biomes = nullptr;
+		Held.Config = MakeDemoTerrainWorld(Biomes);
+		Held.Rooted.Add(Held.Config);
+		Held.Rooted.Add(Biomes);
+		Held.Rooted.Add(Caves);
+		Held.Config->bEnableCaves = true;
+		Held.Config->CaveConfiguration = Caves;
+		return Held;
 	}
 }
 
@@ -524,6 +668,430 @@ bool FVoxelCavesFingerprintTest::RunTest(const FString& Parameters)
 
 	World->RemoveFromRoot();
 	Caves->RemoveFromRoot();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCavesChunkSkipTest, "VoxelWorlds.Generation.Caves.ChunkSkip",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCavesChunkSkipTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRulesTests;
+
+	FScopedCaveLayerSkip Skip;
+	if (!Skip.Var)
+	{
+		AddError(TEXT("voxel.Gen.CaveLayerSkip is not registered"));
+		return false;
+	}
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+
+	TMap<FString, FSkipClass> Classes;
+	int32 Compared = 0;
+	int32 ChunksDiffering = 0;
+	int32 VoxelsDiffering = 0;
+	int32 ChunksSomeSkipped = 0;
+	int32 ChunksAllSkipped = 0;
+
+	// One chunk: the mask through the test accessor, the chunk with the skip off and on compared byte for byte, and the
+	// chunk counted in each of the classes the caller's classifier puts it in. Returns the per-layer skips for the variant.
+	auto RunChunk = [&](const FString& Variant, const FVoxelNoiseGenerationRequest& Request, TFunctionRef<void(const FVoxelCaveLayerSkip&, TArray<FString>&)> Classify,
+		int32 (&LayerSkips)[VOXELGEN_MAX_GPU_CAVE_LAYERS], int32& VariantAllSkipped)
+	{
+		const FVoxelCaveLayerSkip Bounds = FVoxelCPUNoiseGenerator::ComputeCaveLayerSkip(Request);
+		TArray<FString> In;
+		Classify(Bounds, In);
+		TArray<FVoxelData> Off;
+		TArray<FVoxelData> On;
+		Skip.Set(0);
+		const bool bOff = Generator.GenerateChunkCPU(Request, Off);
+		Skip.Set(1);
+		const bool bOn = Generator.GenerateChunkCPU(Request, On);
+		if (!bOff || !bOn || Off.Num() != On.Num())
+		{
+			AddError(FString::Printf(TEXT("%s %s: the chunk was not generated alike with the skip off and on"), *Variant, *Request.ChunkCoord.ToString()));
+			return;
+		}
+		++Compared;
+		int32 Differing = 0;
+		for (int32 Index = 0; Index < Off.Num(); ++Index)
+		{
+			Differing += FMemory::Memcmp(&Off[Index], &On[Index], sizeof(FVoxelData)) != 0 ? 1 : 0;
+		}
+		if (Differing > 0)
+		{
+			if (ChunksDiffering < 10)
+			{
+				AddError(FString::Printf(TEXT("%s %s LOD %d: %d voxels differ with the skip on (mask %d of %d layers, depth %.2f to %.2f)"),
+					*Variant, *Request.ChunkCoord.ToString(), Request.LODLevel, Differing, Bounds.SkippedLayers, Bounds.GeneratedLayers, Bounds.DepthMin, Bounds.DepthMax));
+			}
+			++ChunksDiffering;
+			VoxelsDiffering += Differing;
+		}
+		const bool bAir = HoldsCaveAir(On);
+		const bool bSome = Bounds.SkippedLayers != 0;
+		const bool bAll = Bounds.SkipsEveryLayer();
+		ChunksSomeSkipped += bSome ? 1 : 0;
+		ChunksAllSkipped += bAll ? 1 : 0;
+		VariantAllSkipped += bAll ? 1 : 0;
+		for (int32 K = 0; K < VOXELGEN_MAX_GPU_CAVE_LAYERS; ++K)
+		{
+			LayerSkips[K] += (Bounds.SkippedLayers >> K) & 1;
+		}
+		for (const FString& Name : In)
+		{
+			FSkipClass& Class = Classes.FindOrAdd(Name);
+			++Class.Chunks;
+			Class.WithCaveAir += bAir ? 1 : 0;
+			Class.SomeSkipped += bSome ? 1 : 0;
+			Class.AllSkipped += bAll ? 1 : 0;
+		}
+	};
+
+	// A variant: a world (chunks of 16 voxels of 100, MakeLayerWorld's terrain within 40 voxels of the datum) over a block
+	// of chunks at an LOD, each chunk classed by the edges of the world's own cave configuration
+	auto RunVariant = [&](const FString& Variant, const UVoxelWorldConfiguration& World, int32 MaxX, int32 MinZ, int32 MaxZ, int32 LOD,
+		TFunctionRef<void(bool bNearEdge, TArray<FString>&)> ExtraClasses)
+	{
+		int32 LayerSkips[VOXELGEN_MAX_GPU_CAVE_LAYERS] = {};
+		int32 VariantAllSkipped = 0;
+		int32 VariantChunks = 0;
+		const UVoxelCaveConfiguration& Caves = *World.CaveConfiguration;
+		for (int32 Z = MinZ; Z <= MaxZ; ++Z)
+		{
+			for (int32 Y = 0; Y < 2; ++Y)
+			{
+				for (int32 X = 0; X <= MaxX; ++X)
+				{
+					FVoxelNoiseGenerationRequest Request = MakeWorldRequest(World, FIntVector(X, Y, Z));
+					Request.LODLevel = LOD;
+					RunChunk(Variant, Request, [&](const FVoxelCaveLayerSkip& Bounds, TArray<FString>& Out)
+					{
+						const bool bNearEdge = AddEdgeClasses(Caves, Bounds, Variant + TEXT(": "), Out);
+						ExtraClasses(bNearEdge, Out);
+					}, LayerSkips, VariantAllSkipped);
+					++VariantChunks;
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d chunks; chunks skipping each generated layer L0..L3: %d, %d, %d, %d; skipping every layer: %d"),
+			*Variant, VariantChunks, LayerSkips[0], LayerSkips[1], LayerSkips[2], LayerSkips[3], VariantAllSkipped));
+	};
+	auto NoExtra = [](bool, TArray<FString>&) {};
+
+	// The deep draft's four layers: every fade, the surface, the last layer's missing maximum, the air over the ground
+	UVoxelCaveConfiguration* DeepCaves = MakeCavesDeepDraftCaves();
+	UVoxelWorldConfiguration* Deep = MakeLayerWorld(DeepCaves);
+	RunVariant(TEXT("deep"), *Deep, 7, -22, 3, 0, NoExtra);
+	// LOD 1 and 2: the chunks of the deep draft near an edge
+	RunVariant(TEXT("deep LOD 1"), *Deep, 3, -22, 3, 1, [](bool bNearEdge, TArray<FString>& Out) { if (bNearEdge) { Out.Add(TEXT("LOD 1")); } });
+	RunVariant(TEXT("deep LOD 2"), *Deep, 3, -22, 3, 2, [](bool bNearEdge, TArray<FString>& Out) { if (bNearEdge) { Out.Add(TEXT("LOD 2")); } });
+
+	// MakeCavesParityCaves(): two layers from 4 voxels down with no maximum depth
+	UVoxelCaveConfiguration* ParityCaves = MakeCavesParityCaves();
+	UVoxelWorldConfiguration* Parity = MakeLayerWorld(ParityCaves);
+	RunVariant(TEXT("parity"), *Parity, 7, -6, 3, 0, NoExtra);
+
+	// MakeCavesParityCaves()'s layers from 40 voxels down: under a sea at the datum with an underwater minimum of 5, and
+	// under a biome override of 3 for biome 0 (the biomes are off), the deepen-only flag off and on. The flag off opens
+	// the layers 5 (3) voxels down where the override applies; a bound by the layers' own 40 would skip there.
+	UVoxelCaveConfiguration* ShallowCaves = MakeCavesParityCaves();
+	for (FCaveLayerConfig& Layer : ShallowCaves->CaveLayers)
+	{
+		Layer.MinDepth = 40.0f;
+	}
+	UVoxelWorldConfiguration* Shallow = MakeLayerWorld(ShallowCaves);
+	Shallow->bEnableWaterLevel = true;
+	Shallow->WaterLevel = 0.0f;
+	ShallowCaves->UnderwaterMinDepth = 5.0f;
+	for (const bool bFlag : { false, true })
+	{
+		ShallowCaves->bOverridesOnlyDeepen = bFlag;
+		const FString Variant = FString::Printf(TEXT("sea, underwater minimum 5, layers 40, flag %s"), bFlag ? TEXT("on") : TEXT("off"));
+		RunVariant(Variant, *Shallow, 7, -7, 3, 0, [&Variant](bool, TArray<FString>& Out)
+		{
+			if (Out.Contains(Variant + TEXT(": min fade L0")) || Out.Contains(Variant + TEXT(": min fade L1")))
+			{
+				Out.Add(Variant);
+			}
+		});
+	}
+	Shallow->bEnableWaterLevel = false;
+	ShallowCaves->UnderwaterMinDepth = 0.0f;
+	{
+		FBiomeCaveOverride Biome;
+		Biome.BiomeID = 0;
+		Biome.CaveScale = 1.0f;
+		Biome.MinDepthOverride = 3.0f;
+		ShallowCaves->BiomeOverrides.Add(Biome);
+	}
+	for (const bool bFlag : { false, true })
+	{
+		ShallowCaves->bOverridesOnlyDeepen = bFlag;
+		const FString Variant = FString::Printf(TEXT("biome override 3, layers 40, flag %s"), bFlag ? TEXT("on") : TEXT("off"));
+		RunVariant(Variant, *Shallow, 7, -7, 3, 0, [&Variant](bool, TArray<FString>& Out)
+		{
+			if (Out.Contains(Variant + TEXT(": min fade L0")) || Out.Contains(Variant + TEXT(": min fade L1")))
+			{
+				Out.Add(Variant);
+			}
+		});
+	}
+	ShallowCaves->bOverridesOnlyDeepen = false;
+
+	// The 3D relief (MakeReliefPlane()'s: amplitude 1800, 18 voxels here) on the deep draft: the caves read the depth under
+	// the lowest ground the relief can make, less than the vertical depth
+	UVoxelCaveConfiguration* ReliefCaves = MakeCavesDeepDraftCaves();
+	UVoxelWorldConfiguration* Relief = MakeLayerWorld(ReliefCaves);
+	UVoxelTerrainShapeConfiguration* Shape = NewObject<UVoxelTerrainShapeConfiguration>();
+	Shape->AddToRoot();
+	Shape->Settings.Relief3D.bEnabled = true;
+	Shape->Settings.Relief3D.Amplitude = 1800.0f;
+	Shape->Settings.Relief3D.Wavelength = 3300.0f;
+	Shape->Settings.Relief3D.Octaves = 3;
+	Shape->Settings.Relief3D.bRegionMask = false;
+	Shape->Settings.Relief3D.bSlopeWeight = false;
+	Shape->Settings.Relief3D.MinSlopeWeight = 0.25f;
+	Relief->TerrainShapeConfiguration = Shape;
+	{
+		const FVoxelNoiseGenerationRequest Probe = MakeWorldRequest(*Relief, FIntVector::ZeroValue);
+		TestTrue(TEXT("The relief world's requests carry the relief"), Probe.Relief3D.bEnabled && Probe.Relief3D.Amplitude > 0.0f);
+	}
+	RunVariant(TEXT("relief"), *Relief, 7, -10, 4, 0, [](bool bNearEdge, TArray<FString>& Out) { if (bNearEdge) { Out.Add(TEXT("relief")); } });
+
+	// The entrances (ruling P1: only the cave call is skipped; the tube's carve runs as today): chunks a tunnel of the
+	// entrance world (VoxelDemo's terrain, the deep draft, entrances on) crosses, with the world's store on the request
+	{
+		FHeldWorld World = MakeEntranceWorld();
+		const UVoxelWorldConfiguration& Config = *World.Config;
+		const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(Config);
+		TestTrue(TEXT("The entrance world makes a store"), Store.IsValid());
+		if (Store.IsValid())
+		{
+			const FVoxelCaveEntranceContext Context = MakeEntranceContext(Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(Config));
+			const double ChunkWorldSize = Config.ChunkSize * Config.VoxelSize;
+			TSet<FIntVector> Crossed;
+			for (int32 Y = -3; Y <= 2; ++Y)
+			{
+				for (int32 X = -3; X <= 2; ++X)
+				{
+					const TSharedRef<const FVoxelCaveEntranceCell> Cell = Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, FIntPoint(X, Y)));
+					if (Cell->bHasSite)
+					{
+						for (const FVector& Point : Cell->Site.Points)
+						{
+							const FVector Chunk = (Point - Config.WorldOrigin) / ChunkWorldSize;
+							Crossed.Add(FIntVector(FMath::FloorToInt32(Chunk.X), FMath::FloorToInt32(Chunk.Y), FMath::FloorToInt32(Chunk.Z)));
+						}
+					}
+				}
+			}
+			TArray<FIntVector> Sorted = Crossed.Array();
+			Sorted.Sort([](const FIntVector& A, const FIntVector& B)
+			{
+				return A.Y != B.Y ? A.Y < B.Y : (A.X != B.X ? A.X < B.X : A.Z < B.Z);
+			});
+			const int32 Stride = FMath::Max(1, Sorted.Num() / 12);
+			int32 LayerSkips[VOXELGEN_MAX_GPU_CAVE_LAYERS] = {};
+			int32 VariantAllSkipped = 0;
+			int32 VariantChunks = 0;
+			for (int32 Index = 0; Index < Sorted.Num() && VariantChunks < 12; Index += Stride)
+			{
+				FVoxelNoiseGenerationRequest Request = MakeWorldRequest(Config, Sorted[Index]);
+				const FVector Origin = Request.GetChunkWorldPosition();
+				TArray<FIntPoint> Cells;
+				Store->GetCellsInReach(FBox(Origin, Origin + FVector(ChunkWorldSize)), Cells);
+				for (const FIntPoint& Cell : Cells)
+				{
+					if (!Store->FindCell(Cell).IsValid())
+					{
+						Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Cell));
+					}
+				}
+				Request.CaveEntrances = Store;
+				FVoxelChunkEntranceSegments Segments;
+				FVoxelChunkEntranceSegments::Build(Request, Segments);
+				const bool bRows = Segments.Num() > 0;
+				RunChunk(TEXT("entrances"), Request, [&Config, bRows](const FVoxelCaveLayerSkip& Bounds, TArray<FString>& Out)
+				{
+					AddEdgeClasses(*Config.CaveConfiguration, Bounds, TEXT("entrances: "), Out);
+					if (bRows)
+					{
+						Out.Add(TEXT("entrances"));
+					}
+				}, LayerSkips, VariantAllSkipped);
+				++VariantChunks;
+			}
+			AddInfo(FString::Printf(TEXT("entrances: %d chunks of %d a tunnel crosses; chunks skipping each generated layer L0..L3: %d, %d, %d, %d; skipping every layer: %d"),
+				VariantChunks, Sorted.Num(), LayerSkips[0], LayerSkips[1], LayerSkips[2], LayerSkips[3], VariantAllSkipped));
+		}
+	}
+	Generator.Shutdown();
+
+	// The classes: each named one holds at least 8 chunks, one of them with cave air
+	TArray<FString> Required = {
+		TEXT("surface"),
+		TEXT("deep: min fade L0"), TEXT("deep: min fade L1"), TEXT("deep: min fade L2"), TEXT("deep: min fade L3"),
+		TEXT("deep: max fade L0"), TEXT("deep: max fade L1"), TEXT("deep: max fade L2"),
+		TEXT("sea, underwater minimum 5, layers 40, flag off"), TEXT("sea, underwater minimum 5, layers 40, flag on"),
+		TEXT("biome override 3, layers 40, flag off"), TEXT("biome override 3, layers 40, flag on"),
+		TEXT("relief"), TEXT("no maximum depth"), TEXT("LOD 1"), TEXT("LOD 2"), TEXT("entrances") };
+	for (const FString& Name : Required)
+	{
+		const FSkipClass* Class = Classes.Find(Name);
+		const FSkipClass Counts = Class ? *Class : FSkipClass();
+		AddInfo(FString::Printf(TEXT("Class \"%s\": %d chunks, %d with cave air, %d skipping a layer, %d skipping every layer"),
+			*Name, Counts.Chunks, Counts.WithCaveAir, Counts.SomeSkipped, Counts.AllSkipped));
+		TestTrue(FString::Printf(TEXT("Class \"%s\" holds at least 8 chunks"), *Name), Counts.Chunks >= 8);
+		TestTrue(FString::Printf(TEXT("Class \"%s\" holds cave air in a chunk (non-vacuous)"), *Name), Counts.WithCaveAir > 0);
+	}
+	AddInfo(FString::Printf(TEXT("Chunk skip: %d chunks compared with voxel.Gen.CaveLayerSkip 0 and 1, %d differing (%d voxels); %d skipping a layer, %d skipping every layer"),
+		Compared, ChunksDiffering, VoxelsDiffering, ChunksSomeSkipped, ChunksAllSkipped));
+	TestEqual(TEXT("Every chunk is, byte for byte, the chunk with the skip off"), ChunksDiffering, 0);
+	TestTrue(TEXT("Some chunk skips a layer (the skip is exercised)"), ChunksSomeSkipped > 0);
+	TestTrue(TEXT("Some chunk skips every layer (no cave call)"), ChunksAllSkipped > 0);
+
+	Deep->RemoveFromRoot();
+	DeepCaves->RemoveFromRoot();
+	Parity->RemoveFromRoot();
+	ParityCaves->RemoveFromRoot();
+	Shallow->RemoveFromRoot();
+	ShallowCaves->RemoveFromRoot();
+	Relief->RemoveFromRoot();
+	ReliefCaves->RemoveFromRoot();
+	Shape->RemoveFromRoot();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCavesSkipTimingTest, "VoxelWorlds.Generation.Caves.SkipTiming",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCavesSkipTimingTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRulesTests;
+	constexpr int32 Passes = 5;
+
+	FScopedCaveLayerSkip Skip;
+	if (!Skip.Var)
+	{
+		AddError(TEXT("voxel.Gen.CaveLayerSkip is not registered"));
+		return false;
+	}
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+
+	/** The median of a list of values (the upper middle for an even count) */
+	auto Median = [](TArray<double> Values)
+	{
+		Values.Sort();
+		return Values.Num() > 0 ? Values[Values.Num() / 2] : 0.0;
+	};
+	auto JoinPasses = [](const TArray<double>& Values)
+	{
+		FString Out;
+		for (const double Value : Values)
+		{
+			Out += FString::Printf(TEXT("%s%.3f"), Out.IsEmpty() ? TEXT("") : TEXT("/"), Value);
+		}
+		return Out;
+	};
+
+	// The chunks of a world at a depth under its ground: on a lattice of columns 7 chunks apart (Stride) over 113 chunks
+	// either way, the chunk whose top voxel is Depth uu or more under the column's middle (0: the chunk holding the ground)
+	auto ChunksAt = [](const UVoxelWorldConfiguration& World, double Depth, int32 Count, int32 Stride)
+	{
+		TArray<FIntVector> Coords;
+		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(World);
+		const double ChunkWorldSize = World.ChunkSize * World.VoxelSize;
+		for (int32 Y = -56; Y <= 56 && Coords.Num() < Count; Y += Stride)
+		{
+			for (int32 X = -56; X <= 56 && Coords.Num() < Count; X += Stride)
+			{
+				const double MX = World.WorldOrigin.X + (X + 0.5) * ChunkWorldSize;
+				const double MY = World.WorldOrigin.Y + (Y + 0.5) * ChunkWorldSize;
+				const double Height = Mode->GetSurfacePoint(FVector(MX, MY, 0.0), World.NoiseParams).Position.Z;
+				const int32 Under = Depth > 0.0 ? FMath::FloorToInt32((Height - Depth - World.WorldOrigin.Z) / ChunkWorldSize) - 1
+					: FMath::FloorToInt32((Height - World.WorldOrigin.Z) / ChunkWorldSize);
+				Coords.Add(FIntVector(X, Y, Under));
+			}
+		}
+		return Coords;
+	};
+
+	// A class's chunks: generated once with the skip off and on (the warm pass, whose bytes are compared), then Passes
+	// timed passes on this thread, each chunk with the skip off, on and with the caves off in turn (the first of the three
+	// rotating by chunk and pass); a pass's milliseconds a chunk, the median pass logged with the passes
+	auto TimeClass = [&](const TCHAR* Label, const UVoxelWorldConfiguration& World, const TArray<FIntVector>& Coords)
+	{
+		int32 Differ = 0;
+		int32 SkippedEvery = 0;
+		int32 SkippedSome = 0;
+		bool bGenerated = true;
+		for (const FIntVector& Coord : Coords)
+		{
+			const FVoxelNoiseGenerationRequest Request = MakeWorldRequest(World, Coord);
+			const FVoxelCaveLayerSkip Bounds = FVoxelCPUNoiseGenerator::ComputeCaveLayerSkip(Request);
+			SkippedEvery += Bounds.SkipsEveryLayer() ? 1 : 0;
+			SkippedSome += Bounds.SkippedLayers != 0 ? 1 : 0;
+			TArray<FVoxelData> Off;
+			TArray<FVoxelData> On;
+			Skip.Set(0);
+			bGenerated &= Generator.GenerateChunkCPU(Request, Off);
+			Skip.Set(1);
+			bGenerated &= Generator.GenerateChunkCPU(Request, On);
+			Differ += (Off.Num() != On.Num() || FMemory::Memcmp(Off.GetData(), On.GetData(), Off.Num() * sizeof(FVoxelData)) != 0) ? 1 : 0;
+		}
+		TArray<double> PassOff;
+		TArray<double> PassOn;
+		TArray<double> PassNoCaves;
+		for (int32 Pass = 0; Pass < Passes; ++Pass)
+		{
+			double Seconds[3] = { 0.0, 0.0, 0.0 };
+			for (int32 Index = 0; Index < Coords.Num(); ++Index)
+			{
+				const FVoxelNoiseGenerationRequest Request = MakeWorldRequest(World, Coords[Index]);
+				FVoxelNoiseGenerationRequest NoCaves = Request;
+				NoCaves.bEnableCaves = false;
+				for (int32 Turn = 0; Turn < 3; ++Turn)
+				{
+					// 0: the skip off, 1: on, 2: the caves off
+					const int32 Which = (Index + Pass + Turn) % 3;
+					Skip.Set(Which == 1 ? 1 : 0);
+					TArray<FVoxelData> Voxels;
+					const double Start = FPlatformTime::Seconds();
+					bGenerated &= Generator.GenerateChunkCPU(Which == 2 ? NoCaves : Request, Voxels);
+					Seconds[Which] += FPlatformTime::Seconds() - Start;
+				}
+			}
+			PassOff.Add(1000.0 * Seconds[0] / Coords.Num());
+			PassOn.Add(1000.0 * Seconds[1] / Coords.Num());
+			PassNoCaves.Add(1000.0 * Seconds[2] / Coords.Num());
+		}
+		Skip.Set(1);
+		TestTrue(FString::Printf(TEXT("%s: every chunk generated"), Label), bGenerated);
+		TestEqual(FString::Printf(TEXT("%s: every chunk is, byte for byte, the chunk with the skip off"), Label), Differ, 0);
+		const double MedianOff = Median(PassOff);
+		const double MedianOn = Median(PassOn);
+		AddInfo(FString::Printf(TEXT("[CaveSkipTiming] %s chunks=%d differ=%d off_ms=%.3f on_ms=%.3f change=%+.2f%% nocaves_ms=%.3f skipped_some=%d skipped_every=%d passes_off=%s passes_on=%s passes_nocaves=%s"),
+			Label, Coords.Num(), Differ, MedianOff, MedianOn, MedianOff > 0.0 ? 100.0 * (MedianOn / MedianOff - 1.0) : 0.0, Median(PassNoCaves),
+			SkippedSome, SkippedEvery, *JoinPasses(PassOff), *JoinPasses(PassOn), *JoinPasses(PassNoCaves)));
+	};
+
+	// Today's caves at 200 m and more: no layer reaches (the spike's 10 ms a chunk, 91 against 82)
+	{
+		FHeldWorld World = MakeDemoWorldWithCaves(MakeDemoCaves());
+		TimeClass(TEXT("demo_caves_200m"), *World.Config, ChunksAt(*World.Config, 20000.0, 64, 14));
+	}
+	// The deep draft by depth: the chunk holding the ground, and the chunks 50, 150 and 350 m and more under it
+	{
+		FHeldWorld World = MakeDemoWorldWithCaves(MakeCavesDeepDraftCaves());
+		TimeClass(TEXT("deep_surface"), *World.Config, ChunksAt(*World.Config, 0.0, 16, 28));
+		TimeClass(TEXT("deep_50m"), *World.Config, ChunksAt(*World.Config, 5000.0, 16, 28));
+		TimeClass(TEXT("deep_150m"), *World.Config, ChunksAt(*World.Config, 15000.0, 16, 28));
+		TimeClass(TEXT("deep_350m"), *World.Config, ChunksAt(*World.Config, 35000.0, 16, 28));
+	}
+	Generator.Shutdown();
 	return true;
 }
 

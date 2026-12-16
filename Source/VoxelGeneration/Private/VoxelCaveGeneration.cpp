@@ -107,7 +107,8 @@ float FVoxelCPUNoiseGenerator::CalculateCaveDensity(
 	int32 WorldSeed,
 	bool bIsUnderwater,
 	const FSphericalPlanetParams* Planet,
-	float MinDepthUnderLines)
+	float MinDepthUnderLines,
+	uint8 SkippedLayers)
 {
 	if (!CaveConfig || !CaveConfig->bEnableCaves)
 	{
@@ -152,7 +153,14 @@ float FVoxelCPUNoiseGenerator::CalculateCaveDensity(
 		{
 			break;
 		}
-		++LayersTaken;
+		const int32 GeneratedIndex = LayersTaken++;
+
+		// A layer the chunk skip has shown adds nothing to this chunk (FVoxelCaveLayerSkip): its carve would be 0, and a
+		// 0 leaves the union's maximum as it is
+		if ((SkippedLayers >> GeneratedIndex) & 1u)
+		{
+			continue;
+		}
 
 		// The effective minimum depth: the layer's own, replaced by the override or (overrides only deepen) raised to it (D244)
 		float EffectiveMinDepth = UVoxelCaveConfiguration::CombineMinDepth(Layer.MinDepth, BiomeMinDepthOverride, CaveConfig->bOverridesOnlyDeepen);
