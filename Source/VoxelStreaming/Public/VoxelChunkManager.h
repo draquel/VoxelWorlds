@@ -1433,6 +1433,15 @@ public:
 	/** Turn the edge walls' collision on or off (voxel.World.Boundary). The walls stay; only their collision changes. */
 	void SetWorldBoundaryCollisionEnabled(bool bEnabled);
 
+	/**
+	 * The bounds the edge walls are built from (WM-I5): the world's bounds with MinZ at the lowest ground
+	 * (IVoxelWorldMode::GetSurfaceMinZ), so a world's underground depth (D228) does not move the walls' bottom.
+	 *
+	 * @param WorldMode The world's mode
+	 * @return The walls' bounds
+	 */
+	static FVoxelWorldBounds GetBoundaryWallBounds(const IVoxelWorldMode& WorldMode);
+
 	// ==================== Far Ocean (WM-E1) ====================
 
 	/**

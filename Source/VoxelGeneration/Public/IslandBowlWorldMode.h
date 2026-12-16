@@ -238,6 +238,18 @@ public:
 		OutAbove = Relief3D.bEnabled ? Relief3D.ReachAbove() : 0.0f;
 	}
 
+	/** The underground depth (D228), uu: GetWorldBounds().MinZ is the lowest ground less it; negative or not finite is 0 */
+	virtual void SetUndergroundDepth(double DepthUU) override { UndergroundDepth = FMath::IsFinite(DepthUU) ? FMath::Max(DepthUU, 0.0) : 0.0; }
+	virtual double GetUndergroundDepth() const override { return UndergroundDepth; }
+
+	/**
+	 * The lowest ground's world Z: the bound GetWorldBounds() computes before it lowers MinZ by the underground depth, so
+	 * it is exactly the bound of the same world at a depth of 0.
+	 *
+	 * @return The lowest ground's world Z
+	 */
+	virtual double GetSurfaceMinZ() const override { return static_cast<double>(GetSurfaceWorldBounds().MinZ); }
+
 	/**
 	 * This mode's vertical-cull bounds (GetWorldBounds' MinZ / MaxZ): the base continentalness extent, with the minimum
 	 * lowered to the seabed's floor beyond the edge (EdgeHeight - SeabedDepth) when that is deeper.
@@ -250,7 +262,10 @@ public:
 	/** Inside the island's R + falloff footprint (IsWithinIslandBounds): beyond it generation writes only the seabed. */
 	virtual bool IsInsideWorld(double X, double Y) const override;
 
-	/** A circle (R + F) or a rectangle (R + F by SizeY + F) around the island centre, with the terrain's height bounds. */
+	/**
+	 * A circle (R + F) or a rectangle (R + F by SizeY + F) around the island centre, with the terrain's height bounds (MinZ
+	 * lowered by the underground depth).
+	 */
 	virtual FVoxelWorldBounds GetWorldBounds() const override;
 
 	/** Z above SeaLevel. */
@@ -415,6 +430,17 @@ private:
 
 	/** The 3D relief's parameters (SetRelief3D) */
 	FVoxelRelief3DParams Relief3D;
+
+	/** How far under the lowest ground the world goes (SetUndergroundDepth; D228), uu; 0: no floor under the ground */
+	double UndergroundDepth = 0.0;
+
+	/**
+	 * The world's bounds without the underground depth: the island's footprint and the terrain's height bounds, widened
+	 * by the relief's reach. GetWorldBounds lowers its MinZ by the depth; GetSurfaceMinZ reads its MinZ.
+	 *
+	 * @return The bounds with MinZ at the lowest ground
+	 */
+	FVoxelWorldBounds GetSurfaceWorldBounds() const;
 
 	/** Practical vertical limits for chunk generation */
 	static constexpr int32 MIN_Z_CHUNKS = -4;

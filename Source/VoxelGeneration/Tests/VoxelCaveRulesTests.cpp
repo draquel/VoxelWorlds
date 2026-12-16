@@ -35,7 +35,9 @@
 //   chunk's column scan, which reads the column higher up, counted apart); a conditioning line's minimum
 //   of 80 wins under both; the flag off is the configuration built without touching it.
 // - Generation.Caves.Fingerprint: the flag off adds nothing to a world's fingerprint, the flag on adds
-//   ";CaveOverridesDeepen=1", and a world with caves off has no term.
+//   ";CaveOverridesDeepen=1", and a world with caves off has no term. The underground depth (D228): 0 is the fingerprint
+//   built without it, 200 m adds ";UndergroundDepth=" and the factory's number for 200 after the entrance and deepen
+//   terms, 5000 m is clamped to 1000 in it, and a planet and a block world with a depth have no term.
 // - Generation.Caves.ChunkSkip: the chunk skip (FVoxelCaveLayerSkip) changes no byte. Every chunk of a set is generated
 //   with voxel.Gen.CaveLayerSkip 0 and 1 and compared byte for byte, flags included. The set holds, by construction, the
 //   classes of the plan's review focus, each of at least 8 chunks, at least one of them with cave air: chunks the surface
@@ -665,6 +667,50 @@ bool FVoxelCavesFingerprintTest::RunTest(const FString& Parameters)
 	World->CaveConfiguration = nullptr;
 	const FVoxelWorldFingerprint NoConfig = FVoxelWorldModeFactory::MakeFingerprint(*World);
 	TestFalse(TEXT("A world naming no cave configuration has no deepen term"), NoConfig.Shape.Contains(TEXT("CaveOverridesDeepen")));
+
+	// The underground depth (D228): 0 adds nothing; over 0 adds ";UndergroundDepth=<metres>" (the factory's number format,
+	// FString::SanitizeFloat of the clamped metres) after the entrance and deepen terms; a planet and a block world none
+	World->CaveConfiguration = Caves;
+	Caves->bOverridesOnlyDeepen = false;
+	TestEqual(TEXT("Restored, the world's fingerprint is the bare one"), FVoxelWorldModeFactory::MakeFingerprint(*World).Shape, Bare.Shape);
+	TestEqual(TEXT("The asset's depth is 0 by default"), World->UndergroundDepth, 0.0f);
+	World->UndergroundDepth = 0.0f;
+	TestEqual(TEXT("A depth of 0 is the fingerprint built without the property"), FVoxelWorldModeFactory::MakeFingerprint(*World).Shape, Bare.Shape);
+	TestFalse(TEXT("A depth of 0: no depth term"), FVoxelWorldModeFactory::MakeFingerprint(*World).Shape.Contains(TEXT("UndergroundDepth")));
+
+	World->UndergroundDepth = 200.0f;
+	const FVoxelWorldFingerprint Deep = FVoxelWorldModeFactory::MakeFingerprint(*World);
+	AddInfo(FString::Printf(TEXT("Fingerprint at a depth of 200 m: \"%s\""), *Deep.Shape));
+	TestEqual(TEXT("A depth of 200 adds ;UndergroundDepth=200 in the factory's number format"), Deep.Shape,
+		Bare.Shape + TEXT(";UndergroundDepth=") + FString::SanitizeFloat(200.0));
+	TestEqual(TEXT("A depth keeps the generation version"), Deep.GenerationVersion, Bare.GenerationVersion);
+	TestFalse(TEXT("A depth refuses a save made without it"), Deep.Matches(Bare));
+
+	World->UndergroundDepth = 5000.0f;
+	TestEqual(TEXT("A depth of 5000 is clamped to 1000 in the term"), FVoxelWorldModeFactory::MakeFingerprint(*World).Shape,
+		Bare.Shape + TEXT(";UndergroundDepth=") + FString::SanitizeFloat(1000.0));
+
+	// After the entrance term and the deepen term
+	World->UndergroundDepth = 200.0f;
+	Caves->bOverridesOnlyDeepen = true;
+	Caves->Entrances.bEnableEntrances = true;
+	const FVoxelWorldFingerprint All = FVoxelWorldModeFactory::MakeFingerprint(*World);
+	AddInfo(FString::Printf(TEXT("Fingerprint with entrances, the flag and a depth of 200 m: \"%s\""), *All.Shape));
+	const int32 EntrancesAt = All.Shape.Find(TEXT(";CaveEntrances="));
+	TestTrue(TEXT("With entrances on the entrance term is there (non-vacuous)"), EntrancesAt != INDEX_NONE);
+	TestTrue(TEXT("The deepen and depth terms close the fingerprint, in that order"),
+		All.Shape.EndsWith(TEXT(";CaveOverridesDeepen=1;UndergroundDepth=") + FString::SanitizeFloat(200.0)));
+	TestTrue(TEXT("The depth term comes after the entrance term"),
+		EntrancesAt != INDEX_NONE && All.Shape.Find(TEXT(";UndergroundDepth=")) > EntrancesAt);
+	Caves->Entrances.bEnableEntrances = false;
+	Caves->bOverridesOnlyDeepen = false;
+
+	// A planet and a block world ignore the depth: no term
+	World->WorldMode = EWorldMode::SphericalPlanet;
+	TestFalse(TEXT("A planet with a depth of 200 has no depth term"), FVoxelWorldModeFactory::MakeFingerprint(*World).Shape.Contains(TEXT("UndergroundDepth")));
+	World->WorldMode = EWorldMode::InfinitePlane;
+	World->MeshingMode = EMeshingMode::Cubic;
+	TestFalse(TEXT("A block world with a depth of 200 has no depth term"), FVoxelWorldModeFactory::MakeFingerprint(*World).Shape.Contains(TEXT("UndergroundDepth")));
 
 	World->RemoveFromRoot();
 	Caves->RemoveFromRoot();

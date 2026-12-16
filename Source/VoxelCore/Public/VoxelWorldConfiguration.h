@@ -60,6 +60,16 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "1000", EditCondition = "WorldMode != EWorldMode::InfinitePlane"))
 	float WorldRadius = 100000.0f;
 
+	/**
+	 * How far under the terrain's lowest ground the world goes, in metres (D228): the world's bounds, and through them the
+	 * streaming window, reach this much deeper, so a viewer in deep caves holds the chunks about it. 0 (the default) keeps
+	 * the bounds at the lowest ground. Applies to the infinite plane and the island meshed smooth
+	 * (FVoxelWorldModeFactory::GetUndergroundDepth, which clamps it to 0 .. 1000); a planet and a block world ignore it,
+	 * with a settings warning. Over 0 it joins the save fingerprint.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "World", meta = (ClampMin = "0", ClampMax = "1000"))
+	float UndergroundDepth = 0.0f;
+
 	// ==================== Island Bowl Mode Settings ====================
 
 	/**

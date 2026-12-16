@@ -83,6 +83,17 @@ bool FIslandBowlWorldMode::IsInsideWorld(double X, double Y) const
 
 FVoxelWorldBounds FIslandBowlWorldMode::GetWorldBounds() const
 {
+	FVoxelWorldBounds Bounds = GetSurfaceWorldBounds();
+	// The world goes its underground depth under the lowest ground (D228); at 0 the bound is the lowest ground's
+	if (UndergroundDepth > 0.0)
+	{
+		Bounds.MinZ = static_cast<float>(static_cast<double>(Bounds.MinZ) - UndergroundDepth);
+	}
+	return Bounds;
+}
+
+FVoxelWorldBounds FIslandBowlWorldMode::GetSurfaceWorldBounds() const
+{
 	FVoxelWorldBounds Bounds;
 	Bounds.Center = FVector(IslandParams.CenterX, IslandParams.CenterY, TerrainParams.SeaLevel);
 	Bounds.HalfExtent = FVector2D(IslandParams.GetTotalExtentX(), IslandParams.GetTotalExtentY());

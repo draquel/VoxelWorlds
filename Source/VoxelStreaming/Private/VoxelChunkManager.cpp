@@ -4782,8 +4782,16 @@ void UVoxelChunkManager::RebuildWorldBoundary()
 	{
 		return;
 	}
-	WorldBoundary.Build(Owner, WorldMode->GetWorldBounds(), Configuration->GetChunkWorldSize(),
+	WorldBoundary.Build(Owner, GetBoundaryWallBounds(*WorldMode), Configuration->GetChunkWorldSize(),
 		CVarWorldBoundary.GetValueOnGameThread() != 0);
+}
+
+FVoxelWorldBounds UVoxelChunkManager::GetBoundaryWallBounds(const IVoxelWorldMode& WorldMode)
+{
+	// The walls stand on the lowest ground's bound, as they did before a world could go deeper (D228)
+	FVoxelWorldBounds Bounds = WorldMode.GetWorldBounds();
+	Bounds.MinZ = static_cast<float>(WorldMode.GetSurfaceMinZ());
+	return Bounds;
 }
 
 void UVoxelChunkManager::SetWorldBoundaryCollisionEnabled(bool bEnabled)
@@ -5187,8 +5195,9 @@ void UVoxelChunkManager::RebuildFarField(bool bEnabled)
 				: (Settings.Bounds.IsBounded() ? FMath::Max(Settings.Bounds.HalfExtent.X, Settings.Bounds.HalfExtent.Y) : 2.0e6);
 			Settings.RootChunks = FVoxelFarFieldSettings::ComputeHeightmapRootChunks(Reach, Settings.ChunkWorldSize);
 		}
+		// The lowest ground, not the bounds' minimum: a world's underground depth (D228) leaves the far field's heights
 		const FVoxelWorldBounds HeightBounds = WorldMode->GetWorldBounds();
-		Settings.MinAltitude = HeightBounds.MinZ;
+		Settings.MinAltitude = static_cast<float>(WorldMode->GetSurfaceMinZ());
 		Settings.MaxAltitude = HeightBounds.MaxZ;
 		// The sea at its plane wherever the terrain dips near or under it, as the water tiles draw it over the streamed
 		// columns (D37: an island's far ocean keeps its open sea past the bounds and its seabed; its grid water and floor

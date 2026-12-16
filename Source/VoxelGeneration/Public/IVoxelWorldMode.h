@@ -216,12 +216,43 @@ public:
 	virtual void GetReliefReach(float& OutBelow, float& OutAbove) const { OutBelow = 0.0f; OutAbove = 0.0f; }
 
 	/**
+	 * Set how far under the lowest ground the world goes (D228), in uu. The plane and the island keep it and lower
+	 * GetWorldBounds().MinZ by it; other modes ignore it. Set once, by FVoxelWorldModeFactory::Create (its
+	 * GetUndergroundDepth), before the mode is shared.
+	 *
+	 * @param DepthUU The depth under the lowest ground, uu (0: none)
+	 */
+	virtual void SetUndergroundDepth(double /*DepthUU*/) {}
+
+	/**
+	 * How far under the lowest ground the world goes (D228), in uu: 0 in the interface and on a mode that ignores it. Over
+	 * 0 the world has a floor, at GetWorldBounds().MinZ.
+	 *
+	 * @return The depth under the lowest ground, uu
+	 */
+	virtual double GetUndergroundDepth() const { return 0.0; }
+
+	/**
+	 * The lowest ground's world Z: GetWorldBounds().MinZ without the underground depth (GetWorldBounds().MinZ +
+	 * GetUndergroundDepth()), the bound a world without a depth has. What means "the surface's lowest point" reads it
+	 * (GetAltitudeBounds, the map's heightmap shading, the island's boundary wall); the streaming window reads
+	 * GetWorldBounds(). The plane and the island return the bound they computed before lowering it, so the value is
+	 * exactly the one a world at a depth of 0 has.
+	 *
+	 * @return The lowest ground's world Z
+	 */
+	virtual double GetSurfaceMinZ() const
+	{
+		return static_cast<double>(GetWorldBounds().MinZ) + GetUndergroundDepth();
+	}
+
+	/**
 	 * Worst-case terrain bounds as altitudes above the datum (GetAltitude), over the whole world (spherical SP-A4; code
 	 * review CR2, CORE-26: the interface's one bounds method). Heightmap modes: their world-Z height bounds
-	 * (GetWorldBounds().MinZ / MaxZ, the authority for vertical chunk-culling) through GetAltitude (Z - SeaLevel); a
-	 * planet: its terrain shell, -MaxTerrainDepth to +MaxTerrainHeight. A conservative superset of every surface altitude
-	 * generation can produce, so culling to it never removes a chunk holding real terrain. Consumers that shade or bound
-	 * by height (the map) use it so they need no planet special case; the world-Z form is GetWorldBounds().
+	 * (GetSurfaceMinZ and GetWorldBounds().MaxZ; the surface's, so an underground depth does not lower them) through
+	 * GetAltitude (Z - SeaLevel); a planet: its terrain shell, -MaxTerrainDepth to +MaxTerrainHeight. A conservative
+	 * superset of every surface altitude generation can produce. Consumers that shade or bound by height (the map) use it
+	 * so they need no planet special case; the world-Z form of the window's bound is GetWorldBounds().
 	 *
 	 * @param OutMin Lowest altitude
 	 * @param OutMax Highest altitude
@@ -229,7 +260,7 @@ public:
 	virtual void GetAltitudeBounds(float& OutMin, float& OutMax) const
 	{
 		const FVoxelWorldBounds Bounds = GetWorldBounds();
-		OutMin = GetAltitude(FVector(0.0, 0.0, Bounds.MinZ));
+		OutMin = GetAltitude(FVector(0.0, 0.0, GetSurfaceMinZ()));
 		OutMax = GetAltitude(FVector(0.0, 0.0, Bounds.MaxZ));
 	}
 
@@ -335,7 +366,8 @@ public:
 	 * Where the world ends: unbounded for a plane, the R + falloff footprint for an island, the terrain shell for a
 	 * planet. IsInsideWorld agrees with FVoxelWorldBounds::ContainsXY. MinZ / MaxZ are the terrain's world-Z extent, a
 	 * conservative superset of every surface height generation can produce (the heightmap modes' height bounds: the
-	 * authority for vertical chunk-culling; a planet's shell).
+	 * authority for vertical chunk-culling; a planet's shell). A heightmap world with an underground depth (D228) has its
+	 * MinZ that far under the lowest ground, its floor; GetSurfaceMinZ is the lowest ground.
 	 *
 	 * @return The world's bounds, with the terrain's vertical extent
 	 */

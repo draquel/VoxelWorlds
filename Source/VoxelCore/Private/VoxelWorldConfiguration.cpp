@@ -317,6 +317,20 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 		}
 	}
 
+	// An underground depth (D228) lowers the bounds of the plane and the island meshed smooth: a planet and a block world
+	// ignore it (the same test as FVoxelWorldModeFactory::GetUndergroundDepth, which VoxelCore cannot call)
+	if (UndergroundDepth > 0.0f)
+	{
+		const TCHAR* Ignores = WorldMode == EWorldMode::SphericalPlanet ? TEXT("a planet")
+			: MeshingMode == EMeshingMode::Cubic ? TEXT("a block world (cubic meshing)") : nullptr;
+		if (Ignores)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the world names an underground depth (UndergroundDepth %.0f m), but %s ignores it: the world's bounds stay at its lowest ground"),
+				UndergroundDepth, Ignores));
+		}
+	}
+
 	// A world generates the first VOXELGEN_MAX_GPU_CAVE_LAYERS enabled cave layers on the CPU and the GPU alike: an enabled
 	// layer after them is left out (D243). The chunk manager also logs this sentence as an error at the world's start.
 	if (CaveConfiguration)

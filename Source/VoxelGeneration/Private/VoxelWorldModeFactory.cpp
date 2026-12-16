@@ -14,6 +14,7 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelBiomeConfiguration.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelBlockSurface.h"
 
 FWorldModeTerrainParams FVoxelWorldModeFactory::MakeTerrainParams(const UVoxelWorldConfiguration& Config)
 {
@@ -91,7 +92,28 @@ TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConf
 			Config.TerrainShapeConfiguration->Settings.Relief3D.Amplitude, Config.TerrainShapeConfiguration->Settings.Relief3D.Bias,
 			VOXELGEN_RELIEF_MAX_REACH_VOXELS, FVoxelRelief3D::MakeParams(Config).Amplitude);
 	}
+	// The underground depth (D228): the plane and the island meshed smooth lower their bounds by it; 0 elsewhere
+	Mode->SetUndergroundDepth(GetUndergroundDepth(Config));
 	return Mode.ToSharedRef();
+}
+
+namespace VoxelWorldModeFactoryPrivate
+{
+	/** The configuration's underground depth in metres, clamped to 0 .. 1000 (not finite: 0); 0 where the world ignores it */
+	double GetSanitizedUndergroundMetres(const UVoxelWorldConfiguration& Config)
+	{
+		if (Config.WorldMode == EWorldMode::SphericalPlanet || FVoxelBlockSurface::UsesBlockSurface(Config)
+			|| !FMath::IsFinite(Config.UndergroundDepth))
+		{
+			return 0.0;
+		}
+		return FMath::Clamp(static_cast<double>(Config.UndergroundDepth), 0.0, 1000.0);
+	}
+}
+
+double FVoxelWorldModeFactory::GetUndergroundDepth(const UVoxelWorldConfiguration& Config)
+{
+	return VoxelWorldModeFactoryPrivate::GetSanitizedUndergroundMetres(Config) * 100.0;
 }
 
 namespace VoxelWorldModeFactoryPrivate
@@ -214,6 +236,13 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 		&& Config.CaveConfiguration->bOverridesOnlyDeepen)
 	{
 		Params.Add(TEXT("CaveOverridesDeepen=1"));
+	}
+	// The underground depth (D228): a world whose bounds and caves go deeper under the ground has other voxels and
+	// another floor for its edits, so a save made without it, or with another depth, is refused. A world at a depth of
+	// 0, a planet and a block world have no term.
+	if (GetUndergroundDepth(Config) > 0.0)
+	{
+		Params.Add(TEXT("UndergroundDepth=") + Num(GetSanitizedUndergroundMetres(Config)));
 	}
 
 	FVoxelWorldFingerprint Fingerprint;

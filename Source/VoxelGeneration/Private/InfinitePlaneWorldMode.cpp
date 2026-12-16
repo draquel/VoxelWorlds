@@ -216,6 +216,17 @@ FWorldModeTerrainParams FInfinitePlaneWorldMode::ComputeEffectiveTerrainParamsAt
 
 FVoxelWorldBounds FInfinitePlaneWorldMode::GetWorldBounds() const
 {
+	FVoxelWorldBounds Bounds = GetSurfaceWorldBounds();
+	// The world goes its underground depth under the lowest ground (D228); at 0 the bound is the lowest ground's
+	if (UndergroundDepth > 0.0)
+	{
+		Bounds.MinZ = static_cast<float>(static_cast<double>(Bounds.MinZ) - UndergroundDepth);
+	}
+	return Bounds;
+}
+
+FVoxelWorldBounds FInfinitePlaneWorldMode::GetSurfaceWorldBounds() const
+{
 	FVoxelWorldBounds Bounds;
 	Bounds.Shape = EVoxelWorldBoundsShape::Unbounded;
 	Bounds.Center = FVector(0.0, 0.0, TerrainParams.SeaLevel);

@@ -98,6 +98,53 @@ namespace VerticalWindowTestHelpers
 	{
 		return FVector2D::Distance(FVector2D((X + 0.5) * ChunkWorldSize, (Y + 0.5) * ChunkWorldSize), FVector2D(Viewer.X, Viewer.Y));
 	}
+
+	/**
+	 * The terrain window, computed independently of the strategy: every column within the horizon gets its own surface
+	 * slab (the world mode's surface range ± 1.5 chunks, up to the water), and the columns within band 0 plus two chunks
+	 * also get the viewer's layer ± 2; both clipped to the layers BoundsMin..BoundsMax.
+	 * @param Config The world's configuration
+	 * @param World The world's mode
+	 * @param Viewer The viewer's position
+	 * @param BoundsMin The lowest layer the bounds allow
+	 * @param BoundsMax The highest layer the bounds allow
+	 * @return The chunks the window holds
+	 */
+	TSet<FIntVector> ExpectedWindow(const UVoxelWorldConfiguration& Config, const IVoxelWorldMode& World, const FVector& Viewer,
+		int32 BoundsMin, int32 BoundsMax)
+	{
+		const float NearRadius = 7000.0f + 2.0f * ChunkWorldSize;
+		const double Slack = 1.5 * ChunkWorldSize;
+		const int32 Layer = FMath::FloorToInt32(Viewer.Z / ChunkWorldSize);
+		TSet<FIntVector> Expected;
+		for (int32 X = -10; X <= 10; ++X)
+		{
+			for (int32 Y = -10; Y <= 10; ++Y)
+			{
+				const double Distance = ColumnDistance(X, Y, Viewer);
+				if (Distance > 40000.0)
+				{
+					continue;
+				}
+				const FFloatInterval Surface = World.GetSurfaceRange(
+					FVector2D(X * ChunkWorldSize, Y * ChunkWorldSize), FVector2D((X + 1) * ChunkWorldSize, (Y + 1) * ChunkWorldSize), Config.NoiseParams);
+				int32 SlabMin = 0, SlabMax = -1;
+				Layers(Surface.Min - Slack, FMath::Max(Surface.Max, Config.WaterLevel) + Slack, SlabMin, SlabMax);
+				for (int32 Z = FMath::Max(SlabMin, BoundsMin); Z <= FMath::Min(SlabMax, BoundsMax); ++Z)
+				{
+					Expected.Add(FIntVector(X, Y, Z));
+				}
+				if (Distance <= NearRadius)
+				{
+					for (int32 Z = FMath::Max(Layer - 2, BoundsMin); Z <= FMath::Min(Layer + 2, BoundsMax); ++Z)
+					{
+						Expected.Add(FIntVector(X, Y, Z));
+					}
+				}
+			}
+		}
+		return Expected;
+	}
 }
 
 /**
@@ -117,7 +164,6 @@ bool FLODVerticalWindowFromTerrainTest::RunTest(const FString& Parameters)
 	const EWorldMode Modes[] = { EWorldMode::InfinitePlane, EWorldMode::IslandBowl };
 	const int32 ViewerLayers[] = { 0, -3, -1, 1, 10 }; // layer 0 first: the baseline for the far columns
 	const float NearRadius = 7000.0f + 2.0f * ChunkWorldSize;
-	const double Slack = 1.5 * ChunkWorldSize;
 
 	for (const EWorldMode Mode : Modes)
 	{
@@ -137,33 +183,7 @@ bool FLODVerticalWindowFromTerrainTest::RunTest(const FString& Parameters)
 			const FLODQueryContext Context = MakeContext(Mode, Layer);
 			const TSet<FIntVector> Got = Visible(Strategy, Context);
 
-			TSet<FIntVector> Expected;
-			for (int32 X = -10; X <= 10; ++X)
-			{
-				for (int32 Y = -10; Y <= 10; ++Y)
-				{
-					const double Distance = ColumnDistance(X, Y, Context.ViewerPosition);
-					if (Distance > 40000.0)
-					{
-						continue;
-					}
-					const FFloatInterval Surface = World->GetSurfaceRange(
-						FVector2D(X * ChunkWorldSize, Y * ChunkWorldSize), FVector2D((X + 1) * ChunkWorldSize, (Y + 1) * ChunkWorldSize), Config->NoiseParams);
-					int32 SlabMin = 0, SlabMax = -1;
-					Layers(Surface.Min - Slack, FMath::Max(Surface.Max, Config->WaterLevel) + Slack, SlabMin, SlabMax);
-					for (int32 Z = FMath::Max(SlabMin, BoundsMin); Z <= FMath::Min(SlabMax, BoundsMax); ++Z)
-					{
-						Expected.Add(FIntVector(X, Y, Z));
-					}
-					if (Distance <= NearRadius)
-					{
-						for (int32 Z = FMath::Max(Layer - 2, BoundsMin); Z <= FMath::Min(Layer + 2, BoundsMax); ++Z)
-						{
-							Expected.Add(FIntVector(X, Y, Z));
-						}
-					}
-				}
-			}
+			const TSet<FIntVector> Expected = ExpectedWindow(*Config, *World, Context.ViewerPosition, BoundsMin, BoundsMax);
 
 			int32 Missing = 0, Extra = 0;
 			for (const FIntVector& C : Expected) { Missing += Got.Contains(C) ? 0 : 1; }
@@ -501,6 +521,93 @@ bool FLODVerticalWindowReliefTest::RunTest(const FString& Parameters)
 		TestTrue(*FString::Printf(TEXT("%s: layers checked"), ModeName), Checked > 0);
 		TestEqual(*FString::Printf(TEXT("%s: the relief world's window holds every layer its widened range crosses"), ModeName), Missing, 0);
 		TestTrue(*FString::Printf(TEXT("%s: the plain world's window does not (the test is not vacuous)"), ModeName), PlainMissing > 0);
+	}
+	return true;
+}
+
+/**
+ * A world's underground depth (D228) lowers the bounds, and the window's clip follows them with no change to the strategy.
+ * A viewer 110 m under the depth-0 world's bound (three chunk heights under it where 110 m is still in the depth-0
+ * window): at a depth of 0 the layer holding the viewer is not streamed; at 200 m it is, with the layer under it, and the
+ * whole window is the terrain window clipped to the lowered bounds. At a depth set to 0 the window is the one FromTerrain
+ * expects, for the same viewers.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FLODVerticalWindowFloorTest,
+	"VoxelWorlds.LOD.VerticalWindow.Floor",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FLODVerticalWindowFloorTest::RunTest(const FString& Parameters)
+{
+	using namespace VerticalWindowTestHelpers;
+
+	const EWorldMode Modes[] = { EWorldMode::InfinitePlane, EWorldMode::IslandBowl };
+	for (const EWorldMode Mode : Modes)
+	{
+		const TCHAR* ModeName = (Mode == EWorldMode::IslandBowl) ? TEXT("IslandBowl") : TEXT("InfinitePlane");
+
+		// The depth-0 world, its depth set to 0 on the asset
+		UVoxelWorldConfiguration* Zero = MakeConfig(Mode);
+		Zero->UndergroundDepth = 0.0f;
+		FProbeStrategy ZeroStrategy;
+		ZeroStrategy.Initialize(Zero);
+		const TSharedRef<IVoxelWorldMode> ZeroWorld = FVoxelWorldModeFactory::Create(*Zero);
+		int32 ZeroMin = 0, ZeroMax = -1;
+		Layers(ZeroStrategy.TerrainMinHeight, ZeroStrategy.TerrainMaxHeight, ZeroMin, ZeroMax);
+
+		// At 0 the window is the one FromTerrain expects, for its viewers on layers 0 and -3
+		for (const int32 Layer : { 0, -3 })
+		{
+			const FLODQueryContext Context = MakeContext(Mode, Layer);
+			const TSet<FIntVector> Got = Visible(ZeroStrategy, Context);
+			const TSet<FIntVector> Expected = ExpectedWindow(*Zero, *ZeroWorld, Context.ViewerPosition, ZeroMin, ZeroMax);
+			int32 Differ = 0;
+			for (const FIntVector& C : Expected) { Differ += Got.Contains(C) ? 0 : 1; }
+			for (const FIntVector& C : Got) { Differ += Expected.Contains(C) ? 0 : 1; }
+			TestEqual(*FString::Printf(TEXT("%s at 0 m, viewer on layer %d: chunks that differ from FromTerrain's window"), ModeName, Layer), Differ, 0);
+			TestTrue(*FString::Printf(TEXT("%s at 0 m, viewer on layer %d: candidates (%d)"), ModeName, Layer, Got.Num()), Got.Num() > 500);
+		}
+
+		// The viewer: 110 m under the depth-0 bound, or three chunk heights under it where 110 m is still streamed at 0
+		const double ZeroMinZ = ZeroWorld->GetWorldBounds().MinZ;
+		FLODQueryContext Deep = MakeContext(Mode, 0);
+		Deep.ViewerPosition.Z = ZeroMinZ - 11000.0;
+		int32 ViewerLayer = FMath::FloorToInt32(Deep.ViewerPosition.Z / ChunkWorldSize);
+		TSet<FIntVector> AtZero = Visible(ZeroStrategy, Deep);
+		if (AtZero.Contains(FIntVector(0, 0, ViewerLayer)))
+		{
+			Deep.ViewerPosition.Z = ZeroMinZ - 3.0 * ChunkWorldSize;
+			ViewerLayer = FMath::FloorToInt32(Deep.ViewerPosition.Z / ChunkWorldSize);
+			AtZero = Visible(ZeroStrategy, Deep);
+			AddInfo(FString::Printf(TEXT("%s: a viewer 110 m under is streamed at 0; placed three chunk heights under instead"), ModeName));
+		}
+		AddInfo(FString::Printf(TEXT("%s: the depth-0 bound %.0f, its window's layers %d..%d; the viewer at Z %.0f on layer %d"),
+			ModeName, ZeroMinZ, ZeroMin, ZeroMax, Deep.ViewerPosition.Z, ViewerLayer));
+		TestFalse(*FString::Printf(TEXT("%s at 0 m: the viewer's layer is not streamed (the precondition)"), ModeName),
+			AtZero.Contains(FIntVector(0, 0, ViewerLayer)));
+
+		// At 200 m the bound is 20,000 uu lower, and the window holds the viewer's layer and the one under it
+		UVoxelWorldConfiguration* Floor = MakeConfig(Mode);
+		Floor->UndergroundDepth = 200.0f;
+		FProbeStrategy FloorStrategy;
+		FloorStrategy.Initialize(Floor);
+		const TSharedRef<IVoxelWorldMode> FloorWorld = FVoxelWorldModeFactory::Create(*Floor);
+		TestEqual(*FString::Printf(TEXT("%s at 200 m: the clip falls by the depth"), ModeName),
+			FloorStrategy.TerrainMinHeight, ZeroStrategy.TerrainMinHeight - 20000.0f, 0.5f);
+		TestEqual(*FString::Printf(TEXT("%s at 200 m: the top of the window does not move"), ModeName),
+			FloorStrategy.TerrainMaxHeight, ZeroStrategy.TerrainMaxHeight);
+		int32 FloorMin = 0, FloorMax = -1;
+		Layers(FloorStrategy.TerrainMinHeight, FloorStrategy.TerrainMaxHeight, FloorMin, FloorMax);
+		const TSet<FIntVector> AtFloor = Visible(FloorStrategy, Deep);
+		TestTrue(*FString::Printf(TEXT("%s at 200 m: the viewer's layer %d is streamed"), ModeName, ViewerLayer),
+			AtFloor.Contains(FIntVector(0, 0, ViewerLayer)));
+		TestTrue(*FString::Printf(TEXT("%s at 200 m: the layer under the viewer is streamed"), ModeName),
+			AtFloor.Contains(FIntVector(0, 0, ViewerLayer - 1)));
+		const TSet<FIntVector> Expected = ExpectedWindow(*Floor, *FloorWorld, Deep.ViewerPosition, FloorMin, FloorMax);
+		int32 Differ = 0;
+		for (const FIntVector& C : Expected) { Differ += AtFloor.Contains(C) ? 0 : 1; }
+		for (const FIntVector& C : AtFloor) { Differ += Expected.Contains(C) ? 0 : 1; }
+		AddInfo(FString::Printf(TEXT("%s at 200 m: layers %d..%d, %d chunks streamed, %d expected"), ModeName, FloorMin, FloorMax, AtFloor.Num(), Expected.Num()));
+		TestEqual(*FString::Printf(TEXT("%s at 200 m: chunks that differ from the terrain window clipped to the lowered bounds"), ModeName), Differ, 0);
 	}
 	return true;
 }

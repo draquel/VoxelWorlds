@@ -162,6 +162,18 @@ public:
 		OutAbove = Relief3D.bEnabled ? Relief3D.ReachAbove() : 0.0f;
 	}
 
+	/** The underground depth (D228), uu: GetWorldBounds().MinZ is the lowest ground less it; negative or not finite is 0 */
+	virtual void SetUndergroundDepth(double DepthUU) override { UndergroundDepth = FMath::IsFinite(DepthUU) ? FMath::Max(DepthUU, 0.0) : 0.0; }
+	virtual double GetUndergroundDepth() const override { return UndergroundDepth; }
+
+	/**
+	 * The lowest ground's world Z: the bound GetWorldBounds() computes before it lowers MinZ by the underground depth, so
+	 * it is exactly the bound of the same world at a depth of 0.
+	 *
+	 * @return The lowest ground's world Z
+	 */
+	virtual double GetSurfaceMinZ() const override { return static_cast<double>(GetSurfaceWorldBounds().MinZ); }
+
 	/**
 	 * The biome snapshot by value (SetBiomeContext snapshots a configuration): a synthetic continentalness, as the POI
 	 * placement tests give a plane (code review CR2, POI-15).
@@ -182,7 +194,7 @@ public:
 	// A plane has no edge (IsInsideWorld keeps the default: always inside), up is +Z and the surface coordinate is
 	// (0, X, Y) (the defaults); the datum is SeaLevel.
 
-	/** Unbounded, with the terrain's height bounds and the centre at (0, 0, SeaLevel). */
+	/** Unbounded, with the terrain's height bounds (MinZ lowered by the underground depth) and the centre at (0, 0, SeaLevel). */
 	virtual FVoxelWorldBounds GetWorldBounds() const override;
 
 	/** Z above SeaLevel. */
@@ -471,6 +483,17 @@ private:
 
 	/** The 3D relief's parameters (SetRelief3D) */
 	FVoxelRelief3DParams Relief3D;
+
+	/** How far under the lowest ground the world goes (SetUndergroundDepth; D228), uu; 0: no floor under the ground */
+	double UndergroundDepth = 0.0;
+
+	/**
+	 * The world's bounds without the underground depth: the terrain's height bounds, widened by the relief's reach.
+	 * GetWorldBounds lowers its MinZ by the depth; GetSurfaceMinZ reads its MinZ.
+	 *
+	 * @return The bounds with MinZ at the lowest ground
+	 */
+	FVoxelWorldBounds GetSurfaceWorldBounds() const;
 
 	/** Practical vertical limits for chunk generation */
 	static constexpr int32 MIN_Z_CHUNKS = -64;
