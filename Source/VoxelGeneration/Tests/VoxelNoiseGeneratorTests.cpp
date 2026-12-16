@@ -1554,7 +1554,7 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 	DemoBiomes->RemoveFromRoot();
 	DemoWorld->RemoveFromRoot();
 	WallCaves->RemoveFromRoot();
-	TestEqual(TEXT("The entrance cases (mouth, joint, arrival, border_a, border_b, wall, under_level, relief, ravines, far)"), Cases.Num(), 10);
+	TestEqual(TEXT("The entrance cases (mouth, joint, arrival, floor, border_a, border_b, wall, under_level, relief, ravines, far)"), Cases.Num(), 11);
 	TestTrue(TEXT("GPU==CPU parity with the cave entrances' tubes and on VoxelDemo's terrain without them, across LOD 0/1/2"), bAllPass);
 	return true;
 }
