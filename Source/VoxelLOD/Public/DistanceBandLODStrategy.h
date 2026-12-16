@@ -258,6 +258,14 @@ public:
 	static constexpr int32 NearLayers = 2;
 
 	/**
+	 * The columns within this many chunks of the viewer's column, in X and in Y (its own and the eight about it), load
+	 * from the near layers up to their surface slab's bottom when the viewer is under that slab (heightmap worlds, the
+	 * Load window only): a viewer deep in a cave sees the rock of the column above it, not the layers between the near
+	 * layers and the slab cut away (D228's underground viewer).
+	 */
+	static constexpr int32 ColumnAboveRadiusChunks = 1;
+
+	/**
 	 * Columns within this horizontal distance of the viewer add the viewer's layer ± NearLayers to their surface
 	 * slab: the first LOD band's outer edge plus two chunk widths (the margin keeps the extra layers from churning while
 	 * the viewer wanders around the band edge). Within it they keep everything loaded in the height range, so a viewer
@@ -331,7 +339,11 @@ public:
 	/** Which window GetColumnLayerRange builds. */
 	enum class EWindowUse : uint8
 	{
-		/** Chunks to stream in: the slab, plus the viewer's layer ± NearLayers within GetNearLayersRadius. */
+		/**
+		 * Chunks to stream in: the slab, plus the viewer's layer ± NearLayers within GetNearLayersRadius; in the columns
+		 * within ColumnAboveRadiusChunks of the viewer's, the near layers reach up to the slab's bottom where the viewer is
+		 * under it.
+		 */
 		Load,
 		/**
 		 * Chunks to keep (the unload rule, and the balanced-LOD cache's volume): the slab, plus the whole height range
