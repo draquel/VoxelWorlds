@@ -1,7 +1,8 @@
 # Map System
 
 > State as of 2026-11-10 (MAP_PYRAMID_PLAN.md, done: P1, the tile pyramid; P2, the explored mask; P3, the widgets' costs;
-> P4, the map at scale). Terms: `Documentation/GLOSSARY.md`.
+> P4, the map at scale), with the shading's minimum under an underground depth (the terrain variety plan's T5c,
+> 2026-12-16). Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelMap
 **Dependencies**: VoxelCore, VoxelGeneration, VoxelStreaming
@@ -131,6 +132,12 @@ frame answering what differs since code review CR2):
    the sea, times a hillshade from the neighbouring pixels (`FVoxelMapTileFrame::ShadeAt`, a north-west key light).
 
 An edited column (below) draws with its overlay's height, material and water instead.
+
+The height range of steps 3 and 4 is the tile frame's `MinAltitude` and `MaxAltitude`. On a heightmap world the
+minimum is the surface's bound, `UVoxelMapSubsystem::GetHeightmapShadingMinZ` (`IVoxelWorldMode::GetSurfaceMinZ`), not
+the world's bound: an underground depth lowers the world's bound under the lowest ground (`WORLD_MODES.md`, "The
+underground depth") and leaves every tile as it was. Test `VoxelWorlds.Map.Floor.Shading`; the explored map of the plan's
+candidate at a depth of 200 m is byte-identical to the same world's at 0.
 
 ### Edit Overlays (R22)
 

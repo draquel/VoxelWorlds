@@ -1,6 +1,6 @@
 # Edit Layer System
 
-> State as of 2026-12-03 (G334, which path a prepared map's write takes, asked ahead; G317, a chunk's layer map prepared off the game thread; G291, a chunk's Set voxels in one call; G273,
+> State as of 2026-12-16 (the terrain variety plan's T5c, a player's edit under the world's floor; G334, which path a prepared map's write takes, asked ahead; G317, a chunk's layer map prepared off the game thread; G291, a chunk's Set voxels in one call; G273,
 > edits on network clients). Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelCore (`VoxelEditTypes.h`, `VoxelEditManager.h/.cpp`); the chunk manager (VoxelStreaming) reacts to edits.
@@ -179,6 +179,21 @@ directly already (no validator, no record).
 `FVoxelBrushParams::Axis` is the Cylinder shape's axis. Zero (the default) means the world's local up at the brush
 centre: +Z on heightmap worlds (the old arithmetic, the same voxels: `Edit.Brush.CylinderAxis`) and the radial direction
 on a planet, so a dig there is a shaft along local up. A tilted axis widens the voxel box the brush visits by √2.
+
+### A player's edit under the floor
+
+On a world with an underground depth (the terrain variety plan's T5c, D228; `WORLD_MODES.md`, "The underground depth")
+the chunk manager gives the edit manager the world's floor, `GetWorldBounds().MinZ` (`SetWorldFloor`; a world at a
+depth of 0 gives none, `HasWorldFloor` false, and nothing below changes). `IsUnderWorldFloor` is true where a
+position's Z is under it. An edit whose source is `EEditSource::Player` at such a position is refused wherever the
+validator is asked, before the validator: `CanEditAt`, `ApplyEdit`, `ApplyBrushEdit` a voxel at a time,
+`ApplySetVoxelsInChunk`, and a prepared map (`WouldMovePreparedSet` is false for a player's map that reaches under the
+floor, so it goes through the per-voxel write). A refusal is counted and logged as a validator's veto ("Brush edit: 6
+voxels modified, 1 rejected by edit protection" for a brush that straddles the floor). A validator that accepts every
+edit does not lift the floor. `System` and `Editor` edits (a POI's stamp, a flatten), an undo and the replicated path
+are not asked. The game layer refuses a request whose target voxel is under the floor before the brush runs, by one
+predicate the client also asks before it sends (VoxelCharacterPlugin's `CHARACTER_SYSTEM.md`, "Voxel editing").
+Tests `VoxelWorlds.Edit.Floor.Player`, `.System`, `.Off`, `.WithValidator` and `VoxelWorlds.Streaming.Floor.EditManager`.
 
 ### Edits on network clients (G273)
 

@@ -1,6 +1,7 @@
 # Cave System
 
-> State as of 2026-12-15 (the terrain variety plan's T5b: "Entrances"; the rest as of code review CR5, 2026-11-02).
+> State as of 2026-12-16 (the terrain variety plan's T5c: "The layers' rules" and "The floor"; its T5b: "Entrances";
+> the rest as of code review CR5, 2026-11-02).
 > Terms: `Documentation/GLOSSARY.md`.
 
 ## Overview
@@ -49,6 +50,7 @@ Per voxel, in the CPU generator (`FVoxelCPUNoiseGenerator`) and the density shad
 | `CaveLayers` | three layers (`InitializeDefaults`, below) | composable layers |
 | `BiomeOverrides` | none | per-biome scale and minimum depth |
 | `UnderwaterMinDepth` | 0 | minimum depth below a seabed where the column's terrain is under the sea (0 = off) |
+| `bOverridesOnlyDeepen` | false | the biome overrides and `UnderwaterMinDepth` only raise a layer's minimum depth, never lower it (D244; "The layers' rules", below) |
 | `bOverrideCaveWallMaterial` | false | a material on still-solid voxels partly carved near a cave |
 | `CaveWallMaterialID` | 2 | that material |
 | `CaveWallMaterialMinDepth` | 10 | minimum depth for the override, in voxels |
@@ -89,21 +91,23 @@ Each layer carves independently; layers compose by union (the largest carve).
 |----------|---------|-------------|
 | `BiomeID` | 0 | the biome |
 | `CaveScale` | 1.0 | carve multiplier (0 = no caves) |
-| `MinDepthOverride` | -1.0 | replaces the layers' `MinDepth` (-1 = keep) |
+| `MinDepthOverride` | -1.0 | replaces the layers' `MinDepth` (-1 = keep); with `bOverridesOnlyDeepen`, raises it only |
 
 ## Implementation
 
 `UVoxelChunkManager::BuildChunkGenerationRequest` copies `bEnableCaves` and `CaveConfiguration` into the
 `FVoxelNoiseGenerationRequest`.
 
-**CPU.** `FVoxelCPUNoiseGenerator::SampleCaveLayer` samples one layer's carve; `CalculateCaveDensity` applies every
-layer with its depth window and fades, the biome override (the first match) and `UnderwaterMinDepth`, takes the union
-and the biome scale. Every world mode's generator calls it after the base density. `FVoxelCaveQuery` answers "how
-carved is this point" with the same math without a chunk (editor field views, gameplay).
-`UVoxelCaveConfiguration::AnyLayerReachesDepth` lets a reader skip the biome lookup outside every layer's window.
+**CPU.** `FVoxelCPUNoiseGenerator::SampleCaveLayer` samples one layer's carve; `CalculateCaveDensity` applies each
+generated layer ("The layers' rules", below) with its depth window and fades, the biome override (the first match) and
+`UnderwaterMinDepth`, takes the union and the biome scale, then the floor's fade ("The floor", below). Every world
+mode's generator calls it after the base density. `FVoxelCaveQuery` answers "how carved is this point" with the same
+math without a chunk (editor field views, gameplay).
+`UVoxelCaveConfiguration::AnyLayerReachesDepth` lets a reader skip the biome lookup outside every generated layer's
+window.
 
-**GPU.** The layers go to the density shader as packed vectors (up to 4 layers, `VOXELGEN_MAX_GPU_CAVE_LAYERS`), the
-biome overrides as a small table (`CaveBiomeOverrideData`). `GpuCaveCarve` in `GenerateVoxelDensity.usf` is the twin
+**GPU.** The generated layers go to the density shader as packed vectors (at most `VOXELGEN_MAX_GPU_CAVE_LAYERS`, 4),
+the biome overrides as a small table (`CaveBiomeOverrideData`). `GpuCaveCarve` in `GenerateVoxelDensity.usf` is the twin
 of `CalculateCaveDensity` for every world mode; `CaveGeneration.ush` holds the carve-from-noise tails
 (`CheeseCarveFromNoise`, `TunnelCarveFromNoise`). Only the sample position differs: `VerticalScale` along Z on the
 heightmap branch, along local up on a planet (`SphericalPlanet.ush`). The GPU applies the biome overrides and
@@ -115,6 +119,77 @@ overrides, a cave scale of 0.5, a chunk under the sea with and without `Underwat
 **Readers past a chunk.** Scatter extraction reads the voxels just past a chunk's faces from the generator, and carves
 them the same way: the voxel over a heightmap chunk's top layer at any depth (G28) and a planet chunk's voxels past its
 +X, +Y and +Z faces (G72), so cave floors at chunk faces get their points (`SCATTER_SYSTEM.md`).
+
+## The layers' rules
+
+Three rules make a deep configuration safe (the terrain variety plan's T5c, D243 and D244;
+`Documentation/TERRAIN_VARIETY_PLAN.md`, section 6.7). A configuration with at most four enabled layers and the flag
+off generates the voxels it generated before them.
+
+**The generated layers (D243).** A world generates the first `VOXELGEN_MAX_GPU_CAVE_LAYERS` (4) layers of `CaveLayers`
+with `bEnabled`, in array order, on both generators. `UVoxelCaveConfiguration::GetGeneratedLayers` decides it, and
+every reader takes its answer: `CalculateCaveDensity` counts the enabled layers as it goes and stops before a fifth
+(so do the CPU generators, `FVoxelSurfaceQuery::GenerateVoxelAt`, scatter, the cave entrances' walk and the editor's
+field view, which call it), `AnyLayerReachesDepth`, and the GPU's two packers (`BuildNoiseOrigins`,
+`BuildDensityShaderParameters`). Before, a fifth enabled layer carved on the CPU alone. A configuration over the limit
+is reported with one sentence (`DescribeLayersOverLimit`, naming the asset and the layers left out): an Error on
+`LogVoxelStreaming` once when a world starts (also with the caves off: the sentence judges the configuration), an entry
+in the world configuration's settings warnings, and an error from the asset's data validation in the editor. Test
+`VoxelWorlds.Generation.Caves.LayerLimit`; the parity case "Caves five layers".
+
+**An override only deepens (D244).** With `bOverridesOnlyDeepen` (off by default) a biome's `MinDepthOverride` and
+`UnderwaterMinDepth` can only raise a layer's minimum depth. The override is formed as before (the biome's, raised to
+or replaced by `UnderwaterMinDepth` under the sea; under 0 when there is none), then combined with the layer's
+`MinDepth` by `UVoxelCaveConfiguration::CombineMinDepth`: with the flag off the override replaces it, as before; with it
+on the greater of the two is taken. A conditioning line's minimum then raises it as before. The shader takes the flag
+as `CaveOverridesOnlyDeepen`. With the flag on, the save fingerprint gains `CaveOverridesDeepen=1` where the world's
+caves are on and the named configuration's own `bEnableCaves` is set. On the plan's deep draft under the sea, with the
+flag off every layer starts 25 voxels (18.75 m) under the sea bed, the caverns included; with it on the narrow tunnels
+still start there and the caverns stay 60 m and more down (the plan's section 9, T5c). Tests
+`VoxelWorlds.Generation.Caves.OverridesDeepen` and `.Fingerprint`; the parity cases "Caves overrides deepen", "Caves
+deepen under the sea" and, on a planet, "Planet overrides deepen".
+
+**A layer that cannot reach a chunk costs nothing.** On the CPU heightmap path a chunk computes, before its voxel loop,
+which generated layers cannot add to any of its voxels (`FVoxelCaveLayerSkip::Compute`, from the chunk's column
+heights, its Z range and the relief's amplitudes): a layer is skipped when the chunk's greatest depth is under the
+layer's least minimum depth less its fade and a voxel, or its least depth is over the layer's `MaxDepth` plus its fade
+and a voxel. The least minimum depth (`GetLowestMinDepth`) is the least of the layer's own, every override of 0 or
+more and `UnderwaterMinDepth` with the flag off, and the layer's own with it on; on a column with the 3D relief the
+caves' depth shift is taken in. The mask goes to `CalculateCaveDensity`, and a chunk no layer reaches makes no cave
+call; the entrance tube, the water fill and the classification passes run as before. The skip changes no byte:
+`voxel.Gen.CaveLayerSkip 0` turns it off for a comparison. The planet's path and the GPU have no skip (the GPU's time
+a chunk does not grow with depth). On VoxelDemo's terrain a chunk 200 m and more down, which today's caves do not
+reach, took 84.2 to 85.0 ms with the skip off and 80.4 to 81.5 ms with it on, the same as with the caves off (80.7 to
+81.3 ms); on the deep draft's chunks the change was -0.9 to +0.3 %, the cost being in the layers that reach. Tests
+`VoxelWorlds.Generation.Caves.ChunkSkip` (1948 chunks of named classes, each compared byte for byte with the skip off)
+and `.SkipTiming` (the times, logged as `[CaveSkipTiming]` lines; no time asserted).
+
+## The floor
+
+On a heightmap world with an underground depth (`UVoxelWorldConfiguration::UndergroundDepth`, D228; `WORLD_MODES.md`,
+"The underground depth") the world's floor is its lowered bound, `GetWorldBounds().MinZ`, and the caves end above it:
+nothing opens under the floor and no layer is cut open at the stream's bottom. A world at a depth of 0 has no floor and
+generates what it did; there a layer with no maximum depth can carve down to the bound and open onto the space under it
+(G400).
+
+- **The request.** `FVoxelNoiseGenerationRequest::bCaveFloor` and `CaveFloorZ`, filled in one place,
+  `FVoxelWorldModeFactory::FillGenerationRequest`, from the chunk manager's world mode.
+- **The fade.** At a voxel, the height over the floor in voxels (`Above`) multiplies the carve, after the biome's scale
+  and before the clamp, by `smoothstep(0, 1, Above / 8)` (`VOXELGEN_CAVE_FLOOR_FADE_VOXELS`), and at and under the floor
+  nothing carves; from 8 voxels up the carve is untouched. `FVoxelCPUNoiseGenerator::GetCaveFloorFade` and the shader's
+  `GpuCaveFloorFade` form it the same way (the floor's offset from the chunk taken in double, `CaveFloorOffsetZ` and
+  `CaveFloorEnabled` in the shader). A chunk whose highest voxel is at or under the floor skips every layer.
+- **The entrance tube** is clipped at the floor by the same fade, on the CPU, the GPU and the single-voxel reader: its
+  walk rejects a step by the centreline alone, and the tube's radius reached under a floor set near an arrival.
+- **The readers.** `FVoxelSurfaceQuery::GenerateVoxelAt` takes the floor from its world mode; `FVoxelCaveQuery`'s
+  `SampleCaveDensityAt` takes it as an argument, which the editor's cave field view fills.
+- **Edits.** A player's edit under the floor is refused (`EDIT_LAYER.md`, "A player's edit under the floor").
+
+Under the floor every voxel is solid and equal to the same chunk with the caves off; more than 8 voxels over it the
+density, material and biome are the same world's at a depth of 0 (every byte from more than 10 voxels up: the
+underground flag of a solid voxel follows cave air within 2 voxels, and the fade band's air is gone). Tests
+`VoxelWorlds.Generation.Caves.Floor` and `.FloorReader` (the single-voxel reader against the chunk in the fade); the
+parity cases "Caves floor" and "Entrances floor"; the extra digest's case `floor`.
 
 ## Entrances
 
@@ -373,6 +448,6 @@ its GPU post-pass) extends the flag to further underground air (a column scan) a
 ## Performance
 
 - Caves sample noise only for solid voxels (`Density >= 127`) below the surface; a disabled configuration costs
-  nothing.
+  nothing. On the CPU a heightmap chunk no generated layer can reach makes no cave call ("The layers' rules").
 - With the demo configuration CPU generation costs about 8% more a chunk than with the single cavern layer it
   replaced.

@@ -1,6 +1,7 @@
 # World Modes
 
-> State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5), with the underground depth of the terrain variety plan's T5c (2026-12-16) and
+> the sections dated where they are described. Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
 **Dependencies**: VoxelCore
@@ -38,6 +39,8 @@ public:
     // Where the world ends
     virtual bool              IsInsideWorld(double X, double Y) const;  // island: R + F footprint; plane: always
     virtual FVoxelWorldBounds GetWorldBounds() const;                   // Unbounded / Circle / Rectangle / Shell, Z range
+    virtual double            GetUndergroundDepth() const;              // uu under the lowest ground (D228); 0: no floor
+    virtual double            GetSurfaceMinZ() const;                   // the lowest ground: MinZ without the depth
 
     // Local frame
     virtual FVector            GetUpVector(const FVector& WorldPos) const;    // +Z; radial on a planet
@@ -370,8 +373,10 @@ the surface does not move.
 
 - **Vertical window from the terrain** (D8): every chunk column streams its own surface slab (the world mode's
   `GetSurfaceRange` over the footprint ± 1.5 chunks, up to the water plane) at every distance, plus the viewer's layer
-  ± 2 in the columns near the viewer; all clipped to the terrain's height bounds plus one chunk. The viewer's altitude
-  never removes the ground, and a climbing viewer loads no air above the bounds.
+  ± 2 in the columns near the viewer; all clipped to the world's bounds (the terrain's height bounds, lowered by the
+  underground depth, below) plus one chunk. In the viewer's column and the eight about it, a viewer under the slab
+  also loads the layers from the near layers up to the slab. The viewer's altitude never removes the ground, and a
+  climbing viewer loads no air above the bounds.
 - **Horizon** (load at the view distance, unload at 1.2x) is measured horizontally; **LOD distance** in 3D.
 - **The far field**: past the window the generated surface is drawn to `voxel.World.FarFieldDistance` (2,000,000 uu),
   a quadtree of patches per root tile of `voxel.World.FarFieldRootChunks` chunks on the chunk grid (0 = automatic), the
@@ -462,14 +467,16 @@ just past the edge. `voxel.World.FarOcean 0` hides it; `voxel.World.FarOceanStat
 
 - **Hard boundary at R + F.** The chunk manager builds invisible collision walls on the bounds (`FVoxelWorldBoundary`,
   `UVoxelChunkManager::RebuildWorldBoundary`): an inscribed polygon for a circle, its chords within 50 uu of the circle,
-  four walls for a rectangle; 5 m thick, from a chunk under the lowest terrain to 50,000 uu over the highest. They block
+  four walls for a rectangle; 5 m thick, from a chunk under the lowest terrain to 50,000 uu over the highest. The
+  walls read the surface's bound (`UVoxelChunkManager::GetBoundaryWallBounds`, `GetSurfaceMinZ`), so an underground
+  depth does not lower them, and a cave under them can run out of the island (G399). They block
   pawns, NPCs and physics bodies, and let sight, interaction and camera traces through. `bWorldBoundary` builds them;
   `voxel.World.Boundary 0` turns their collision off at runtime. Unbounded worlds and planets have none.
 - **Soft push-back before it** (VoxelCharacterPlugin). Within `UVCMovementComponent::WorldEdgePushBackDistance`
   (4,000 uu) of the edge a current caps the pawn's outward speed, down to drifting back at `WorldEdgePushBackSpeed`
   (250 uu/s) at the edge; the HUD says why. Debug flight is exempt.
 - **Recovery (every world mode).** A player that falls out of the world (KillZ, or `AVCCharacterBase::OutOfWorldDepth`,
-  20,000 uu, under the world's lowest terrain) goes back to the last ground it stood on and dies there through the
+  20,000 uu, under the world's bound, `GetWorldBounds().MinZ`: under its floor where it has an underground depth) goes back to the last ground it stood on and dies there through the
   combat pipeline, so the usual respawn follows. A terrain wait that times out with nothing under the pawn moves it to
   the respawn point.
 
@@ -1206,6 +1213,38 @@ three off generates the bits it did.
   (G378; older than T3, made reachable in every rugged region by the default ridge curve). The cost against the plan's
   budget is G377: about 0.2 ms more a chunk on the CPU with the field on, +20 % of the cheapest chunk (the heightmap
   alone) and, by arithmetic, 1 to 4 % of a full one.
+
+---
+
+## The underground depth
+
+A heightmap world can go deeper than its lowest ground (the terrain variety plan's T5c, D228;
+`Documentation/TERRAIN_VARIETY_PLAN.md`, section 6.7). Today's bound already lies under the deepest sea bed the height
+can make (with the 3D relief, under its reach too); an underground depth lowers it further, and the lowered bound is
+the world's **floor**.
+
+- **The setting.** `UVoxelWorldConfiguration::UndergroundDepth`, in metres, 0 by default.
+  `FVoxelWorldModeFactory::GetUndergroundDepth` turns it into uu, clamped to 0 to 1000 m, on the plane and the island with smooth meshing; on a
+  planet and on a block world it is 0, and a depth set there is ignored with one settings warning. `Create` hands it
+  to the world mode (`SetUndergroundDepth`).
+- **Two bounds.** `GetWorldBounds().MinZ` is lowered by the depth: the streaming window's clip follows it with no
+  change to the LOD strategy (`LOD_SYSTEM.md`, "The Vertical Window"), and so do the out-of-world line, the cave
+  entrances' walk and the world report's "terrain Z". `GetSurfaceMinZ` is the lowest ground, the bound a world at a
+  depth of 0 has, exactly (the plane and the island keep it from before the depth is taken off,
+  `GetSurfaceWorldBounds`): `GetAltitudeBounds`, the map's depth shading (`UVoxelMapSubsystem::GetHeightmapShadingMinZ`),
+  the island's boundary wall and the far field's logged minimum read it. The far ocean reads no Z.
+- **At the floor.** The caves fade out over the 8 voxels above it and nothing carves under it (`CAVE_SYSTEM.md`, "The
+  floor"); a player's edit under it is refused (`EDIT_LAYER.md`, "A player's edit under the floor").
+- **Saves.** Over 0 the fingerprint gains `UndergroundDepth=<metres>` (the clamped value), after the cave terms.
+  `GenerationVersion` does not move. `Scripts/setup_demo_world.py` takes `underground_depth`.
+- **What a deep viewer costs.** On the plan's candidate world (VoxelDemo's terrain with the deep draft, the GPU
+  generator) a viewer on the surface holds 1014 chunks and 615 MB at every depth; a viewer at the spike's point 350 m down holds 1108 chunks
+  at a depth of 0 and 1278 chunks, 457 MB, at 200 m, with their own layer loaded from 200 m (the plan's section 9,
+  T5c). The chord bench on the surface at 200 m is within 1 % of the same world at 0 in frame P95.
+
+Tests: `VoxelWorlds.WorldModes.Floor.Bounds` (the plane, the island and a relief plane at depths 0 to 5000 m, a planet
+and a block world ignoring it), `VoxelWorlds.Streaming.Floor.Wall`, `VoxelWorlds.Map.Floor.Shading`,
+`VoxelWorlds.LOD.VerticalWindow.Floor` and `VoxelWorlds.Generation.Caves.Fingerprint`.
 
 ---
 

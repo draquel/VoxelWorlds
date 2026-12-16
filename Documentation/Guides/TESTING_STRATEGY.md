@@ -1,6 +1,7 @@
 # Testing Strategy
 
-> State as of 2026-11-02 (code review CR5).
+> State as of 2026-11-02 (code review CR5), with the tests of later plans where they are described (the last, the
+> terrain variety plan's T5c, 2026-12-16).
 
 How the project's automation tests are organised and run: the headless suite, the GPU and render-proxy tests it
 cannot run, the in-editor gate that runs them, the mesh digest, the shared fixtures, and the traps the code review
@@ -150,8 +151,12 @@ GPU against the CPU:
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's T5b `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5b.txt` in the parent repository
-   (465 lines: T4c's 417 unchanged and `GPUvsCPUCaveEntranceParity`'s 48, 16 cases at three LODs). T4c's record,
+   variety plan's T5c `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` in the parent repository
+   (483 lines: T5b's 465 unchanged and T5c's 18, six cases at three LODs: `GPUvsCPUCavesParity`'s "Caves five layers",
+   "Caves overrides deepen", "Caves deepen under the sea" and "Caves floor", `GPUvsCPUSphericalParity`'s "Planet
+   overrides deepen" and `GPUvsCPUCaveEntranceParity`'s "Entrances floor"). T5b's record,
+   `gpu_parity_lines_2026-12-15_t5b.txt`, had 465 lines: T4c's 417 unchanged and `GPUvsCPUCaveEntranceParity`'s 48, 16
+   cases at three LODs. T4c's record,
    `gpu_parity_lines_2026-12-14_t4c.txt`, had 417 lines: T3's 360, `GPUvsCPURavineParity`'s 51, 17 cases at three LODs, which today give one result per case,
    the same crc at each: G382, and `GPUvsCPURavineBrookParity`'s 6; T4b's record,
    `gpu_parity_lines_2026-12-13_t4b.txt`, had 408, and T4c's wall material moved the GPU crc of its 30 ravine lines
@@ -239,6 +244,21 @@ gathered, warned of with no request built (`.LateSource`). A test that walks sit
 when its window holds fewer than 20. The extra digest's case `entrances` (`VoxelWorlds.Generation.DigestExtra`) holds a
 chunk a tunnel crosses. The arrow over uncooked ground at a mouth is the character plugin's
 `VoxelCharacter.Combat.Arrow.UncookedCaveEntrance`.
+
+The floor and the cave layers' rules (the terrain variety plan's T5c) are tested headless by
+`VoxelWorlds.Generation.Caves.*` (`Source/VoxelGeneration/Tests/VoxelCaveRulesTests.cpp`, whose header lists each): the
+layer limit (`.LayerLimit`: five layers generate the first four's bytes on the CPU and in the single-voxel reader, the
+sentence, the warning and the asset's validation), an override that only deepens and the fingerprint's terms
+(`.OverridesDeepen`, `.Fingerprint`), the chunk skip (`.ChunkSkip`: 1948 chunks in named classes, each class asserted
+non-empty and holding cave air, compared byte for byte with the skip off; `.SkipTiming` logs `[CaveSkipTiming]` lines
+and asserts no time), and the floor (`.Floor`: no air at or under it with entrances on too, the fade band, the bytes
+more than 8 voxels up; `.FloorReader`: the single-voxel reader against the chunk in the fade). The bounds are
+`VoxelWorlds.WorldModes.Floor.Bounds` (`VoxelWorldFloorTests.cpp`), the window `VoxelWorlds.LOD.VerticalWindow.Floor`,
+`.ColumnAbove` and `.ColumnAboveWithoutFloor`, the map `VoxelWorlds.Map.Floor.Shading`, the streaming
+`VoxelWorlds.Streaming.Floor.Wall`, `.EditManager` and `.ViewerLayers` (`VoxelWorldFloorStreamingTests.cpp`), the edits
+`VoxelWorlds.Edit.Floor.*` (`VoxelEditValidatorTests.cpp`), and the client's check and the server's refusal the
+character plugin's `VoxelCharacter.Edit.Floor`. The extra digest's case `floor` (`VoxelWorlds.Generation.DigestExtra`,
+its eighth) holds the chunk of the parity case "Caves floor".
 
 Ravines (the terrain variety plan's T4b) are tested headless by `VoxelWorlds.Generation.Ravines.*` and
 `VoxelWorlds.Generation.HeightParity.Ravines` (`VoxelRavineTests.cpp`, whose header lists each): the fingerprint and
