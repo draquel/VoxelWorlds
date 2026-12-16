@@ -18,7 +18,7 @@ struct VOXELGENERATION_API FVoxelCaveRouteParams
 	FIntVector BoxMin = FIntVector(-400, -400, -334);
 	/** The search box's highest corner, inclusive */
 	FIntVector BoxMax = FIntVector(400, 400, 67);
-	/** Cells popped before the search gives up */
+	/** States popped before the search gives up (a state is a cell with its rise, fall and gap runs: a cell may be popped more than once) */
 	int32 MaxNodes = 4000000;
 	/** The longest unbroken run of upward steps a path may hold (a level step ends a run, a step down takes one off it); 0 = no limit */
 	int32 MaxRiseCells = 0;
@@ -27,7 +27,9 @@ struct VOXELGENERATION_API FVoxelCaveRouteParams
 	/**
 	 * How far under a cell's clearance cube a floor must lie for the cell to count as grounded (IsGrounded); 0 = no
 	 * support rule. With it a step down is always allowed, a step up only onto a grounded cell, a level step onto a
-	 * grounded cell or within MaxGapCells level steps of the last grounded cell, and the search ends on a grounded cell
+	 * grounded cell or within MaxGapCells level steps of the last grounded cell, and the search ends on a grounded cell.
+	 * It also bounds a climb: a step up stays in its column, whose cell under the source's cube is open, so an unbroken
+	 * climb is at most SupportCells - 1 cells, and SupportCells 1 allows no step up at all
 	 */
 	int32 SupportCells = 0;
 	/**
@@ -44,11 +46,11 @@ struct VOXELGENERATION_API FVoxelCaveRouteResult
 {
 	/** A passable start was found: the start cell itself or a cell within StartSnapCells of it */
 	bool bStartFound = false;
-	/** MaxNodes cells were popped with cells still waiting and no goal reached */
+	/** MaxNodes states were popped with states still waiting and no goal reached */
 	bool bCapped = false;
 	/** The goal accepted a reached cell: Deepest is that cell */
 	bool bGoalReached = false;
-	/** Cells popped from the search's queue */
+	/** States popped from the search's queue (a cell may be popped more than once, with different runs) */
 	int32 NodesPopped = 0;
 	/** Passable cells reached, the start included */
 	int32 Reached = 0;
@@ -68,7 +70,7 @@ struct VOXELGENERATION_API FVoxelCaveRouteResult
 	int32 LongestFallCells = 0;
 	/** How many of the reached cells are grounded (0 without the support rule) */
 	int32 Grounded = 0;
-	/** The shortest-path pass would need more than 400 million states (reached cells times rise and fall runs): no path was taken */
+	/** The shortest-path pass would need more than 400 million states (reached cells times rise, fall and gap runs): no path was taken */
 	bool bPathTooLarge = false;
 };
 
@@ -93,9 +95,9 @@ class VOXELGENERATION_API FVoxelCaveRoute
 public:
 	/**
 	 * The deepest passable cell reachable from the start, or the first reached cell the goal accepts, and a shortest path
-	 * to it that obeys the rise rule. IsOpen is asked at most once a cell (the search caches) and never outside the box.
+	 * to it that obeys the step rules (rise, fall, support and gap). IsOpen is asked at most once a cell (the search caches) and never outside the box.
 	 *
-	 * @param Params The clearance, the box, the node cap, the rise rule and the start's snap
+	 * @param Params The clearance, the box, the node cap, the rise, fall, support and gap rules and the start's snap
 	 * @param IsOpen Whether a cell (relative to the start cell) is open space
 	 * @param IsGoal Optional: whether a reached passable cell ends the search; null: the search runs to the deepest cell
 	 * @return The start taken, the counts, the deepest or goal cell and the path; bStartFound false with an empty path when

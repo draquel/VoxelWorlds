@@ -8,7 +8,7 @@ namespace VoxelCaveRouteSearch
 	/** The six face steps, in the order the flood tries them */
 	const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
 
-	/** The most states (reached cells times rise and fall runs) the shortest-path pass takes on */
+	/** The most states (reached cells times rise, fall and gap runs) the shortest-path pass takes on */
 	constexpr int64 MaxPathStates = 400000000;
 
 	/**
@@ -223,7 +223,7 @@ namespace VoxelCaveRouteSearch
 
 	/**
 	 * A shortest path from the start to a cell through the reached cells that obeys the step rules: a breadth-first search
-	 * over (cell, rise run, fall run), the steps directed as the flood takes them.
+	 * over (cell, rise run, fall run, gap run), the steps directed as the flood takes them.
 	 * @param OutTooLarge Set when the states would pass MaxPathStates (no path is taken then)
 	 * @return The path, start first; empty if the cell cannot be reached that way or the states are too many
 	 */

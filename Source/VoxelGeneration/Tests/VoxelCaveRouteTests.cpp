@@ -41,6 +41,10 @@
 // - Caves.Route.Support.Deepest: a floor with a column open to the box's bottom: Deepest is the lowest grounded cell.
 // - Caves.Route.Support.Gap: a floor broken by a gap two cells across over a pit, a deeper well past it: MaxGapCells 1
 //   drops into the pit; 2 strides the gap and reaches the well, each level step over air within two of a grounded cell.
+// - Caves.Route.Support.OneCell: SupportCells 1 allows no climb (a cell one up has its own source cell under it, open):
+//   the stair of one-cell risers is walked down, not up.
+// - Caves.Route.Support.PathObeys: a corridor broken by a pit two cells across, a well past it; the rule's way round is a
+//   detour, the reached cells also admit the straight crossing over the pit, shorter and against the rule: the path is the detour.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRouteTests
@@ -771,6 +775,86 @@ bool FVoxelCaveRouteSupportGapTest::RunTest(const FString& Parameters)
 	Field.AddBox(FIntVector(12, 0, -10), FIntVector(12, 0, 0));
 	const FVoxelCaveRouteResult Wide = FVoxelCaveRoute::Search(Params, Open);
 	TestEqual(TEXT("a gap of three, MaxGapCells 2: the pit's floor"), Wide.Deepest.Z, -10);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteSupportOneCellTest, "VoxelWorlds.Generation.Caves.Route.Support.OneCell",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteSupportOneCellTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	constexpr int32 Steps = 5;
+	FRouteField Field = MakeStair(Steps, 1);
+	auto Open = [&Field](const FIntVector& C) { return Field.Open.Contains(C); };
+	FVoxelCaveRouteParams Params;
+	Params.Clearance = 0;
+	Params.SupportCells = 1;
+	Params.BoxMin = FIntVector(-20, -10, -30);
+	Params.BoxMax = FIntVector(40, 10, 30);
+
+	// Up: from the bottom tread no step up is taken; the deepest grounded cell is a cell of the bottom tread
+	const FVoxelCaveRouteResult Up = FVoxelCaveRoute::Search(Params, Open);
+	TestEqual(TEXT("support 1: the stair is not climbed (the deepest stays on the bottom tread)"), Up.Deepest.Z, 0);
+	TestTrue(TEXT("support 1: the well past the top is not reached"), !Up.Path.Contains(FIntVector(2 * Steps + 2, 0, -5)));
+	bool bClimbs = false;
+	for (int32 Index = 1; Index < Up.Path.Num(); ++Index)
+	{
+		bClimbs = bClimbs || Up.Path[Index].Z > Up.Path[Index - 1].Z;
+	}
+	TestFalse(TEXT("support 1: no step up on the path"), bClimbs);
+
+	// Down: from the top tread to the bottom, the well closed off
+	const FIntVector Top(2 * Steps + 1, 0, Steps);
+	FRouteField Down = Field;
+	Down.RemoveBox(FIntVector(2 * Steps + 2, 0, -5), FIntVector(2 * Steps + 2, 0, Steps));
+	auto OpenDown = [&Down, Top](const FIntVector& C) { return Down.Open.Contains(C + Top); };
+	const FVoxelCaveRouteResult Walked = FVoxelCaveRoute::Search(Params, OpenDown);
+	TestEqual(TEXT("support 1: walked down to the bottom tread"), (Walked.Deepest + Top).Z, 0);
+	FString Why;
+	TestTrue(TEXT("support 1: the way down follows the rule"), FollowsSupport(Walked.Path, 0, 1, OpenDown, Why));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteSupportPathObeysTest, "VoxelWorlds.Generation.Caves.Route.Support.PathObeys",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteSupportPathObeysTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	// A corridor at Z 0 (rock under it) from X 0 to 10 broken by a pit at X 4 and 5 down to Z -4; a well at X 10 down to
+	// Z -10, the deepest place; a detour on the floor round the pit: (3, 0..8), (3..6, 8), (6, 8..0). The pit's top cells
+	// are reached (stepped off from either side), so the reached cells admit the straight crossing, shorter by 16 steps,
+	// which strides two cells of air
+	FRouteField Field;
+	AddRow(Field, 0, 10, 0);
+	Field.AddBox(FIntVector(4, 0, -4), FIntVector(5, 0, 0));
+	Field.AddBox(FIntVector(10, 0, -10), FIntVector(10, 0, 0));
+	Field.AddBox(FIntVector(3, 0, 0), FIntVector(3, 8, 0));
+	Field.AddBox(FIntVector(3, 8, 0), FIntVector(6, 8, 0));
+	Field.AddBox(FIntVector(6, 0, 0), FIntVector(6, 8, 0));
+	auto Open = [&Field](const FIntVector& C) { return Field.Open.Contains(C); };
+	FVoxelCaveRouteParams Params;
+	Params.Clearance = 0;
+	Params.SupportCells = 2;
+	Params.BoxMin = FIntVector(-10, -10, -20);
+	Params.BoxMax = FIntVector(20, 20, 10);
+
+	const FVoxelCaveRouteResult Result = FVoxelCaveRoute::Search(Params, Open);
+	TestEqual(TEXT("the well's bottom"), Result.Deepest, FIntVector(10, 0, -10));
+	TestTrue(TEXT("the pit's top cells are reached"), Result.Reached > 0);
+	FString Why;
+	TestTrue(TEXT("the returned path obeys the rule"), FollowsSupport(Result.Path, 0, 2, Open, Why));
+	if (!Why.IsEmpty())
+	{
+		AddError(Why);
+	}
+	TestEqual(TEXT("the path is the detour (36 steps)"), Result.Path.Num(), 37);
+	TestFalse(TEXT("the path does not cross the pit"), Result.Path.Contains(FIntVector(4, 0, 0)) && Result.Path.Contains(FIntVector(5, 0, 0)));
+
+	Params.SupportCells = 0;
+	const FVoxelCaveRouteResult Free = FVoxelCaveRoute::Search(Params, Open);
+	TestEqual(TEXT("without the rule: the straight crossing (20 steps)"), Free.Path.Num(), 21);
 	return true;
 }
 

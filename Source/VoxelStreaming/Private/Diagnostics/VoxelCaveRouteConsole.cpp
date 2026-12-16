@@ -46,7 +46,7 @@ namespace VoxelCaveRouteConsole
 		int32 Max = 4000000;
 		/** The longest climb a path may hold, m (rounded down to cells, at least one when over 0); 0: no limit */
 		double RiseM = 0.0;
-		/** How far under a cell's clearance cube a floor must lie for the cell to be grounded, m; 0: no support rule */
+		/** How far under a cell's clearance cube a floor must lie for the cell to be grounded, m; 0: no support rule; raised to 2 cells when on */
 		double SupportM = 1.5;
 		/** The longest run of steps down a path may hold, m; 0: no limit */
 		double FallM = 0.0;
@@ -266,9 +266,10 @@ namespace VoxelCaveRouteConsole
 	/**
 	 * The route on one world: the start (a point, or the first passable point of a site's tunnel from its mouth on), the
 	 * pieces gathered once over the box, the search, the path's cells measured, the check; logged and written to
-	 * Saved/Caves/<configuration>_<tag>.json. Runs on the game thread and blocks it for the run.
+	 * Saved/Caves/<configuration>_<tag>.json. Runs on the game thread and blocks it for the run. Options is a copy: a support of one
+	 * cell is raised to two in it.
 	 */
-	void Route(UVoxelChunkManager& Manager, const FVector& Point, const FOptions& Options)
+	void Route(UVoxelChunkManager& Manager, const FVector& Point, FOptions Options)
 	{
 		const UVoxelWorldConfiguration& Config = *Manager.GetConfiguration();
 		const IVoxelWorldMode* WorldMode = Manager.GetWorldMode();
@@ -321,7 +322,18 @@ namespace VoxelCaveRouteConsole
 		// The pieces the reader takes, gathered once over every start's box grown by the farthest cell read from a cell in
 		// the box: the clearance's cube and the support cells under it, the floor search under a path cell and OpenCube's reach
 		const double T0 = FPlatformTime::Seconds();
-		const int32 SupportCells = CellsOf(Options.SupportM, Options.GridM);
+		// One support cell allows no climb at all (a step up stays in its column, whose cell under the source's cube is
+		// open): with the rule on the support is at least 2 cells, and support_m in the file is the value used
+		int32 SupportCells = CellsOf(Options.SupportM, Options.GridM);
+		if (SupportCells == 1)
+		{
+			const double AskedM = Options.SupportM;
+			SupportCells = 2;
+			Options.SupportM = SupportCells * Options.GridM;
+			UE_LOG(LogVoxelStreaming, Warning,
+				TEXT("voxel.World.Caves.Route: support=%.2f m is 1 cell at grid %.2f m, which allows no climb; using 2 cells (%.2f m)"),
+				AskedM, Options.GridM, Options.SupportM);
+		}
 		const int32 FallCells = CellsOf(Options.FallM, Options.GridM);
 		const int32 GapCells = FMath::Max(1, CellsOf(Options.GapM, Options.GridM));
 		const int32 PadCells = FMath::Max3(Options.Clear + SupportCells, FloorSearchCells, CubeReachCells) + 2;
@@ -535,7 +547,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("support=<m> (default 1.5; 0: off) keeps the route where a player can stand: a cell is grounded when a cell that is not open lies within that far under its ")
 	TEXT("clearance cube; a step down is always taken, a step up only onto a grounded cell, a level step onto a grounded cell or over cells that are not ")
 	TEXT("while the level steps since the last grounded cell are within gap=<m> (default 1.5: a gap strided over; at least one cell, stepping off an edge), ")
-	TEXT("and the route ends on a grounded cell. fall=<m> (default 0: no limit) limits a run of steps down. rise, support, fall and gap are rounded down to ")
+	TEXT("and the route ends on a grounded cell. Support S cells also bounds an unbroken climb to S-1 cells (one cell allows none), so with the rule on ")
+	TEXT("it is raised to 2 cells at least, with a Warning. fall=<m> (default 0: no limit) limits a run of steps down. rise, support, fall and gap are rounded down to ")
 	TEXT("cells, at least one when over 0. ")
 	TEXT("check=<n> compares n path cells, spread evenly, with the voxel nearest each in its chunk generated on the CPU from the streaming's request (the tunnels in it) ")
 	TEXT("and counts the cells the chunk holds solid: at the voxel size's grid and clear=1 it must be 0. Blocks the game thread for its run. ")
