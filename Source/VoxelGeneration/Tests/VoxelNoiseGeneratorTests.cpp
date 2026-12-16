@@ -521,8 +521,8 @@ bool FVoxelGPUvsCPUIslandBowlParityTest::RunTest(const FString& Parameters)
 // Phase D + G18: GPU==CPU parity for cave carving (cheese + tunnel layers + cave-wall material override), at
 // LOD 0/1/2: the core carving (no biome overrides, no water), the cave configuration's biome overrides (a cave
 // scale above 1 with a minimum-depth override, a scale of 0, a scale of 0.5), a chunk under the sea with the
-// underwater minimum depth, five enabled layers of which both take the first four (D243), and overrides that only deepen
-// a layer's minimum depth under a biome override and under the sea (D244). Verifies the GPU cave block (GpuCaveCarve in GenerateVoxelDensity.usf + CaveGeneration.ush)
+// underwater minimum depth, five enabled layers of which both take the first four (D243), overrides that only deepen
+// a layer's minimum depth under a biome override and under the sea (D244), and a chunk a world's floor crosses (D228). Verifies the GPU cave block (GpuCaveCarve in GenerateVoxelDensity.usf + CaveGeneration.ush)
 // matches the CPU's CalculateCaveDensity/SampleCaveLayer path in the heightmap branch, overrides and underwater
 // suppression included (G18, WORLD_MODES_REVIEW_PLAN.md §14.1).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUCavesParityTest, "VoxelWorlds.Generation.GPUvsCPUCavesParity",
@@ -788,6 +788,25 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 	CaveConfig->bOverridesOnlyDeepen = false;
 	CaveConfig->CaveLayers[0].MinDepth = 4.0f;
 
+	// The world's floor (D228): VoxelGenerationTestRequests::MakeCavesFloor's chunk, the floor three and a half voxels over
+	// its bottom, so the chunk holds voxels under the floor, the fade off the voxel grid and voxels over it. Probed to hold
+	// voxels whose density lies between the chunk's without the floor and solid, so a GPU without the fade, or with
+	// another offset of the floor, would differ from the CPU here.
+	bool bFoundFloor = false;
+	const VoxelGenerationTestRequests::FHeldRequest Floor = VoxelGenerationTestRequests::MakeCavesFloor(bFoundFloor);
+	if (bFoundFloor)
+	{
+		FVoxelCPUNoiseGenerator FloorProbe;
+		FloorProbe.Initialize();
+		AddInfo(FString::Printf(TEXT("Caves floor: chunk %s, the floor at %.1f (%.1f over the chunk's origin), %d voxels in the floor's fade"),
+			*Floor.Request.ChunkCoord.ToString(), Floor.Request.CaveFloorZ, Floor.Request.CaveFloorZ - Floor.Request.GetChunkWorldPosition().Z,
+			VoxelGenerationTestRequests::CountFloorFadeVoxels(FloorProbe, Floor.Request)));
+		FloorProbe.Shutdown();
+	}
+	TestTrue(TEXT("A chunk the floor crosses where the caves' fade shows (non-vacuous)"), bFoundFloor);
+	const bool bFloorPass = bFoundFloor
+		&& VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Floor.Request, TEXT("Caves floor"));
+
 	GPUGenerator.Shutdown();
 	FiveCaves->RemoveFromRoot();
 	CaveConfig->RemoveFromRoot();
@@ -798,6 +817,7 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("GPU==CPU caves parity with a biome cave scale of 0.5 across LOD 0/1/2"), bHalfScalePass);
 	TestTrue(TEXT("GPU==CPU caves parity under the sea with the underwater minimum depth across LOD 0/1/2"), bUnderSeaPass);
 	TestTrue(TEXT("GPU==CPU caves parity with five enabled layers (the first four generated) across LOD 0/1/2"), bFiveLayersPass);
+	TestTrue(TEXT("GPU==CPU caves parity at a world's floor (the caves' fade over it) across LOD 0/1/2"), bFloorPass);
 	TestTrue(TEXT("GPU==CPU caves parity with overrides that only deepen under a biome override across LOD 0/1/2"), bDeepenPass);
 	TestTrue(TEXT("GPU==CPU caves parity with overrides that only deepen under the sea across LOD 0/1/2"), bDeepenUnderSeaPass);
 	return true;
@@ -983,7 +1003,9 @@ namespace VoxelCaveEntranceParity
 // cave entrances (VOXELGEN_CAVE_ENTRANCES, chosen per world: the request has a store); the GPU gives what the CPU
 // generator gives from the same rows, at LOD 0/1/2. Cases on MakeEntranceWorld()'s plane, its store holding
 // Entrances.Dry's window of cells and every cell in a case's reach: mouth (the chunk holding a site's mouth), joint (a
-// chunk holding at least two joints of a tunnel's axis), arrival (the chunk holding a site's arrival), border_a and
+// chunk holding at least two joints of a tunnel's axis), arrival (the chunk holding a site's arrival), floor (another
+// arrival's chunk with a world's floor half the tube's radius under the arrival: the tube's fade over the floor, D228;
+// the tube carves nothing at or under the floor on the CPU, where without the clip it carves there), border_a and
 // border_b (the two chunks either side of a face a segment crosses), under_level (Entrances.Dry's world, the sea at the
 // level Dry chooses, a chunk wholly under the level whose top layer the tube carves: the tube's voxels under the level
 // hold no water on the CPU and the GPU, and a CPU control with the cave flags gone floods them), wall (the cave wall
@@ -1101,6 +1123,51 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 			}
 		}
 		TestTrue(TEXT("arrival: a chunk holding an arrival the tube carves"), bFound);
+	}
+
+	// floor: a chunk holding a site's arrival with a world's floor half the tube's radius under the arrival (D228), as the
+	// walk allows (it drops a tunnel only when a point of its axis is under the floor). Without the floor's clip the tube
+	// carves under the floor; with it the tube carves nothing at or under the floor (no voxel there is air with the store
+	// and solid without it; the caves carve nothing there either), and it still carves over it.
+	{
+		bool bFound = false;
+		for (int32 Index = 0; Index < Sites.Num() && Index < MaxTries && !bFound; ++Index)
+		{
+			const FIntVector Coord = Main.ChunkOf(Sites[Index]->Arrival);
+			if (Used.Contains(Coord))
+			{
+				continue;
+			}
+			FVoxelNoiseGenerationRequest Request = Main.MakeRequest(Coord);
+			Request.bCaveFloor = true;
+			Request.CaveFloorZ = Sites[Index]->Arrival.Z - 0.5 * R;
+			FVoxelNoiseGenerationRequest Unclipped = Request;
+			Unclipped.bCaveFloor = false;
+			FProbe Probed = Probe(CPU, Request);
+			const FProbe UnclippedProbe = Probe(CPU, Unclipped);
+			const int32 N = Request.ChunkSize;
+			const double OriginZ = Request.GetChunkWorldPosition().Z;
+			int32 TubeUnder = 0;
+			int32 ClippedUnder = 0;
+			for (int32 Voxel = 0; Voxel < Probed.With.Num() && Voxel < UnclippedProbe.With.Num(); ++Voxel)
+			{
+				if (OriginZ + (Voxel / (N * N)) * Request.VoxelSize <= Request.CaveFloorZ)
+				{
+					TubeUnder += (UnclippedProbe.Without[Voxel].IsSolid() && !UnclippedProbe.With[Voxel].IsSolid()) ? 1 : 0;
+					ClippedUnder += (Probed.Without[Voxel].IsSolid() && !Probed.With[Voxel].IsSolid()) ? 1 : 0;
+				}
+			}
+			if (TubeUnder > 0 && Probed.Carved >= MinCarved)
+			{
+				AddInfo(FString::Printf(TEXT("floor: the arrival of cell (%d, %d), the floor at %.0f; without the clip the tube carves %d voxels at or under it, with it %d, and %d over it"),
+					Sites[Index]->Cell.X, Sites[Index]->Cell.Y, Request.CaveFloorZ, TubeUnder, ClippedUnder, Probed.Carved));
+				TestEqual(TEXT("floor: the tube carves no voxel at or under the floor on the CPU"), ClippedUnder, 0);
+				Used.Add(Coord);
+				AddCase(TEXT("Entrances floor"), Request, Probed);
+				bFound = true;
+			}
+		}
+		TestTrue(TEXT("floor: a chunk holding an arrival where the tube would carve under the floor and carves over it"), bFound);
 	}
 
 	// border_a and border_b: the two chunks either side of a face a segment crosses, each carved

@@ -391,14 +391,17 @@ namespace VoxelCaveEntranceCarve
 
 	/**
 	 * The carve at a voxel: where the distance is under two voxels, the density becomes the lesser of itself and the
-	 * tube's (FInfinitePlaneWorldMode::SignedDistanceToDensity of the distance, the terrain's own conversion).
+	 * tube's (FInfinitePlaneWorldMode::SignedDistanceToDensity of the distance, the terrain's own conversion). Over a
+	 * world's floor the tube's density is raised toward solid by the floor's fade F (D228): 255 - (255 - tube) * F,
+	 * truncated, as the shader forms it; at F 0 (at and under the floor) the tube carves nothing and is not there.
 	 *
 	 * @param Distance The voxel's least distance over the rows (FVoxelChunkEntranceSegments::DistanceAt)
 	 * @param VoxelSize The voxel size the terrain's density is converted with
 	 * @param InOutDensity The voxel's density after the caves; lowered where the tube carves
-	 * @return Whether the tube is within two voxels (the density was compared)
+	 * @param FloorFade The floor's fade at the voxel (FVoxelCPUNoiseGenerator::GetCaveFloorFade); 1 without a floor
+	 * @return Whether the tube is within two voxels and over the floor (the density was compared)
 	 */
-	VOXELGENERATION_API bool Apply(float Distance, float VoxelSize, uint8& InOutDensity);
+	VOXELGENERATION_API bool Apply(float Distance, float VoxelSize, uint8& InOutDensity, float FloorFade = 1.0f);
 }
 
 /**

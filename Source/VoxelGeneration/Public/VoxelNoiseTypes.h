@@ -169,6 +169,19 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	 */
 	FVoxelRelief3DParams Relief3D;
 
+	/**
+	 * The world has a floor (D228): its world mode's underground depth is over 0 (FVoxelWorldModeFactory::GetUndergroundDepth).
+	 * Set with CaveFloorZ by FVoxelWorldModeFactory::FillGenerationRequest, not a UPROPERTY. With it the caves and the cave
+	 * entrance tubes fade out over the VOXELGEN_CAVE_FLOOR_FADE_VOXELS voxels above CaveFloorZ and carve nothing at or
+	 * under it, on the CPU (FVoxelCPUNoiseGenerator::CalculateCaveDensity, GetCaveFloorFade) and the GPU (GpuCaveCarve,
+	 * CaveFloorEnabled), and a chunk whose highest voxel is at or under it skips every cave layer. False: no floor, and
+	 * the request generates what it did.
+	 */
+	bool bCaveFloor = false;
+
+	/** The world's floor, world Z (the world mode's GetWorldBounds().MinZ); read only with bCaveFloor */
+	double CaveFloorZ = 0.0;
+
 	// ==================== Terrain Conditioning (Phase 6c) ====================
 
 	/**

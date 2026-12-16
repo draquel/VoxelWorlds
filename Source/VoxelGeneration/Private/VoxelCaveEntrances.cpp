@@ -610,13 +610,18 @@ SIZE_T FVoxelCaveEntrances::GetAllocatedSize() const
 	return Size;
 }
 
-bool VoxelCaveEntranceCarve::Apply(float Distance, float VoxelSize, uint8& InOutDensity)
+bool VoxelCaveEntranceCarve::Apply(float Distance, float VoxelSize, uint8& InOutDensity, float FloorFade)
 {
-	if (!(Distance < 2.0f * VoxelSize))
+	if (!(Distance < 2.0f * VoxelSize) || !(FloorFade > 0.0f))
 	{
 		return false;
 	}
-	const uint8 Tube = FInfinitePlaneWorldMode::SignedDistanceToDensity(Distance, VoxelSize);
+	uint8 Tube = FInfinitePlaneWorldMode::SignedDistanceToDensity(Distance, VoxelSize);
+	// Over a world's floor the tube fades toward solid as the caves do (D228); exactly the tube from the fade's top up
+	if (FloorFade < 1.0f)
+	{
+		Tube = static_cast<uint8>(255.0f - (255.0f - static_cast<float>(Tube)) * FloorFade);
+	}
 	InOutDensity = FMath::Min(InOutDensity, Tube);
 	return true;
 }

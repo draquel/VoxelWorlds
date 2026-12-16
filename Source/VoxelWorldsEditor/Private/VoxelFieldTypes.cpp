@@ -433,7 +433,11 @@ void FVoxelFieldRegistry::EnsureBuiltinsRegistered()
 			const float ReliefAmplitude = Relief
 				? FVoxelSurfaceQuery::GetReliefColumnAmplitude(*C.WorldMode, X, Y, C.VoxelSize, C.NoiseParams, nullptr, C.Water)
 				: 0.0f;
-			return FVoxelCaveQuery::SampleCaveDensityAt(FVector(X, Y, Z), H, C.VoxelSize, Biome, C.CaveConfig, C.GetSeed(), bUnderwater, ReliefAmplitude, Relief);
+			// The world's floor where it has an underground depth (D228): the caves fade out above it as generation fades them
+			const bool bFloor = C.WorldMode->GetUndergroundDepth() > 0.0;
+			const double FloorZ = bFloor ? static_cast<double>(C.WorldMode->GetWorldBounds().MinZ) : 0.0;
+			return FVoxelCaveQuery::SampleCaveDensityAt(FVector(X, Y, Z), H, C.VoxelSize, Biome, C.CaveConfig, C.GetSeed(), bUnderwater, ReliefAmplitude, Relief,
+				bFloor ? &FloorZ : nullptr);
 		};
 		RegisterField(F);
 	}

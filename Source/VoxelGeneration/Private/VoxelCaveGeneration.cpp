@@ -108,9 +108,16 @@ float FVoxelCPUNoiseGenerator::CalculateCaveDensity(
 	bool bIsUnderwater,
 	const FSphericalPlanetParams* Planet,
 	float MinDepthUnderLines,
-	uint8 SkippedLayers)
+	uint8 SkippedLayers,
+	float VoxelsAboveFloor)
 {
 	if (!CaveConfig || !CaveConfig->bEnableCaves)
+	{
+		return 0.0f;
+	}
+
+	// At and under the world's floor no cave carves (D228): the floor's fade is 0 there, so no layer is sampled
+	if (VoxelsAboveFloor <= 0.0f)
 	{
 		return 0.0f;
 	}
@@ -208,6 +215,17 @@ float FVoxelCPUNoiseGenerator::CalculateCaveDensity(
 		MaxCarveDensity = FMath::Max(MaxCarveDensity, LayerCarve);
 	}
 
-	// Apply biome scaling
-	return FMath::Clamp(MaxCarveDensity * BiomeCaveScale, 0.0f, 1.0f);
+	// Apply biome scaling, then the fade over the world's floor (D228; exactly 1 from VOXELGEN_CAVE_FLOOR_FADE_VOXELS up,
+	// where the carve is left as it is)
+	float Carve = MaxCarveDensity * BiomeCaveScale;
+	if (VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS)
+	{
+		Carve *= GetCaveFloorFade(VoxelsAboveFloor);
+	}
+	return FMath::Clamp(Carve, 0.0f, 1.0f);
+}
+
+float FVoxelCPUNoiseGenerator::GetCaveFloorFade(float VoxelsAboveFloor)
+{
+	return FMath::SmoothStep(0.0f, 1.0f, VoxelsAboveFloor / VOXELGEN_CAVE_FLOOR_FADE_VOXELS);
 }

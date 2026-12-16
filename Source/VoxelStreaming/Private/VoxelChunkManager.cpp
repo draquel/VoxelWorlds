@@ -3714,8 +3714,9 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	OutRequest.ChunkSize = Configuration->ChunkSize;
 	OutRequest.VoxelSize = Configuration->VoxelSize;
 	OutRequest.NoiseParams = Configuration->GetNoiseParams();
-	// World mode, origin, terrain params and the island / planet params, from the one builder (WM-A1).
-	FVoxelWorldModeFactory::FillGenerationRequest(*Configuration, OutRequest);
+	// World mode, origin, terrain params, the island / planet params and the floor, from the one builder (WM-A1); the
+	// floor from this world mode's bounds (D228)
+	FVoxelWorldModeFactory::FillGenerationRequest(*Configuration, OutRequest, WorldMode.Get());
 	// The valleys: the world mode's network, so the generators and the analytic surface read the same tiles
 	OutRequest.Valleys = WorldMode.IsValid() ? WorldMode->GetValleyNetwork() : nullptr;
 

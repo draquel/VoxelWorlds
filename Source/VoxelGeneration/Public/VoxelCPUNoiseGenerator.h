@@ -20,8 +20,10 @@ struct FVoxelColumnHeights;
  * that cannot add anything to any voxel of the chunk, worked out once before the CPU generator's voxel loop from the
  * chunk's column heights, its voxels' Z range and its columns' relief amplitudes. A layer L of fade F is skipped when
  * DepthMax < Elow - F - 1, or L.MaxDepth > 0 and DepthMin > L.MaxDepth + F + 1, where Elow is the least minimum depth the
- * layer can take at any voxel (UVoxelCaveConfiguration::GetLowestMinDepth): one voxel of margin either side. A chunk that
- * skips every generated layer makes no cave call. The skip changes no byte (voxel.Gen.CaveLayerSkip 0 turns it off).
+ * layer can take at any voxel (UVoxelCaveConfiguration::GetLowestMinDepth): one voxel of margin either side. On a request
+ * with a floor (bCaveFloor) a chunk whose highest voxel is at or under the floor skips every layer: the caves' floor fade is
+ * 0 there (D228). A chunk that skips every generated layer makes no cave call. The skip changes no byte
+ * (voxel.Gen.CaveLayerSkip 0 turns it off).
  */
 struct VOXELGENERATION_API FVoxelCaveLayerSkip
 {
@@ -201,6 +203,9 @@ public:
 	 *        at least this. 0: the layers' own
 	 * @param SkippedLayers Bit k set: the k-th generated layer is not sampled (the chunk skip, FVoxelCaveLayerSkip: the
 	 *        caller has shown it adds nothing at this voxel). 0: every generated layer is sampled
+	 * @param VoxelsAboveFloor The voxel's height over the world's floor in voxels, (Z - FloorZ) / V with V the voxel size
+	 *        the depth is measured with (D228): the carve, after the biome's scale and before the clamp, is multiplied by
+	 *        GetCaveFloorFade of it, so it is 0 at and under the floor. The default is a world without a floor
 	 * @return Carve density in range [0, 1]
 	 */
 	static float CalculateCaveDensity(
@@ -212,7 +217,18 @@ public:
 		bool bIsUnderwater = false,
 		const FSphericalPlanetParams* Planet = nullptr,
 		float MinDepthUnderLines = 0.0f,
-		uint8 SkippedLayers = 0);
+		uint8 SkippedLayers = 0,
+		float VoxelsAboveFloor = TNumericLimits<float>::Max());
+
+	/**
+	 * The caves' factor over a world's floor (D228): SmoothStep(0, 1, VoxelsAboveFloor / VOXELGEN_CAVE_FLOOR_FADE_VOXELS),
+	 * 0 at and under the floor and exactly 1 from VOXELGEN_CAVE_FLOOR_FADE_VOXELS voxels up. The cave carve and a cave
+	 * entrance tube's carve (VoxelCaveEntranceCarve::Apply) are scaled by it; its shader twin is GpuCaveFloorFade.
+	 *
+	 * @param VoxelsAboveFloor The voxel's height over the floor, in voxels
+	 * @return The factor in [0, 1]
+	 */
+	static float GetCaveFloorFade(float VoxelsAboveFloor);
 
 	/**
 	 * The chunk skip of a heightmap request (InfinitePlane, IslandBowl), as GenerateChunkHeightmap computes it before its

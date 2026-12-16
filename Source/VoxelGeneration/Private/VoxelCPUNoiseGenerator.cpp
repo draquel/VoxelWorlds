@@ -173,6 +173,18 @@ FVoxelCaveLayerSkip FVoxelCaveLayerSkip::Compute(const FVoxelNoiseGenerationRequ
 	Skip.DepthMax = (MaxHeight - LowZ) / VoxelSize - MinShift;
 	Skip.DepthMin = (MinHeight - HighZ) / VoxelSize - MaxShift;
 
+	// A chunk whose highest voxel is at or under the world's floor: the floor's fade is 0 at every voxel, so no layer adds
+	// anything (D228). The highest voxel's height over the floor as the voxel loop forms it.
+	if (Request.bCaveFloor)
+	{
+		const float FloorOffsetZ = static_cast<float>(Request.CaveFloorZ - ChunkWorldPos.Z);
+		if ((static_cast<float>(ChunkSize - 1) * VoxelSize - FloorOffsetZ) / VoxelSize <= 0.0f)
+		{
+			Skip.SkippedLayers = static_cast<uint8>((1u << Generated.Num()) - 1u);
+			return Skip;
+		}
+	}
+
 	// A layer adds nothing to a voxel above its lowest minimum depth less its fade, or under its maximum depth plus its fade
 	// (CalculateCaveDensity's two depth tests); one voxel of margin either side
 	for (int32 K = 0; K < Generated.Num(); ++K)
@@ -485,6 +497,12 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 		bCaveCalls = Request.CaveConfiguration && Request.CaveConfiguration->bEnableCaves && !CaveSkip.SkipsEveryLayer();
 	}
 
+	// The world's floor (D228): a voxel's height over it in voxels, (Z * V - (FloorZ - the chunk's Z)) / V in single
+	// precision as the shader forms it (CaveFloorOffsetZ), scales the caves' carve and the tube's (GetCaveFloorFade). Without
+	// a floor every voxel takes the default, which changes nothing.
+	const bool bCaveFloor = Request.bCaveFloor;
+	const float CaveFloorOffsetZ = bCaveFloor ? static_cast<float>(Request.CaveFloorZ - ChunkWorldPos.Z) : 0.0f;
+
 	// The climate and the biome blend once per column: temperature and moisture are
 	// sampled at the column's (X, Y) with Z = 0, and the temperature's lapse reads the column's height, so the blend and
 	// its dominant biome depend on the column alone. Each column's are worked out here, by the biome configuration when
@@ -550,6 +568,10 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					Y * VoxelSize,
 					Z * VoxelSize
 				);
+				// The voxel's height over the world's floor, in voxels (D228)
+				const float VoxelsAboveFloor = bCaveFloor
+					? (static_cast<float>(Z) * VoxelSize - CaveFloorOffsetZ) / VoxelSize
+					: TNumericLimits<float>::Max();
 
 				// The column's generated height (the noise, continentalness, the island's falloff, the valleys, the
 				// lines and the zones: FVoxelColumnHeights); its continentalness went into the column's biome blend above.
@@ -652,7 +674,7 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					if (bCaveCalls && Density >= VOXEL_SURFACE_THRESHOLD && CaveDepth > 0.0f)
 					{
 						const bool bUnderwater = bColumnWater && TerrainHeight < ColumnWaterLevel;
-						CaveDensity = CalculateCaveDensity(WorldPos, CaveDepth, BiomeID, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth, SkippedCaveLayers);
+						CaveDensity = CalculateCaveDensity(WorldPos, CaveDepth, BiomeID, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth, SkippedCaveLayers, VoxelsAboveFloor);
 						if (CaveDensity > 0.0f)
 						{
 							float NewDensity = FMath::Max(0.0f, static_cast<float>(Density) - CaveDensity * 255.0f);
@@ -722,7 +744,7 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					if (bCaveCalls && Density >= VOXEL_SURFACE_THRESHOLD && CaveDepth > 0.0f)
 					{
 						const bool bUnderwater = bColumnWater && TerrainHeight < ColumnWaterLevel;
-						float CaveDensity = CalculateCaveDensity(WorldPos, CaveDepth, BiomeID, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth, SkippedCaveLayers);
+						float CaveDensity = CalculateCaveDensity(WorldPos, CaveDepth, BiomeID, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth, SkippedCaveLayers, VoxelsAboveFloor);
 						if (CaveDensity > 0.0f)
 						{
 							float NewDensity = FMath::Max(0.0f, static_cast<float>(Density) - CaveDensity * 255.0f);
@@ -744,7 +766,7 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 					if (bCaveCalls && Density >= VOXEL_SURFACE_THRESHOLD && CaveDepth > 0.0f)
 					{
 						const bool bUnderwater = bColumnWater && TerrainHeight < ColumnWaterLevel;
-						float CaveDensity = CalculateCaveDensity(WorldPos, CaveDepth, 0, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth, SkippedCaveLayers);
+						float CaveDensity = CalculateCaveDensity(WorldPos, CaveDepth, 0, Request.CaveConfiguration, Request.NoiseParams.Seed, bUnderwater, nullptr, LineCaveDepth, SkippedCaveLayers, VoxelsAboveFloor);
 						if (CaveDensity > 0.0f)
 						{
 							float NewDensity = FMath::Max(0.0f, static_cast<float>(Density) - CaveDensity * 255.0f);
@@ -757,10 +779,12 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 				// air after the tube carries the cave and underground flags as a cave's does, so the water fill keeps it dry.
 				// Then the voxels still solid within 1.5 voxels of the tube take the cave wall material, after the ores and
 				// with no minimum depth (the lip is at the surface). P is the voxel less the chunk's origin, in single precision.
+				// Over a world's floor the tube fades out as the caves do, and carves nothing at or under it (D228).
 				if (bEntrances)
 				{
 					const float EntranceDistance = EntranceSegments.DistanceAt(FVector3f(X * VoxelSize, Y * VoxelSize, Z * VoxelSize));
-					if (VoxelCaveEntranceCarve::Apply(EntranceDistance, VoxelSize, Density)
+					const float EntranceFloorFade = VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS ? GetCaveFloorFade(VoxelsAboveFloor) : 1.0f;
+					if (VoxelCaveEntranceCarve::Apply(EntranceDistance, VoxelSize, Density, EntranceFloorFade)
 						&& bEntranceWall && Density >= VOXEL_SURFACE_THRESHOLD && EntranceDistance < 1.5f * VoxelSize)
 					{
 						MaterialID = EntranceWallID;

@@ -2257,6 +2257,119 @@ namespace VoxelGenerationTestRequests
 		}
 		return Held;
 	}
+
+	// ---- The world's floor (D228) ----
+
+	/**
+	 * A world with a floor: GPUvsCPUCavesParity's terrain (an infinite plane meshed by dual contouring, chunks of 16 voxels of
+	 * 100, Simplex seed 4325 at 0.0025, 4 octaves, height scale 4000, sea level and base height 0; its lowest ground at
+	 * -4000) with the biomes and the water off, the caves on and the given underground depth. Its floor is at
+	 * -4000 less the depth in uu.
+	 * @param DepthMetres The world's UndergroundDepth, metres
+	 * @param Caves The caves, rooted (held by the result); the deep draft (MakeCavesDeepDraftCaves, its fourth layer with no
+	 *        maximum depth) when null
+	 * @return The world and its caves, rooted
+	 */
+	inline FHeldWorld MakeFloorWorld(float DepthMetres, UVoxelCaveConfiguration* Caves = nullptr)
+	{
+		FHeldWorld Held;
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->AddToRoot();
+		Held.Config = Config;
+		Held.Rooted.Add(Config);
+		if (!Caves)
+		{
+			Caves = MakeCavesDeepDraftCaves();
+		}
+		Held.Rooted.Add(Caves);
+		Config->WorldMode = EWorldMode::InfinitePlane;
+		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->ChunkSize = 16;
+		Config->VoxelSize = 100.0f;
+		Config->SeaLevel = 0.0f;
+		Config->BaseHeight = 0.0f;
+		Config->HeightScale = 4000.0f;
+		Config->NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
+		Config->NoiseParams.Seed = 4325;
+		Config->NoiseParams.Frequency = 0.0025f;
+		Config->NoiseParams.Octaves = 4;
+		Config->NoiseParams.Lacunarity = 2.0f;
+		Config->NoiseParams.Persistence = 0.5f;
+		Config->bEnableBiomes = false;
+		Config->BiomeConfiguration = nullptr;
+		Config->bEnableCaves = true;
+		Config->CaveConfiguration = Caves;
+		Config->bEnableWaterLevel = false;
+		Config->UndergroundDepth = DepthMetres;
+		return Held;
+	}
+
+	/**
+	 * The chunk layer holding a world Z, as the request's GetChunkWorldPosition places chunks.
+	 * @param World The world
+	 * @param Z World Z
+	 * @return The layer's chunk Z
+	 */
+	inline int32 GetChunkLayerAt(const UVoxelWorldConfiguration& World, double Z)
+	{
+		const double ChunkWorldSize = static_cast<double>(World.ChunkSize) * World.VoxelSize;
+		return FMath::FloorToInt32((Z - World.WorldOrigin.Z) / ChunkWorldSize);
+	}
+
+	/**
+	 * Whether the floor's fade shows in a chunk: some voxel's density with the floor lies strictly between its density
+	 * without the floor (bCaveFloor false) and solid (255), so the fade is neither 0 nor 1 there.
+	 * @param Generator The CPU generator
+	 * @param Request The chunk's request, with the floor
+	 * @return How many voxels show it
+	 */
+	inline int32 CountFloorFadeVoxels(FVoxelCPUNoiseGenerator& Generator, const FVoxelNoiseGenerationRequest& Request)
+	{
+		FVoxelNoiseGenerationRequest Without = Request;
+		Without.bCaveFloor = false;
+		TArray<FVoxelData> With;
+		TArray<FVoxelData> Plain;
+		Generator.GenerateChunkCPU(Request, With);
+		Generator.GenerateChunkCPU(Without, Plain);
+		int32 Count = 0;
+		for (int32 Index = 0; Index < With.Num() && Index < Plain.Num(); ++Index)
+		{
+			Count += (Plain[Index].Density < With[Index].Density && With[Index].Density < 255) ? 1 : 0;
+		}
+		return Count;
+	}
+
+	/**
+	 * "floor" (VoxelWorlds.Generation.DigestExtra) and "Caves floor" (GPUvsCPUCavesParity): MakeFloorWorld(196.5)'s floor at
+	 * -23650, three and a half voxels over the bottom of the chunk layer -15, so the chunk holds voxels under the floor,
+	 * the floor's fade off the voxel grid and voxels over the fade. The chunk: the first of that layer over the columns
+	 * (0, 0) to (7, 7), in Y then X order, where the fade shows in at least 20 voxels (CountFloorFadeVoxels).
+	 * @param bOutFound Whether such a chunk was found
+	 * @return The request and the world's objects, rooted
+	 */
+	inline FHeldRequest MakeCavesFloor(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		FHeldWorld World = MakeFloorWorld(196.5f);
+		Held.Rooted = MoveTemp(World.Rooted);
+		World.Rooted.Reset();
+		bOutFound = false;
+		const UVoxelWorldConfiguration& Config = *World.Config;
+		const double FloorZ = static_cast<double>(FVoxelWorldModeFactory::Create(Config)->GetWorldBounds().MinZ);
+		const int32 Layer = GetChunkLayerAt(Config, FloorZ);
+		FVoxelCPUNoiseGenerator Generator;
+		Generator.Initialize();
+		for (int32 Y = 0; Y < 8 && !bOutFound; ++Y)
+		{
+			for (int32 X = 0; X < 8 && !bOutFound; ++X)
+			{
+				Held.Request = MakeWorldRequest(Config, FIntVector(X, Y, Layer));
+				bOutFound = CountFloorFadeVoxels(Generator, Held.Request) >= 20;
+			}
+		}
+		Generator.Shutdown();
+		return Held;
+	}
 }
 
 #endif // WITH_DEV_AUTOMATION_TESTS

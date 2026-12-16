@@ -1068,6 +1068,10 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 			CaveOverrideData.Add(FVector4f(static_cast<float>(Override.BiomeID), Override.CaveScale, Override.MinDepthOverride, 0.0f));
 		}
 	}
+	// The world's floor (D228): its Z less the chunk origin's, formed in double as the CPU generator forms it, so the
+	// caves and the tubes fade out over the same voxels (GpuCaveFloorFade)
+	Parameters->CaveFloorEnabled = Request.bCaveFloor ? 1 : 0;
+	Parameters->CaveFloorOffsetZ = Request.bCaveFloor ? static_cast<float>(Request.CaveFloorZ - Request.GetChunkWorldPosition().Z) : 0.0f;
 	Parameters->CaveBiomeOverrideCount = CaveOverrideData.Num();
 	Parameters->CaveBiomeOverrideData = CreateFloat4StructuredSRV(GraphBuilder, CaveOverrideData, TEXT("VoxelCaveBiomeOverrideData"));
 
