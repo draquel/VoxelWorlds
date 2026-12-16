@@ -173,7 +173,8 @@ generates what it did; there a layer with no maximum depth can carve down to the
 (G400).
 
 - **The request.** `FVoxelNoiseGenerationRequest::bCaveFloor` and `CaveFloorZ`, filled in one place,
-  `FVoxelWorldModeFactory::FillGenerationRequest`, from the chunk manager's world mode.
+  `FVoxelWorldModeFactory::FillGenerationRequest`, both from the chunk manager's world mode (its
+  `GetUndergroundDepth()` and `GetFloorZ()`, the bound the plane and the island keep when they are built).
 - **The fade.** At a voxel, the height over the floor in voxels (`Above`) multiplies the carve, after the biome's scale
   and before the clamp, by `smoothstep(0, 1, Above / 8)` (`VOXELGEN_CAVE_FLOOR_FADE_VOXELS`), and at and under the floor
   nothing carves; from 8 voxels up the carve is untouched. `FVoxelCPUNoiseGenerator::GetCaveFloorFade` and the shader's
@@ -181,15 +182,20 @@ generates what it did; there a layer with no maximum depth can carve down to the
   `CaveFloorEnabled` in the shader). A chunk whose highest voxel is at or under the floor skips every layer.
 - **The entrance tube** is clipped at the floor by the same fade, on the CPU, the GPU and the single-voxel reader: its
   walk rejects a step by the centreline alone, and the tube's radius reached under a floor set near an arrival.
-- **The readers.** `FVoxelSurfaceQuery::GenerateVoxelAt` takes the floor from its world mode; `FVoxelCaveQuery`'s
+- **The readers.** `FVoxelSurfaceQuery::GenerateVoxelAt` takes the floor from its world mode (`GetFloorZ()`, kept, so a
+  call does not work the bounds out again); `FVoxelCaveQuery`'s
   `SampleCaveDensityAt` takes it as an argument, which the editor's cave field view fills.
 - **Edits.** A player's edit under the floor is refused (`EDIT_LAYER.md`, "A player's edit under the floor").
 
 Under the floor every voxel is solid and equal to the same chunk with the caves off; more than 8 voxels over it the
 density, material and biome are the same world's at a depth of 0 (every byte from more than 10 voxels up: the
-underground flag of a solid voxel follows cave air within 2 voxels, and the fade band's air is gone). Tests
-`VoxelWorlds.Generation.Caves.Floor` and `.FloorReader` (the single-voxel reader against the chunk in the fade); the
-parity cases "Caves floor" and "Entrances floor"; the extra digest's case `floor`.
+underground flag of a solid voxel follows cave air within 2 voxels, and the fade band's air is gone). That holds, and is
+tested, without cave entrances (on dry ground and under a sea). With entrances on, the tunnels themselves can differ: the
+entrance walk drops a tunnel whose centreline steps under its context's `FloorZ`, which the chunk manager fills with
+`GetWorldBounds().MinZ`, the lowered bound at a depth and the lowest ground at 0, so a tunnel the world at a depth of 0
+drops can exist at a depth and carve voxels far over the floor. Tests `VoxelWorlds.Generation.Caves.Floor` and
+`.FloorReader` (the single-voxel reader against the chunk in the fade); the parity cases "Caves floor" and "Entrances
+floor"; the extra digest's case `floor`.
 
 ## Entrances
 

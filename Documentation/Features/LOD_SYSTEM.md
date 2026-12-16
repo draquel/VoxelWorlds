@@ -232,8 +232,10 @@ underground depth under the lowest ground), plus one chunk of buffer on each sid
 **Under the ground** (the terrain variety plan's T5c, D228; `WORLD_MODES.md`, "The underground depth"). A world's
 underground depth lowers `GetWorldBounds().MinZ`, so the clip follows it with no change to the strategy: a viewer deep
 under the ground holds their own layer and the two either side of it. On the plan's candidate world, the spike's viewer
-350 m down holds their own layer from a depth of 200 m (none at 0 and 100 m, where it is under the bound), and a viewer
-on the surface has the same window at every depth (`LOD.VerticalWindow.Floor`).
+350 m down holds their own layer from a depth of 200 m, and a viewer on the surface has the same window at every depth
+(`LOD.VerticalWindow.Floor`). The point measured, Z -36112, is 1.1 m under the 200 m world's floor of -36000, and its
+chunk still holds that floor; at 0 and 100 m the point lies under the world's bound by more than a chunk, and its layer
+is not loaded.
 
 The near window alone left a gap over a viewer deep under the slab: the layers between the near layers' top and the
 slab's bottom were held only where a descent had left them, and a tall run of air over a viewer who arrived by a

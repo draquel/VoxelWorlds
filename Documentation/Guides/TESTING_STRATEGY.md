@@ -252,7 +252,9 @@ sentence, the warning and the asset's validation), an override that only deepens
 (`.OverridesDeepen`, `.Fingerprint`), the chunk skip (`.ChunkSkip`: 1950 chunks in named classes, each class asserted
 non-empty and holding cave air, compared byte for byte with the skip off; `.SkipTiming` logs `[CaveSkipTiming]` lines
 and asserts no time), and the floor (`.Floor`: no air at or under it with entrances on too, the fade band, the bytes
-more than 8 voxels up; `.FloorReader`: the single-voxel reader against the chunk in the fade). The bounds are
+more than 8 voxels up, on dry ground and under a sea, the depth-0 chunks holding cave air; `.FloorReader`: the
+single-voxel reader against the chunk in the fade, solid and air and the density, with a logged `[FloorReaderTiming]`
+line and no time asserted). The bounds and the floor the mode keeps are
 `VoxelWorlds.WorldModes.Floor.Bounds` (`VoxelWorldFloorTests.cpp`), the window `VoxelWorlds.LOD.VerticalWindow.Floor`,
 `.ColumnAbove` and `.ColumnAboveWithoutFloor`, the map `VoxelWorlds.Map.Floor.Shading`, the streaming
 `VoxelWorlds.Streaming.Floor.Wall`, `.EditManager` and `.ViewerLayers` (`VoxelWorldFloorStreamingTests.cpp`), the edits

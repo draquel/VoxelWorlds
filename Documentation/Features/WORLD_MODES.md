@@ -41,6 +41,7 @@ public:
     virtual FVoxelWorldBounds GetWorldBounds() const;                   // Unbounded / Circle / Rectangle / Shell, Z range
     virtual double            GetUndergroundDepth() const;              // uu under the lowest ground (D228); 0: no floor
     virtual double            GetSurfaceMinZ() const;                   // the lowest ground: MinZ without the depth
+    virtual double            GetFloorZ() const;                        // GetWorldBounds().MinZ, kept by the plane and island
 
     // Local frame
     virtual FVector            GetUpVector(const FVector& WorldPos) const;    // +Z; radial on a planet
@@ -374,8 +375,9 @@ the surface does not move.
 - **Vertical window from the terrain** (D8): every chunk column streams its own surface slab (the world mode's
   `GetSurfaceRange` over the footprint ± 1.5 chunks, up to the water plane) at every distance, plus the viewer's layer
   ± 2 in the columns near the viewer; all clipped to the world's bounds (the terrain's height bounds, lowered by the
-  underground depth, below) plus one chunk. In the viewer's column and the eight about it, a viewer under the slab
-  also loads the layers from the near layers up to the slab. The viewer's altitude never removes the ground, and a
+  underground depth, below) plus one chunk. In the viewer's column and the eight about it, where a column has a gap
+  between the viewer's near layers and the bottom of its slab (the viewer under it), the Load window also takes the
+  layers of that gap; a viewer whose nine columns have no gap has the window it had before. The viewer's altitude never removes the ground, and a
   climbing viewer loads no air above the bounds.
 - **Horizon** (load at the view distance, unload at 1.2x) is measured horizontally; **LOD distance** in 3D.
 - **The far field**: past the window the generated surface is drawn to `voxel.World.FarFieldDistance` (2,000,000 uu),
@@ -1232,7 +1234,11 @@ the world's **floor**.
   entrances' walk and the world report's "terrain Z". `GetSurfaceMinZ` is the lowest ground, the bound a world at a
   depth of 0 has, exactly (the plane and the island keep it from before the depth is taken off,
   `GetSurfaceWorldBounds`): `GetAltitudeBounds`, the map's depth shading (`UVoxelMapSubsystem::GetHeightmapShadingMinZ`),
-  the island's boundary wall and the far field's logged minimum read it. The far ocean reads no Z.
+  the island's boundary wall and the far field's logged minimum read it. The far ocean reads no Z. `GetFloorZ` is
+  `GetWorldBounds().MinZ` too: the plane and the island keep it, worked out again by each setter whose state the bounds
+  read, so the readers that ask per voxel or per chunk (the single-voxel reader, `FillGenerationRequest`) do not work the
+  bounds out on every call (on VoxelDemo's terrain with biomes that was about 0.1 microseconds a call, 15 % of the
+  single-voxel reader's time under the ground).
 - **At the floor.** The caves fade out over the 8 voxels above it and nothing carves under it (`CAVE_SYSTEM.md`, "The
   floor"); a player's edit under it is refused (`EDIT_LAYER.md`, "A player's edit under the floor").
 - **Saves.** Over 0 the fingerprint gains `UndergroundDepth=<metres>` (the clamped value), after the cave terms.
@@ -1240,10 +1246,10 @@ the world's **floor**.
 - **What a deep viewer costs.** On the plan's candidate world (VoxelDemo's terrain with the deep draft, the GPU
   generator) a viewer on the surface holds 1014 chunks and 615 MB at every depth; a viewer at the spike's point 350 m down holds 1108 chunks
   at a depth of 0 and 1278 chunks, 457 MB, at 200 m, with their own layer loaded from 200 m (the plan's section 9,
-  T5c). The chord bench on the surface at 200 m is within 1 % of the same world at 0 in frame P95.
+  T5c). The point measured, Z -36112, is 1.1 m under the 200 m world's floor of -36000; its chunk still holds the floor. The chord bench on the surface at 200 m is within 1 % of the same world at 0 in frame P95.
 
-Tests: `VoxelWorlds.WorldModes.Floor.Bounds` (the plane, the island and a relief plane at depths 0 to 5000 m, a planet
-and a block world ignoring it), `VoxelWorlds.Streaming.Floor.Wall`, `VoxelWorlds.Map.Floor.Shading`,
+Tests: `VoxelWorlds.WorldModes.Floor.Bounds` (the plane, the island and a relief plane at depths 0 to 5000 m, the kept
+floor equal to the bounds' minimum at each and after a setter, a planet and a block world ignoring it), `VoxelWorlds.Streaming.Floor.Wall`, `VoxelWorlds.Map.Floor.Shading`,
 `VoxelWorlds.LOD.VerticalWindow.Floor` and `VoxelWorlds.Generation.Caves.Fingerprint`.
 
 ---
