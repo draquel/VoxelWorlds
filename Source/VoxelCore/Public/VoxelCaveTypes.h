@@ -174,6 +174,21 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	float IntoSlopeMinAngle = 10.0f;
 
 	/**
+	 * The most a cave's floor may lie under or over a tunnel's floor where the tunnel meets it, in world units (held to half
+	 * a voxel .. 400): a tunnel arrives only where its walker can step down into the cave and back up, and a heading whose
+	 * floor opens onto a greater drop on the way is refused (D245). 100 by default, under a pawn's jump
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "400", EditCondition = "bEnableEntrances"))
+	float ArrivalDrop = 100.0f;
+
+	/**
+	 * How many headings a candidate's tunnel is walked on, the arrival that lies deepest kept (D246; held to 1 .. 8): the
+	 * first heading, then turned 40 degrees to one side and the other, then 80, and so on
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "1", ClampMax = "8", EditCondition = "bEnableEntrances"))
+	int32 Headings = 5;
+
+	/**
 	 * These settings held in their ranges.
 	 *
 	 * @param VoxelSize The world's voxel size in world units (the least width is two voxels)

@@ -39,6 +39,12 @@ namespace VoxelCaveEntranceRules
 	inline constexpr float ShallowCover = 500.0f;
 	/** How many steps in the open in a row (counted from the third step) make a tunnel come out of the ground */
 	inline constexpr int32 OpenStepsToSurface = 3;
+	/** The headings' turn, in degrees: index i is turned by this times ceil(i / 2), to one side for odd i, the other for even (D246) */
+	inline constexpr float HeadingTurnDegrees = 40.0f;
+	/** How far each heading's wander phase moves from the candidate's, a heading index at a time */
+	inline constexpr float HeadingPhaseStep = 37.0f;
+	/** Whether the tube's floor is probed at half the radius to either side of the centre line as well */
+	inline constexpr bool bProbeTubeSides = false;
 }
 
 /** Why a candidate of a cell is not the cell's site (None: it is the site, or it was not walked because an earlier one reached) */
@@ -64,6 +70,8 @@ enum class EVoxelCaveEntranceReject : uint8
 	Floor,
 	/** A step with less than VoxelCaveEntranceRules::ShallowCover of ground over its tube failed a column rule at its column */
 	ShallowStep,
+	/** No heading of the candidate found a cave floor within the settings' drop of the tube's floor */
+	NoFloor,
 };
 
 /** A cell's site: the mouth its tunnel opens at, the tunnel's walk and where it reached a cave. */
@@ -77,15 +85,22 @@ struct FVoxelCaveEntranceSite
 	FVector Mouth = FVector::ZeroVector;
 	/** The ground's slope at the mouth, in degrees */
 	float SlopeDegrees = 0.0f;
-	/** The tunnel's heading at the mouth before its wander, in degrees in [0, 360) */
+	/** The tunnel's heading at the mouth before its wander (its turn included), in degrees in [0, 360) */
 	float HeadingDegrees = 0.0f;
-	/** The step that stood in a cave: solid without the caves, air with them */
+	/** Which of the candidate's headings the tunnel took (0 the first) */
+	int32 Heading = 0;
+	/** Whether the tunnel arrived through its own floor: Arrival is then the cave's point under the opening, and Points end at the step over it */
+	bool bThroughFloor = false;
+	/**
+	 * Where the tunnel stood in a cave, solid without the caves and air with them: the last step, or where the tunnel arrived
+	 * through its floor the point half a voxel under the tube's floor where the cave opened
+	 */
 	FVector Arrival = FVector::ZeroVector;
 	/** The generated height at the arrival's column less the arrival's Z */
 	float ArrivalDepth = 0.0f;
-	/** The tunnel's length along its walk to the arrival */
+	/** The tunnel's length along its walk to its last point */
 	float Length = 0.0f;
-	/** The tube's axis: the mouth lifted by the tunnel's radius, then each step of the walk, the arrival last */
+	/** The tube's axis: the mouth lifted by the tunnel's radius, then each step of the walk; the arrival last unless bThroughFloor */
 	TArray<FVector> Points;
 	/** Points' box grown by the tunnel's radius */
 	FBox Bounds = FBox(ForceInit);
@@ -136,6 +151,24 @@ struct FVoxelCaveEntranceContext
 	double GridOriginZ = 0.0;
 	/** The world's floor (IVoxelWorldMode::GetWorldBounds().MinZ): a tunnel under it is dropped */
 	double FloorZ = -1.0e9;
+	/** Whether the walk probes the tube's floor to either side (VoxelCaveEntranceRules::bProbeTubeSides; a survey may set it) */
+	bool bProbeTubeSides = VoxelCaveEntranceRules::bProbeTubeSides;
+};
+
+/**
+ * What the floor probe (FVoxelCaveEntrances::ProbeFloor) found along one site's tube: a check for tests and surveys, not
+ * part of the rule.
+ */
+struct FVoxelCaveEntranceFloorProbe
+{
+	/** The points of the tube's floor looked at */
+	int32 Probes = 0;
+	/** The greatest drop under an opening in the tube's floor, onto a cave or the open, in world units */
+	float DeepestDrop = 0.0f;
+	/** At a centre arrival, how far the cave's floor stands over the tube's, in world units (0 where the tube's floor is air) */
+	float ArrivalRise = 0.0f;
+	/** One line for each opening over the bound and the tolerance, with its point and drop */
+	TArray<FString> Violations;
 };
 
 /**
@@ -168,8 +201,8 @@ struct FVoxelCaveEntranceShallowProbe
 class VOXELGENERATION_API FVoxelCaveEntrances : public TSharedFromThis<FVoxelCaveEntrances>
 {
 public:
-	/** The version of the fingerprint's term: moves when what the settings mean changes */
-	static constexpr int32 Version = 1;
+	/** The version of the fingerprint's term: moves when what the settings mean changes (2: the arrival at a floor and the headings, D245, D246) */
+	static constexpr int32 Version = 2;
 
 	/**
 	 * The worlds cave entrances apply to: an infinite plane or an island with smooth meshing, caves on in the world and in
@@ -216,10 +249,16 @@ public:
 	/**
 	 * The rule for one cell (D241): the cell's candidates are hashed from the seed, each tested at its column (over the
 	 * water, clear of water bodies and conditioning, inside the slope range), and the valid ones walked from the steepest
-	 * down; the first whose tunnel reaches a cave is the cell's site. A walk descends at the settings' angle in steps,
-	 * heading up the slope on steep ground, and is dropped where it comes into the open, goes under the floor, runs past
-	 * the longest tunnel, or has a shallow step whose column fails a column rule. A pure function of the context: safe on
-	 * any thread, the same result each time and whichever cells were computed before.
+	 * down; the first with a heading whose tunnel reaches a cave is the cell's site. A candidate is walked on each of the
+	 * settings' headings (D246), and of those that arrive the one whose arrival lies deepest under the generated height is
+	 * kept, the lower heading on a tie. A walk descends at the settings' angle in steps, heading up the slope on steep
+	 * ground, and is dropped where it comes into the open, goes under the floor, runs past the longest tunnel, or has a
+	 * shallow step whose column fails a column rule. It arrives where a step stands in a cave with the cave's floor within
+	 * the settings' drop of the tube's floor, under it or over it, or where the tube's floor, probed every half step, opens
+	 * onto a cave whose floor lies within the drop; an opening onto a greater drop, a cave's or the open's, refuses the
+	 * heading, as does a step in a cave whose floor lies farther from the tube's (D245). A candidate none of whose headings
+	 * arrives carries NoFloor where the floor refused any of them, else its first heading's reject. A pure function of the
+	 * context: safe on any thread, the same result each time and whichever cells were computed before.
 	 *
 	 * @param Context What the cell's computation reads (its conditioning and water gathered for GetCellGatherBounds)
 	 * @param Cell The cell
@@ -263,6 +302,37 @@ public:
 	 * @return The steps looked at, the shallow ones, and a line for each shallow step that fails (none on a correct rule)
 	 */
 	static FVoxelCaveEntranceShallowProbe ProbeShallowSteps(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);
+
+	/**
+	 * A check for tests and surveys: one heading of one candidate walked, as ComputeCell walks it. The candidate's column
+	 * rules and slope are tested first, as ComputeCell tests them.
+	 *
+	 * @param Context What the cell's computation reads
+	 * @param Cell The cell
+	 * @param Candidate The candidate's index k (0 for the first)
+	 * @param Heading The heading's index (0 the first; any index, not held to the settings' Headings)
+	 * @param OutSite The site the walk gives, filled (with its cell) when it arrives
+	 * @return None when the walk arrived, else why the candidate or this heading did not: a column, probability or slope
+	 *         reject, a walk's reject, or NoFloor where the floor refused the heading (Probability, with a warning, when the
+	 *         context has no world mode)
+	 */
+	static EVoxelCaveEntranceReject WalkCandidate(const FVoxelCaveEntranceContext& Context, const FIntPoint& Cell, int32 Candidate, int32 Heading,
+		FVoxelCaveEntranceSite& OutSite);
+
+	/**
+	 * A check for tests and surveys, not part of the rule: the tube's floor of a site read again by the single-voxel reader
+	 * (with the caves, without the tunnels), sharing none of the walk's code. At the middle of each segment of the axis and
+	 * at each point after the lifted mouth, and half the radius to either side where the context's bProbeTubeSides is on,
+	 * the point half a voxel under the tube's floor is an opening where it is air with the caves; the drop under it is
+	 * scanned in half voxels. At a centre arrival the rise of the cave's floor over the tube's is read too.
+	 *
+	 * @param Context The context the site's cell was computed from
+	 * @param Site The site
+	 * @param Tolerance Added to the settings' drop before an opening counts as a violation
+	 * @return The points looked at, the deepest drop under an opening, the rise at a centre arrival, and a line for each
+	 *         opening whose drop is over the drop and the tolerance (none on a correct rule)
+	 */
+	static FVoxelCaveEntranceFloorProbe ProbeFloor(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site, float Tolerance);
 
 	/**
 	 * A world's store, empty.
