@@ -39,6 +39,136 @@ namespace VoxelCaveEntranceRules
 	inline constexpr float ShallowCover = 500.0f;
 	/** How many steps in the open in a row (counted from the third step) make a tunnel come out of the ground */
 	inline constexpr int32 OpenStepsToSurface = 3;
+	/** The headings' turn, in degrees: index i is turned by this times ceil(i / 2), to one side for odd i, the other for even (D246) */
+	inline constexpr float HeadingTurnDegrees = 40.0f;
+	/** How far each heading's wander phase moves from the candidate's, a heading index at a time */
+	inline constexpr float HeadingPhaseStep = 37.0f;
+	/** Whether the tube's floor is probed at half the radius to either side of the centre line as well */
+	inline constexpr bool bProbeTubeSides = true;
+	/**
+	 * The cells FVoxelCaveEntrances::IsPocket's fill may hold before it stops and answers Capped, for a site of either kind
+	 * (through the floor or at its centre; a check, not part of the rule). The cap grows with the tube so that in open cave
+	 * air the fill always reaches past T = R + 2V of the axis first. Of the grid's three axes one makes an angle with the
+	 * tube's last segment whose sine is at least sqrt(2/3), so n = ceil(sqrt(1.5) T / V) + 1 voxels along it, on the side
+	 * away from the axis, lead from the fill's first voxel to one more than n V sqrt(2/3) > T from the segment's line (the
+	 * axis near its arrival is nearly straight: the walk turns about 1.5 degrees a step). A 6-connected fill takes every
+	 * voxel within n steps of its first before any farther one, and there are (2n + 1)(2n^2 + 2n + 3) / 3 of those: the cap
+	 * (575 at the default width of 350 on a 75 uu voxel, 4089 at a width of 1200 on it; held to the int32 range).
+	 *
+	 * @param Width The tunnel's width, world units (the sanitised settings')
+	 * @param VoxelSize The voxel size, world units (7, the cells one step from the first, where it is not over 0)
+	 * @return The cap, in voxels
+	 */
+	inline int32 PocketFillCap(double Width, double VoxelSize)
+	{
+		const double Tube = 0.5 * FMath::Max(Width, 0.0) + 2.0 * FMath::Max(VoxelSize, 0.0);
+		const double Steps = VoxelSize > 0.0 ? FMath::Min(FMath::Sqrt(1.5) * Tube / VoxelSize, 1.0e6) : 0.0;
+		const int64 N = VoxelSize > 0.0 ? FMath::CeilToInt64(Steps) + 1 : 1;
+		const int64 Cells = (2 * N + 1) * (2 * N * N + 2 * N + 3) / 3;
+		return static_cast<int32>(FMath::Min<int64>(Cells, MAX_int32));
+	}
+}
+
+/**
+ * The voxel grid the chunks hold (D245): the voxel of grid index G stands for the world position Origin + G x VoxelSize,
+ * Origin being the world configuration's WorldOrigin (a chunk's voxel (x, y, z) is G = the chunk's coordinate x the chunk
+ * size + (x, y, z), at FVoxelNoiseGenerationRequest::GetChunkWorldPosition() + (x, y, z) x VoxelSize, where the CPU
+ * generator samples it; FVoxelSurfaceQuery::GenerateVoxelAt at that position gives the chunk's voxel). The cave entrance
+ * rule, its checks and the survey read the field at these points, never between them.
+ */
+namespace VoxelCaveEntranceLattice
+{
+	/**
+	 * @param Origin The grid's origin (WorldOrigin)
+	 * @param VoxelSize The voxel size
+	 * @param Position A world position
+	 * @return The grid index of the voxel nearest the position (each axis rounded half up)
+	 */
+	inline FIntVector Nearest(const FVector& Origin, double VoxelSize, const FVector& Position)
+	{
+		const FVector Grid = (Position - Origin) / VoxelSize;
+		return FIntVector(FMath::FloorToInt32(Grid.X + 0.5), FMath::FloorToInt32(Grid.Y + 0.5), FMath::FloorToInt32(Grid.Z + 0.5));
+	}
+
+	/**
+	 * @param Origin The grid's origin (WorldOrigin)
+	 * @param VoxelSize The voxel size
+	 * @param Position A world position
+	 * @return The grid index of the lower corner of the grid cell holding the position (each axis floored)
+	 */
+	inline FIntVector Lower(const FVector& Origin, double VoxelSize, const FVector& Position)
+	{
+		const FVector Grid = (Position - Origin) / VoxelSize;
+		return FIntVector(FMath::FloorToInt32(Grid.X), FMath::FloorToInt32(Grid.Y), FMath::FloorToInt32(Grid.Z));
+	}
+
+	/**
+	 * @param Origin The grid's origin (WorldOrigin)
+	 * @param VoxelSize The voxel size
+	 * @param Index A grid index
+	 * @return The world position the index's voxel stands for
+	 */
+	inline FVector PositionOf(const FVector& Origin, double VoxelSize, const FIntVector& Index)
+	{
+		return Origin + FVector(Index) * VoxelSize;
+	}
+}
+
+/**
+ * Why the floor rule refused one heading of a candidate (FVoxelCaveEntrances::WalkCandidate): a diagnostic for surveys,
+ * not stored in a cell.
+ */
+enum class EVoxelCaveEntranceFloorRefusal : uint8
+{
+	/** The heading was not refused by the floor (it arrived, or ended by another reject) */
+	None,
+	/** An opening in the tube's floor onto a cave (rock without the caves) over a drop greater than the settings' */
+	CaveDrop,
+	/** An opening in the tube's floor onto the open (air without the caves) over a drop greater than the settings' */
+	OpenDrop,
+	/** At a step in a cave, the cave's floor stands over the tube's floor by more than the settings' drop */
+	CaveFloorHigh,
+	/** At a step in a cave, no floor lies within the settings' drop under the tube's floor */
+	NoCaveFloor,
+	/** An opening onto a cave under the first half step, with no step before it for the tunnel to end at */
+	FirstHalfStep,
+};
+
+/**
+ * What FVoxelCaveEntrances::IsPocket's fill of cave air from a site's arrival found: a diagnostic for tests and surveys,
+ * not part of the rule. R is the tunnel's radius, V the voxel size.
+ */
+enum class EVoxelCaveEntrancePocket : uint8
+{
+	/**
+	 * The fill reached cave air farther than R + 2V from the tube's axis: the tunnel opens into a cave that goes on. Also
+	 * the answer for a site with no points, and for a context with no world mode (with a warning)
+	 */
+	Open,
+	/** The fill ran out of cave air with every voxel within R + 2V of the axis: the tunnel ends in a pocket */
+	Pocket,
+	/**
+	 * The fill held VoxelCaveEntranceRules::PocketFillCap voxels, every one within R + 2V of the axis, before it could
+	 * tell: cave air that runs along the tube's footprint further than the cap reaches
+	 */
+	Capped,
+	/** The fill's first voxel, the arrival's nearest, is not cave air (rock with the caves, or air without them) */
+	NotCaveAir,
+};
+
+/**
+ * @param State A pocket state
+ * @return Its name for logs and survey files: "open", "pocket", "capped" or "not_cave"
+ */
+inline const TCHAR* LexToString(EVoxelCaveEntrancePocket State)
+{
+	switch (State)
+	{
+	case EVoxelCaveEntrancePocket::Pocket: return TEXT("pocket");
+	case EVoxelCaveEntrancePocket::Capped: return TEXT("capped");
+	case EVoxelCaveEntrancePocket::NotCaveAir: return TEXT("not_cave");
+	default: return TEXT("open");
+	}
 }
 
 /** Why a candidate of a cell is not the cell's site (None: it is the site, or it was not walked because an earlier one reached) */
@@ -64,6 +194,11 @@ enum class EVoxelCaveEntranceReject : uint8
 	Floor,
 	/** A step with less than VoxelCaveEntranceRules::ShallowCover of ground over its tube failed a column rule at its column */
 	ShallowStep,
+	/**
+	 * No heading of the candidate arrived and the floor refused at least one: an opening in the tube's floor onto a drop over
+	 * the settings' (a cave's or the open's), or a cave reached with no floor within the drop of the tube's floor
+	 */
+	NoFloor,
 };
 
 /** A cell's site: the mouth its tunnel opens at, the tunnel's walk and where it reached a cave. */
@@ -77,15 +212,24 @@ struct FVoxelCaveEntranceSite
 	FVector Mouth = FVector::ZeroVector;
 	/** The ground's slope at the mouth, in degrees */
 	float SlopeDegrees = 0.0f;
-	/** The tunnel's heading at the mouth before its wander, in degrees in [0, 360) */
+	/** The tunnel's heading at the mouth before its wander (its turn included), in degrees in [0, 360) */
 	float HeadingDegrees = 0.0f;
-	/** The step that stood in a cave: solid without the caves, air with them */
+	/** Which of the candidate's headings the tunnel took (0 the first) */
+	int32 Heading = 0;
+	/** Whether the tunnel arrived through its own floor: Arrival is then the cave's point under the opening, and Points end at the step over it */
+	bool bThroughFloor = false;
+	/**
+	 * Where the tunnel stood in a cave: the last step, whose nearest grid voxel is solid without the caves and air with
+	 * them; or where the tunnel arrived through its floor, the grid voxel under the tube's floor where the cave opened (the
+	 * first voxel the tube does not carve, at or under the one nearest the point half a voxel under the floor), read with
+	 * the tube the tunnel ends with, and air up its column to the tube
+	 */
 	FVector Arrival = FVector::ZeroVector;
 	/** The generated height at the arrival's column less the arrival's Z */
 	float ArrivalDepth = 0.0f;
-	/** The tunnel's length along its walk to the arrival */
+	/** The tunnel's length along its walk to its last point */
 	float Length = 0.0f;
-	/** The tube's axis: the mouth lifted by the tunnel's radius, then each step of the walk, the arrival last */
+	/** The tube's axis: the mouth lifted by the tunnel's radius, then each step of the walk; the arrival last unless bThroughFloor */
 	TArray<FVector> Points;
 	/** Points' box grown by the tunnel's radius */
 	FBox Bounds = FBox(ForceInit);
@@ -132,10 +276,37 @@ struct FVoxelCaveEntranceContext
 	FVoxelConditioning Conditioning;
 	/** The water levels gathered over the cell's gather bounds (grown as the 3D relief asks, FVoxelRelief3D::GrowWaterGatherBox) */
 	FVoxelWaterLevels Water;
-	/** The Z of the voxel grid's origin (the world configuration's WorldOrigin.Z): where the relief's top is walked */
-	double GridOriginZ = 0.0;
+	/**
+	 * The voxel grid's origin (the world configuration's WorldOrigin): the rule reads the field at the grid's points
+	 * (VoxelCaveEntranceLattice), and the relief's top is walked on the grid's Zs
+	 */
+	FVector GridOrigin = FVector::ZeroVector;
 	/** The world's floor (IVoxelWorldMode::GetWorldBounds().MinZ): a tunnel under it is dropped */
 	double FloorZ = -1.0e9;
+	/** Whether the walk probes the tube's floor to either side (VoxelCaveEntranceRules::bProbeTubeSides; a survey may set it) */
+	bool bProbeTubeSides = VoxelCaveEntranceRules::bProbeTubeSides;
+};
+
+/**
+ * What the floor probe (FVoxelCaveEntrances::ProbeFloor) found along one site's tube: a check for tests and surveys, not
+ * part of the rule.
+ */
+struct FVoxelCaveEntranceFloorProbe
+{
+	/** The points of the tube's floor looked at */
+	int32 Probes = 0;
+	/**
+	 * The greatest drop under an opening in the tube's floor, onto a cave or the open, in world units: from the floor to the
+	 * top face of the first solid voxel (its grid point plus half a voxel)
+	 */
+	float DeepestDrop = 0.0f;
+	/** At a centre arrival, how far the cave's floor stands over the tube's, in world units (0 where the tube's floor is air) */
+	float ArrivalRise = 0.0f;
+	/**
+	 * One line for each opening with no solid voxel whose grid point lies within the bound and the tolerance under the
+	 * tube's floor, with its point
+	 */
+	TArray<FString> Violations;
 };
 
 /**
@@ -168,8 +339,8 @@ struct FVoxelCaveEntranceShallowProbe
 class VOXELGENERATION_API FVoxelCaveEntrances : public TSharedFromThis<FVoxelCaveEntrances>
 {
 public:
-	/** The version of the fingerprint's term: moves when what the settings mean changes */
-	static constexpr int32 Version = 1;
+	/** The version of the fingerprint's term: moves when what the settings mean changes (2: the arrival at a floor and the headings, D245, D246) */
+	static constexpr int32 Version = 2;
 
 	/**
 	 * The worlds cave entrances apply to: an infinite plane or an island with smooth meshing, caves on in the world and in
@@ -216,10 +387,18 @@ public:
 	/**
 	 * The rule for one cell (D241): the cell's candidates are hashed from the seed, each tested at its column (over the
 	 * water, clear of water bodies and conditioning, inside the slope range), and the valid ones walked from the steepest
-	 * down; the first whose tunnel reaches a cave is the cell's site. A walk descends at the settings' angle in steps,
-	 * heading up the slope on steep ground, and is dropped where it comes into the open, goes under the floor, runs past
-	 * the longest tunnel, or has a shallow step whose column fails a column rule. A pure function of the context: safe on
-	 * any thread, the same result each time and whichever cells were computed before.
+	 * down; the first with a heading whose tunnel reaches a cave is the cell's site. A candidate is walked on each of the
+	 * settings' headings (D246), and of those that arrive the one whose arrival lies deepest under the generated height is
+	 * kept, the lower heading on a tie. A walk descends at the settings' angle in steps, heading up the slope on steep
+	 * ground, and is dropped where it comes into the open, goes under the floor, runs past the longest tunnel, or has a
+	 * shallow step whose column fails a column rule. It arrives where a step stands in a cave with the cave's floor within
+	 * the settings' drop of the tube's floor, under it or over it, or where the tube's floor, probed every half step under
+	 * the centre line and (with the context's bProbeTubeSides) half the radius to either side, opens onto a cave whose
+	 * floor lies within the drop; an opening onto a greater drop, a cave's or the open's, refuses the heading, as does a
+	 * step in a cave whose floor lies farther from the tube's (D245). Every one of these solid-or-air reads is of a voxel
+	 * of the grid the chunks hold (VoxelCaveEntranceLattice), never of a point between them. A candidate none of whose headings
+	 * arrives carries NoFloor where the floor refused any of them, else its first heading's reject. A pure function of the
+	 * context: safe on any thread, the same result each time and whichever cells were computed before.
 	 *
 	 * @param Context What the cell's computation reads (its conditioning and water gathered for GetCellGatherBounds)
 	 * @param Cell The cell
@@ -263,6 +442,62 @@ public:
 	 * @return The steps looked at, the shallow ones, and a line for each shallow step that fails (none on a correct rule)
 	 */
 	static FVoxelCaveEntranceShallowProbe ProbeShallowSteps(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);
+
+	/**
+	 * A check for tests and surveys: one heading of one candidate walked, as ComputeCell walks it. The candidate's column
+	 * rules and slope are tested first, as ComputeCell tests them.
+	 *
+	 * @param Context What the cell's computation reads
+	 * @param Cell The cell
+	 * @param Candidate The candidate's index k (0 for the first), held to 0 .. the settings' Candidates - 1 as ComputeCell walks them
+	 * @param Heading The heading's index (0 the first), held at 0 or over and not to the settings' Headings
+	 * @param OutSite The site the walk gives, filled (with its cell) when it arrives
+	 * @param OutRefusal Where not null, set to why the floor refused the heading (None where it did not): a diagnostic for
+	 *        surveys
+	 * @return None when the walk arrived, else why the candidate or this heading did not: a column, probability or slope
+	 *         reject, a walk's reject, or NoFloor where the floor refused the heading (Probability, with a warning, when the
+	 *         context has no world mode)
+	 */
+	static EVoxelCaveEntranceReject WalkCandidate(const FVoxelCaveEntranceContext& Context, const FIntPoint& Cell, int32 Candidate, int32 Heading,
+		FVoxelCaveEntranceSite& OutSite, EVoxelCaveEntranceFloorRefusal* OutRefusal = nullptr);
+
+	/**
+	 * A check for tests and surveys, not part of the rule: the tube's floor of a site read again on the voxel grid
+	 * (VoxelCaveEntranceLattice) by the single-voxel reader (with the caves, without the tunnels) and the tube's own carve
+	 * (VoxelCaveEntranceCarve::CarvesToAir over the site's axis), sharing none of the walk's code, as a chunk generated with
+	 * the site's tunnel holds it. At the middle of each segment of the axis and at each point after the lifted mouth, under
+	 * the centre line and half the radius to either side whatever the context's bProbeTubeSides, the voxel nearest the
+	 * point half a voxel under the tube's floor and the voxels down its column are read: the first that the tube does not
+	 * carve is the first voxel under the floor, and an opening where it is air; under an opening the column is read down a
+	 * voxel at a time to the first solid voxel. At a centre arrival the rise of the cave's floor over the tube's is read on
+	 * the arrival's column.
+	 *
+	 * @param Context The context the site's cell was computed from
+	 * @param Site The site
+	 * @param Tolerance Added to the settings' drop: an opening is a violation where no solid voxel's grid point lies within
+	 *        the drop and the tolerance under the tube's floor (a voxel of tolerance is the chunk check's limit)
+	 * @return The points looked at, the deepest drop under an opening, the rise at a centre arrival, and a line for each
+	 *         opening over the limit (none on a correct rule)
+	 */
+	static FVoxelCaveEntranceFloorProbe ProbeFloor(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site, float Tolerance);
+
+	/**
+	 * A check for tests and surveys, not part of the rule: whether a site opens into a pocket, whichever way it arrived
+	 * (through its floor or at its centre). A 6-connected fill of cave air (air with the caves over rock without them, read
+	 * by the single-voxel reader without the tunnels; the reader sets no underground flag) on the voxel grid
+	 * (VoxelCaveEntranceLattice) from the arrival's nearest voxel, which must itself be cave air, until it reaches a voxel
+	 * farther than R + 2V from the tube's axis, runs out of cave air, or holds VoxelCaveEntranceRules::PocketFillCap
+	 * voxels. The drop's bound keeps a cave straight under an opening inside the tube's footprint, so only a cave that
+	 * spreads sideways reaches past that line; a centre arrival can likewise end in a cave no wider than the tube. The rule
+	 * asks for a floor, not for a cave that goes on.
+	 *
+	 * @param Context The context the site's cell was computed from
+	 * @param Site A site of either kind
+	 * @return Open where the fill reached cave air beyond R + 2V of the axis; Pocket where it ran out of cave air first;
+	 *         Capped where it held the cap's voxels first; NotCaveAir where the arrival's nearest voxel is not cave air.
+	 *         Open for a site with no points, and (with a warning) for a context with no world mode
+	 */
+	static EVoxelCaveEntrancePocket IsPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);
 
 	/**
 	 * A world's store, empty.
@@ -402,6 +637,30 @@ namespace VoxelCaveEntranceCarve
 	 * @return Whether the tube is within two voxels and over the floor (the density was compared)
 	 */
 	VOXELGENERATION_API bool Apply(float Distance, float VoxelSize, uint8& InOutDensity, float FloorFade = 1.0f);
+
+	/**
+	 * Whether one tunnel's tube carves a solid voxel to air: the voxel's least SegmentDistance over the segments of the
+	 * axis, in single precision relative to the axis's first point, then Apply to a full density with no floor's fade. A
+	 * check for tests and surveys of a tunnel's own carve, not the carve itself (the generators' rows are relative to a
+	 * chunk's origin, so a voxel within a rounding of the wall may differ).
+	 *
+	 * @param Points The tube's axis (FVoxelCaveEntranceSite::Points)
+	 * @param Radius The tube's radius
+	 * @param VoxelSize The voxel size the density is converted with
+	 * @param Position The voxel's world position
+	 * @return True where the carve leaves the voxel under the surface threshold; false for an axis of fewer than two points
+	 */
+	VOXELGENERATION_API bool CarvesToAir(const TArray<FVector>& Points, float Radius, float VoxelSize, const FVector& Position);
+
+	/**
+	 * Whether the carve leaves a solid voxel air at a distance from a tube's wall: Apply to a full density with no floor's
+	 * fade, under the surface threshold. The walk's test of a voxel inside the tube and CarvesToAir both read it.
+	 *
+	 * @param Distance The voxel's distance from the tube's wall (SegmentDistance: negative inside)
+	 * @param VoxelSize The voxel size the density is converted with
+	 * @return True where the carve leaves the voxel under the surface threshold
+	 */
+	VOXELGENERATION_API bool LeavesAir(float Distance, float VoxelSize);
 }
 
 /**
@@ -418,15 +677,34 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 	TArray<FVector4f> Data;
 
 	/**
+	 * One box a segment, relative to the rows' origin: the segment's box grown by its radius, two of the store's voxels and
+	 * BoxMargin (FillBoxes). A voxel outside a segment's box is farther than two voxels from its tube, where the carve uses
+	 * no value, so DistanceAt skips that segment (G393). Filled by Build, a chunk's rows; empty for the rows of BuildForBox
+	 * alone (a reader's point, scatter's columns) and for rows built by hand, which DistanceAt then measures against every
+	 * row. FillBoxes must follow any change to Data, or the boxes no longer match the rows.
+	 */
+	TArray<FBox3f> Boxes;
+
+	/** The margin in world units each box is grown by past two voxels, for the rounding of the single-precision distance */
+	static constexpr float BoxMargin = 1.0f;
+
+	/**
 	 * @return How many segments
 	 */
 	int32 Num() const { return Data.Num() / SegmentStride; }
 
 	/**
+	 * Sets Boxes from the rows: each segment's box from its two rows, grown by its radius, two voxels and BoxMargin.
+	 *
+	 * @param VoxelSize The store's voxel size (the carve's two voxels)
+	 */
+	void FillBoxes(float VoxelSize);
+
+	/**
 	 * A chunk's rows from its request's store: the segments whose box grown by the radius and two voxels meets the
 	 * chunk's box, relative to the chunk's origin. Empty when the request has no store. A cell in the chunk's reach that
 	 * is not stored is left out with an error, logged once a store (the chunk manager stores a chunk's cells before it
-	 * generates the chunk).
+	 * generates the chunk). The rows' boxes are filled (FillBoxes), one a segment.
 	 *
 	 * @param Request The chunk's request (its CaveEntrances)
 	 * @param Out Set to the rows
@@ -435,7 +713,7 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 
 	/**
 	 * The rows of the stored tunnels whose segment box grown by the radius and two of the store's voxels meets a box,
-	 * relative to an origin.
+	 * relative to an origin. Boxes is left empty: a caller that reads many voxels fills it (FillBoxes), as Build does.
 	 *
 	 * @param Entrances The store
 	 * @param Origin The rows' origin (a chunk's, or a reader's point)
@@ -447,10 +725,21 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 		EVoxelCaveEntranceUnstored Unstored = EVoxelCaveEntranceUnstored::Skip);
 
 	/**
-	 * A voxel's least distance from the tubes' walls over the rows (VoxelCaveEntranceCarve::SegmentDistance).
+	 * A voxel's least distance from the tubes' walls over the rows (VoxelCaveEntranceCarve::SegmentDistance). With one box
+	 * a segment, the segments whose box does not hold the voxel are skipped (G393): every value under two voxels, the
+	 * only ones the carve uses, is DistanceAtAllRows' exactly; a value at or over two voxels may be greater than it.
+	 *
+	 * @param P The voxel, relative to the rows' origin
+	 * @return The distance, negative inside a tube; MAX_flt with no row reaching the voxel
+	 */
+	float DistanceAt(const FVector3f& P) const;
+
+	/**
+	 * A voxel's least distance from the tubes' walls over every row, with no box skipped: the reference DistanceAt is
+	 * tested against.
 	 *
 	 * @param P The voxel, relative to the rows' origin
 	 * @return The distance, negative inside a tube; MAX_flt with no row
 	 */
-	float DistanceAt(const FVector3f& P) const;
+	float DistanceAtAllRows(const FVector3f& P) const;
 };

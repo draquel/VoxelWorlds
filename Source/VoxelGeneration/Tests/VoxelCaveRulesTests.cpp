@@ -45,7 +45,7 @@
 //   underwater minimum of 5 over layers of 40, and a biome override of 3 over layers of 40, the deepen-only flag off and
 //   on; a world with the 3D relief; layers with no maximum depth (the deep draft's last, MakeCavesParityCaves' two);
 //   chunks at LOD 1 and 2; chunks a cave entrance's tunnel crosses (a world with entrances on), and among them, with the
-//   layers ending 10 voxels down, chunks that hold the tube's rows and skip every layer. Over the set some chunk skips a
+//   layers ending 4 voxels down, chunks that hold the tube's rows and skip every layer. Over the set some chunk skips a
 //   layer and some chunk skips every layer (the mask read through FVoxelCPUNoiseGenerator::ComputeCaveLayerSkip).
 // - Generation.Caves.SkipTiming: a measure, no time asserted. "[CaveSkipTiming] <class> ..." lines: the CPU generator's
 //   milliseconds a chunk, the median of five passes alternating the cvar 0 and 1 and the caves off per chunk, on 64
@@ -439,6 +439,13 @@ bool FVoxelCavesLayerLimitTest::RunTest(const FString& Parameters)
 	}
 
 	// The description, the asset's validation and the world's settings warnings, at four enabled layers and at five
+	// The settings warnings below are asserted for the layer limit alone: every layer is given a greatest depth so the
+	// layer-with-no-greatest-depth sentence (a world with no underground depth) does not add warnings of its own here
+	// (the generation checks above needed layers without one, and are done).
+	for (FCaveLayerConfig& Layer : Caves->CaveLayers)
+	{
+		Layer.MaxDepth = 500.0f;
+	}
 	SetEnabled(*Caves, { true, true, true, true, false });
 	const FString AtFour = Caves->DescribeLayersOverLimit();
 	TestTrue(TEXT("Four enabled layers: no description"), AtFour.IsEmpty());
@@ -964,10 +971,12 @@ bool FVoxelCavesChunkSkipTest::RunTest(const FString& Parameters)
 		{
 			const FVoxelCaveEntranceContext Context = MakeEntranceContext(Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(Config));
 			const double ChunkWorldSize = Config.ChunkSize * Config.VoxelSize;
+			// The cells of 10 by 10 about the origin: tunnels deep enough that a chunk they cross skips every layer of the
+			// shallow draft below
 			TSet<FIntVector> Crossed;
-			for (int32 Y = -3; Y <= 2; ++Y)
+			for (int32 Y = -5; Y <= 4; ++Y)
 			{
-				for (int32 X = -3; X <= 2; ++X)
+				for (int32 X = -5; X <= 4; ++X)
 				{
 					const TSharedRef<const FVoxelCaveEntranceCell> Cell = Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, FIntPoint(X, Y)));
 					if (Cell->bHasSite)
@@ -1011,14 +1020,14 @@ bool FVoxelCavesChunkSkipTest::RunTest(const FString& Parameters)
 				VariantChunks, Sorted.Num(), LayerSkips[0], LayerSkips[1], LayerSkips[2], LayerSkips[3], VariantAllSkipped));
 
 			// The tunnels' chunks where every generated layer is skipped: no cave call, the tube's carve still run. The same
-			// store (its tunnels walked to the deep draft's caves), the chunks generated with the draft's layers ending 10
-			// voxels down (from 2 voxels, the fades kept), so a chunk a tunnel crosses well under the ground skips every layer
+			// store (its tunnels walked to the deep draft's caves), the chunks generated with the draft's layers ending 4
+			// voxels down (from 1 voxel, the fades kept), so a chunk a tunnel crosses well under the ground skips every layer
 			// and keeps its rows
 			UVoxelCaveConfiguration* ShallowEntranceCaves = MakeEntranceCaves();
 			for (FCaveLayerConfig& Layer : ShallowEntranceCaves->CaveLayers)
 			{
-				Layer.MinDepth = 2.0f;
-				Layer.MaxDepth = 10.0f;
+				Layer.MinDepth = 1.0f;
+				Layer.MaxDepth = 4.0f;
 			}
 			int32 ShallowSkips[VOXELGEN_MAX_GPU_CAVE_LAYERS] = {};
 			int32 ShallowAllSkipped = 0;
@@ -1044,7 +1053,7 @@ bool FVoxelCavesChunkSkipTest::RunTest(const FString& Parameters)
 				}, ShallowSkips, ShallowAllSkipped);
 				++ShallowChunks;
 			}
-			AddInfo(FString::Printf(TEXT("entrances, the layers ending 10 voxels down: %d chunks a tunnel crosses that skip every layer and hold tube rows"),
+			AddInfo(FString::Printf(TEXT("entrances, the layers ending 4 voxels down: %d chunks a tunnel crosses that skip every layer and hold tube rows"),
 				ShallowChunks));
 			ShallowEntranceCaves->RemoveFromRoot();
 		}

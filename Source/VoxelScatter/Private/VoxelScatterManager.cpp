@@ -3112,6 +3112,45 @@ FVoxelData FScatterExtractionContext::GetVoxelOutsideChunk(const FIntVector& Loc
 	return Generated;
 }
 
+bool FScatterExtractionContext::GatherEntranceMouths(const FVoxelCaveEntrances* Store, const FBox& ChunkBox)
+{
+	EntranceMouths.Reset();
+	EntranceClearRadius = 0.0f;
+	const float Radius = Store ? Store->GetSettings().ClearRadius : 0.0f;
+	if (Radius <= 0.0f)
+	{
+		return false;
+	}
+	// A mouth lies in its own cell (FVoxelCaveEntrances::CellAt): the stored cells under the chunk's columns grown by the
+	// radius, and of their sites those whose ring (the points under the radius from the mouth) meets the columns themselves
+	const FBox2D Columns(FVector2D(ChunkBox.Min.X, ChunkBox.Min.Y), FVector2D(ChunkBox.Max.X, ChunkBox.Max.Y));
+	const FBox2D Reach = Columns.ExpandBy(Radius);
+	const FIntPoint Low = FVoxelCaveEntrances::CellAt(Store->GetSettings(), Reach.Min.X, Reach.Min.Y);
+	const FIntPoint High = FVoxelCaveEntrances::CellAt(Store->GetSettings(), Reach.Max.X, Reach.Max.Y);
+	const double RadiusSquared = FMath::Square(static_cast<double>(Radius));
+	for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+	{
+		for (int32 X = Low.X; X <= High.X; ++X)
+		{
+			const TSharedPtr<const FVoxelCaveEntranceCell> Cell = Store->FindCell(FIntPoint(X, Y));
+			if (!Cell.IsValid() || !Cell->bHasSite)
+			{
+				continue;
+			}
+			const FVector2D Mouth(Cell->Site.Mouth.X, Cell->Site.Mouth.Y);
+			if (Columns.ComputeSquaredDistanceToPoint(Mouth) < RadiusSquared)
+			{
+				EntranceMouths.Add(Mouth);
+			}
+		}
+	}
+	if (EntranceMouths.Num() > 0)
+	{
+		EntranceClearRadius = Radius;
+	}
+	return EntranceMouths.Num() > 0;
+}
+
 void UVoxelScatterManager::ExtractChunkSurfacePoints(
 	bool bCubic,
 	const TArray<FVoxelData>& VoxelData,
@@ -3176,6 +3215,31 @@ void UVoxelScatterManager::ExtractChunkSurfacePoints(
 				return !Point.bIsUnderground && Conditioning.IsClearedAt(Point.Position.X, Point.Position.Y);
 			});
 		}
+	}
+
+	// A cave entrance's clear ring (G396): no surface point on the ground within the ring's radius of a mouth, in XY, so the
+	// mouth reads as bare ground; dropped here for the reason the line's clear width is. Points under the ground (the
+	// tunnel's own floor, a cave under the ring) are left. Mouths exist only on the heightmap worlds with smooth meshing.
+	if (Context.EntranceMouths.Num() > 0 && Context.EntranceClearRadius > 0.0f)
+	{
+		const double RadiusSquared = FMath::Square(static_cast<double>(Context.EntranceClearRadius));
+		const TArray<FVector2D>& Mouths = Context.EntranceMouths;
+		OutSurfaceData.SurfacePoints.RemoveAll([&Mouths, RadiusSquared](const FVoxelSurfacePoint& Point)
+		{
+			if (Point.bIsUnderground)
+			{
+				return false;
+			}
+			const FVector2D Position(Point.Position.X, Point.Position.Y);
+			for (const FVector2D& Mouth : Mouths)
+			{
+				if (FVector2D::DistSquared(Position, Mouth) < RadiusSquared)
+				{
+					return true;
+				}
+			}
+			return false;
+		});
 	}
 }
 
@@ -3768,6 +3832,8 @@ FScatterExtractionContext UVoxelScatterManager::MakeExtractionContext(const FInt
 			{
 				Context.CaveEntrances = CaveEntrances;
 			}
+			// The mouths whose clear ring meets the chunk, whether or not a tunnel's rows reach it (G396)
+			Context.GatherEntranceMouths(CaveEntrances.Get(), FBox(Min, Max));
 		}
 		// The conditioning over the chunk, so the analytic surface is the generated one: the buried-chunk test's
 		// height on a heightmap (G23), the voxels past a planet chunk's faces (spherical SP-B10).

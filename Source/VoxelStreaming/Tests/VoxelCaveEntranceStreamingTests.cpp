@@ -82,7 +82,7 @@ namespace VoxelCaveEntranceStreamingTest
 		const FVoxelCaveEntranceSite& X = A.Site;
 		const FVoxelCaveEntranceSite& Y = B.Site;
 		return X.Candidate == Y.Candidate && X.Mouth == Y.Mouth && X.SlopeDegrees == Y.SlopeDegrees && X.HeadingDegrees == Y.HeadingDegrees
-			&& X.Arrival == Y.Arrival && X.ArrivalDepth == Y.ArrivalDepth && X.Length == Y.Length && X.Points == Y.Points;
+			&& X.Heading == Y.Heading && X.bThroughFloor == Y.bThroughFloor && X.Arrival == Y.Arrival && X.ArrivalDepth == Y.ArrivalDepth && X.Length == Y.Length && X.Points == Y.Points;
 	}
 
 	/** The cells of the tunnels' window: the generation suite's main window, 20 by 20 cells about the origin */

@@ -78,6 +78,17 @@ struct FScatterExtractionContext
 	 */
 	TSharedPtr<const FVoxelCaveEntrances> CaveEntrances;
 
+	/**
+	 * The stored cave entrance sites' mouths, in XY, whose clear ring (EntranceClearRadius about the mouth, in
+	 * XY) meets the chunk's columns, whether or not a tunnel's rows reach the chunk (GatherEntranceMouths). A surface point
+	 * on the ground inside a ring is dropped (UVoxelScatterManager::ExtractChunkSurfacePoints), so nothing is placed there.
+	 * Empty: no ring (a world without entrances, a ring of 0, or no mouth near the chunk).
+	 */
+	TArray<FVector2D> EntranceMouths;
+
+	/** The rings' radius about each of EntranceMouths, in world units (the entrance settings' ClearRadius); 0 with no mouths */
+	float EntranceClearRadius = 0.0f;
+
 	/** Whether the world's biomes are on (bEnableBiomes): which biome generation gives a planet voxel, for the cave
 	 *  configuration's biome overrides (GetVoxelOutsideChunk). */
 	bool bEnableBiomes = false;
@@ -137,4 +148,15 @@ struct FScatterExtractionContext
 	 */
 	FVoxelData GetVoxelOutsideChunk(const FIntVector& LocalCoord, const FVector& WorldPos, float VoxelSize, int32 BiomeHint = -1,
 		const float* GeneratedHeight = nullptr) const;
+
+	/**
+	 * Sets EntranceMouths and EntranceClearRadius for a chunk: the stored sites whose mouth lies within the store's
+	 * ClearRadius of the chunk's columns in XY. Clears both when there is no store, the radius is 0 or no mouth is that near.
+	 * Only the stored cells are read (a cell not computed yet has no mouth here). Game thread or any thread: the store is
+	 * thread-safe.
+	 * @param Store The world's store of cave entrance cells, or null for a world without entrances
+	 * @param ChunkBox The chunk's box in world units (its Z is not read)
+	 * @return True when at least one mouth's ring meets the chunk
+	 */
+	bool GatherEntranceMouths(const FVoxelCaveEntrances* Store, const FBox& ChunkBox);
 };

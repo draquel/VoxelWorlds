@@ -141,9 +141,12 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "5000", ClampMax = "400000", EditCondition = "bEnableEntrances"))
 	float CellSize = 30000.0f;
 
-	/** How many places a cell tries for its entrance, the steepest first (held to 1 .. 32) */
+	/**
+	 * How many places a cell tries for its entrance, the steepest first (held to 1 .. 32). 32 by default: the walk widened
+	 * so that a cell keeps its mouth on its steep ground with the floor rule (D246)
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "1", ClampMax = "32", EditCondition = "bEnableEntrances"))
-	int32 Candidates = 16;
+	int32 Candidates = 32;
 
 	/** Chance that a cell has an entrance at all, 0 to 1 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "1", EditCondition = "bEnableEntrances"))
@@ -157,9 +160,12 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "600", ClampMax = "60000", EditCondition = "bEnableEntrances"))
 	float MaxLength = 20000.0f;
 
-	/** Width of a tunnel, in world units (held to two voxels .. 1600) */
+	/**
+	 * Width of a tunnel, in world units (held to two voxels .. 1600). 350 by default, a 3.5 m tube: narrowed so that a cell
+	 * keeps its mouth on its steep ground with the floor rule (D246)
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "1600", EditCondition = "bEnableEntrances"))
-	float Width = 400.0f;
+	float Width = 350.0f;
 
 	/** The gentlest ground, in degrees, a mouth may open on */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "90", EditCondition = "bEnableEntrances"))
@@ -174,6 +180,31 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	float IntoSlopeMinAngle = 10.0f;
 
 	/**
+	 * The most a cave's floor may lie under or over a tunnel's floor where the tunnel meets it, in world units (held to half
+	 * a voxel .. 400): a tunnel arrives only where its walker can step down into the cave and back up, and a heading whose
+	 * floor opens onto a greater drop on the way is refused (D245). 100 by default, under a pawn's jump
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "400", EditCondition = "bEnableEntrances"))
+	float ArrivalDrop = 100.0f;
+
+	/**
+	 * How many headings a candidate's tunnel is walked on, the arrival that lies deepest kept (D246; held to 1 .. 8): the
+	 * first heading, then turned 40 degrees to one side and the other, then 80, and so on. 8 by default: the walk widened so
+	 * that a cell keeps its mouth on its steep ground with the floor rule
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "1", ClampMax = "8", EditCondition = "bEnableEntrances"))
+	int32 Headings = 8;
+
+	/**
+	 * The radius about a mouth, in world units on the ground's plane, inside which scatter places nothing on the ground
+	 * (held to 0 .. 3000; 0 = no ring): the mouth reads as bare ground. Held to MaxLength too: scatter finds the mouths in
+	 * the store's cells about a chunk, which are sure to hold only those within the longest tunnel of it. Scatter's alone:
+	 * it changes no voxel, so it is not in Describe and not in the save fingerprint
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "3000", EditCondition = "bEnableEntrances"))
+	float ClearRadius = 600.0f;
+
+	/**
 	 * These settings held in their ranges.
 	 *
 	 * @param VoxelSize The world's voxel size in world units (the least width is two voxels)
@@ -182,8 +213,8 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	FVoxelCaveEntranceSettings Sanitized(float VoxelSize) const;
 
 	/**
-	 * A text of the values that shape the entrances, for the save fingerprint. Call it on the sanitised settings: two
-	 * settings that sanitise alike then describe alike.
+	 * A text of the values that shape the entrances, for the save fingerprint (not ClearRadius, which shapes no voxel).
+	 * Call it on the sanitised settings: two settings that sanitise alike then describe alike.
 	 *
 	 * @return Empty when entrances are off, else the values in a fixed format
 	 */

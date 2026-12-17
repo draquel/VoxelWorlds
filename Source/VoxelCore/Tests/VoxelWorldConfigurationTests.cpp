@@ -5,6 +5,7 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelMaterialRegistry.h"
 #include "VoxelMaterialAtlas.h"
+#include "VoxelCaveConfiguration.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -124,6 +125,161 @@ bool FVoxelConfigPlanetSettingsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("A planet may generate on the GPU (SP-B4)"), Config->ShouldUseGPUGeneration());
 	Config->bUseGPUGeneration = false;
 	TestFalse(TEXT("bUseGPUGeneration off keeps a planet on the CPU"), Config->ShouldUseGPUGeneration());
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// The two cave-depth warnings (G399, G400): an island with an underground depth, and a layer with no greatest depth on a
+// world with no depth. Each case below names why it warns or why it does not.
+// ---------------------------------------------------------------------------
+
+namespace VoxelWorldConfigurationTestUtils
+{
+	/** A world with caves on: the flag, a cave configuration with one enabled layer of the given greatest depth. */
+	UVoxelWorldConfiguration* MakeCaveWorld(EWorldMode Mode, EMeshingMode Meshing, float UndergroundDepth, float LayerMaxDepth)
+	{
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->WorldMode = Mode;
+		Config->MeshingMode = Meshing;
+		Config->bEnableWaterLevel = false;
+		Config->UndergroundDepth = UndergroundDepth;
+		Config->bEnableCaves = true;
+		UVoxelCaveConfiguration* Caves = NewObject<UVoxelCaveConfiguration>();
+		Caves->bEnableCaves = true;
+		Caves->CaveLayers.Reset();
+		FCaveLayerConfig Layer;
+		Layer.bEnabled = true;
+		Layer.MaxDepth = LayerMaxDepth;
+		Caves->CaveLayers.Add(Layer);
+		Config->CaveConfiguration = Caves;
+		return Config;
+	}
+
+	const TCHAR* IslandDepthSentence = TEXT("the island sets an underground depth (UndergroundDepth 200 m): its boundary wall stops a chunk under the lowest ground, and its caves run under the wall");
+	const TCHAR* NoDepthSentence0 = TEXT("cave layer 0 of ");
+	const TCHAR* NoDepthSentenceTail = TEXT(" has no greatest depth (MaxDepth 0) and the world has no underground depth: the layer carves down to the world's bound, where a cave can open onto the space under it");
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelConfigCaveDepthWarningsTest,
+	"VoxelWorlds.Core.WorldConfiguration.CaveDepthWarnings",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelConfigCaveDepthWarningsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelWorldConfigurationTestUtils;
+
+	// G399: an island with a depth and caves on.
+	{
+		UVoxelWorldConfiguration* Island = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::DualContouring, 200.0f, 50.0f);
+		TestTrue(TEXT("An island meshed smooth with a depth of 200 m and caves on warns, with the sentence verbatim"),
+			AnyWarningContains(Island->GetSettingsWarnings(), IslandDepthSentence));
+		TestTrue(TEXT("... and the load's warnings carry it too"), AnyWarningContains(Island->GetLoadWarnings(), IslandDepthSentence));
+
+		Island->bEnableCaves = false;
+		TestFalse(TEXT("The world's flag off: no warning"), AnyWarningContains(Island->GetSettingsWarnings(), TEXT("its caves run under the wall")));
+		Island->bEnableCaves = true;
+		Island->CaveConfiguration->bEnableCaves = false;
+		TestFalse(TEXT("The configuration's flag off: no warning"), AnyWarningContains(Island->GetSettingsWarnings(), TEXT("its caves run under the wall")));
+		Island->CaveConfiguration->bEnableCaves = true;
+		Island->CaveConfiguration->CaveLayers[0].bEnabled = false;
+		TestFalse(TEXT("No enabled layer: no warning"), AnyWarningContains(Island->GetSettingsWarnings(), TEXT("its caves run under the wall")));
+		Island->CaveConfiguration->CaveLayers[0].bEnabled = true;
+		Island->CaveConfiguration = nullptr;
+		TestFalse(TEXT("No cave configuration: no warning"), AnyWarningContains(Island->GetSettingsWarnings(), TEXT("its caves run under the wall")));
+
+		UVoxelWorldConfiguration* Plane = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, 200.0f, 50.0f);
+		TestFalse(TEXT("A plane with a depth has no boundary wall: no warning"), AnyWarningContains(Plane->GetSettingsWarnings(), TEXT("its caves run under the wall")));
+
+		UVoxelWorldConfiguration* Block = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::Cubic, 200.0f, 50.0f);
+		TestFalse(TEXT("A block island ignores the depth: no warning"), AnyWarningContains(Block->GetSettingsWarnings(), TEXT("its caves run under the wall")));
+
+		UVoxelWorldConfiguration* Deep = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::DualContouring, 5000.0f, 50.0f);
+		TestTrue(TEXT("An island set to 5000 m names the depth it takes, 1000 m"), AnyWarningContains(Deep->GetSettingsWarnings(),
+			TEXT("the island sets an underground depth (UndergroundDepth 1000 m): its boundary wall stops a chunk under the lowest ground, and its caves run under the wall")));
+		TestFalse(TEXT("... not the depth as set"), AnyWarningContains(Deep->GetSettingsWarnings(), TEXT("(UndergroundDepth 5000 m)")));
+
+		UVoxelWorldConfiguration* NoDepth = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::DualContouring, 0.0f, 50.0f);
+		TestFalse(TEXT("An island with no depth: no warning"), AnyWarningContains(NoDepth->GetSettingsWarnings(), TEXT("its caves run under the wall")));
+	}
+
+	// G400: an enabled layer with no greatest depth on a world with no effective depth.
+	{
+		UVoxelWorldConfiguration* Plane = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, 0.0f, 0.0f);
+		const FString PlaneSentence = FString(NoDepthSentence0) + Plane->CaveConfiguration->GetName() + NoDepthSentenceTail;
+		TestTrue(TEXT("A plane with no depth and a layer with MaxDepth 0 warns, with the sentence verbatim"),
+			AnyWarningContains(Plane->GetSettingsWarnings(), *PlaneSentence));
+		TestTrue(TEXT("... and the load's warnings carry it too"), AnyWarningContains(Plane->GetLoadWarnings(), *PlaneSentence));
+
+		FCaveLayerConfig Second;
+		Second.bEnabled = true;
+		Second.MaxDepth = 0.0f;
+		Plane->CaveConfiguration->CaveLayers.Add(Second);
+		FCaveLayerConfig Third;
+		Third.bEnabled = true;
+		Third.MaxDepth = 80.0f;
+		Plane->CaveConfiguration->CaveLayers.Add(Third);
+		int32 Count = 0;
+		for (const FString& W : Plane->GetSettingsWarnings())
+		{
+			Count += W.Contains(TEXT("has no greatest depth (MaxDepth 0)")) ? 1 : 0;
+		}
+		TestEqual(TEXT("Once for each such layer, not for the layer with a MaxDepth"), Count, 2);
+		TestTrue(TEXT("The second names its own index"),
+			AnyWarningContains(Plane->GetSettingsWarnings(), *(FString(TEXT("cave layer 1 of ")) + Plane->CaveConfiguration->GetName() + NoDepthSentenceTail)));
+		TestFalse(TEXT("The layer with a MaxDepth is not named"), AnyWarningContains(Plane->GetSettingsWarnings(), TEXT("cave layer 2 of ")));
+
+		// Five enabled layers: the world takes the first four (D243); the fifth is left out and carves nothing
+		UVoxelWorldConfiguration* Five = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, 0.0f, 0.0f);
+		FCaveLayerConfig More;
+		More.bEnabled = true;
+		More.MaxDepth = 0.0f;
+		for (int32 i = 0; i < 4; ++i)
+		{
+			Five->CaveConfiguration->CaveLayers.Add(More);
+		}
+		const TArray<FString> FiveWarnings = Five->GetSettingsWarnings();
+		int32 FiveCount = 0;
+		for (const FString& W : FiveWarnings)
+		{
+			FiveCount += W.Contains(TEXT("has no greatest depth (MaxDepth 0)")) ? 1 : 0;
+		}
+		TestEqual(TEXT("Five enabled layers with no MaxDepth: the sentence is raised four times"), FiveCount, 4);
+		for (int32 i = 0; i < 4; ++i)
+		{
+			TestTrue(*FString::Printf(TEXT("... for layer %d, which the world takes"), i),
+				AnyWarningContains(FiveWarnings, *FString::Printf(TEXT("cave layer %d of "), i)));
+		}
+		TestFalse(TEXT("... and not for layer 4, which the limit leaves out"), AnyWarningContains(FiveWarnings, TEXT("cave layer 4 of ")));
+
+		UVoxelWorldConfiguration* Island = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::DualContouring, 0.0f, 0.0f);
+		TestTrue(TEXT("An island with no depth warns too"), AnyWarningContains(Island->GetSettingsWarnings(), TEXT("has no greatest depth (MaxDepth 0)")));
+
+		UVoxelWorldConfiguration* Block = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::Cubic, 200.0f, 0.0f);
+		TestTrue(TEXT("A block world ignores its depth, so it has none: warns"), AnyWarningContains(Block->GetSettingsWarnings(), TEXT("has no greatest depth (MaxDepth 0)")));
+
+		UVoxelWorldConfiguration* Deep = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, 200.0f, 0.0f);
+		TestFalse(TEXT("A world with an effective depth: no warning"), AnyWarningContains(Deep->GetSettingsWarnings(), TEXT("has no greatest depth")));
+
+		UVoxelWorldConfiguration* Bounded = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, 0.0f, 60.0f);
+		TestFalse(TEXT("A layer with a MaxDepth over 0: no warning"), AnyWarningContains(Bounded->GetSettingsWarnings(), TEXT("has no greatest depth")));
+
+		UVoxelWorldConfiguration* Disabled = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, 0.0f, 0.0f);
+		Disabled->CaveConfiguration->CaveLayers[0].bEnabled = false;
+		TestFalse(TEXT("A disabled layer: no warning"), AnyWarningContains(Disabled->GetSettingsWarnings(), TEXT("has no greatest depth")));
+
+		UVoxelWorldConfiguration* Planet = MakeCaveWorld(EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, 0.0f, 0.0f);
+		TestFalse(TEXT("A planet: no warning"), AnyWarningContains(Planet->GetSettingsWarnings(), TEXT("has no greatest depth")));
+
+		UVoxelWorldConfiguration* Off = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, 0.0f, 0.0f);
+		Off->bEnableCaves = false;
+		TestFalse(TEXT("The world's flag off: no warning"), AnyWarningContains(Off->GetSettingsWarnings(), TEXT("has no greatest depth")));
+		Off->bEnableCaves = true;
+		Off->CaveConfiguration->bEnableCaves = false;
+		TestFalse(TEXT("The configuration's flag off: no warning"), AnyWarningContains(Off->GetSettingsWarnings(), TEXT("has no greatest depth")));
+		Off->CaveConfiguration->bEnableCaves = true;
+		Off->CaveConfiguration = nullptr;
+		TestFalse(TEXT("No cave configuration: no warning"), AnyWarningContains(Off->GetSettingsWarnings(), TEXT("has no greatest depth")));
+	}
 	return true;
 }
 

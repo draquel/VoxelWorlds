@@ -225,6 +225,11 @@ FVoxelCaveEntranceSettings FVoxelCaveEntranceSettings::Sanitized(float VoxelSize
 		Swap(Held.SlopeMin, Held.SlopeMax);
 	}
 	Held.IntoSlopeMinAngle = FMath::Clamp(IntoSlopeMinAngle, 0.0f, 90.0f);
+	const float LeastDrop = 0.5f * FMath::Max(VoxelSize, 0.0f);
+	Held.ArrivalDrop = FMath::Clamp(ArrivalDrop, LeastDrop, FMath::Max(LeastDrop, 400.0f));
+	Held.Headings = FMath::Clamp(Headings, 1, 8);
+	// The ring reads the store's cells about a chunk, which hold every mouth within the longest tunnel of it: no wider ring
+	Held.ClearRadius = FMath::Clamp(ClearRadius, 0.0f, FMath::Min(3000.0f, Held.MaxLength));
 	return Held;
 }
 
@@ -235,6 +240,6 @@ FString FVoxelCaveEntranceSettings::Describe() const
 		return FString();
 	}
 	return FString::Printf(
-		TEXT("Cell=%.1f;Candidates=%d;Probability=%.4f;Angle=%.2f;Length=%.1f;Width=%.1f;Slope=%.2f-%.2f;Into=%.2f"),
-		CellSize, Candidates, Probability, DescentAngle, MaxLength, Width, SlopeMin, SlopeMax, IntoSlopeMinAngle);
+		TEXT("Cell=%.1f;Candidates=%d;Probability=%.4f;Angle=%.2f;Length=%.1f;Width=%.1f;Slope=%.2f-%.2f;Into=%.2f;Drop=%.1f;Headings=%d"),
+		CellSize, Candidates, Probability, DescentAngle, MaxLength, Width, SlopeMin, SlopeMax, IntoSlopeMinAngle, ArrivalDrop, Headings);
 }
