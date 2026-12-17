@@ -197,8 +197,9 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 
 	/**
 	 * The radius about a mouth, in world units on the ground's plane, inside which scatter places nothing on the ground
-	 * (held to 0 .. 3000; 0 = no ring): the mouth reads as bare ground. Scatter's alone: it changes no voxel, so it is not
-	 * in Describe and not in the save fingerprint
+	 * (held to 0 .. 3000; 0 = no ring): the mouth reads as bare ground. Held to MaxLength too: scatter finds the mouths in
+	 * the store's cells about a chunk, which are sure to hold only those within the longest tunnel of it. Scatter's alone:
+	 * it changes no voxel, so it is not in Describe and not in the save fingerprint
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "3000", EditCondition = "bEnableEntrances"))
 	float ClearRadius = 600.0f;

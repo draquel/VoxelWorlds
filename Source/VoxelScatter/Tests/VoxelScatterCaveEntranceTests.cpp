@@ -22,15 +22,14 @@
 //
 // - Scatter.CaveEntrances.ClearRing: on the entrance world (MakeEntranceWorld) at a ClearRadius of 1500 with its cells
 //   stored, a site whose mouth lies within the ring of a neighbour chunk that no tube row reaches. The chunks of the
-//   mouth's column and of that
-//   neighbour's (the mouth's chunk layer and the layers over and under it) are generated with the store and extracted with
-//   the context the scatter manager makes (the store where rows reach the chunk, the mouths gathered by
-//   FScatterExtractionContext::GatherEntranceMouths). With the ring no surface point on the ground lies within ClearRadius
-//   of the mouth in XY, in either chunk; every other point, the ones under the ground inside the ring included, is the
-//   twin's (the same world at ClearRadius 0). The twin, a gather with no store and no gather at all extract the same points,
-//   point for point.
-// - Scatter.CaveEntrances.ClearRadiusSetting: ClearRadius's default and range, and that it moves neither the settings'
-//   description nor the save fingerprint's entrance term.
+//   mouth's column and of that neighbour's (the mouth's chunk layer and the layers over and under it) are generated with
+//   the store and extracted with the context the scatter manager makes (the store where rows reach the chunk, the mouths
+//   gathered by FScatterExtractionContext::GatherEntranceMouths). With the ring no surface point on the ground lies within
+//   ClearRadius of the mouth in XY, in either chunk; every other point, the ones under the ground inside the ring
+//   included, is the twin's (the same world at ClearRadius 0). The twin, a gather with no store and no gather at all
+//   extract the same points, point for point.
+// - Scatter.CaveEntrances.ClearRadiusSetting: ClearRadius's default and range (held to MaxLength, as held, too), and that
+//   it moves neither the settings' description nor the save fingerprint's entrance term.
 // ---------------------------------------------------------------------------
 
 namespace VoxelScatterEntranceTestUtils
@@ -320,6 +319,17 @@ bool FVoxelScatterCaveEntranceClearRadiusSettingTest::RunTest(const FString& Par
 	TestEqual(TEXT("ClearRadius 0 (no ring) stays 0"), Odd.Sanitized(75.0f).ClearRadius, 0.0f);
 	Odd.ClearRadius = 5000.0f;
 	TestEqual(TEXT("ClearRadius 5000 is held to 3000"), Odd.Sanitized(75.0f).ClearRadius, 3000.0f);
+
+	// No wider than the longest tunnel, as held: the store's cells about a chunk hold the mouths within it
+	FVoxelCaveEntranceSettings Short;
+	Short.MaxLength = 1000.0f;
+	Short.ClearRadius = 2000.0f;
+	TestEqual(TEXT("ClearRadius 2000 with MaxLength 1000 is held to 1000"), Short.Sanitized(75.0f).ClearRadius, 1000.0f);
+	Short.ClearRadius = 800.0f;
+	TestEqual(TEXT("ClearRadius 800 with MaxLength 1000 stays 800"), Short.Sanitized(75.0f).ClearRadius, 800.0f);
+	Short.MaxLength = 100.0f;
+	Short.ClearRadius = 2000.0f;
+	TestEqual(TEXT("MaxLength 100 is held to 600 first, and ClearRadius 2000 to that"), Short.Sanitized(75.0f).ClearRadius, 600.0f);
 
 	// Not in the description
 	FVoxelCaveEntranceSettings On;
