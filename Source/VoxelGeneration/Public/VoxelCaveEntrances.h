@@ -418,9 +418,27 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 	TArray<FVector4f> Data;
 
 	/**
+	 * One box a segment, relative to the rows' origin: the segment's box grown by its radius, two of the store's voxels and
+	 * BoxMargin (FillBoxes). A voxel outside a segment's box is farther than two voxels from its tube, where the carve uses
+	 * no value, so DistanceAt skips that segment (G393). Filled by BuildForBox; empty for rows built by hand, which
+	 * DistanceAt then measures against every row.
+	 */
+	TArray<FBox3f> Boxes;
+
+	/** The margin in world units each box is grown by past two voxels, for the rounding of the single-precision distance */
+	static constexpr float BoxMargin = 1.0f;
+
+	/**
 	 * @return How many segments
 	 */
 	int32 Num() const { return Data.Num() / SegmentStride; }
+
+	/**
+	 * Sets Boxes from the rows: each segment's box from its two rows, grown by its radius, two voxels and BoxMargin.
+	 *
+	 * @param VoxelSize The store's voxel size (the carve's two voxels)
+	 */
+	void FillBoxes(float VoxelSize);
 
 	/**
 	 * A chunk's rows from its request's store: the segments whose box grown by the radius and two voxels meets the
@@ -447,10 +465,21 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 		EVoxelCaveEntranceUnstored Unstored = EVoxelCaveEntranceUnstored::Skip);
 
 	/**
-	 * A voxel's least distance from the tubes' walls over the rows (VoxelCaveEntranceCarve::SegmentDistance).
+	 * A voxel's least distance from the tubes' walls over the rows (VoxelCaveEntranceCarve::SegmentDistance). With one box
+	 * a segment, the segments whose box does not hold the voxel are skipped (G393): every value under two voxels, the
+	 * only ones the carve uses, is DistanceAtAllRows' exactly; a value at or over two voxels may be greater than it.
+	 *
+	 * @param P The voxel, relative to the rows' origin
+	 * @return The distance, negative inside a tube; MAX_flt with no row reaching the voxel
+	 */
+	float DistanceAt(const FVector3f& P) const;
+
+	/**
+	 * A voxel's least distance from the tubes' walls over every row, with no box skipped: the reference DistanceAt is
+	 * tested against.
 	 *
 	 * @param P The voxel, relative to the rows' origin
 	 * @return The distance, negative inside a tube; MAX_flt with no row
 	 */
-	float DistanceAt(const FVector3f& P) const;
+	float DistanceAtAllRows(const FVector3f& P) const;
 };

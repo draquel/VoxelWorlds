@@ -629,6 +629,7 @@ bool VoxelCaveEntranceCarve::Apply(float Distance, float VoxelSize, uint8& InOut
 void FVoxelChunkEntranceSegments::Build(const FVoxelNoiseGenerationRequest& Request, FVoxelChunkEntranceSegments& Out)
 {
 	Out.Data.Reset();
+	Out.Boxes.Reset();
 	if (!Request.CaveEntrances.IsValid())
 	{
 		return;
@@ -682,9 +683,44 @@ void FVoxelChunkEntranceSegments::BuildForBox(const FVoxelCaveEntrances& Entranc
 			Out.Data.Add(FVector4f(FVector3f(B - Origin), 0.0f));
 		}
 	}
+	// One box a segment, so DistanceAt measures a voxel against the segments that can reach it alone (G393)
+	Out.FillBoxes(Entrances.GetVoxelSize());
+}
+
+void FVoxelChunkEntranceSegments::FillBoxes(float VoxelSize)
+{
+	Boxes.Reset(Num());
+	for (int32 Row = 0; Row + 1 < Data.Num(); Row += SegmentStride)
+	{
+		// From the single-precision rows SegmentDistance reads, so a box and the distance it bounds see the same points
+		const FVector3f A(Data[Row].X, Data[Row].Y, Data[Row].Z);
+		const FVector3f B(Data[Row + 1].X, Data[Row + 1].Y, Data[Row + 1].Z);
+		Boxes.Add(FBox3f(A.ComponentMin(B), A.ComponentMax(B)).ExpandBy(Data[Row].W + 2.0f * VoxelSize + BoxMargin));
+	}
 }
 
 float FVoxelChunkEntranceSegments::DistanceAt(const FVector3f& P) const
+{
+	if (Boxes.Num() != Num())
+	{
+		return DistanceAtAllRows(P);
+	}
+	// A voxel outside a segment's box is more than two voxels from its tube: its distance there is never one the carve
+	// uses, so the segment is not measured (G393)
+	float Distance = MAX_flt;
+	for (int32 Segment = 0; Segment < Boxes.Num(); ++Segment)
+	{
+		if (!Boxes[Segment].IsInsideOrOn(P))
+		{
+			continue;
+		}
+		const int32 Row = Segment * SegmentStride;
+		Distance = FMath::Min(Distance, VoxelCaveEntranceCarve::SegmentDistance(P, Data[Row], Data[Row + 1]));
+	}
+	return Distance;
+}
+
+float FVoxelChunkEntranceSegments::DistanceAtAllRows(const FVector3f& P) const
 {
 	float Distance = MAX_flt;
 	for (int32 Row = 0; Row + 1 < Data.Num(); Row += SegmentStride)

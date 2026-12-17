@@ -12,6 +12,7 @@
 #include "Async/ParallelFor.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/Crc.h"
+#include <cmath>
 #include "IVoxelWorldMode.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelGenerationTestRequests.h"
@@ -54,6 +55,10 @@
 // - Generation.CaveEntrances.ChunkHash: on the timing fixture's 64 crossed chunks and 8 chunks no tunnel reaches, one
 //   "[EntranceHash] ..." line with the CRC32 over every chunk's voxel bytes generated with the store (a change to the
 //   carve's code that changes no voxel leaves it as it was); every crossed chunk has rows and generates the same bytes twice.
+// - Generation.CaveEntrances.RowBoxes: DistanceAt with its per-segment boxes gives the carve's values (the distance under
+//   two voxels) of every row's distance, exactly: over 200000 seeded points about the fixture's chunks, at every box's
+//   faces and corners, at a segment of zero length and at two segments whose radii differ; rows without boxes give
+//   every row's distance unclamped. "[EntranceRowBoxes] ..." logs the share of (point, segment) pairs the boxes skip.
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceSettingsTest,
@@ -2937,6 +2942,171 @@ bool FVoxelCaveEntranceChunkHashTest::RunTest(const FString& Parameters)
 	AddInfo(FString::Printf(TEXT("[EntranceHash] chunks=%d crossed=%d unreached=%d rows=%d crc=%08x"), Coords.Num(), Crossed.Num(), Unreached.Num(), Rows, Crc));
 	TestEqual(TEXT("crossed chunks with no row"), CrossedWithoutRows, 0);
 	TestEqual(TEXT("crossed chunks whose second generation differs from the first, in any byte"), Differ, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceRowBoxesTest,
+	"VoxelWorlds.Generation.CaveEntrances.RowBoxes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceRowBoxesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	constexpr int32 CrossedCount = 64;
+	constexpr int32 UnreachedCount = 8;
+	constexpr int32 PointCount = 200000;
+
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	StoreAll(*S.Store, ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells));
+	const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
+	TArray<FIntVector> Crossed;
+	TArray<FIntVector> Unreached;
+	if (All.Num() < MinSites || !MakeTimingChunks(S, All, CrossedCount, UnreachedCount, Crossed, Unreached))
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites, %d crossed chunks, %d chunks no tunnel reaches"), All.Num(), Crossed.Num(), Unreached.Num()));
+		return false;
+	}
+	TArray<FIntVector> Coords = Crossed;
+	Coords.Append(Unreached);
+
+	const float V = S.V();
+	const float Cap = 2.0f * V;
+	FFailures Failures(*this);
+	int64 Pairs = 0;
+	int64 Skipped = 0;
+	int32 Compared = 0;
+	int32 Near = 0;
+
+	// The carve's values (the distance under two voxels) of DistanceAt against every row's; the pairs the boxes skip counted
+	auto Check = [&](const FVoxelChunkEntranceSegments& Rows, const FVector3f& P, const TCHAR* Label)
+	{
+		const float Fast = FMath::Min(Rows.DistanceAt(P), Cap);
+		const float Slow = FMath::Min(Rows.DistanceAtAllRows(P), Cap);
+		++Compared;
+		Near += Slow < Cap ? 1 : 0;
+		if (Fast != Slow)
+		{
+			Failures.Add(FString::Printf(TEXT("%s: point %s, DistanceAt %.6f, every row %.6f"), Label, *P.ToString(), Fast, Slow));
+		}
+		if (Rows.Boxes.Num() == Rows.Num())
+		{
+			for (const FBox3f& Box : Rows.Boxes)
+			{
+				++Pairs;
+				Skipped += Box.IsInsideOrOn(P) ? 0 : 1;
+			}
+		}
+	};
+
+	// A box's 8 corners and 6 face centres, each exactly there and one float step either way on every axis
+	auto CheckBoxEdges = [&](const FVoxelChunkEntranceSegments& Rows, const FBox3f& Box, const TCHAR* Label)
+	{
+		const FVector3f Centre = Box.GetCenter();
+		TArray<FVector3f> Points;
+		for (int32 Corner = 0; Corner < 8; ++Corner)
+		{
+			Points.Add(FVector3f((Corner & 1) ? Box.Max.X : Box.Min.X, (Corner & 2) ? Box.Max.Y : Box.Min.Y, (Corner & 4) ? Box.Max.Z : Box.Min.Z));
+		}
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			FVector3f Low = Centre;
+			FVector3f High = Centre;
+			Low[Axis] = Box.Min[Axis];
+			High[Axis] = Box.Max[Axis];
+			Points.Add(Low);
+			Points.Add(High);
+		}
+		for (const FVector3f& P : Points)
+		{
+			Check(Rows, P, Label);
+			for (int32 Sign = 0; Sign < 2; ++Sign)
+			{
+				const float Toward = Sign == 0 ? -MAX_flt : MAX_flt;
+				Check(Rows, FVector3f(std::nextafter(P.X, Toward), std::nextafter(P.Y, Toward), std::nextafter(P.Z, Toward)), Label);
+			}
+		}
+	};
+
+	// Rows built by BuildForBox (through Build) from the fixture's store: one box a segment
+	TArray<FVoxelChunkEntranceSegments> ChunkRows;
+	ChunkRows.SetNum(Coords.Num());
+	int32 WithoutBoxes = 0;
+	for (int32 Index = 0; Index < Coords.Num(); ++Index)
+	{
+		FVoxelNoiseGenerationRequest Request = MakeWorldRequest(S.Config(), Coords[Index]);
+		Request.CaveEntrances = S.Store;
+		FVoxelChunkEntranceSegments::Build(Request, ChunkRows[Index]);
+		WithoutBoxes += ChunkRows[Index].Boxes.Num() == ChunkRows[Index].Num() ? 0 : 1;
+	}
+	TestEqual(TEXT("built rows without one box a segment"), WithoutBoxes, 0);
+
+	// PointCount seeded points in the chunks' boxes grown by 4 voxels, relative to each chunk's origin
+	{
+		FRandomStream Random(9311);
+		const float Low = -4.0f * V;
+		const float High = static_cast<float>(FGrid(S.Config()).ChunkWorldSize()) + 4.0f * V;
+		for (int32 Index = 0; Index < PointCount; ++Index)
+		{
+			const FVoxelChunkEntranceSegments& Rows = ChunkRows[Index % ChunkRows.Num()];
+			Check(Rows, FVector3f(Random.FRandRange(Low, High), Random.FRandRange(Low, High), Random.FRandRange(Low, High)), TEXT("random"));
+		}
+	}
+	// Every box's faces and corners in the first 8 crossed chunks
+	for (int32 Index = 0; Index < 8; ++Index)
+	{
+		for (const FBox3f& Box : ChunkRows[Index].Boxes)
+		{
+			CheckBoxEdges(ChunkRows[Index], Box, TEXT("box edge"));
+		}
+	}
+
+	// Hand-built rows: a segment of zero length and a pair of segments whose radii differ, with boxes filled and without
+	{
+		FVoxelChunkEntranceSegments Zero;
+		Zero.Data = { FVector4f(100.0f, 200.0f, 300.0f, 150.0f), FVector4f(100.0f, 200.0f, 300.0f, 0.0f) };
+		FVoxelChunkEntranceSegments Pair;
+		Pair.Data = { FVector4f(0.0f, 0.0f, 0.0f, 250.0f), FVector4f(1000.0f, 0.0f, 0.0f, 0.0f),
+			FVector4f(1000.0f, 0.0f, 0.0f, 60.0f), FVector4f(1500.0f, 600.0f, -200.0f, 0.0f) };
+		FRandomStream Random(1723);
+		for (FVoxelChunkEntranceSegments* Rows : { &Zero, &Pair })
+		{
+			// Without boxes DistanceAt is every row's distance, unclamped
+			int32 Unequal = 0;
+			TestEqual(TEXT("rows built by hand have no box"), Rows->Boxes.Num(), 0);
+			for (int32 Index = 0; Index < 5000; ++Index)
+			{
+				const FVector3f P(Random.FRandRange(-800.0f, 2200.0f), Random.FRandRange(-800.0f, 1400.0f), Random.FRandRange(-1000.0f, 1100.0f));
+				Unequal += Rows->DistanceAt(P) == Rows->DistanceAtAllRows(P) ? 0 : 1;
+			}
+			TestEqual(TEXT("rows without boxes: points where DistanceAt is not every row's distance"), Unequal, 0);
+
+			Rows->FillBoxes(V);
+			TestEqual(TEXT("filled boxes: one a segment"), Rows->Boxes.Num(), Rows->Num());
+			for (int32 Index = 0; Index < 20000; ++Index)
+			{
+				const FVector3f P(Random.FRandRange(-800.0f, 2200.0f), Random.FRandRange(-800.0f, 1400.0f), Random.FRandRange(-1000.0f, 1100.0f));
+				Check(*Rows, P, Rows == &Zero ? TEXT("zero length") : TEXT("radii differ"));
+			}
+			const TArray<FBox3f> Boxes = Rows->Boxes;
+			for (const FBox3f& Box : Boxes)
+			{
+				CheckBoxEdges(*Rows, Box, Rows == &Zero ? TEXT("zero length edge") : TEXT("radii differ edge"));
+			}
+		}
+		TestTrue(TEXT("a point inside the zero-length tube is inside"), Zero.DistanceAt(FVector3f(100.0f, 200.0f, 300.0f)) < 0.0f);
+	}
+
+	const double Share = Pairs > 0 ? 100.0 * static_cast<double>(Skipped) / static_cast<double>(Pairs) : 0.0;
+	AddInfo(FString::Printf(TEXT("[EntranceRowBoxes] points=%d near=%d pairs=%lld skipped=%lld share=%.2f%% differ=%d"), Compared, Near, Pairs, Skipped, Share,
+		Failures.Count));
+	TestTrue(TEXT("points within two voxels of a tube were compared"), Near > 0);
+	TestTrue(TEXT("the boxes skip some (point, segment) pairs"), Skipped > 0);
+	TestEqual(TEXT("points where DistanceAt's carve value differs from every row's"), Failures.Count, 0);
 	return true;
 }
 
