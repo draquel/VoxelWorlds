@@ -332,6 +332,40 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 		}
 	}
 
+	// Caves and the underground depth (G399, G400). Caves are on where the world's flag, the cave configuration's flag and
+	// an enabled layer all hold: the three tests the cave entrances' warning above and the generators read. The effective
+	// depth is FVoxelWorldModeFactory::GetUndergroundDepth's, which VoxelCore cannot call: finite and over 0, and not on a
+	// planet or a block world (FVoxelBlockSurface::UsesBlockSurface, written out as above).
+	if (bEnableCaves && CaveConfiguration && CaveConfiguration->bEnableCaves && CaveConfiguration->HasEnabledLayers())
+	{
+		const bool bIgnoresDepth = WorldMode == EWorldMode::SphericalPlanet
+			|| (MeshingMode == EMeshingMode::Cubic && VoxelSize > 0.0f);
+		const bool bHasDepth = !bIgnoresDepth && FMath::IsFinite(UndergroundDepth) && UndergroundDepth > 0.0f;
+
+		// An island's boundary wall keeps the surface's bound while the floor lies deeper, so its caves run under the wall
+		if (bHasDepth && WorldMode == EWorldMode::IslandBowl)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the island sets an underground depth (UndergroundDepth %s m): its boundary wall stops a chunk under the lowest ground, and its caves run under the wall"),
+				*FString::SanitizeFloat(UndergroundDepth, 0)));
+		}
+
+		// With no floor a layer with no greatest depth carves to the world's bound; a planet has no such bound to name
+		if (!bHasDepth && WorldMode != EWorldMode::SphericalPlanet)
+		{
+			for (int32 LayerIndex = 0; LayerIndex < CaveConfiguration->CaveLayers.Num(); ++LayerIndex)
+			{
+				const FCaveLayerConfig& Layer = CaveConfiguration->CaveLayers[LayerIndex];
+				if (Layer.bEnabled && Layer.MaxDepth <= 0.0f)
+				{
+					Warnings.Add(FString::Printf(
+						TEXT("cave layer %d of %s has no greatest depth (MaxDepth 0) and the world has no underground depth: the layer carves down to the world's bound, where a cave can open onto the space under it"),
+						LayerIndex, *CaveConfiguration->GetName()));
+				}
+			}
+		}
+	}
+
 	// A world generates the first VOXELGEN_MAX_GPU_CAVE_LAYERS enabled cave layers on the CPU and the GPU alike: an enabled
 	// layer after them is left out (D243). The chunk manager also logs this sentence as an error at the world's start.
 	if (CaveConfiguration)
