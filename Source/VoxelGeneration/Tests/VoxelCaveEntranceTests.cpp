@@ -11,6 +11,7 @@
 
 #include "Async/ParallelFor.h"
 #include "HAL/PlatformTime.h"
+#include "Misc/Crc.h"
 #include "IVoxelWorldMode.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelGenerationTestRequests.h"
@@ -50,6 +51,9 @@
 //   (five passes, the median pass), ComputeCell's milliseconds over 100 cells, and the single-voxel reader's
 //   microseconds a call without and with the store near tunnels and far from them. It asserts that the crossed chunks
 //   generated with the store differ from those without (the measure is not of a store that carves nothing).
+// - Generation.CaveEntrances.ChunkHash: on the timing fixture's 64 crossed chunks and 8 chunks no tunnel reaches, one
+//   "[EntranceHash] ..." line with the CRC32 over every chunk's voxel bytes generated with the store (a change to the
+//   carve's code that changes no voxel leaves it as it was); every crossed chunk has rows and generates the same bytes twice.
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceSettingsTest,
@@ -1613,6 +1617,69 @@ namespace VoxelCaveEntranceCarveTestUtil
 		}
 		Out.Add(Grid.ChunkOfVoxel(Grid.Nearest(P)));
 	}
+
+	/**
+	 * The timing fixture's chunks: chunks a tunnel's axis passes through, spread over the sites (every k-th of their
+	 * sorted list), and surface chunks no tunnel reaches (the chunk holding the generated height at the middle of a
+	 * lattice of columns over the window, kept where the request with the store builds no row). The store's cells in each
+	 * listed chunk's reach are stored.
+	 *
+	 * @param S The entrance world and its store
+	 * @param Sites Every site the store holds (AllSites)
+	 * @param CrossedCount How many crossed chunks are wanted
+	 * @param UnreachedCount How many unreached chunks are wanted
+	 * @param OutCrossed Set to the crossed chunks, at most CrossedCount
+	 * @param OutUnreached Set to the unreached chunks, at most UnreachedCount
+	 * @return Whether both counts were met
+	 */
+	bool MakeTimingChunks(FStoreWorld& S, const TArray<FVoxelCaveEntranceSite>& Sites, int32 CrossedCount, int32 UnreachedCount,
+		TArray<FIntVector>& OutCrossed, TArray<FIntVector>& OutUnreached)
+	{
+		const FGrid Grid(S.Config());
+		OutCrossed.Reset();
+		OutUnreached.Reset();
+		{
+			TSet<FIntVector> Set;
+			for (const FVoxelCaveEntranceSite& Site : Sites)
+			{
+				AddChunksAlong(Site, Grid, 0.0, Set);
+			}
+			TArray<FIntVector> Sorted = Set.Array();
+			Sorted.Sort([](const FIntVector& A, const FIntVector& B)
+			{
+				return A.Y != B.Y ? A.Y < B.Y : (A.X != B.X ? A.X < B.X : A.Z < B.Z);
+			});
+			const int32 Stride = FMath::Max(1, Sorted.Num() / CrossedCount);
+			for (int32 Index = 0; Index < Sorted.Num() && OutCrossed.Num() < CrossedCount; Index += Stride)
+			{
+				OutCrossed.Add(Sorted[Index]);
+			}
+		}
+		const double ChunkSize = Grid.ChunkWorldSize();
+		for (int32 Y = -56; Y <= 56 && OutUnreached.Num() < UnreachedCount; Y += 7)
+		{
+			for (int32 X = -56; X <= 56 && OutUnreached.Num() < UnreachedCount; X += 7)
+			{
+				const FVector Middle = Grid.ChunkOrigin(FIntVector(X, Y, 0)) + FVector(0.5 * ChunkSize, 0.5 * ChunkSize, 0.0);
+				const double Height = HeightAt(S.Context, Middle.X, Middle.Y);
+				const FIntVector Coord = Grid.ChunkOfPosition(FVector(Middle.X, Middle.Y, Height));
+				EnsureCells(S.Context, *S.Store, Grid.ChunkBox(Coord));
+				FVoxelNoiseGenerationRequest Request = MakeWorldRequest(S.Config(), Coord);
+				Request.CaveEntrances = S.Store;
+				FVoxelChunkEntranceSegments Segments;
+				FVoxelChunkEntranceSegments::Build(Request, Segments);
+				if (Segments.Num() == 0)
+				{
+					OutUnreached.Add(Coord);
+				}
+			}
+		}
+		for (const FIntVector& Coord : OutCrossed)
+		{
+			EnsureCells(S.Context, *S.Store, Grid.ChunkBox(Coord));
+		}
+		return OutCrossed.Num() == CrossedCount && OutUnreached.Num() == UnreachedCount;
+	}
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceCarveTest,
@@ -2620,51 +2687,10 @@ bool FVoxelCaveEntranceTimingTest::RunTest(const FString& Parameters)
 			WithSite, S.Context.Settings.Candidates, CellMs[50], CellMs[90], CellMs.Last()));
 	}
 
-	// 64 chunks a tunnel's axis passes through, spread over the window's tunnels (every k-th of the sorted list)
+	// 64 chunks a tunnel's axis passes through and 64 surface chunks no tunnel reaches (MakeTimingChunks)
 	TArray<FIntVector> Crossed;
-	{
-		TSet<FIntVector> Set;
-		for (const FVoxelCaveEntranceSite& Site : All)
-		{
-			AddChunksAlong(Site, Grid, 0.0, Set);
-		}
-		TArray<FIntVector> Sorted = Set.Array();
-		Sorted.Sort([](const FIntVector& A, const FIntVector& B)
-		{
-			return A.Y != B.Y ? A.Y < B.Y : (A.X != B.X ? A.X < B.X : A.Z < B.Z);
-		});
-		const int32 Stride = FMath::Max(1, Sorted.Num() / ChunkCount);
-		for (int32 Index = 0; Index < Sorted.Num() && Crossed.Num() < ChunkCount; Index += Stride)
-		{
-			Crossed.Add(Sorted[Index]);
-		}
-	}
-
-	// 64 surface chunks no tunnel reaches: the chunk holding the generated height at the middle of a lattice of
-	// columns over the window, kept where the request with the store builds no row
 	TArray<FIntVector> Unreached;
-	{
-		const double ChunkSize = Grid.ChunkWorldSize();
-		for (int32 Y = -56; Y <= 56 && Unreached.Num() < ChunkCount; Y += 7)
-		{
-			for (int32 X = -56; X <= 56 && Unreached.Num() < ChunkCount; X += 7)
-			{
-				const FVector Middle = Grid.ChunkOrigin(FIntVector(X, Y, 0)) + FVector(0.5 * ChunkSize, 0.5 * ChunkSize, 0.0);
-				const double Height = HeightAt(S.Context, Middle.X, Middle.Y);
-				const FIntVector Coord = Grid.ChunkOfPosition(FVector(Middle.X, Middle.Y, Height));
-				EnsureCells(S.Context, *S.Store, Grid.ChunkBox(Coord));
-				FVoxelNoiseGenerationRequest Request = MakeWorldRequest(S.Config(), Coord);
-				Request.CaveEntrances = S.Store;
-				FVoxelChunkEntranceSegments Segments;
-				FVoxelChunkEntranceSegments::Build(Request, Segments);
-				if (Segments.Num() == 0)
-				{
-					Unreached.Add(Coord);
-				}
-			}
-		}
-	}
-	if (Crossed.Num() < ChunkCount || Unreached.Num() < ChunkCount)
+	if (!MakeTimingChunks(S, All, ChunkCount, ChunkCount, Crossed, Unreached))
 	{
 		AddError(FString::Printf(TEXT("vacuous: %d crossed chunks and %d chunks no tunnel reaches, %d of each wanted"), Crossed.Num(), Unreached.Num(), ChunkCount));
 		return false;
@@ -2829,6 +2855,88 @@ bool FVoxelCaveEntranceTimingTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("the crossed chunks with the store differ from those without (%d of %d differ)"), CrossedDiffer, Crossed.Num()), CrossedDiffer > 0);
 	TestEqual(TEXT("chunks no tunnel reaches that differ with the store"), UnreachedDiffer, 0);
 	TestEqual(TEXT("rows in the chunks no tunnel reaches"), UnreachedRows, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceChunkHashTest,
+	"VoxelWorlds.Generation.CaveEntrances.ChunkHash",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceChunkHashTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+	constexpr int32 CrossedCount = 64;
+	constexpr int32 UnreachedCount = 8;
+
+	FStoreWorld S(MakeEntranceWorld());
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the entrance world makes no store"));
+		return false;
+	}
+	// The timing fixture: the window's cells stored, its crossed chunks and the first of its chunks no tunnel reaches
+	StoreAll(*S.Store, ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells));
+	const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
+	if (All.Num() < MinSites)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), All.Num()));
+		return false;
+	}
+	TArray<FIntVector> Crossed;
+	TArray<FIntVector> Unreached;
+	if (!MakeTimingChunks(S, All, CrossedCount, UnreachedCount, Crossed, Unreached))
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d crossed chunks and %d chunks no tunnel reaches, %d and %d wanted"), Crossed.Num(), Unreached.Num(),
+			CrossedCount, UnreachedCount));
+		return false;
+	}
+	TArray<FIntVector> Coords = Crossed;
+	Coords.Append(Unreached);
+
+	// Each chunk with the store, in parallel; the crossed chunks a second time, to compare
+	auto Generate = [&S](const TArray<FIntVector>& List, TArray<TArray<FVoxelData>>& Out)
+	{
+		Out.Reset();
+		Out.SetNum(List.Num());
+		TArray<bool> Generated;
+		Generated.Init(false, List.Num());
+		ParallelFor(List.Num(), [&](int32 Index)
+		{
+			FVoxelNoiseGenerationRequest Request = MakeWorldRequest(S.Config(), List[Index]);
+			Request.CaveEntrances = S.Store;
+			Generated[Index] = S.Generator.GenerateChunkCPU(Request, Out[Index]);
+		}, EParallelForFlags::Unbalanced);
+		return !Generated.Contains(false);
+	};
+	TArray<TArray<FVoxelData>> First;
+	TArray<TArray<FVoxelData>> Second;
+	TestTrue(TEXT("every chunk generated"), Generate(Coords, First));
+	TestTrue(TEXT("every crossed chunk generated again"), Generate(Crossed, Second));
+
+	// The CRC32 over every chunk's voxel bytes in the list's order, and the rows each chunk's request builds
+	uint32 Crc = 0;
+	int32 Rows = 0;
+	int32 CrossedWithoutRows = 0;
+	for (int32 Index = 0; Index < Coords.Num(); ++Index)
+	{
+		Crc = FCrc::MemCrc32(First[Index].GetData(), First[Index].Num() * sizeof(FVoxelData), Crc);
+		FVoxelNoiseGenerationRequest Request = MakeWorldRequest(S.Config(), Coords[Index]);
+		Request.CaveEntrances = S.Store;
+		FVoxelChunkEntranceSegments Segments;
+		FVoxelChunkEntranceSegments::Build(Request, Segments);
+		Rows += Segments.Num();
+		CrossedWithoutRows += (Index < Crossed.Num() && Segments.Num() == 0) ? 1 : 0;
+	}
+	int32 Differ = 0;
+	for (int32 Index = 0; Index < Crossed.Num(); ++Index)
+	{
+		const TArray<FVoxelData>& A = First[Index];
+		const TArray<FVoxelData>& B = Second[Index];
+		Differ += (A.Num() != B.Num() || FMemory::Memcmp(A.GetData(), B.GetData(), A.Num() * sizeof(FVoxelData)) != 0) ? 1 : 0;
+	}
+	AddInfo(FString::Printf(TEXT("[EntranceHash] chunks=%d crossed=%d unreached=%d rows=%d crc=%08x"), Coords.Num(), Crossed.Num(), Unreached.Num(), Rows, Crc));
+	TestEqual(TEXT("crossed chunks with no row"), CrossedWithoutRows, 0);
+	TestEqual(TEXT("crossed chunks whose second generation differs from the first, in any byte"), Differ, 0);
 	return true;
 }
 
