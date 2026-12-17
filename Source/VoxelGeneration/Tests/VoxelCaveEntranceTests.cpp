@@ -89,19 +89,32 @@ bool FVoxelCaveEntranceSettingsTest::RunTest(const FString& Parameters)
 	const FVoxelCaveEntranceSettings Defaults;
 	TestFalse(TEXT("entrances are off by default"), Defaults.bEnableEntrances);
 	TestEqual(TEXT("CellSize"), Defaults.CellSize, 30000.0f);
-	TestEqual(TEXT("Candidates"), Defaults.Candidates, 16);
+	TestEqual(TEXT("Candidates"), Defaults.Candidates, 32);
 	TestEqual(TEXT("Probability"), Defaults.Probability, 1.0f);
 	TestEqual(TEXT("DescentAngle"), Defaults.DescentAngle, 30.0f);
 	TestEqual(TEXT("MaxLength"), Defaults.MaxLength, 20000.0f);
-	TestEqual(TEXT("Width"), Defaults.Width, 400.0f);
+	TestEqual(TEXT("Width"), Defaults.Width, 350.0f);
 	TestEqual(TEXT("SlopeMin"), Defaults.SlopeMin, 0.0f);
 	TestEqual(TEXT("SlopeMax"), Defaults.SlopeMax, 90.0f);
 	TestEqual(TEXT("IntoSlopeMinAngle"), Defaults.IntoSlopeMinAngle, 10.0f);
 	TestEqual(TEXT("ArrivalDrop"), Defaults.ArrivalDrop, 100.0f);
-	TestEqual(TEXT("Headings"), Defaults.Headings, 5);
+	TestEqual(TEXT("Headings"), Defaults.Headings, 8);
 	TestEqual(TEXT("the defaults' ArrivalDrop is inside its range"), Defaults.Sanitized(75.0f).ArrivalDrop, 100.0f);
-	TestEqual(TEXT("the defaults' Headings is inside its range"), Defaults.Sanitized(75.0f).Headings, 5);
+	TestEqual(TEXT("the defaults' Headings is inside its range"), Defaults.Sanitized(75.0f).Headings, 8);
 	TestTrue(TEXT("a default struct is already inside its ranges"), Defaults.Sanitized(75.0f).Describe().IsEmpty());
+	{
+		// The decided defaults (D246): a 3.5 m tube walked on 8 headings from 32 candidates, the bound and the ring as they
+		// were, each held by Sanitized as it is
+		const FVoxelCaveEntranceSettings Held = Defaults.Sanitized(75.0f);
+		TestEqual(TEXT("the decided default Width"), Defaults.Width, 350.0f);
+		TestEqual(TEXT("the decided default Headings"), Defaults.Headings, 8);
+		TestEqual(TEXT("the decided default Candidates"), Defaults.Candidates, 32);
+		TestEqual(TEXT("the default ArrivalDrop"), Defaults.ArrivalDrop, 100.0f);
+		TestEqual(TEXT("the default ClearRadius"), Defaults.ClearRadius, 600.0f);
+		TestTrue(TEXT("Sanitized keeps the five defaults (Width, Headings, Candidates, ArrivalDrop, ClearRadius)"),
+			Held.Width == Defaults.Width && Held.Headings == Defaults.Headings && Held.Candidates == Defaults.Candidates
+			&& Held.ArrivalDrop == Defaults.ArrivalDrop && Held.ClearRadius == Defaults.ClearRadius);
+	}
 
 	// Each setting at its edges, with a voxel of 75
 	FVoxelCaveEntranceSettings Low;
@@ -164,7 +177,7 @@ bool FVoxelCaveEntranceSettingsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Describe is empty when entrances are off"), A.Describe().IsEmpty());
 	A.bEnableEntrances = true;
 	TestEqual(TEXT("the format with the defaults on"), A.Describe(),
-		FString(TEXT("Cell=30000.0;Candidates=16;Probability=1.0000;Angle=30.00;Length=20000.0;Width=400.0;Slope=0.00-90.00;Into=10.00;Drop=100.0;Headings=5")));
+		FString(TEXT("Cell=30000.0;Candidates=32;Probability=1.0000;Angle=30.00;Length=20000.0;Width=350.0;Slope=0.00-90.00;Into=10.00;Drop=100.0;Headings=8")));
 	{
 		// The drop and the headings each move the description
 		FVoxelCaveEntranceSettings Deeper = A;
@@ -255,7 +268,7 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	Caves->Entrances.Width = 800.0f;
 	const FString Wider = FVoxelCaveEntrances::GetFingerprintTerm(*Config);
 	TestNotEqual(TEXT("changing Width changes the digits"), Wider, FString(TEXT("CaveEntrances=2:")) + Digits);
-	Caves->Entrances.Width = 400.0f;
+	Caves->Entrances.Width = FVoxelCaveEntranceSettings().Width;
 	Caves->Entrances.ArrivalDrop = 200.0f;
 	TestNotEqual(TEXT("changing ArrivalDrop changes the digits"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=2:")) + Digits);
 	Caves->Entrances.ArrivalDrop = FVoxelCaveEntranceSettings().ArrivalDrop;
@@ -888,7 +901,7 @@ bool FVoxelCaveEntranceRulesTest::RunTest(const FString& Parameters)
 	using namespace VoxelCaveEntranceTestUtil;
 	FHeldWorld World = MakeEntranceWorld();
 	const FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
-	TestEqual(TEXT("the fixture's entrances are on at the defaults"), Context.Settings.Candidates, 16);
+	TestEqual(TEXT("the fixture's entrances are on at the defaults"), Context.Settings.Candidates, FVoxelCaveEntranceSettings().Candidates);
 
 	// The window: every cell's invariants
 	const TArray<FCellRef> Cells = ComputeWindow(Context, WindowMin, WindowCells, WindowCells);
@@ -1552,7 +1565,7 @@ bool FVoxelCaveEntranceHeadingsTest::RunTest(const FString& Parameters)
 	FHeldWorld World = MakeEntranceWorld();
 	const FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
 	const int32 Headings = Context.Settings.Headings;
-	TestEqual(TEXT("the fixture walks the default headings"), Headings, 5);
+	TestEqual(TEXT("the fixture walks the default headings"), Headings, FVoxelCaveEntranceSettings().Headings);
 	const TArray<FCellRef> Cells = ComputeWindow(Context, WindowMin, WindowCells, WindowCells);
 	const int32 Sites = CountSites(Cells);
 	if (Sites < MinSites)

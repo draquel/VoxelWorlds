@@ -141,9 +141,12 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "5000", ClampMax = "400000", EditCondition = "bEnableEntrances"))
 	float CellSize = 30000.0f;
 
-	/** How many places a cell tries for its entrance, the steepest first (held to 1 .. 32) */
+	/**
+	 * How many places a cell tries for its entrance, the steepest first (held to 1 .. 32). 32 by default: the walk widened
+	 * so that a cell keeps its mouth on its steep ground with the floor rule (D246)
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "1", ClampMax = "32", EditCondition = "bEnableEntrances"))
-	int32 Candidates = 16;
+	int32 Candidates = 32;
 
 	/** Chance that a cell has an entrance at all, 0 to 1 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "1", EditCondition = "bEnableEntrances"))
@@ -157,9 +160,12 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "600", ClampMax = "60000", EditCondition = "bEnableEntrances"))
 	float MaxLength = 20000.0f;
 
-	/** Width of a tunnel, in world units (held to two voxels .. 1600) */
+	/**
+	 * Width of a tunnel, in world units (held to two voxels .. 1600). 350 by default, a 3.5 m tube: narrowed so that a cell
+	 * keeps its mouth on its steep ground with the floor rule (D246)
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "1600", EditCondition = "bEnableEntrances"))
-	float Width = 400.0f;
+	float Width = 350.0f;
 
 	/** The gentlest ground, in degrees, a mouth may open on */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "90", EditCondition = "bEnableEntrances"))
@@ -183,10 +189,11 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 
 	/**
 	 * How many headings a candidate's tunnel is walked on, the arrival that lies deepest kept (D246; held to 1 .. 8): the
-	 * first heading, then turned 40 degrees to one side and the other, then 80, and so on
+	 * first heading, then turned 40 degrees to one side and the other, then 80, and so on. 8 by default: the walk widened so
+	 * that a cell keeps its mouth on its steep ground with the floor rule
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "1", ClampMax = "8", EditCondition = "bEnableEntrances"))
-	int32 Headings = 5;
+	int32 Headings = 8;
 
 	/**
 	 * The radius about a mouth, in world units on the ground's plane, inside which scatter places nothing on the ground
