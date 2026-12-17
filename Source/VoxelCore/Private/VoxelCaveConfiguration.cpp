@@ -228,6 +228,7 @@ FVoxelCaveEntranceSettings FVoxelCaveEntranceSettings::Sanitized(float VoxelSize
 	const float LeastDrop = 0.5f * FMath::Max(VoxelSize, 0.0f);
 	Held.ArrivalDrop = FMath::Clamp(ArrivalDrop, LeastDrop, FMath::Max(LeastDrop, 400.0f));
 	Held.Headings = FMath::Clamp(Headings, 1, 8);
+	Held.ClearRadius = FMath::Clamp(ClearRadius, 0.0f, 3000.0f);
 	return Held;
 }
 

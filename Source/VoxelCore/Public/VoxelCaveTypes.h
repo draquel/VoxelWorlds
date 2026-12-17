@@ -189,6 +189,14 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	int32 Headings = 5;
 
 	/**
+	 * The radius about a mouth, in world units on the ground's plane, inside which scatter places nothing on the ground
+	 * (held to 0 .. 3000; 0 = no ring): the mouth reads as bare ground. Scatter's alone: it changes no voxel, so it is not
+	 * in Describe and not in the save fingerprint
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "3000", EditCondition = "bEnableEntrances"))
+	float ClearRadius = 600.0f;
+
+	/**
 	 * These settings held in their ranges.
 	 *
 	 * @param VoxelSize The world's voxel size in world units (the least width is two voxels)
@@ -197,8 +205,8 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	FVoxelCaveEntranceSettings Sanitized(float VoxelSize) const;
 
 	/**
-	 * A text of the values that shape the entrances, for the save fingerprint. Call it on the sanitised settings: two
-	 * settings that sanitise alike then describe alike.
+	 * A text of the values that shape the entrances, for the save fingerprint (not ClearRadius, which shapes no voxel).
+	 * Call it on the sanitised settings: two settings that sanitise alike then describe alike.
 	 *
 	 * @return Empty when entrances are off, else the values in a fixed format
 	 */
