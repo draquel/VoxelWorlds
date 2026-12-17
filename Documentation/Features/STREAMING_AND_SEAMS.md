@@ -158,6 +158,18 @@ is then stored collapsed (`FChunkDescriptor::CollapseToUniform`), its readers ta
 reads its value, so after a teleport the window's uniform chunks hold no 1 MB arrays (G67; test
 `Streaming.{Plane,Planet}.UniformAtGeneration`).
 
+**The generation times** (the terrain variety plan's T5d; not in shipping builds). With `voxel.Stream.GenTimes` 1 each
+chunk manager records, for every generation result it stores, the time from the request's dispatch to its result, by
+generator (CPU or GPU) and by the depth class of the chunk's centre under its column's generated ground (above, 0-50,
+50-100, 100-200, 200+ m; on a heightmap world the ground asked once per chunk column, the cache emptied past 16384
+columns; on a planet once a chunk, along the centre's own up):
+`UVoxelChunkManager::GetGenerationTimeCensus` (`FGenerationTimeCensus`), recorded after the store
+(`RecordGenerationTime`), the latest 4096 times a class kept for the percentiles, emptied by
+`ResetGenerationTimeCensus` and at `Shutdown`. A generation superseded, failed or whose chunk changed state is not
+recorded. The time includes the job's wait in the pool and, on the GPU, the tick's poll that finds the readback done,
+so it is a latency, not the generator's cost. Asking the ground moves the water gather's statistics.
+`voxel.Stream.GenTimes.Report [reset]` prints it. Test `Streaming.GenTimes`.
+
 Only the dispatch that owns a chunk's in-flight slot may complete it: each dispatch is stamped with a serial
 (`FAsyncJobStamp`, `AcceptAsyncResult`), so a result for a chunk that unloaded, or that the watchdog re-queued, is
 discarded. `OnChunkGenerationComplete` queues the mesh, registers the chunk with the seam registry (its incident
@@ -688,3 +700,4 @@ far compression, §3.7 collision, §3.8 editing). The ones for this system:
 | `voxel.MeshFade.Stats` | fades, holds, a chunk's proxy state |
 | `voxel.Mesh.RemeshAll` | re-mesh every loaded chunk and seam in place, streaming running or paused |
 | `voxel.Stream.Enabled 0\|1` | pause or resume streaming |
+| `voxel.Stream.GenTimes 1`, `voxel.Stream.GenTimes.Report [reset]` | generation latency, dispatch to stored result, by generator and depth class |

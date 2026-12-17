@@ -1,7 +1,7 @@
 # Testing Strategy
 
 > State as of 2026-11-02 (code review CR5), with the tests of later plans where they are described (the last, the
-> terrain variety plan's T5c, 2026-12-16).
+> terrain variety plan's T5d, 2026-12-16).
 
 How the project's automation tests are organised and run: the headless suite, the GPU and render-proxy tests it
 cannot run, the in-editor gate that runs them, the mesh digest, the shared fixtures, and the traps the code review
@@ -261,6 +261,18 @@ line and no time asserted). The bounds and the floor the mode keeps are
 `VoxelWorlds.Edit.Floor.*` (`VoxelEditValidatorTests.cpp`), and the client's check and the server's refusal the
 character plugin's `VoxelCharacter.Edit.Floor`. The extra digest's case `floor` (`VoxelWorlds.Generation.DigestExtra`,
 its eighth) holds the chunk of the parity case "Caves floor".
+
+The cave route and the generation times (the terrain variety plan's T5d) are tested headless:
+`VoxelWorlds.Generation.Caves.Route.*` (`Source/VoxelGeneration/Tests/VoxelCaveRouteTests.cpp`, 22 tests whose header
+lists each) runs `FVoxelCaveRoute` over fields of open cells written in the test (a corridor, a squeeze, a start in
+rock, a climb limit, the node cap, a goal, the box, the sky) and the support rule (`.Support.*`: the grounded test, a
+bridge over a cavern, a pit, stairs, a fall, the rule off, the deepest grounded cell, the gap, the path's steps
+against the rule); `VoxelWorlds.Streaming.CaveRoute.OpenRule` (`VoxelCaveRouteOpenRuleTests.cpp`) the console's open
+rule on the entrance tests' plane at a depth of 200 m; `VoxelWorlds.Streaming.GenTimes` (`VoxelGenTimesTests.cpp`) the
+census on a streamed plane with the variable at 1 and at 0. The game module's `VoxelEngine.Debug.RouteWalk.Waypoints`
+and `.File` (`Source/VoxelEngine/Private/Testing/RouteWalkTest.cpp`) test the walker's waypoints, its pass rule and
+its reading of a route file; the suite's default filter leaves `VoxelEngine.Debug` out, so they run with
+`-Filter VoxelEngine.Debug.RouteWalk`. No in-editor test and no parity case: nothing generated changed.
 
 Ravines (the terrain variety plan's T4b) are tested headless by `VoxelWorlds.Generation.Ravines.*` and
 `VoxelWorlds.Generation.HeightParity.Ravines` (`VoxelRavineTests.cpp`, whose header lists each): the fingerprint and
