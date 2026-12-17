@@ -40,9 +40,10 @@
 //   relief world's, read again by FVoxelCaveEntrances::ProbeFloor (the single-voxel reader alone, a voxel of tolerance):
 //   no opening in the tube's floor over the drop, no cave floor over the tube's by more than the drop and a voxel at a
 //   centre arrival; the window holds sites that arrive through their floor and sites that arrive at their centre (D245).
-//   "[EntranceFloor] ..." lines count them by kind and by heading, and the sites of each kind into a pocket (the
-//   reader's fill, as the survey counts them; logged, not failed: see ReachesCave), and the sites whose arrival's nearest
-//   voxel, where that fill starts, is not cave air (start_not_cave).
+//   "[EntranceFloor] ..." lines count them by kind and by heading, and the sites by what the reader's pocket fill found
+//   (FVoxelCaveEntrances::IsPocket, as the survey counts them; logged, not failed: see ReachesCave): into a pocket, of each
+//   kind; open; capped; and not_cave, those whose arrival's nearest voxel, where that fill starts, is not cave air (the
+//   test's own read of that voxel must agree).
 // - Generation.CaveEntrances.Headings: every cell of the window recomputed from FVoxelCaveEntrances::WalkCandidate on each
 //   heading: the site is the deepest arriving heading of the first candidate in the order with any, the lower heading on
 //   a tie, and the candidates before it carry NoFloor or their first heading's reject; the window computed again in the
@@ -54,10 +55,15 @@
 //   floor, the cave's point under the opening) is cave air (the underground flag) without the tunnel, and with it a fill
 //   from the arrival through the tube's air reaches cave air beyond the tube. Through the floor the arrival must also be
 //   rock without the caves and air with them by the reader. A site of either kind whose fill finds no cave air beyond
-//   R + 2V of the axis (a pocket) is counted and logged ([EntrancePockets], with FVoxelCaveEntrances::IsPocket's count of
-//   each kind beside it), not failed: the drop's bound keeps a cave straight under an opening inside the tube's
+//   R + 2V of the axis (a pocket) is counted and logged ([EntrancePockets], with FVoxelCaveEntrances::IsPocket's pockets of
+//   each kind and its other states beside it), not failed: the drop's bound keeps a cave straight under an opening inside the tube's
 //   footprint, a centre arrival can end in a cave no wider than the tube, and the design asks for a floor, not for a cave
 //   that goes on. The pockets of both kinds stay under 5 % of each window's sites.
+// - Generation.CaveEntrances.PocketStates: FVoxelCaveEntrances::IsPocket's four answers. The main window's open sites
+//   asked again at a width of 1200 mostly stay open and none holds the cap (it grows with the tube); each pocket, filled
+//   again by the test with no cap, reaches no cave air past R + 2V; an arrival in the open air over a mouth and one in
+//   rock are not cave air; and an open site's arrival given a raster of lines filling a cube about it as its axis
+//   reports capped.
 // - Generation.CaveEntrances.Dry: under a sea level the test chooses (the most tunnels partly under it) the tube's voxels
 //   carry no water after the fill, and the chunks without the store hold the water they held.
 // - Generation.CaveEntrances.WallMaterial: with the cave wall override every solid voxel within 1.5 voxels of the tube
@@ -1390,24 +1396,26 @@ namespace VoxelCaveEntranceTestUtil
 	 * @param OutThrough Set to the sites that arrived through their floor
 	 * @param OutCentre Set to the sites that arrived at their centre
 	 * @param OutByHeading Set to the sites by their heading index
-	 * @param OutPockets Set to the sites of either kind into a pocket (FVoxelCaveEntrances::IsPocket)
+	 * @param OutPockets Set to the sites of either kind into a pocket (FVoxelCaveEntrances::IsPocket's Pocket)
 	 * @param OutCentrePockets Set to the sites at their centre into a pocket (of OutPockets)
+	 * @param OutCapped Set to the sites whose pocket fill held its cap before it could tell (IsPocket's Capped)
 	 * @param OutStartNotCave Set to the sites whose arrival's nearest voxel, where IsPocket's fill starts, is not cave air
-	 *        (air with the caves over rock without them)
+	 *        (air with the caves over rock without them; IsPocket's NotCaveAir, which the test's own read must match)
 	 * @param OutSideViolations Set to the openings over the drop at a side, where the walk probed the centre line alone
 	 * @return The deepest drop under an opening, over every site
 	 */
 	float ProbeFloors(FFailures& Failures, const FVoxelCaveEntranceContext& Context, const TArray<FCellRef>& Cells, const TCHAR* Label, int32& OutThrough,
-		int32& OutCentre, TArray<int32>& OutByHeading, int32& OutPockets, int32& OutCentrePockets, int32& OutStartNotCave, int32& OutSideViolations)
+		int32& OutCentre, TArray<int32>& OutByHeading, int32& OutPockets, int32& OutCentrePockets, int32& OutCapped, int32& OutStartNotCave, int32& OutSideViolations)
 	{
 		OutSideViolations = 0;
 		OutThrough = 0;
 		OutCentre = 0;
 		OutPockets = 0;
 		OutCentrePockets = 0;
+		OutCapped = 0;
 		OutStartNotCave = 0;
-		TArray<bool> Pockets;
-		Pockets.Init(false, Cells.Num());
+		TArray<EVoxelCaveEntrancePocket> Pockets;
+		Pockets.Init(EVoxelCaveEntrancePocket::Open, Cells.Num());
 		TArray<bool> StartCave;
 		StartCave.Init(true, Cells.Num());
 		OutByHeading.Init(0, 8);
@@ -1437,8 +1445,13 @@ namespace VoxelCaveEntranceTestUtil
 			}
 			const FVoxelCaveEntranceFloorProbe& Probe = Probes[Index];
 			(Cell.Site.bThroughFloor ? OutThrough : OutCentre) += 1;
-			OutPockets += Pockets[Index] ? 1 : 0;
-			OutCentrePockets += Pockets[Index] && !Cell.Site.bThroughFloor ? 1 : 0;
+			const bool bPocket = Pockets[Index] == EVoxelCaveEntrancePocket::Pocket;
+			OutPockets += bPocket ? 1 : 0;
+			OutCentrePockets += bPocket && !Cell.Site.bThroughFloor ? 1 : 0;
+			OutCapped += Pockets[Index] == EVoxelCaveEntrancePocket::Capped ? 1 : 0;
+			Failures.Expect((Pockets[Index] == EVoxelCaveEntrancePocket::NotCaveAir) == !StartCave[Index],
+				FString::Printf(TEXT("%s cell (%d, %d): IsPocket answers %s where the test reads the arrival's nearest voxel as %s"), Label, Cell.Cell.X, Cell.Cell.Y,
+					LexToString(Pockets[Index]), StartCave[Index] ? TEXT("cave air") : TEXT("not cave air")));
 			if (!StartCave[Index])
 			{
 				++OutStartNotCave;
@@ -1497,11 +1510,12 @@ bool FVoxelCaveEntranceFloorTest::RunTest(const FString& Parameters)
 	TArray<int32> ByHeading;
 	int32 Pockets = 0;
 	int32 CentrePockets = 0;
+	int32 Capped = 0;
 	int32 StartNotCave = 0;
 	int32 SideOpenings = 0;
-	const float Deepest = ProbeFloors(Failures, Context, Cells, TEXT("window"), Through, Centre, ByHeading, Pockets, CentrePockets, StartNotCave, SideOpenings);
-	AddInfo(FString::Printf(TEXT("[EntranceFloor] window cells=%d sites=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d start_not_cave=%d centre=%d deepest_drop=%.1f headings %s; candidates by reject: %s"),
-		Cells.Num(), Sites, Through, Pockets, Pockets - CentrePockets, CentrePockets, StartNotCave, Centre, Deepest, *DescribeHeadings(ByHeading), *DescribeRejects(Cells)));
+	const float Deepest = ProbeFloors(Failures, Context, Cells, TEXT("window"), Through, Centre, ByHeading, Pockets, CentrePockets, Capped, StartNotCave, SideOpenings);
+	AddInfo(FString::Printf(TEXT("[EntranceFloor] window cells=%d sites=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d open=%d capped=%d not_cave=%d centre=%d deepest_drop=%.1f headings %s; candidates by reject: %s"),
+		Cells.Num(), Sites, Through, Pockets, Pockets - CentrePockets, CentrePockets, Sites - Pockets - Capped - StartNotCave, Capped, StartNotCave, Centre, Deepest, *DescribeHeadings(ByHeading), *DescribeRejects(Cells)));
 	if (Sites < MinSites)
 	{
 		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites));
@@ -1524,10 +1538,12 @@ bool FVoxelCaveEntranceFloorTest::RunTest(const FString& Parameters)
 		TArray<int32> SideByHeading;
 		int32 SidePockets = 0;
 		int32 SideCentrePockets = 0;
+		int32 SideCapped = 0;
 		int32 SideStartNotCave = 0;
-		const float SideDeepest = ProbeFloors(Failures, Sides, SideCells, TEXT("centre only"), SideThrough, SideCentre, SideByHeading, SidePockets, SideCentrePockets, SideStartNotCave, SideOpenings);
-		AddInfo(FString::Printf(TEXT("[EntranceFloor] centre_only cells=%d sites=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d start_not_cave=%d centre=%d deepest_drop=%.1f side_openings_over_drop=%d headings %s; candidates by reject: %s"),
-			SideCells.Num(), CountSites(SideCells), SideThrough, SidePockets, SidePockets - SideCentrePockets, SideCentrePockets, SideStartNotCave, SideCentre, SideDeepest, SideOpenings, *DescribeHeadings(SideByHeading), *DescribeRejects(SideCells)));
+		const float SideDeepest = ProbeFloors(Failures, Sides, SideCells, TEXT("centre only"), SideThrough, SideCentre, SideByHeading, SidePockets, SideCentrePockets, SideCapped, SideStartNotCave, SideOpenings);
+		AddInfo(FString::Printf(TEXT("[EntranceFloor] centre_only cells=%d sites=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d open=%d capped=%d not_cave=%d centre=%d deepest_drop=%.1f side_openings_over_drop=%d headings %s; candidates by reject: %s"),
+			SideCells.Num(), CountSites(SideCells), SideThrough, SidePockets, SidePockets - SideCentrePockets, SideCentrePockets,
+			CountSites(SideCells) - SidePockets - SideCapped - SideStartNotCave, SideCapped, SideStartNotCave, SideCentre, SideDeepest, SideOpenings, *DescribeHeadings(SideByHeading), *DescribeRejects(SideCells)));
 		TestTrue(TEXT("centre only: not vacuous"), CountSites(SideCells) >= MinSites);
 		for (const FCellRef& Cell : SideCells)
 		{
@@ -1545,10 +1561,12 @@ bool FVoxelCaveEntranceFloorTest::RunTest(const FString& Parameters)
 		TArray<int32> ReliefByHeading;
 		int32 ReliefPockets = 0;
 		int32 ReliefCentrePockets = 0;
+		int32 ReliefCapped = 0;
 		int32 ReliefStartNotCave = 0;
-		const float ReliefDeepest = ProbeFloors(Failures, ReliefContext, ReliefCells, TEXT("relief"), ReliefThrough, ReliefCentre, ReliefByHeading, ReliefPockets, ReliefCentrePockets, ReliefStartNotCave, SideOpenings);
-		AddInfo(FString::Printf(TEXT("[EntranceFloor] relief cells=%d sites=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d start_not_cave=%d centre=%d deepest_drop=%.1f headings %s; candidates by reject: %s"),
-			ReliefCells.Num(), CountSites(ReliefCells), ReliefThrough, ReliefPockets, ReliefPockets - ReliefCentrePockets, ReliefCentrePockets, ReliefStartNotCave, ReliefCentre, ReliefDeepest, *DescribeHeadings(ReliefByHeading), *DescribeRejects(ReliefCells)));
+		const float ReliefDeepest = ProbeFloors(Failures, ReliefContext, ReliefCells, TEXT("relief"), ReliefThrough, ReliefCentre, ReliefByHeading, ReliefPockets, ReliefCentrePockets, ReliefCapped, ReliefStartNotCave, SideOpenings);
+		AddInfo(FString::Printf(TEXT("[EntranceFloor] relief cells=%d sites=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d open=%d capped=%d not_cave=%d centre=%d deepest_drop=%.1f headings %s; candidates by reject: %s"),
+			ReliefCells.Num(), CountSites(ReliefCells), ReliefThrough, ReliefPockets, ReliefPockets - ReliefCentrePockets, ReliefCentrePockets,
+			CountSites(ReliefCells) - ReliefPockets - ReliefCapped - ReliefStartNotCave, ReliefCapped, ReliefStartNotCave, ReliefCentre, ReliefDeepest, *DescribeHeadings(ReliefByHeading), *DescribeRejects(ReliefCells)));
 		TestTrue(TEXT("relief: not vacuous"), CountSites(ReliefCells) >= MinSites);
 	}
 	TestEqual(TEXT("sites whose tube's floor breaks the drop"), Failures.Count, 0);
@@ -1995,6 +2013,9 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 		int32 PocketsCentre = 0;
 		int32 IsPocketThrough = 0;
 		int32 IsPocketCentre = 0;
+		int32 IsPocketOpen = 0;
+		int32 IsPocketCapped = 0;
+		int32 IsPocketNotCave = 0;
 		TArray<FString> Pockets;
 		constexpr int32 Batch = 24;
 		for (int32 First = 0; First < Sites.Num(); First += Batch)
@@ -2038,11 +2059,14 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 				}
 				Open += bAirWith ? 1 : 0;
 				CaveWithout += bAirWithout ? 1 : 0;
-				// Through the floor the arrival is the opening's point: rock without the caves and air with them, by the reader
-				if (FVoxelCaveEntrances::IsPocket(S.Context, Site))
+				switch (FVoxelCaveEntrances::IsPocket(S.Context, Site))
 				{
-					(Site.bThroughFloor ? IsPocketThrough : IsPocketCentre) += 1;
+				case EVoxelCaveEntrancePocket::Pocket: (Site.bThroughFloor ? IsPocketThrough : IsPocketCentre) += 1; break;
+				case EVoxelCaveEntrancePocket::Capped: ++IsPocketCapped; break;
+				case EVoxelCaveEntrancePocket::NotCaveAir: ++IsPocketNotCave; break;
+				default: ++IsPocketOpen; break;
 				}
+				// Through the floor the arrival is the opening's point: rock without the caves and air with them, by the reader
 				if (Site.bThroughFloor)
 				{
 					++ThroughFloor;
@@ -2252,8 +2276,9 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 		}
 		const int32 Centre = Sites.Num() - ThroughFloor;
 		const int32 PocketsAll = PocketsThrough + PocketsCentre;
-		AddInfo(FString::Printf(TEXT("[EntrancePockets] %s sites=%d centre=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d share=%.1f%% is_pocket_through_floor=%d is_pocket_centre=%d%s%s"),
+		AddInfo(FString::Printf(TEXT("[EntrancePockets] %s sites=%d centre=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d share=%.1f%% is_pocket_through_floor=%d is_pocket_centre=%d is_pocket_open=%d is_pocket_capped=%d is_pocket_not_cave=%d%s%s"),
 			Window, Sites.Num(), Centre, ThroughFloor, PocketsAll, PocketsThrough, PocketsCentre, 100.0 * PocketsAll / Sites.Num(), IsPocketThrough, IsPocketCentre,
+			IsPocketOpen, IsPocketCapped, IsPocketNotCave,
 			Pockets.IsEmpty() ? TEXT("") : TEXT(": "), *FString::Join(Pockets, TEXT("; "))));
 		TestTrue(FString::Printf(TEXT("%s: pockets of either kind (%d) are under 5 %% of the window's %d sites"), Window, PocketsAll, Sites.Num()),
 			PocketsAll * 20 < Sites.Num());
@@ -2265,6 +2290,189 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 	const bool bRelief = RunWindow(Relief, TEXT("relief"), FIntPoint(-5, -5), 10, 10);
 	TestEqual(TEXT("sites whose tunnel does not reach its cave in the chunks"), Failures.Count, 0);
 	return bMain && bRelief;
+}
+
+namespace VoxelCaveEntrancePocketTestUtil
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+
+	/** Cave air by the single-voxel reader, as FVoxelCaveEntrances::IsPocket reads it: air with the caves over rock without them */
+	bool IsCaveAir(const FVoxelCaveEntranceContext& Context, const FIntVector& Index)
+	{
+		const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
+		const FVector P = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Index);
+		return !FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, P, Context.VoxelSize, Context.Noise, Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes).IsSolid()
+			&& FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, P, Context.VoxelSize, Context.Noise, Conditioning, nullptr, Context.Water, Context.bEnableBiomes).IsSolid();
+	}
+
+	/**
+	 * The test's own fill of a site's cave air with no cap but a safety bound: how many voxels it held, and whether it
+	 * reached cave air farther than R + 2V from the axis.
+	 */
+	int32 FillUncapped(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site, bool& bOutBeyond)
+	{
+		const double V = Context.VoxelSize;
+		const double Tube = 0.5 * Context.Settings.Width + 2.0 * V;
+		const FIntVector Start = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Site.Arrival);
+		TArray<FIntVector> Queue = { Start };
+		TSet<FIntVector> Seen = { Start };
+		bOutBeyond = false;
+		static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
+		for (int32 Head = 0; Head < Queue.Num() && Queue.Num() < 200000 && !bOutBeyond; ++Head)
+		{
+			for (const FIntVector& Step : Steps)
+			{
+				const FIntVector Next = Queue[Head] + Step;
+				if (Seen.Contains(Next))
+				{
+					continue;
+				}
+				Seen.Add(Next);
+				if (!IsCaveAir(Context, Next))
+				{
+					continue;
+				}
+				const FVector P = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, Next);
+				double Best = TNumericLimits<double>::Max();
+				for (int32 Point = 0; Point + 1 < Site.Points.Num(); ++Point)
+				{
+					Best = FMath::Min(Best, SegmentDistance3D(P, Site.Points[Point], Site.Points[Point + 1]));
+				}
+				bOutBeyond |= Best > Tube;
+				Queue.Add(Next);
+			}
+		}
+		return Queue.Num();
+	}
+
+	/**
+	 * A raster of lines along X, spaced closer than the tube's reach, filling a cube about a point: as a site's axis, every
+	 * voxel of the cube lies within R + 2V of it, so a fill from the point leaves the footprint only past the cube's faces.
+	 */
+	TArray<FVector> MakeRaster(const FVector& Centre, double Half, double Spacing)
+	{
+		TArray<FVector> Points;
+		const int32 Lines = FMath::CeilToInt32(2.0 * Half / Spacing);
+		for (int32 K = 0; K <= Lines; ++K)
+		{
+			for (int32 J = 0; J <= Lines; ++J)
+			{
+				const bool bForward = (K * (Lines + 1) + J) % 2 == 0;
+				const FVector Row(Centre.X, Centre.Y - Half + J * Spacing, Centre.Z - Half + K * Spacing);
+				Points.Add(Row + FVector(bForward ? -Half : Half, 0.0, 0.0));
+				Points.Add(Row + FVector(bForward ? Half : -Half, 0.0, 0.0));
+			}
+		}
+		return Points;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntrancePocketStatesTest,
+	"VoxelWorlds.Generation.CaveEntrances.PocketStates",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntrancePocketStatesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntrancePocketTestUtil;
+	FHeldWorld World = MakeEntranceWorld();
+	const FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+	const double V = Context.VoxelSize;
+	const TArray<FCellRef> Cells = ComputeWindow(Context, WindowMin, WindowCells, WindowCells);
+	const FSiteList Sites = FirstSites(Cells, Cells.Num());
+	if (Sites.Num() < MinSites)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites.Num()));
+		return false;
+	}
+	TArray<EVoxelCaveEntrancePocket> States;
+	States.SetNum(Sites.Num());
+	ParallelFor(Sites.Num(), [&](int32 Index) { States[Index] = FVoxelCaveEntrances::IsPocket(Context, *Sites[Index]); }, EParallelForFlags::Unbalanced);
+	FSiteList Open;
+	FSiteList Pockets;
+	int32 Counts[4] = {};
+	for (int32 Index = 0; Index < Sites.Num(); ++Index)
+	{
+		++Counts[static_cast<int32>(States[Index])];
+		if (States[Index] == EVoxelCaveEntrancePocket::Open)
+		{
+			Open.Add(Sites[Index]);
+		}
+		else if (States[Index] == EVoxelCaveEntrancePocket::Pocket)
+		{
+			Pockets.Add(Sites[Index]);
+		}
+	}
+	AddInfo(FString::Printf(TEXT("[EntrancePocketStates] defaults: sites=%d open=%d pocket=%d capped=%d not_cave=%d cap=%d"), Sites.Num(),
+		Counts[0], Counts[1], Counts[2], Counts[3], VoxelCaveEntranceRules::PocketFillCap(Context.Settings.Width, V)));
+	if (!TestTrue(TEXT("the window holds open sites"), Open.Num() > 0))
+	{
+		return false;
+	}
+
+	// A wide tube in open cave air: the open sites asked again at a width of 1200 (R + 2V is 10 voxels), where a fixed cap
+	// of 400 voxels tripped before the fill could leave the footprint at some of them: none holds the cap now
+	{
+		FVoxelCaveEntranceContext Wide = Context;
+		Wide.Settings.Width = 1200.0f;
+		TArray<EVoxelCaveEntrancePocket> WideStates;
+		WideStates.SetNum(Open.Num());
+		ParallelFor(Open.Num(), [&](int32 Index) { WideStates[Index] = FVoxelCaveEntrances::IsPocket(Wide, *Open[Index]); }, EParallelForFlags::Unbalanced);
+		int32 WideCounts[4] = {};
+		for (const EVoxelCaveEntrancePocket State : WideStates)
+		{
+			++WideCounts[static_cast<int32>(State)];
+		}
+		AddInfo(FString::Printf(TEXT("[EntrancePocketStates] width 1200 on the open sites: sites=%d open=%d pocket=%d capped=%d not_cave=%d cap=%d"), Open.Num(),
+			WideCounts[0], WideCounts[1], WideCounts[2], WideCounts[3], VoxelCaveEntranceRules::PocketFillCap(Wide.Settings.Width, V)));
+		TestTrue(TEXT("width 1200: most sites open at the default width open at this width too"), WideCounts[0] * 2 > Open.Num());
+		TestEqual(TEXT("width 1200: no fill holds its cap before it can tell (a cap of 400 left 52 of these sites capped, read as pockets)"), WideCounts[2], 0);
+		TestEqual(TEXT("width 1200: the fill starts in cave air as at the default width"), WideCounts[3], 0);
+	}
+
+	// A closed pocket is a pocket: each site read as one, filled again by the test with no cap, reaches no cave air past R + 2V
+	TestTrue(TEXT("the window holds a pocket"), Counts[1] > 0);
+	for (const FVoxelCaveEntranceSite* Site : Pockets)
+	{
+		bool bBeyond = false;
+		const int32 Filled = FillUncapped(Context, *Site, bBeyond);
+		TestFalse(FString::Printf(TEXT("pocket of cell (%d, %d): the test's fill of %d voxels stays within R + 2V"), Site->Cell.X, Site->Cell.Y, Filled), bBeyond);
+	}
+
+	// The fill's first voxel not cave air: an open site's arrival raised 50 m over its mouth (air without the caves), and
+	// put down its mouth's column on the first voxel the caves leave solid
+	{
+		FVoxelCaveEntranceSite Sky = *Open[0];
+		Sky.Arrival = Sky.Mouth + FVector(0.0, 0.0, 5000.0);
+		TestEqual(TEXT("an arrival in the open air over the mouth is not cave air"), FString(LexToString(FVoxelCaveEntrances::IsPocket(Context, Sky))), FString(TEXT("not_cave")));
+		FVoxelCaveEntranceSite Rock = *Open[0];
+		const FVoxelConditioning* None = nullptr;
+		Rock.Arrival = Rock.Mouth;
+		for (int32 Down = 0; Down < 100 && !FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V,
+			VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Rock.Arrival)), V, Context.Noise, None, Context.Caves, Context.Water, Context.bEnableBiomes).IsSolid(); ++Down)
+		{
+			Rock.Arrival.Z -= V;
+		}
+		TestEqual(TEXT("an arrival in rock is not cave air"), FString(LexToString(FVoxelCaveEntrances::IsPocket(Context, Rock))), FString(TEXT("not_cave")));
+	}
+
+	// The cap: an open site's arrival with a raster of lines 300 apart filling a cube of 60 m about it as its axis, so the
+	// fill can leave the footprint only 40 voxels away; in a large cave it holds the cap's voxels first. The first of the
+	// open sites whose cave holds that many is asked
+	{
+		int32 Tried = 0;
+		int32 CappedAt = -1;
+		for (; Tried < FMath::Min(Open.Num(), 12) && CappedAt < 0; ++Tried)
+		{
+			FVoxelCaveEntranceSite Raster = *Open[Tried];
+			const FVector Centre = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Raster.Arrival));
+			Raster.Points = MakeRaster(Centre, 3000.0, 300.0);
+			const EVoxelCaveEntrancePocket State = FVoxelCaveEntrances::IsPocket(Context, Raster);
+			AddInfo(FString::Printf(TEXT("[EntrancePocketStates] raster about the arrival of cell (%d, %d): %s"), Raster.Cell.X, Raster.Cell.Y, LexToString(State)));
+			CappedAt = State == EVoxelCaveEntrancePocket::Capped ? Tried : -1;
+		}
+		TestTrue(TEXT("a fill held inside a raster's footprint in a large cave reports capped"), CappedAt >= 0);
+	}
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceDryTest,

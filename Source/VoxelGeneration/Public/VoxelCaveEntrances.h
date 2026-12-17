@@ -46,10 +46,27 @@ namespace VoxelCaveEntranceRules
 	/** Whether the tube's floor is probed at half the radius to either side of the centre line as well */
 	inline constexpr bool bProbeTubeSides = true;
 	/**
-	 * The cells FVoxelCaveEntrances::IsPocket's fill looks at before it stops, for a site of either kind (through the floor
-	 * or at its centre; a check, not part of the rule)
+	 * The cells FVoxelCaveEntrances::IsPocket's fill may hold before it stops and answers Capped, for a site of either kind
+	 * (through the floor or at its centre; a check, not part of the rule). The cap grows with the tube so that in open cave
+	 * air the fill always reaches past T = R + 2V of the axis first. Of the grid's three axes one makes an angle with the
+	 * tube's last segment whose sine is at least sqrt(2/3), so n = ceil(sqrt(1.5) T / V) + 1 voxels along it, on the side
+	 * away from the axis, lead from the fill's first voxel to one more than n V sqrt(2/3) > T from the segment's line (the
+	 * axis near its arrival is nearly straight: the walk turns about 1.5 degrees a step). A 6-connected fill takes every
+	 * voxel within n steps of its first before any farther one, and there are (2n + 1)(2n^2 + 2n + 3) / 3 of those: the cap
+	 * (575 at the default width of 350 on a 75 uu voxel, 4089 at a width of 1200 on it; held to the int32 range).
+	 *
+	 * @param Width The tunnel's width, world units (the sanitised settings')
+	 * @param VoxelSize The voxel size, world units (7, the cells one step from the first, where it is not over 0)
+	 * @return The cap, in voxels
 	 */
-	inline constexpr int32 PocketFillCap = 400;
+	inline int32 PocketFillCap(double Width, double VoxelSize)
+	{
+		const double Tube = 0.5 * FMath::Max(Width, 0.0) + 2.0 * FMath::Max(VoxelSize, 0.0);
+		const double Steps = VoxelSize > 0.0 ? FMath::Min(FMath::Sqrt(1.5) * Tube / VoxelSize, 1.0e6) : 0.0;
+		const int64 N = VoxelSize > 0.0 ? FMath::CeilToInt64(Steps) + 1 : 1;
+		const int64 Cells = (2 * N + 1) * (2 * N * N + 2 * N + 3) / 3;
+		return static_cast<int32>(FMath::Min<int64>(Cells, MAX_int32));
+	}
 }
 
 /**
@@ -116,6 +133,43 @@ enum class EVoxelCaveEntranceFloorRefusal : uint8
 	/** An opening onto a cave under the first half step, with no step before it for the tunnel to end at */
 	FirstHalfStep,
 };
+
+/**
+ * What FVoxelCaveEntrances::IsPocket's fill of cave air from a site's arrival found: a diagnostic for tests and surveys,
+ * not part of the rule. R is the tunnel's radius, V the voxel size.
+ */
+enum class EVoxelCaveEntrancePocket : uint8
+{
+	/**
+	 * The fill reached cave air farther than R + 2V from the tube's axis: the tunnel opens into a cave that goes on. Also
+	 * the answer for a site with no points, and for a context with no world mode (with a warning)
+	 */
+	Open,
+	/** The fill ran out of cave air with every voxel within R + 2V of the axis: the tunnel ends in a pocket */
+	Pocket,
+	/**
+	 * The fill held VoxelCaveEntranceRules::PocketFillCap voxels, every one within R + 2V of the axis, before it could
+	 * tell: cave air that runs along the tube's footprint further than the cap reaches
+	 */
+	Capped,
+	/** The fill's first voxel, the arrival's nearest, is not cave air (rock with the caves, or air without them) */
+	NotCaveAir,
+};
+
+/**
+ * @param State A pocket state
+ * @return Its name for logs and survey files: "open", "pocket", "capped" or "not_cave"
+ */
+inline const TCHAR* LexToString(EVoxelCaveEntrancePocket State)
+{
+	switch (State)
+	{
+	case EVoxelCaveEntrancePocket::Pocket: return TEXT("pocket");
+	case EVoxelCaveEntrancePocket::Capped: return TEXT("capped");
+	case EVoxelCaveEntrancePocket::NotCaveAir: return TEXT("not_cave");
+	default: return TEXT("open");
+	}
+}
 
 /** Why a candidate of a cell is not the cell's site (None: it is the site, or it was not walked because an earlier one reached) */
 enum class EVoxelCaveEntranceReject : uint8
@@ -429,20 +483,21 @@ public:
 
 	/**
 	 * A check for tests and surveys, not part of the rule: whether a site opens into a pocket, whichever way it arrived
-	 * (through its floor or at its centre). A 6-connected fill of cave air (air with the caves over rock without them, read by the single-voxel reader
-	 * without the tunnels; the reader sets no underground flag) on the voxel grid (VoxelCaveEntranceLattice) from the
-	 * arrival's nearest voxel, stopped at
-	 * VoxelCaveEntranceRules::PocketFillCap cells, that reaches no cell farther than R + 2V from the tube's axis. The drop's
-	 * bound keeps a cave straight under an opening inside the tube's footprint, so only a cave that spreads sideways
-	 * reaches past that line; a centre arrival can likewise end in a cave no wider than the tube. The rule asks for a floor,
-	 * not for a cave that goes on.
+	 * (through its floor or at its centre). A 6-connected fill of cave air (air with the caves over rock without them, read
+	 * by the single-voxel reader without the tunnels; the reader sets no underground flag) on the voxel grid
+	 * (VoxelCaveEntranceLattice) from the arrival's nearest voxel, which must itself be cave air, until it reaches a voxel
+	 * farther than R + 2V from the tube's axis, runs out of cave air, or holds VoxelCaveEntranceRules::PocketFillCap
+	 * voxels. The drop's bound keeps a cave straight under an opening inside the tube's footprint, so only a cave that
+	 * spreads sideways reaches past that line; a centre arrival can likewise end in a cave no wider than the tube. The rule
+	 * asks for a floor, not for a cave that goes on.
 	 *
 	 * @param Context The context the site's cell was computed from
-	 * @param Site A site of either kind (one with no points is no pocket)
-	 * @return True when the fill reaches no cave air beyond R + 2V of the axis
-	 *         (false, with a warning, when the context has no world mode)
+	 * @param Site A site of either kind
+	 * @return Open where the fill reached cave air beyond R + 2V of the axis; Pocket where it ran out of cave air first;
+	 *         Capped where it held the cap's voxels first; NotCaveAir where the arrival's nearest voxel is not cave air.
+	 *         Open for a site with no points, and (with a warning) for a context with no world mode
 	 */
-	static bool IsPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);
+	static EVoxelCaveEntrancePocket IsPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);
 
 	/**
 	 * A world's store, empty.

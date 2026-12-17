@@ -459,8 +459,8 @@ namespace VoxelCaveEntranceConsole
 		Probes.SetNum(Cells.Num());
 		TArray<FVoxelCaveEntranceFloorProbe> Floors;
 		Floors.SetNum(Cells.Num());
-		TArray<bool> Pockets;
-		Pockets.Init(false, Cells.Num());
+		TArray<EVoxelCaveEntrancePocket> Pockets;
+		Pockets.Init(EVoxelCaveEntrancePocket::Open, Cells.Num());
 		ParallelFor(Cells.Num(), [&](int32 Index)
 		{
 			if (Cells[Index]->bHasSite)
@@ -518,7 +518,8 @@ namespace VoxelCaveEntranceConsole
 
 		// The numbers
 		int32 MouthlessSteep = 0;
-		int32 Sites = 0, Steep = 0, ShallowSteps = 0, ShallowViolations = 0, Evaluated = 0, UnderWater = 0, ThroughFloor = 0, FloorViolations = 0, PocketCount = 0, PocketThroughFloor = 0;
+		int32 Sites = 0, Steep = 0, ShallowSteps = 0, ShallowViolations = 0, Evaluated = 0, UnderWater = 0, ThroughFloor = 0, FloorViolations = 0, PocketCount = 0, PocketThroughFloor = 0,
+			PocketCapped = 0, PocketNotCave = 0;
 		TArray<int32> ByHeading;
 		ByHeading.Init(0, S.Headings);
 		int32 Rejects[NumRejects] = {};
@@ -561,8 +562,12 @@ namespace VoxelCaveEntranceConsole
 			const FVoxelCaveEntranceSite& Site = Cell.Site;
 			++Sites;
 			ThroughFloor += Site.bThroughFloor ? 1 : 0;
-			PocketCount += Pockets[Index] ? 1 : 0;
-			PocketThroughFloor += Pockets[Index] && Site.bThroughFloor ? 1 : 0;
+			// The pockets count the pocket state alone; a fill that hit its cap or did not start in cave air is counted apart
+			const bool bPocket = Pockets[Index] == EVoxelCaveEntrancePocket::Pocket;
+			PocketCount += bPocket ? 1 : 0;
+			PocketThroughFloor += bPocket && Site.bThroughFloor ? 1 : 0;
+			PocketCapped += Pockets[Index] == EVoxelCaveEntrancePocket::Capped ? 1 : 0;
+			PocketNotCave += Pockets[Index] == EVoxelCaveEntrancePocket::NotCaveAir ? 1 : 0;
 			FloorViolations += Floors[Index].Violations.Num() > 0 ? 1 : 0;
 			++ByHeading[FMath::Clamp(Site.Heading, 0, ByHeading.Num() - 1)];
 			Steep += Site.SlopeDegrees >= 15.0f ? 1 : 0;
@@ -586,10 +591,10 @@ namespace VoxelCaveEntranceConsole
 			if (Options.bSites)
 			{
 				// "heading" stays the heading's degrees, as the scripts read it; "heading_index" is which of the candidate's headings
-				SiteList += FString::Printf(TEXT("%s  {\"cell\": [%d, %d], \"candidate\": %d, \"mouth\": %s, \"slope\": %.2f, \"heading\": %.2f, \"heading_index\": %d, \"through_floor\": %d, \"arrival\": %s, \"depth\": %.2f, \"length\": %.1f, \"arrival_wet\": %d, \"floor_drop\": %.2f, \"arrival_rise\": %.2f, \"pocket\": %s%s}"),
+				SiteList += FString::Printf(TEXT("%s  {\"cell\": [%d, %d], \"candidate\": %d, \"mouth\": %s, \"slope\": %.2f, \"heading\": %.2f, \"heading_index\": %d, \"through_floor\": %d, \"arrival\": %s, \"depth\": %.2f, \"length\": %.1f, \"arrival_wet\": %d, \"floor_drop\": %.2f, \"arrival_rise\": %.2f, \"pocket\": %s, \"pocket_state\": \"%s\"%s}"),
 					SiteList.IsEmpty() ? TEXT("") : TEXT(",\n"), Cell.Cell.X, Cell.Cell.Y, Site.Candidate, *JsonVector(Site.Mouth), Site.SlopeDegrees, Site.HeadingDegrees,
 					Site.Heading, Site.bThroughFloor ? 1 : 0, *JsonVector(Site.Arrival), Site.ArrivalDepth / 100.0f, Site.Length / 100.0f,
-					IsColumnWet(Contexts[Index], Site.Arrival) ? 1 : 0, Floors[Index].DeepestDrop / 100.0f, Floors[Index].ArrivalRise / 100.0f, Pockets[Index] ? TEXT("true") : TEXT("false"),
+					IsColumnWet(Contexts[Index], Site.Arrival) ? 1 : 0, Floors[Index].DeepestDrop / 100.0f, Floors[Index].ArrivalRise / 100.0f, bPocket ? TEXT("true") : TEXT("false"), LexToString(Pockets[Index]),
 					SiteChecks.IsValidIndex(Index) && !SiteChecks[Index].IsEmpty() ? *FString::Printf(TEXT(", \"check\": \"%s\""), *SiteChecks[Index].ReplaceCharWithEscapedChar()) : TEXT(""));
 			}
 		}
@@ -622,14 +627,14 @@ namespace VoxelCaveEntranceConsole
 		const FString Json = FString::Printf(
 			TEXT("{\n \"world\": \"%s\", \"tag\": \"%s\", \"version\": %d, \"centre\": [%.0f, %.0f], \"half\": %.0f, \"world_origin\": [%.1f, %.1f, %.1f], \"floor_z\": %.0f,\n")
 			TEXT(" \"settings\": {\"candidates\": %d, \"cell\": %.0f, \"probability\": %.3f, \"angle\": %.2f, \"len\": %.0f, \"width\": %.0f, \"slope\": [%.2f, %.2f], \"into\": %.2f, \"drop\": %.2f, \"headings\": %d, \"sides\": %d},\n")
-			TEXT(" \"cells\": %d, \"sites\": %d, \"no_site\": %d, \"through_floor\": %d, \"by_heading\": [%s], \"floor_violations\": %d, \"pockets\": %d, \"pockets_through_floor\": %d,\n \"rejects\": {%s},\n \"refusals\": {%s}, \"mouthless_steep\": %d,\n \"kept_rank\": [%s],\n")
+			TEXT(" \"cells\": %d, \"sites\": %d, \"no_site\": %d, \"through_floor\": %d, \"by_heading\": [%s], \"floor_violations\": %d, \"pockets\": %d, \"pockets_through_floor\": %d, \"pockets_capped\": %d, \"pockets_not_cave\": %d,\n \"rejects\": {%s},\n \"refusals\": {%s}, \"mouthless_steep\": %d,\n \"kept_rank\": [%s],\n")
 			TEXT(" \"share_slope_15\": %.4f, \"slope_classes\": {\"under_15\": %d, \"15_to_30\": %d, \"30_to_45\": %d, \"45_up\": %d},\n")
 			TEXT(" \"land_share\": %.4f, \"per_km2_land\": %.3f,\n \"length_m\": %s, \"arrival_depth_m\": %s,\n \"gather_ms\": %s, \"cell_ms\": %s, \"compute_ms\": %.1f,\n")
 			TEXT(" \"checked\": %d, \"check_failures\": %d, \"check_notes\": %d, \"shallow_steps\": %d, \"shallow_violations\": %d%s\n}\n"),
 			*Config.GetName(), *Tag, FVoxelCaveEntrances::Version, Centre.X, Centre.Y, Half, Origin.X, Origin.Y, Origin.Z, Contexts[0].FloorZ,
 			S.Candidates, S.CellSize, S.Probability, S.DescentAngle, S.MaxLength, S.Width, S.SlopeMin, S.SlopeMax, S.IntoSlopeMinAngle,
 			S.ArrivalDrop / 100.0f, S.Headings, Options.bProbeTubeSides ? 1 : 0,
-			CellCoords.Num(), Sites, CellCoords.Num() - Sites, ThroughFloor, *HeadingJson, FloorViolations, PocketCount, PocketThroughFloor, *RejectJson, *RefusalJson, MouthlessSteep, *RankJson,
+			CellCoords.Num(), Sites, CellCoords.Num() - Sites, ThroughFloor, *HeadingJson, FloorViolations, PocketCount, PocketThroughFloor, PocketCapped, PocketNotCave, *RejectJson, *RefusalJson, MouthlessSteep, *RankJson,
 			ShareSlope15, SlopeClasses[0], SlopeClasses[1], SlopeClasses[2], SlopeClasses[3],
 			LandShare, PerKm2Land, *Spread(Lengths, 0.01), *Spread(Depths, 0.01), *Spread(GatherMs, 1.0, true), *Spread(CellMs, 1.0, true), ComputeMs,
 			Checked, CheckFailures, CheckNoteCount, ShallowSteps, ShallowViolations,
@@ -640,10 +645,10 @@ namespace VoxelCaveEntranceConsole
 		FFileHelper::SaveStringToFile(Json, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 
 		UE_LOG(LogVoxelStreaming, Log,
-			TEXT("voxel.World.CaveEntrances.Survey [%s]: (%.0f, %.0f) +- %.0f uu, %d candidates a cell, %d headings, drop %.0f uu, sides %d: %d cells, %d sites (%.1f %% at 15 degrees or more, %.2f a km2 of land; %d through the floor; %d into a pocket, %d of them through the floor; %d with a floor probe violation); ")
+			TEXT("voxel.World.CaveEntrances.Survey [%s]: (%.0f, %.0f) +- %.0f uu, %d candidates a cell, %d headings, drop %.0f uu, sides %d: %d cells, %d sites (%.1f %% at 15 degrees or more, %.2f a km2 of land; %d through the floor; %d into a pocket, %d of them through the floor, %d whose pocket fill hit its cap, %d whose arrival is not cave air; %d with a floor probe violation); ")
 			TEXT("rejects %s; headings walked %s, %d cells with no site on a valid candidate of 15 degrees or more; a cell's context %s ms, a cell %s ms; checked %d, %d failing, %d passing only by the tolerance of the 8; %d shallow steps, %d violating -> %s"),
 			*Config.GetName(), Centre.X, Centre.Y, Half, S.Candidates, S.Headings, S.ArrivalDrop, Options.bProbeTubeSides ? 1 : 0, CellCoords.Num(), Sites,
-			100.0 * ShareSlope15, PerKm2Land, ThroughFloor, PocketCount, PocketThroughFloor, FloorViolations, *RejectJson, *RefusalJson, MouthlessSteep,
+			100.0 * ShareSlope15, PerKm2Land, ThroughFloor, PocketCount, PocketThroughFloor, PocketCapped, PocketNotCave, FloorViolations, *RejectJson, *RefusalJson, MouthlessSteep,
 			*Spread(GatherMs, 1.0, true), *Spread(CellMs, 1.0, true), Checked, CheckFailures, CheckNoteCount, ShallowSteps, ShallowViolations, *Path);
 		for (int32 Index = 0; Index < FMath::Min(CheckLines.Num(), 20); ++Index)
 		{
@@ -771,7 +776,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
 	TEXT("and check=<n> checks the first n sites against the chunks the CPU generator makes (the arrival, the step before it, and the tube's floor at the centre and half the radius either side). ")
 	TEXT("A cell is in the window when its first candidate is. Logs the cells, the sites, how steep they stand, those through the floor, the rejects and a cell's cost; ")
 	TEXT("the numbers go to Saved/Caves/<configuration>_<tag>.json (sites: each site listed, with arrival_wet: water over the arrival's column, heading_index, through_floor, ")
-	TEXT("floor_drop: the deepest drop under an opening in the tube's floor and arrival_rise, in m; pocket: a tunnel of either kind, through the floor or at its centre, whose cave reaches no further than R + 2V from its axis; pockets counts both kinds, pockets_through_floor the first)."),
+	TEXT("floor_drop: the deepest drop under an opening in the tube's floor and arrival_rise, in m; pocket: a tunnel of either kind, through the floor or at its centre, whose cave reaches no further than R + 2V from its axis; pocket_state: open, pocket, capped (the fill hit its cap before it could tell) or not_cave (the arrival's nearest voxel is not cave air); pockets counts both kinds, pockets_through_floor the first, pockets_capped and pockets_not_cave the other two states)."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);
