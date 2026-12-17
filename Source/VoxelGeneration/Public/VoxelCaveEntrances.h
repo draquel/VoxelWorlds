@@ -45,7 +45,10 @@ namespace VoxelCaveEntranceRules
 	inline constexpr float HeadingPhaseStep = 37.0f;
 	/** Whether the tube's floor is probed at half the radius to either side of the centre line as well */
 	inline constexpr bool bProbeTubeSides = true;
-	/** The cells FVoxelCaveEntrances::IsPocket's fill looks at before it stops (a check, not part of the rule) */
+	/**
+	 * The cells FVoxelCaveEntrances::IsPocket's fill looks at before it stops, for a site of either kind (through the floor
+	 * or at its centre; a check, not part of the rule)
+	 */
 	inline constexpr int32 PocketFillCap = 400;
 }
 
@@ -425,17 +428,18 @@ public:
 	static FVoxelCaveEntranceFloorProbe ProbeFloor(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site, float Tolerance);
 
 	/**
-	 * A check for tests and surveys, not part of the rule: whether a site that arrived through its floor opens into a
-	 * pocket. A 6-connected fill of cave air (air with the caves over rock without them, read by the single-voxel reader
+	 * A check for tests and surveys, not part of the rule: whether a site opens into a pocket, whichever way it arrived
+	 * (through its floor or at its centre). A 6-connected fill of cave air (air with the caves over rock without them, read by the single-voxel reader
 	 * without the tunnels; the reader sets no underground flag) on the voxel grid (VoxelCaveEntranceLattice) from the
 	 * arrival's nearest voxel, stopped at
 	 * VoxelCaveEntranceRules::PocketFillCap cells, that reaches no cell farther than R + 2V from the tube's axis. The drop's
 	 * bound keeps a cave straight under an opening inside the tube's footprint, so only a cave that spreads sideways
-	 * reaches past that line; the rule asks for a floor, not for a cave that goes on.
+	 * reaches past that line; a centre arrival can likewise end in a cave no wider than the tube. The rule asks for a floor,
+	 * not for a cave that goes on.
 	 *
 	 * @param Context The context the site's cell was computed from
-	 * @param Site A site; one that arrived at its centre is no pocket
-	 * @return True when the site arrived through its floor and the fill reaches no cave air beyond R + 2V of the axis
+	 * @param Site A site of either kind (one with no points is no pocket)
+	 * @return True when the fill reaches no cave air beyond R + 2V of the axis
 	 *         (false, with a warning, when the context has no world mode)
 	 */
 	static bool IsPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);

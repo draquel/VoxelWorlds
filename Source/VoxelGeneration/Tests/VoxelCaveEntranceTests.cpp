@@ -40,8 +40,9 @@
 //   relief world's, read again by FVoxelCaveEntrances::ProbeFloor (the single-voxel reader alone, a voxel of tolerance):
 //   no opening in the tube's floor over the drop, no cave floor over the tube's by more than the drop and a voxel at a
 //   centre arrival; the window holds sites that arrive through their floor and sites that arrive at their centre (D245).
-//   "[EntranceFloor] ..." lines count them by kind and by heading, and the sites through the floor into a pocket (the
-//   reader's fill, as the survey counts them; logged, not failed: see ReachesCave).
+//   "[EntranceFloor] ..." lines count them by kind and by heading, and the sites of each kind into a pocket (the
+//   reader's fill, as the survey counts them; logged, not failed: see ReachesCave), and the sites whose arrival's nearest
+//   voxel, where that fill starts, is not cave air (start_not_cave).
 // - Generation.CaveEntrances.Headings: every cell of the window recomputed from FVoxelCaveEntrances::WalkCandidate on each
 //   heading: the site is the deepest arriving heading of the first candidate in the order with any, the lower heading on
 //   a tie, and the candidates before it carry NoFloor or their first heading's reject; the window computed again in the
@@ -49,12 +50,14 @@
 //   heading than its candidate's first arriving one (deeper_than_first in the line), so keeping the first would fail.
 // - Generation.CaveEntrances.Carve: with the store on the request the CPU generator's chunks along 20 tunnels are air
 //   well inside the tube, the chunk without the store in all four bytes well outside it, and open at the mouth.
-// - Generation.CaveEntrances.ReachesCave: every site's arrival (through the floor, the cave's point under the opening) is
-//   cave air (the underground flag) without the tunnel, and with it a fill from the arrival through the tube's air reaches
-//   cave air beyond the tube. Through the floor the arrival must also be rock without the caves and air with them by the
-//   reader, and a site whose fill finds no cave air beyond R + 2V of the axis (a pocket) is counted and logged
-//   ([EntrancePockets]), not failed: the drop's bound keeps a cave straight under an opening inside the tube's footprint,
-//   so only a cave that spreads sideways passes that line, and the design asks for a floor, not for a cave that goes on.
+// - Generation.CaveEntrances.ReachesCave: in the main window and the relief world's, every site's arrival (through the
+//   floor, the cave's point under the opening) is cave air (the underground flag) without the tunnel, and with it a fill
+//   from the arrival through the tube's air reaches cave air beyond the tube. Through the floor the arrival must also be
+//   rock without the caves and air with them by the reader. A site of either kind whose fill finds no cave air beyond
+//   R + 2V of the axis (a pocket) is counted and logged ([EntrancePockets], with FVoxelCaveEntrances::IsPocket's count of
+//   each kind beside it), not failed: the drop's bound keeps a cave straight under an opening inside the tube's
+//   footprint, a centre arrival can end in a cave no wider than the tube, and the design asks for a floor, not for a cave
+//   that goes on. The pockets of both kinds stay under 5 % of each window's sites.
 // - Generation.CaveEntrances.Dry: under a sea level the test chooses (the most tunnels partly under it) the tube's voxels
 //   carry no water after the fill, and the chunks without the store hold the water they held.
 // - Generation.CaveEntrances.WallMaterial: with the cave wall override every solid voxel within 1.5 voxels of the tube
@@ -1374,19 +1377,26 @@ namespace VoxelCaveEntranceTestUtil
 	 * @param OutThrough Set to the sites that arrived through their floor
 	 * @param OutCentre Set to the sites that arrived at their centre
 	 * @param OutByHeading Set to the sites by their heading index
-	 * @param OutPockets Set to the sites through the floor into a pocket (FVoxelCaveEntrances::IsPocket)
+	 * @param OutPockets Set to the sites of either kind into a pocket (FVoxelCaveEntrances::IsPocket)
+	 * @param OutCentrePockets Set to the sites at their centre into a pocket (of OutPockets)
+	 * @param OutStartNotCave Set to the sites whose arrival's nearest voxel, where IsPocket's fill starts, is not cave air
+	 *        (air with the caves over rock without them)
 	 * @param OutSideViolations Set to the openings over the drop at a side, where the walk probed the centre line alone
 	 * @return The deepest drop under an opening, over every site
 	 */
 	float ProbeFloors(FFailures& Failures, const FVoxelCaveEntranceContext& Context, const TArray<FCellRef>& Cells, const TCHAR* Label, int32& OutThrough,
-		int32& OutCentre, TArray<int32>& OutByHeading, int32& OutPockets, int32& OutSideViolations)
+		int32& OutCentre, TArray<int32>& OutByHeading, int32& OutPockets, int32& OutCentrePockets, int32& OutStartNotCave, int32& OutSideViolations)
 	{
 		OutSideViolations = 0;
 		OutThrough = 0;
 		OutCentre = 0;
 		OutPockets = 0;
+		OutCentrePockets = 0;
+		OutStartNotCave = 0;
 		TArray<bool> Pockets;
 		Pockets.Init(false, Cells.Num());
+		TArray<bool> StartCave;
+		StartCave.Init(true, Cells.Num());
 		OutByHeading.Init(0, 8);
 		float Deepest = 0.0f;
 		TArray<FVoxelCaveEntranceFloorProbe> Probes;
@@ -1397,6 +1407,12 @@ namespace VoxelCaveEntranceTestUtil
 			{
 				Probes[Index] = FVoxelCaveEntrances::ProbeFloor(Context, Cells[Index]->Site, Context.VoxelSize);
 				Pockets[Index] = FVoxelCaveEntrances::IsPocket(Context, Cells[Index]->Site);
+				// The fill's start by the fill's own test: air with the caves over rock without them
+				const FVector P = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize,
+					VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, Context.VoxelSize, Cells[Index]->Site.Arrival));
+				const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
+				StartCave[Index] = !FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, P, Context.VoxelSize, Context.Noise, Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes).IsSolid()
+					&& FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, P, Context.VoxelSize, Context.Noise, Conditioning, nullptr, Context.Water, Context.bEnableBiomes).IsSolid();
 			}
 		}, EParallelForFlags::Unbalanced);
 		for (int32 Index = 0; Index < Cells.Num(); ++Index)
@@ -1409,6 +1425,13 @@ namespace VoxelCaveEntranceTestUtil
 			const FVoxelCaveEntranceFloorProbe& Probe = Probes[Index];
 			(Cell.Site.bThroughFloor ? OutThrough : OutCentre) += 1;
 			OutPockets += Pockets[Index] ? 1 : 0;
+			OutCentrePockets += Pockets[Index] && !Cell.Site.bThroughFloor ? 1 : 0;
+			if (!StartCave[Index])
+			{
+				++OutStartNotCave;
+				Failures.Test.AddInfo(FString::Printf(TEXT("%s cell (%d, %d) heading %d%s: the arrival's nearest voxel is not cave air"), Label, Cell.Cell.X, Cell.Cell.Y,
+					Cell.Site.Heading, Cell.Site.bThroughFloor ? TEXT(" through the floor") : TEXT(" at its centre")));
+			}
 			++OutByHeading[FMath::Clamp(Cell.Site.Heading, 0, 7)];
 			Deepest = FMath::Max(Deepest, Probe.DeepestDrop);
 			Failures.Expect(Probe.Probes > 0, FString::Printf(TEXT("%s cell (%d, %d): the floor probe looked at no point"), Label, Cell.Cell.X, Cell.Cell.Y));
@@ -1460,10 +1483,12 @@ bool FVoxelCaveEntranceFloorTest::RunTest(const FString& Parameters)
 	int32 Centre = 0;
 	TArray<int32> ByHeading;
 	int32 Pockets = 0;
+	int32 CentrePockets = 0;
+	int32 StartNotCave = 0;
 	int32 SideOpenings = 0;
-	const float Deepest = ProbeFloors(Failures, Context, Cells, TEXT("window"), Through, Centre, ByHeading, Pockets, SideOpenings);
-	AddInfo(FString::Printf(TEXT("[EntranceFloor] window cells=%d sites=%d through_floor=%d pockets=%d centre=%d deepest_drop=%.1f headings %s; candidates by reject: %s"),
-		Cells.Num(), Sites, Through, Pockets, Centre, Deepest, *DescribeHeadings(ByHeading), *DescribeRejects(Cells)));
+	const float Deepest = ProbeFloors(Failures, Context, Cells, TEXT("window"), Through, Centre, ByHeading, Pockets, CentrePockets, StartNotCave, SideOpenings);
+	AddInfo(FString::Printf(TEXT("[EntranceFloor] window cells=%d sites=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d start_not_cave=%d centre=%d deepest_drop=%.1f headings %s; candidates by reject: %s"),
+		Cells.Num(), Sites, Through, Pockets, Pockets - CentrePockets, CentrePockets, StartNotCave, Centre, Deepest, *DescribeHeadings(ByHeading), *DescribeRejects(Cells)));
 	if (Sites < MinSites)
 	{
 		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites));
@@ -1485,9 +1510,11 @@ bool FVoxelCaveEntranceFloorTest::RunTest(const FString& Parameters)
 		int32 SideCentre = 0;
 		TArray<int32> SideByHeading;
 		int32 SidePockets = 0;
-		const float SideDeepest = ProbeFloors(Failures, Sides, SideCells, TEXT("centre only"), SideThrough, SideCentre, SideByHeading, SidePockets, SideOpenings);
-		AddInfo(FString::Printf(TEXT("[EntranceFloor] centre_only cells=%d sites=%d through_floor=%d pockets=%d centre=%d deepest_drop=%.1f side_openings_over_drop=%d headings %s; candidates by reject: %s"),
-			SideCells.Num(), CountSites(SideCells), SideThrough, SidePockets, SideCentre, SideDeepest, SideOpenings, *DescribeHeadings(SideByHeading), *DescribeRejects(SideCells)));
+		int32 SideCentrePockets = 0;
+		int32 SideStartNotCave = 0;
+		const float SideDeepest = ProbeFloors(Failures, Sides, SideCells, TEXT("centre only"), SideThrough, SideCentre, SideByHeading, SidePockets, SideCentrePockets, SideStartNotCave, SideOpenings);
+		AddInfo(FString::Printf(TEXT("[EntranceFloor] centre_only cells=%d sites=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d start_not_cave=%d centre=%d deepest_drop=%.1f side_openings_over_drop=%d headings %s; candidates by reject: %s"),
+			SideCells.Num(), CountSites(SideCells), SideThrough, SidePockets, SidePockets - SideCentrePockets, SideCentrePockets, SideStartNotCave, SideCentre, SideDeepest, SideOpenings, *DescribeHeadings(SideByHeading), *DescribeRejects(SideCells)));
 		TestTrue(TEXT("centre only: not vacuous"), CountSites(SideCells) >= MinSites);
 		for (const FCellRef& Cell : SideCells)
 		{
@@ -1504,9 +1531,11 @@ bool FVoxelCaveEntranceFloorTest::RunTest(const FString& Parameters)
 		int32 ReliefCentre = 0;
 		TArray<int32> ReliefByHeading;
 		int32 ReliefPockets = 0;
-		const float ReliefDeepest = ProbeFloors(Failures, ReliefContext, ReliefCells, TEXT("relief"), ReliefThrough, ReliefCentre, ReliefByHeading, ReliefPockets, SideOpenings);
-		AddInfo(FString::Printf(TEXT("[EntranceFloor] relief cells=%d sites=%d through_floor=%d pockets=%d centre=%d deepest_drop=%.1f headings %s; candidates by reject: %s"),
-			ReliefCells.Num(), CountSites(ReliefCells), ReliefThrough, ReliefPockets, ReliefCentre, ReliefDeepest, *DescribeHeadings(ReliefByHeading), *DescribeRejects(ReliefCells)));
+		int32 ReliefCentrePockets = 0;
+		int32 ReliefStartNotCave = 0;
+		const float ReliefDeepest = ProbeFloors(Failures, ReliefContext, ReliefCells, TEXT("relief"), ReliefThrough, ReliefCentre, ReliefByHeading, ReliefPockets, ReliefCentrePockets, ReliefStartNotCave, SideOpenings);
+		AddInfo(FString::Printf(TEXT("[EntranceFloor] relief cells=%d sites=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d start_not_cave=%d centre=%d deepest_drop=%.1f headings %s; candidates by reject: %s"),
+			ReliefCells.Num(), CountSites(ReliefCells), ReliefThrough, ReliefPockets, ReliefPockets - ReliefCentrePockets, ReliefCentrePockets, ReliefStartNotCave, ReliefCentre, ReliefDeepest, *DescribeHeadings(ReliefByHeading), *DescribeRejects(ReliefCells)));
 		TestTrue(TEXT("relief: not vacuous"), CountSites(ReliefCells) >= MinSites);
 	}
 	TestEqual(TEXT("sites whose tube's floor breaks the drop"), Failures.Count, 0);
@@ -1913,295 +1942,316 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceReachesCaveTest,
 bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveEntranceCarveTestUtil;
-	FStoreWorld S(MakeEntranceWorld());
-	if (!S.Store.IsValid())
-	{
-		AddError(TEXT("the entrance world makes no store"));
-		return false;
-	}
-	const TArray<FCellRef> Cells = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
-	StoreAll(*S.Store, Cells);
-	const FSiteList Sites = FirstSites(Cells, Cells.Num());
-	if (Sites.Num() < MinSites)
-	{
-		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites.Num()));
-		return false;
-	}
-	const FGrid Grid(S.Config());
 	FFailures Failures(*this);
-	int32 Open = 0;
-	int32 StepSolid = 0;
-	int32 StepNearestSolid = 0;
-	int32 StepFieldSolid = 0;
-	int32 StepAsked = 0;
-	int32 CaveWithout = 0;
-	int32 CaveWithinRadius = 0;
-	// The fill of the air the tube joins: its cap, and the sites by how much cave air beyond the tube they join
-	constexpr int32 FillCap = 4000;
-	int32 JoinedUnder50 = 0;
-	int32 JoinedUnder200 = 0;
-	int32 JoinedCapped = 0;
-	int64 JoinedTotal = 0;
-	TArray<FString> SmallJoins;
-	// The tunnels through the floor, and those of them into a pocket (no cave air beyond R + 2V of the axis)
-	int32 ThroughFloor = 0;
-	TArray<FString> Pockets;
-	constexpr int32 Batch = 24;
-	for (int32 First = 0; First < Sites.Num(); First += Batch)
+	// One window of a world: every site's arrival is cave air, and its tube joins cave air beyond R + 2V of its axis or is
+	// a pocket, counted and logged whichever way it arrived; the pockets stay under 5 % of the window's sites
+	auto RunWindow = [this, &Failures](FStoreWorld& S, const TCHAR* Window, const FIntPoint& Min, int32 NX, int32 NY) -> bool
 	{
-		const int32 Last = FMath::Min(First + Batch, Sites.Num());
-		TSet<FIntVector> Set;
-		for (int32 Index = First; Index < Last; ++Index)
+		if (!S.Store.IsValid())
 		{
-			const FVoxelCaveEntranceSite& Site = *Sites[Index];
-			const FIntVector Nearest = Grid.Nearest(Site.Arrival);
-			for (int32 Neighbour = 0; Neighbour < 27; ++Neighbour)
-			{
-				Set.Add(Grid.ChunkOfVoxel(Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1)));
-			}
-			AddCornerChunks(Grid, Site.Arrival, Set);
-			AddCornerChunks(Grid, Site.bThroughFloor ? Site.Points.Last() : Site.Points[Site.Points.Num() - 2], Set);
+			AddError(FString::Printf(TEXT("%s: the entrance world makes no store"), Window));
+			return false;
 		}
-		FChunks With;
-		FChunks Without;
-		GeneratePairs(S, S.Store, S.Context, Set.Array(), With, Without);
-		for (int32 Index = First; Index < Last; ++Index)
+		const TArray<FCellRef> Cells = ComputeWindow(S.Context, Min, NX, NY);
+		StoreAll(*S.Store, Cells);
+		const FSiteList Sites = FirstSites(Cells, Cells.Num());
+		if (Sites.Num() < MinSites)
 		{
-			const FVoxelCaveEntranceSite& Site = *Sites[Index];
-			const FString Label = FString::Printf(TEXT("site of cell (%d, %d)"), Site.Cell.X, Site.Cell.Y);
-			// The arrival's 8 corners with the store: the nearest voxel is one of them (the tube's own air; the fill below is
-			// what shows the tube opens into more than itself)
-			const FIntVector Base = Grid.Floor(Site.Arrival);
-			bool bAirWith = false;
-			for (int32 Corner = 0; Corner < 8; ++Corner)
+			AddError(FString::Printf(TEXT("%s: vacuous: %d sites in the window"), Window, Sites.Num()));
+			return false;
+		}
+		const FGrid Grid(S.Config());
+		int32 Open = 0;
+		int32 StepSolid = 0;
+		int32 StepNearestSolid = 0;
+		int32 StepFieldSolid = 0;
+		int32 StepAsked = 0;
+		int32 CaveWithout = 0;
+		int32 CaveWithinRadius = 0;
+		// The fill of the air the tube joins: its cap, and the sites by how much cave air beyond the tube they join
+		constexpr int32 FillCap = 4000;
+		int32 JoinedUnder50 = 0;
+		int32 JoinedUnder200 = 0;
+		int32 JoinedCapped = 0;
+		int64 JoinedTotal = 0;
+		TArray<FString> SmallJoins;
+		// The tunnels through the floor, and the pockets of each kind (no cave air beyond R + 2V of the axis) by the chunk fill
+		// below and by FVoxelCaveEntrances::IsPocket
+		int32 ThroughFloor = 0;
+		int32 PocketsThrough = 0;
+		int32 PocketsCentre = 0;
+		int32 IsPocketThrough = 0;
+		int32 IsPocketCentre = 0;
+		TArray<FString> Pockets;
+		constexpr int32 Batch = 24;
+		for (int32 First = 0; First < Sites.Num(); First += Batch)
+		{
+			const int32 Last = FMath::Min(First + Batch, Sites.Num());
+			TSet<FIntVector> Set;
+			for (int32 Index = First; Index < Last; ++Index)
 			{
-				bAirWith |= !VoxelAt(With, Grid, Base + FIntVector(Corner & 1, (Corner >> 1) & 1, (Corner >> 2) & 1))->IsSolid();
-			}
-			// Without it, cave air in the arrival's neighbourhood: its nearest voxel and the 26 about it, air carrying the
-			// underground flag (open air over a shallow arrival is not a cave)
-			const FIntVector Nearest = Grid.Nearest(Site.Arrival);
-			bool bAirWithout = false;
-			for (int32 Neighbour = 0; Neighbour < 27; ++Neighbour)
-			{
-				const FVoxelData* Voxel = VoxelAt(Without, Grid, Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1));
-				bAirWithout |= !Voxel->IsSolid() && Voxel->HasUndergroundFlag();
-			}
-			Open += bAirWith ? 1 : 0;
-			CaveWithout += bAirWithout ? 1 : 0;
-			// Through the floor the arrival is the opening's point: rock without the caves and air with them, by the reader
-			if (Site.bThroughFloor)
-			{
-				++ThroughFloor;
-				const bool bReaderAir = !FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, S.Context.Caves,
-					S.Context.Water, S.Context.bEnableBiomes).IsSolid();
-				const bool bReaderRock = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, nullptr,
-					S.Context.Water, S.Context.bEnableBiomes).IsSolid();
-				Failures.Expect(bReaderAir && bReaderRock, FString::Printf(TEXT("%s: the opening (%.0f, %.0f, %.0f) is not cave by the reader (air with the caves %d, rock without %d)"),
-					*Label, Site.Arrival.X, Site.Arrival.Y, Site.Arrival.Z, bReaderAir ? 1 : 0, bReaderRock ? 1 : 0));
-			}
-			Failures.Expect(bAirWith, FString::Printf(TEXT("%s: the arrival (%.0f, %.0f, %.0f) is closed in its chunk"), *Label, Site.Arrival.X, Site.Arrival.Y, Site.Arrival.Z));
-
-			// With it, the air the tube joins: a 6-connected fill over the air of the arrival's chunk and the chunks that touch
-			// it, from the air voxel nearest the arrival, through the tube (within R + 2V of the axis) and cave air (the
-			// underground flag; open air outside the tube is not passed, so the fill cannot leave by the mouth). The tube opens
-			// into a cave when the fill reaches air farther than R + 2V from every segment of the axis.
-			if (bAirWith)
-			{
-				const double Tube = S.R() + 2.0 * S.V();
-				const FIntVector ArrivalChunk = Grid.ChunkOfVoxel(Nearest);
-				FChunks Extra;
-				FChunks Unused;
-				auto FillVoxel = [&](const FIntVector& Global) -> const FVoxelData*
-				{
-					const FIntVector Chunk = Grid.ChunkOfVoxel(Global);
-					const FIntVector Off = Chunk - ArrivalChunk;
-					if (FMath::Abs(Off.X) > 1 || FMath::Abs(Off.Y) > 1 || FMath::Abs(Off.Z) > 1)
-					{
-						return nullptr;
-					}
-					if (const FVoxelData* Voxel = VoxelAt(With, Grid, Global))
-					{
-						return Voxel;
-					}
-					if (!Extra.Contains(Chunk))
-					{
-						GeneratePairs(S, S.Store, S.Context, { Chunk }, Extra, Unused, TFunction<void(FVoxelNoiseGenerationRequest&)>(), false);
-					}
-					return VoxelAt(Extra, Grid, Global);
-				};
-				auto FromAxis = [&](const FIntVector& Global)
-				{
-					const FVector P = Grid.Origin + FVector(Global) * Grid.VoxelSize;
-					double Best = TNumericLimits<double>::Max();
-					for (int32 Point = 0; Point + 1 < Site.Points.Num(); ++Point)
-					{
-						Best = FMath::Min(Best, SegmentDistance3D(P, Site.Points[Point], Site.Points[Point + 1]));
-					}
-					return Best;
-				};
-				FIntVector Start = Nearest;
-				double StartDistance = -1.0;
+				const FVoxelCaveEntranceSite& Site = *Sites[Index];
+				const FIntVector Nearest = Grid.Nearest(Site.Arrival);
 				for (int32 Neighbour = 0; Neighbour < 27; ++Neighbour)
 				{
-					const FIntVector Global = Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1);
-					const FVoxelData* Voxel = FillVoxel(Global);
-					const double Distance = FVector::Dist(Grid.Origin + FVector(Global) * Grid.VoxelSize, Site.Arrival);
-					if (Voxel && !Voxel->IsSolid() && (StartDistance < 0.0 || Distance < StartDistance))
-					{
-						Start = Global;
-						StartDistance = Distance;
-					}
+					Set.Add(Grid.ChunkOfVoxel(Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1)));
 				}
-				TArray<FIntVector> Queue;
-				TSet<FIntVector> Seen;
-				Queue.Add(Start);
-				Seen.Add(Start);
-				int32 Beyond = 0;
-				int32 BeyondWall = 0;
-				bool bCapped = false;
-				static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
-				for (int32 Head = 0; Head < Queue.Num(); ++Head)
-				{
-					if (Queue.Num() >= FillCap)
-					{
-						bCapped = true;
-						break;
-					}
-					const FIntVector Current = Queue[Head];
-					for (const FIntVector& Step : Steps)
-					{
-						const FIntVector Next = Current + Step;
-						if (Seen.Contains(Next))
-						{
-							continue;
-						}
-						const FVoxelData* Voxel = FillVoxel(Next);
-						if (!Voxel || Voxel->IsSolid())
-						{
-							continue;
-						}
-						const double Distance = FromAxis(Next);
-						const bool bOutside = Distance > Tube;
-						if (bOutside && !Voxel->HasUndergroundFlag())
-						{
-							continue;
-						}
-						Seen.Add(Next);
-						Queue.Add(Next);
-						Beyond += bOutside ? 1 : 0;
-						BeyondWall += Distance > S.R() + S.V() && Voxel->HasUndergroundFlag() ? 1 : 0;
-					}
-				}
-				JoinedUnder50 += Beyond < 50 ? 1 : 0;
-				JoinedUnder200 += Beyond < 200 ? 1 : 0;
-				JoinedCapped += bCapped ? 1 : 0;
-				JoinedTotal += Beyond;
-				if (Beyond < 50)
-				{
-					SmallJoins.Add(FString::Printf(TEXT("cell (%d, %d) mouth (%.0f, %.0f, %.0f): %d voxels of cave air beyond the tube (fill %d%s)"),
-						Site.Cell.X, Site.Cell.Y, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z, Beyond, Queue.Num(), bCapped ? TEXT(", capped") : TEXT("")));
-				}
-				if (Beyond == 0 && Site.bThroughFloor)
-				{
-					// A pocket: counted, not failed (the header comment says why)
-					Pockets.Add(FString::Printf(TEXT("cell (%d, %d) mouth (%.0f, %.0f, %.0f)"), Site.Cell.X, Site.Cell.Y, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z));
-				}
-				else if (Beyond == 0)
-				{
-					Failures.Add(FString::Printf(TEXT("%s (mouth %.0f, %.0f, %.0f, heading %d, %d points): with the store the tube's air joins no cave air beyond R + 2V of its axis (fill %d voxels from the arrival, %d of cave air beyond R + V)"),
-						*Label, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z, Site.Heading, Site.Points.Num(), Queue.Num(), BeyondWall));
-				}
+				AddCornerChunks(Grid, Site.Arrival, Set);
+				AddCornerChunks(Grid, Site.bThroughFloor ? Site.Points.Last() : Site.Points[Site.Points.Num() - 2], Set);
 			}
-			if (!bAirWithout)
+			FChunks With;
+			FChunks Without;
+			GeneratePairs(S, S.Store, S.Context, Set.Array(), With, Without);
+			for (int32 Index = First; Index < Last; ++Index)
 			{
-				// What the rule saw at the arrival, and how far the nearest air of the chunk without the store lies
-				const FVoxelData Point = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, S.Context.Caves,
-					S.Context.Water, S.Context.bEnableBiomes);
-				const FVoxelData Rock = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, nullptr,
-					S.Context.Water, S.Context.bEnableBiomes);
-				FChunks Wide;
-				FChunks Unused;
-				TSet<FIntVector> WideSet;
-				for (int32 Neighbour = 0; Neighbour < 729; ++Neighbour)
-				{
-					WideSet.Add(Grid.ChunkOfVoxel(Nearest + FIntVector(Neighbour % 9 - 4, (Neighbour / 9) % 9 - 4, Neighbour / 81 - 4)));
-				}
-				GeneratePairs(S, S.Store, S.Context, WideSet.Array(), Unused, Wide);
-				// The arrival on a cave's wall (the rule read air at the point, the grid holds rock about it): the tunnel reaches
-				// the cave when the cave's air in the chunk lies within the tube's radius of the arrival
-				double Air = -1.0;
-				for (int32 Neighbour = 0; Neighbour < 729; ++Neighbour)
-				{
-					const FIntVector Global = Nearest + FIntVector(Neighbour % 9 - 4, (Neighbour / 9) % 9 - 4, Neighbour / 81 - 4);
-					const double Distance = FVector::Dist(Grid.Origin + FVector(Global) * Grid.VoxelSize, Site.Arrival);
-					const FVoxelData* Voxel = VoxelAt(Wide, Grid, Global);
-					if (!Voxel->IsSolid() && Voxel->HasUndergroundFlag() && (Air < 0.0 || Distance < Air))
-					{
-						Air = Distance;
-					}
-				}
-				if (Air >= 0.0 && Air <= S.R())
-				{
-					++CaveWithinRadius;
-				}
-				else
-				{
-					Failures.Add(FString::Printf(TEXT("%s: without the store no cave air within the tube's radius of the arrival (the point's density with the caves %d, without %d; the nearest air within 4 voxels %.0f away, -1 none)"),
-						*Label, Point.Density, Rock.Density, Air));
-				}
-				AddInfo(FString::Printf(TEXT("ReachesCave: %s: the arrival on the cave's wall (the point's density with the caves %d, without %d); the cave's nearest air in the chunk %.0f from it, the tube's radius %.0f"),
-					*Label, Point.Density, Rock.Density, Air, S.R()));
-			}
-			// The step before the arrival, where the walk was still in rock (the lifted mouth is no step): through the floor the
-			// last step, over the opening, where the walk found rock with the caves (a step in the open is not asked). The rule
-			// reads the step's point; the chunk holds the grid about it, and a step within a voxel of the cave's wall can have
-			// air at its nearest voxel: the chunk holds rock there when one of its 8 corners is solid. The nearest voxel and the
-			// corners' densities interpolated at the step are counted too.
-			const bool bStepAsked = Site.bThroughFloor
-				? FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Points.Last(), S.V(), S.Context.Noise, nullptr, S.Context.Caves,
-					S.Context.Water, S.Context.bEnableBiomes).IsSolid()
-				: Site.Points.Num() > 2;
-			if (bStepAsked)
-			{
-				++StepAsked;
-				const FVector Step = Site.bThroughFloor ? Site.Points.Last() : Site.Points[Site.Points.Num() - 2];
-				const FIntVector StepBase = Grid.Floor(Step);
-				const FVector Fraction = (Step - Grid.Origin) / Grid.VoxelSize - FVector(StepBase);
-				double Field = 0.0;
-				bool bRock = false;
+				const FVoxelCaveEntranceSite& Site = *Sites[Index];
+				const FString Label = FString::Printf(TEXT("%s: site of cell (%d, %d)"), Window, Site.Cell.X, Site.Cell.Y);
+				// The arrival's 8 corners with the store: the nearest voxel is one of them (the tube's own air; the fill below is
+				// what shows the tube opens into more than itself)
+				const FIntVector Base = Grid.Floor(Site.Arrival);
+				bool bAirWith = false;
 				for (int32 Corner = 0; Corner < 8; ++Corner)
 				{
-					const FIntVector Offset(Corner & 1, (Corner >> 1) & 1, (Corner >> 2) & 1);
-					const FVoxelData& Voxel = *VoxelAt(Without, Grid, StepBase + Offset);
-					const double Weight = (Offset.X ? Fraction.X : 1.0 - Fraction.X) * (Offset.Y ? Fraction.Y : 1.0 - Fraction.Y) * (Offset.Z ? Fraction.Z : 1.0 - Fraction.Z);
-					Field += Weight * Voxel.Density;
-					bRock |= Voxel.IsSolid();
+					bAirWith |= !VoxelAt(With, Grid, Base + FIntVector(Corner & 1, (Corner >> 1) & 1, (Corner >> 2) & 1))->IsSolid();
 				}
-				StepNearestSolid += VoxelAt(Without, Grid, Grid.Nearest(Step))->IsSolid() ? 1 : 0;
-				StepFieldSolid += Field >= VOXEL_SURFACE_THRESHOLD ? 1 : 0;
-				StepSolid += bRock ? 1 : 0;
-				if (!bRock)
+				// Without it, cave air in the arrival's neighbourhood: its nearest voxel and the 26 about it, air carrying the
+				// underground flag (open air over a shallow arrival is not a cave)
+				const FIntVector Nearest = Grid.Nearest(Site.Arrival);
+				bool bAirWithout = false;
+				for (int32 Neighbour = 0; Neighbour < 27; ++Neighbour)
 				{
-					const FVoxelData Point = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Step, S.V(), S.Context.Noise, nullptr, S.Context.Caves,
+					const FVoxelData* Voxel = VoxelAt(Without, Grid, Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1));
+					bAirWithout |= !Voxel->IsSolid() && Voxel->HasUndergroundFlag();
+				}
+				Open += bAirWith ? 1 : 0;
+				CaveWithout += bAirWithout ? 1 : 0;
+				// Through the floor the arrival is the opening's point: rock without the caves and air with them, by the reader
+				if (FVoxelCaveEntrances::IsPocket(S.Context, Site))
+				{
+					(Site.bThroughFloor ? IsPocketThrough : IsPocketCentre) += 1;
+				}
+				if (Site.bThroughFloor)
+				{
+					++ThroughFloor;
+					const bool bReaderAir = !FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, S.Context.Caves,
+						S.Context.Water, S.Context.bEnableBiomes).IsSolid();
+					const bool bReaderRock = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, nullptr,
+						S.Context.Water, S.Context.bEnableBiomes).IsSolid();
+					Failures.Expect(bReaderAir && bReaderRock, FString::Printf(TEXT("%s: the opening (%.0f, %.0f, %.0f) is not cave by the reader (air with the caves %d, rock without %d)"),
+						*Label, Site.Arrival.X, Site.Arrival.Y, Site.Arrival.Z, bReaderAir ? 1 : 0, bReaderRock ? 1 : 0));
+				}
+				Failures.Expect(bAirWith, FString::Printf(TEXT("%s: the arrival (%.0f, %.0f, %.0f) is closed in its chunk"), *Label, Site.Arrival.X, Site.Arrival.Y, Site.Arrival.Z));
+
+				// With it, the air the tube joins: a 6-connected fill over the air of the arrival's chunk and the chunks that touch
+				// it, from the air voxel nearest the arrival, through the tube (within R + 2V of the axis) and cave air (the
+				// underground flag; open air outside the tube is not passed, so the fill cannot leave by the mouth). The tube opens
+				// into a cave when the fill reaches air farther than R + 2V from every segment of the axis.
+				if (bAirWith)
+				{
+					const double Tube = S.R() + 2.0 * S.V();
+					const FIntVector ArrivalChunk = Grid.ChunkOfVoxel(Nearest);
+					FChunks Extra;
+					FChunks Unused;
+					auto FillVoxel = [&](const FIntVector& Global) -> const FVoxelData*
+					{
+						const FIntVector Chunk = Grid.ChunkOfVoxel(Global);
+						const FIntVector Off = Chunk - ArrivalChunk;
+						if (FMath::Abs(Off.X) > 1 || FMath::Abs(Off.Y) > 1 || FMath::Abs(Off.Z) > 1)
+						{
+							return nullptr;
+						}
+						if (const FVoxelData* Voxel = VoxelAt(With, Grid, Global))
+						{
+							return Voxel;
+						}
+						if (!Extra.Contains(Chunk))
+						{
+							GeneratePairs(S, S.Store, S.Context, { Chunk }, Extra, Unused, TFunction<void(FVoxelNoiseGenerationRequest&)>(), false);
+						}
+						return VoxelAt(Extra, Grid, Global);
+					};
+					auto FromAxis = [&](const FIntVector& Global)
+					{
+						const FVector P = Grid.Origin + FVector(Global) * Grid.VoxelSize;
+						double Best = TNumericLimits<double>::Max();
+						for (int32 Point = 0; Point + 1 < Site.Points.Num(); ++Point)
+						{
+							Best = FMath::Min(Best, SegmentDistance3D(P, Site.Points[Point], Site.Points[Point + 1]));
+						}
+						return Best;
+					};
+					FIntVector Start = Nearest;
+					double StartDistance = -1.0;
+					for (int32 Neighbour = 0; Neighbour < 27; ++Neighbour)
+					{
+						const FIntVector Global = Nearest + FIntVector(Neighbour % 3 - 1, (Neighbour / 3) % 3 - 1, Neighbour / 9 - 1);
+						const FVoxelData* Voxel = FillVoxel(Global);
+						const double Distance = FVector::Dist(Grid.Origin + FVector(Global) * Grid.VoxelSize, Site.Arrival);
+						if (Voxel && !Voxel->IsSolid() && (StartDistance < 0.0 || Distance < StartDistance))
+						{
+							Start = Global;
+							StartDistance = Distance;
+						}
+					}
+					TArray<FIntVector> Queue;
+					TSet<FIntVector> Seen;
+					Queue.Add(Start);
+					Seen.Add(Start);
+					int32 Beyond = 0;
+					int32 BeyondWall = 0;
+					bool bCapped = false;
+					static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
+					for (int32 Head = 0; Head < Queue.Num(); ++Head)
+					{
+						if (Queue.Num() >= FillCap)
+						{
+							bCapped = true;
+							break;
+						}
+						const FIntVector Current = Queue[Head];
+						for (const FIntVector& Step : Steps)
+						{
+							const FIntVector Next = Current + Step;
+							if (Seen.Contains(Next))
+							{
+								continue;
+							}
+							const FVoxelData* Voxel = FillVoxel(Next);
+							if (!Voxel || Voxel->IsSolid())
+							{
+								continue;
+							}
+							const double Distance = FromAxis(Next);
+							const bool bOutside = Distance > Tube;
+							if (bOutside && !Voxel->HasUndergroundFlag())
+							{
+								continue;
+							}
+							Seen.Add(Next);
+							Queue.Add(Next);
+							Beyond += bOutside ? 1 : 0;
+							BeyondWall += Distance > S.R() + S.V() && Voxel->HasUndergroundFlag() ? 1 : 0;
+						}
+					}
+					JoinedUnder50 += Beyond < 50 ? 1 : 0;
+					JoinedUnder200 += Beyond < 200 ? 1 : 0;
+					JoinedCapped += bCapped ? 1 : 0;
+					JoinedTotal += Beyond;
+					if (Beyond < 50)
+					{
+						SmallJoins.Add(FString::Printf(TEXT("cell (%d, %d) mouth (%.0f, %.0f, %.0f): %d voxels of cave air beyond the tube (fill %d%s)"),
+							Site.Cell.X, Site.Cell.Y, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z, Beyond, Queue.Num(), bCapped ? TEXT(", capped") : TEXT("")));
+					}
+					if (Beyond == 0)
+					{
+						// A pocket, whichever way the tunnel arrived: counted, not failed (the header comment says why)
+						(Site.bThroughFloor ? PocketsThrough : PocketsCentre) += 1;
+						Pockets.Add(FString::Printf(TEXT("cell (%d, %d) mouth (%.0f, %.0f, %.0f) %s heading %d (fill %d voxels, %d of cave air beyond R + V)"),
+							Site.Cell.X, Site.Cell.Y, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z, Site.bThroughFloor ? TEXT("through the floor") : TEXT("at its centre"),
+							Site.Heading, Queue.Num(), BeyondWall));
+					}
+				}
+				if (!bAirWithout)
+				{
+					// What the rule saw at the arrival, and how far the nearest air of the chunk without the store lies
+					const FVoxelData Point = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, S.Context.Caves,
 						S.Context.Water, S.Context.bEnableBiomes);
-					Failures.Add(FString::Printf(TEXT("%s: without the store the step before the arrival has no rock on its corners (field %.1f; the point itself %d)"),
-						*Label, Field, Point.Density));
+					const FVoxelData Rock = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Arrival, S.V(), S.Context.Noise, nullptr, nullptr,
+						S.Context.Water, S.Context.bEnableBiomes);
+					FChunks Wide;
+					FChunks Unused;
+					TSet<FIntVector> WideSet;
+					for (int32 Neighbour = 0; Neighbour < 729; ++Neighbour)
+					{
+						WideSet.Add(Grid.ChunkOfVoxel(Nearest + FIntVector(Neighbour % 9 - 4, (Neighbour / 9) % 9 - 4, Neighbour / 81 - 4)));
+					}
+					GeneratePairs(S, S.Store, S.Context, WideSet.Array(), Unused, Wide);
+					// The arrival on a cave's wall (the rule read air at the point, the grid holds rock about it): the tunnel reaches
+					// the cave when the cave's air in the chunk lies within the tube's radius of the arrival
+					double Air = -1.0;
+					for (int32 Neighbour = 0; Neighbour < 729; ++Neighbour)
+					{
+						const FIntVector Global = Nearest + FIntVector(Neighbour % 9 - 4, (Neighbour / 9) % 9 - 4, Neighbour / 81 - 4);
+						const double Distance = FVector::Dist(Grid.Origin + FVector(Global) * Grid.VoxelSize, Site.Arrival);
+						const FVoxelData* Voxel = VoxelAt(Wide, Grid, Global);
+						if (!Voxel->IsSolid() && Voxel->HasUndergroundFlag() && (Air < 0.0 || Distance < Air))
+						{
+							Air = Distance;
+						}
+					}
+					if (Air >= 0.0 && Air <= S.R())
+					{
+						++CaveWithinRadius;
+					}
+					else
+					{
+						Failures.Add(FString::Printf(TEXT("%s: without the store no cave air within the tube's radius of the arrival (the point's density with the caves %d, without %d; the nearest air within 4 voxels %.0f away, -1 none)"),
+							*Label, Point.Density, Rock.Density, Air));
+					}
+					AddInfo(FString::Printf(TEXT("ReachesCave: %s: the arrival on the cave's wall (the point's density with the caves %d, without %d); the cave's nearest air in the chunk %.0f from it, the tube's radius %.0f"),
+						*Label, Point.Density, Rock.Density, Air, S.R()));
+				}
+				// The step before the arrival, where the walk was still in rock (the lifted mouth is no step): through the floor the
+				// last step, over the opening, where the walk found rock with the caves (a step in the open is not asked). The rule
+				// reads the step's point; the chunk holds the grid about it, and a step within a voxel of the cave's wall can have
+				// air at its nearest voxel: the chunk holds rock there when one of its 8 corners is solid. The nearest voxel and the
+				// corners' densities interpolated at the step are counted too.
+				const bool bStepAsked = Site.bThroughFloor
+					? FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Site.Points.Last(), S.V(), S.Context.Noise, nullptr, S.Context.Caves,
+						S.Context.Water, S.Context.bEnableBiomes).IsSolid()
+					: Site.Points.Num() > 2;
+				if (bStepAsked)
+				{
+					++StepAsked;
+					const FVector Step = Site.bThroughFloor ? Site.Points.Last() : Site.Points[Site.Points.Num() - 2];
+					const FIntVector StepBase = Grid.Floor(Step);
+					const FVector Fraction = (Step - Grid.Origin) / Grid.VoxelSize - FVector(StepBase);
+					double Field = 0.0;
+					bool bRock = false;
+					for (int32 Corner = 0; Corner < 8; ++Corner)
+					{
+						const FIntVector Offset(Corner & 1, (Corner >> 1) & 1, (Corner >> 2) & 1);
+						const FVoxelData& Voxel = *VoxelAt(Without, Grid, StepBase + Offset);
+						const double Weight = (Offset.X ? Fraction.X : 1.0 - Fraction.X) * (Offset.Y ? Fraction.Y : 1.0 - Fraction.Y) * (Offset.Z ? Fraction.Z : 1.0 - Fraction.Z);
+						Field += Weight * Voxel.Density;
+						bRock |= Voxel.IsSolid();
+					}
+					StepNearestSolid += VoxelAt(Without, Grid, Grid.Nearest(Step))->IsSolid() ? 1 : 0;
+					StepFieldSolid += Field >= VOXEL_SURFACE_THRESHOLD ? 1 : 0;
+					StepSolid += bRock ? 1 : 0;
+					if (!bRock)
+					{
+						const FVoxelData Point = FVoxelSurfaceQuery::GenerateVoxelAt(*S.Context.WorldMode, Step, S.V(), S.Context.Noise, nullptr, S.Context.Caves,
+							S.Context.Water, S.Context.bEnableBiomes);
+						Failures.Add(FString::Printf(TEXT("%s: without the store the step before the arrival has no rock on its corners (field %.1f; the point itself %d)"),
+							*Label, Field, Point.Density));
+					}
 				}
 			}
 		}
-	}
-	AddInfo(FString::Printf(TEXT("ReachesCave: %d sites; arrival open with the store %d; air in the arrival's neighbourhood without it %d (and %d more within the tube's radius); the step before the arrival without it: rock on its corners %d, its nearest voxel solid %d, its interpolated field solid %d, of %d"),
-		Sites.Num(), Open, CaveWithout, CaveWithinRadius, StepSolid, StepNearestSolid, StepFieldSolid, StepAsked));
-	AddInfo(FString::Printf(TEXT("ReachesCave: cave air the tube joins beyond R + 2V of its axis (a fill capped at %d voxels): under 50 voxels at %d sites, under 200 at %d, the cap reached at %d, of %d; %lld voxels in all"),
-		FillCap, JoinedUnder50, JoinedUnder200, JoinedCapped, Sites.Num(), JoinedTotal));
-	for (const FString& Small : SmallJoins)
-	{
-		AddInfo(FString::Printf(TEXT("ReachesCave: a small join: %s"), *Small));
-	}
-	AddInfo(FString::Printf(TEXT("[EntrancePockets] window through_floor=%d pockets=%d share=%.1f%%%s%s"), ThroughFloor, Pockets.Num(),
-		ThroughFloor > 0 ? 100.0 * Pockets.Num() / ThroughFloor : 0.0, Pockets.IsEmpty() ? TEXT("") : TEXT(": "), *FString::Join(Pockets, TEXT("; "))));
+		AddInfo(FString::Printf(TEXT("ReachesCave %s: %d sites; arrival open with the store %d; air in the arrival's neighbourhood without it %d (and %d more within the tube's radius); the step before the arrival without it: rock on its corners %d, its nearest voxel solid %d, its interpolated field solid %d, of %d"),
+			Window, Sites.Num(), Open, CaveWithout, CaveWithinRadius, StepSolid, StepNearestSolid, StepFieldSolid, StepAsked));
+		AddInfo(FString::Printf(TEXT("ReachesCave %s: cave air the tube joins beyond R + 2V of its axis (a fill capped at %d voxels): under 50 voxels at %d sites, under 200 at %d, the cap reached at %d, of %d; %lld voxels in all"),
+			Window, FillCap, JoinedUnder50, JoinedUnder200, JoinedCapped, Sites.Num(), JoinedTotal));
+		for (const FString& Small : SmallJoins)
+		{
+			AddInfo(FString::Printf(TEXT("ReachesCave %s: a small join: %s"), Window, *Small));
+		}
+		const int32 Centre = Sites.Num() - ThroughFloor;
+		const int32 PocketsAll = PocketsThrough + PocketsCentre;
+		AddInfo(FString::Printf(TEXT("[EntrancePockets] %s sites=%d centre=%d through_floor=%d pockets=%d pockets_through_floor=%d pockets_centre=%d share=%.1f%% is_pocket_through_floor=%d is_pocket_centre=%d%s%s"),
+			Window, Sites.Num(), Centre, ThroughFloor, PocketsAll, PocketsThrough, PocketsCentre, 100.0 * PocketsAll / Sites.Num(), IsPocketThrough, IsPocketCentre,
+			Pockets.IsEmpty() ? TEXT("") : TEXT(": "), *FString::Join(Pockets, TEXT("; "))));
+		TestTrue(FString::Printf(TEXT("%s: pockets of either kind (%d) are under 5 %% of the window's %d sites"), Window, PocketsAll, Sites.Num()),
+			PocketsAll * 20 < Sites.Num());
+		return true;
+	};
+	FStoreWorld Main(MakeEntranceWorld());
+	const bool bMain = RunWindow(Main, TEXT("window"), WindowMin, WindowCells, WindowCells);
+	FStoreWorld Relief(MakeEntranceReliefWorld());
+	const bool bRelief = RunWindow(Relief, TEXT("relief"), FIntPoint(-5, -5), 10, 10);
 	TestEqual(TEXT("sites whose tunnel does not reach its cave in the chunks"), Failures.Count, 0);
-	return true;
+	return bMain && bRelief;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceDryTest,

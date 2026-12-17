@@ -999,7 +999,7 @@ FVoxelCaveEntranceShallowProbe FVoxelCaveEntrances::ProbeShallowSteps(const FVox
 
 bool FVoxelCaveEntrances::IsPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site)
 {
-	if (!Site.bThroughFloor || Site.Points.Num() == 0)
+	if (Site.Points.Num() == 0)
 	{
 		return false;
 	}
@@ -1013,7 +1013,8 @@ bool FVoxelCaveEntrances::IsPocket(const FVoxelCaveEntranceContext& Context, con
 	const double Tube = 0.5 * Context.Settings.Width + 2.0 * V;
 	const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
 	static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
-	// On the voxel grid, from the arrival's nearest voxel (a through-floor arrival is a grid voxel itself)
+	// On the voxel grid, from the arrival's nearest voxel (a through-floor arrival is a grid voxel itself; a centre arrival
+	// is the step the walk read as cave air, its nearest voxel the one the fill starts from)
 	const FIntVector Start = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Site.Arrival);
 	TArray<FIntVector> Queue = { Start };
 	TSet<FIntVector> Seen = { Start };
