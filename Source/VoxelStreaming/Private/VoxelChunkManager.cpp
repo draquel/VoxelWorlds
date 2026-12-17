@@ -3809,8 +3809,8 @@ void UVoxelChunkManager::MakeCaveEntranceContext(const FIntPoint& Cell, const FV
 	Out.bEnableBiomes = Configuration->bEnableBiomes;
 	Out.Caves = Configuration->bEnableCaves ? Configuration->CaveConfiguration.Get() : nullptr;
 	Out.Settings = Settings.Sanitized(Configuration->VoxelSize);
-	// The voxel grid's Z origin is the configuration's, as GetGeneratedReliefTop passes it
-	Out.GridOriginZ = Configuration->WorldOrigin.Z;
+	// The voxel grid's origin is the configuration's: the rule reads the grid's voxels, and GetGeneratedReliefTop passes its Z
+	Out.GridOrigin = Configuration->WorldOrigin;
 	Out.FloorZ = WorldMode->GetWorldBounds().MinZ;
 
 	// The conditioning and the water over the cell's gather bounds, complete, through the world's whole height: every column

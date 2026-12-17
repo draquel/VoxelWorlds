@@ -2177,7 +2177,7 @@ namespace VoxelGenerationTestRequests
 
 	/**
 	 * A context for FVoxelCaveEntrances::ComputeCell from a world, as the chunk manager fills one: the world mode from the
-	 * factory, the world's noise, voxel size, biomes and caves, its sanitised entrance settings, its grid origin's Z and
+	 * factory, the world's noise, voxel size, biomes and caves, its sanitised entrance settings, its grid's origin and
 	 * its floor, with the conditioning and the water given.
 	 * @param World The world
 	 * @param Conditioning The conditioning the cells read
@@ -2196,7 +2196,7 @@ namespace VoxelGenerationTestRequests
 		Context.Settings = World.CaveConfiguration ? World.CaveConfiguration->Entrances.Sanitized(World.VoxelSize) : FVoxelCaveEntranceSettings();
 		Context.Conditioning = MoveTemp(Conditioning);
 		Context.Water = MoveTemp(Water);
-		Context.GridOriginZ = World.WorldOrigin.Z;
+		Context.GridOrigin = World.WorldOrigin;
 		Context.FloorZ = Mode->GetWorldBounds().MinZ;
 		return Context;
 	}
