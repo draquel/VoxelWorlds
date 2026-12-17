@@ -52,7 +52,7 @@ struct VOXELCORE_API FCaveLayerConfig
 	// ==================== Noise Parameters ====================
 
 	/** Base frequency of cave noise (lower = larger caves) */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cave Layer|Noise", meta = (ClampMin = "0.0001", ClampMax = "0.1"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cave Layer|Noise", meta = (ClampMin = "0.00001", ClampMax = "0.1"))
 	float Frequency = 0.005f;
 
 	/** Number of fBm octaves */
@@ -102,8 +102,8 @@ struct VOXELCORE_API FCaveLayerConfig
 	// ==================== Shape Control ====================
 
 	/**
-	 * Vertical scale factor for cave noise sampling.
-	 * Values < 1.0 create more horizontal caves, > 1.0 create more vertical caves.
+	 * Vertical scale factor for cave noise sampling: the noise is sampled at Z * VerticalScale (the altitude scaled so on a
+	 * planet). Values < 1.0 stretch the caves vertically (taller), > 1.0 flatten them (more horizontal).
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cave Layer|Shape", meta = (ClampMin = "0.1", ClampMax = "3.0"))
 	float VerticalScale = 0.5f;
