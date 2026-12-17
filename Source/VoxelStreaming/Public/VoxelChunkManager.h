@@ -2418,7 +2418,8 @@ public:
 			/**
 			 * A percentile of the kept times.
 			 * @param Share 0.5 for the median, 0.9 for the 90th percentile
-			 * @return The time at that share of the sorted kept times, ms; 0 with none
+			 * @return The time at that share of the sorted kept times by the nearest rank (the smallest kept time with at least
+			 *         that share of the kept times at or under it), ms; 0 with none
 			 */
 			double GetPercentile(double Share) const;
 		};

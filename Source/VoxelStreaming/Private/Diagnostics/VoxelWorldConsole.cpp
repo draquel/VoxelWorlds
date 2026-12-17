@@ -114,7 +114,9 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelStreamGenTimesReportCmd(
 	TEXT("voxel.Stream.GenTimes.Report"),
 	TEXT("voxel.Stream.GenTimes.Report [reset]: log, for every live chunk manager in a play world, the generation times voxel.Stream.GenTimes 1 ")
 	TEXT("recorded (dispatch to result), by generator (CPU, GPU) and depth class under the column's generated ground (above, 0-50, 50-100, 100-200, 200+ m): ")
-	TEXT("the count, the median, the 90th percentile and the greatest (the percentiles over the latest 4096 a class). reset empties the census after the report."),
+	TEXT("the count, the times kept, the median, the 90th percentile and the greatest (the percentiles over the times kept, the latest 4096 a class). ")
+	TEXT("Only results stored are recorded (a generation superseded, failed or whose chunk changed state is not), and recording asks the generated ")
+	TEXT("surface once per new column, which moves the water gather's statistics. reset empties the census after the report."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld*)
 	{
 		using FCensus = UVoxelChunkManager::FGenerationTimeCensus;
@@ -139,8 +141,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelStreamGenTimesReportCmd(
 					{
 						continue;
 					}
-					UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Stream.GenTimes.Report: %s %s: count %lld, median %.2f ms, p90 %.2f ms, max %.2f ms, min %.2f ms, mean %.2f ms"),
-						FCensus::GetGeneratorName(Generator), FCensus::GetDepthClassName(DepthClass), Bucket.Count, Bucket.GetPercentile(0.5),
+					UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.Stream.GenTimes.Report: %s %s: count %lld, %d kept, median %.2f ms, p90 %.2f ms, max %.2f ms, min %.2f ms, mean %.2f ms"),
+						FCensus::GetGeneratorName(Generator), FCensus::GetDepthClassName(DepthClass), Bucket.Count, Bucket.Samples.Num(), Bucket.GetPercentile(0.5),
 						Bucket.GetPercentile(0.9), Bucket.MaxMs, Bucket.MinMs, Bucket.TotalMs / Bucket.Count);
 				}
 			}

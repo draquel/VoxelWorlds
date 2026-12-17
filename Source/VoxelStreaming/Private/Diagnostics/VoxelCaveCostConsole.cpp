@@ -50,7 +50,13 @@ namespace VoxelCaveCostConsole
 			Options.DepthsM.Reset();
 			for (const FString& Part : Parts)
 			{
-				Options.DepthsM.Add(FCString::Atod(*Part));
+				// A depth that is not a number refuses the run (Atod would read it as 0, the ground's chunk)
+				const FString Trimmed = Part.TrimStartAndEnd();
+				if (!Trimmed.IsNumeric())
+				{
+					return false;
+				}
+				Options.DepthsM.Add(FCString::Atod(*Trimmed));
 			}
 			return Options.DepthsM.Num() > 0;
 		}
@@ -233,7 +239,12 @@ namespace VoxelCaveCostConsole
 		const FString Dir = FPaths::ProjectSavedDir() / TEXT("Caves");
 		IFileManager::Get().MakeDirectory(*Dir, true);
 		const FString Path = Dir / FString::Printf(TEXT("%s_%s.json"), *Config.GetName(), *Options.Tag);
-		FFileHelper::SaveStringToFile(Json, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+		if (!FFileHelper::SaveStringToFile(Json, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.Caves.ChunkCost [%s] %s: the JSON could not be written to %s"),
+				*Config.GetName(), *Options.Tag, *Path);
+			return;
+		}
 		UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.Caves.ChunkCost [%s] %s: voxel.Gen.CaveLayerSkip %d, %d repetitions -> %s"),
 			*Config.GetName(), *Options.Tag, SkipOn, Options.Reps, *Path);
 	}
