@@ -44,7 +44,8 @@
 // - Generation.CaveEntrances.Headings: every cell of the window recomputed from FVoxelCaveEntrances::WalkCandidate on each
 //   heading: the site is the deepest arriving heading of the first candidate in the order with any, the lower heading on
 //   a tie, and the candidates before it carry NoFloor or their first heading's reject; the window computed again in the
-//   reverse order gives the same cells; with one heading every site takes heading 0 (D246).
+//   reverse order gives the same cells; with one heading every site takes heading 0 (D246). Some site keeps a deeper
+//   heading than its candidate's first arriving one (deeper_than_first in the line), so keeping the first would fail.
 // - Generation.CaveEntrances.Carve: with the store on the request the CPU generator's chunks along 20 tunnels are air
 //   well inside the tube, the chunk without the store in all four bytes well outside it, and open at the mouth.
 // - Generation.CaveEntrances.ReachesCave: every site's arrival (through the floor, the cave's point under the opening) is
@@ -1410,60 +1411,12 @@ bool FVoxelCaveEntranceCandidate0Test::RunTest(const FString& Parameters)
 namespace VoxelCaveEntranceTestUtil
 {
 	/**
-	 * Whether a site through the floor opens into a pocket, read as the survey reads it: a 6-connected fill of cave air
-	 * (the reader without the tunnels, air with the caves over rock without them) on a voxel lattice from the arrival,
-	 * stopped at 400 cells, that reaches no cell farther than R + 2V from the axis.
-	 * @param Context The site's context
-	 * @param Site A site through the floor
-	 * @return True when the fill reaches no cave air beyond R + 2V of the axis
-	 */
-	bool IsReaderPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site)
-	{
-		const double V = Context.VoxelSize;
-		const double Tube = 0.5 * Context.Settings.Width + 2.0 * V;
-		const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
-		static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
-		TArray<FIntVector> Queue = { FIntVector::ZeroValue };
-		TSet<FIntVector> Seen = { FIntVector::ZeroValue };
-		for (int32 Head = 0; Head < Queue.Num() && Queue.Num() < 400; ++Head)
-		{
-			for (const FIntVector& Step : Steps)
-			{
-				const FIntVector Next = Queue[Head] + Step;
-				if (Seen.Contains(Next))
-				{
-					continue;
-				}
-				Seen.Add(Next);
-				const FVector P = Site.Arrival + FVector(Next) * V;
-				const FVoxelData Voxel = FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, P, V, Context.Noise, Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes);
-				// Cave air: air with the caves over rock without them (the reader sets no underground flag; open air is not a cave)
-				if (Voxel.IsSolid() || !FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, P, V, Context.Noise, Conditioning, nullptr, Context.Water, Context.bEnableBiomes).IsSolid())
-				{
-					continue;
-				}
-				double FromAxis = FVector::Dist(P, Site.Points[0]);
-				for (int32 Point = 1; Point < Site.Points.Num(); ++Point)
-				{
-					FromAxis = FMath::Min(FromAxis, static_cast<double>(FMath::PointDistToSegment(P, Site.Points[Point - 1], Site.Points[Point])));
-				}
-				if (FromAxis > Tube)
-				{
-					return false;
-				}
-				Queue.Add(Next);
-			}
-		}
-		return true;
-	}
-
-	/**
 	 * Every site of a window read again by the floor probe (FVoxelCaveEntrances::ProbeFloor, a voxel of tolerance): no
 	 * opening over the drop, no cave floor standing over the tube's by more than the drop and a voxel at a centre arrival.
 	 * @param OutThrough Set to the sites that arrived through their floor
 	 * @param OutCentre Set to the sites that arrived at their centre
 	 * @param OutByHeading Set to the sites by their heading index
-	 * @param OutPockets Set to the sites through the floor into a pocket (IsReaderPocket)
+	 * @param OutPockets Set to the sites through the floor into a pocket (FVoxelCaveEntrances::IsPocket)
 	 * @return The deepest drop under an opening, over every site
 	 */
 	float ProbeFloors(FFailures& Failures, const FVoxelCaveEntranceContext& Context, const TArray<FCellRef>& Cells, const TCHAR* Label, int32& OutThrough,
@@ -1483,7 +1436,7 @@ namespace VoxelCaveEntranceTestUtil
 			if (Cells[Index]->bHasSite)
 			{
 				Probes[Index] = FVoxelCaveEntrances::ProbeFloor(Context, Cells[Index]->Site, Context.VoxelSize);
-				Pockets[Index] = Cells[Index]->Site.bThroughFloor && IsReaderPocket(Context, Cells[Index]->Site);
+				Pockets[Index] = FVoxelCaveEntrances::IsPocket(Context, Cells[Index]->Site);
 			}
 		}, EParallelForFlags::Unbalanced);
 		for (int32 Index = 0; Index < Cells.Num(); ++Index)
@@ -1620,6 +1573,9 @@ bool FVoxelCaveEntranceHeadingsTest::RunTest(const FString& Parameters)
 	Lines.SetNum(Cells.Num());
 	TArray<int32> Walked;
 	Walked.Init(0, Cells.Num());
+	// The cells whose site is not their candidate's first arriving heading (the deepest kept, not the first)
+	TArray<int32> PastFirst;
+	PastFirst.Init(0, Cells.Num());
 	ParallelFor(Cells.Num(), [&](int32 Index)
 	{
 		const FVoxelCaveEntranceCell& Cell = *Cells[Index];
@@ -1643,6 +1599,7 @@ bool FVoxelCaveEntranceHeadingsTest::RunTest(const FString& Parameters)
 			EReject First = EReject::None;
 			FVoxelCaveEntranceSite Best;
 			int32 BestHeading = -1;
+			int32 FirstArriving = -1;
 			for (int32 H = 0; H < Headings; ++H)
 			{
 				FVoxelCaveEntranceSite Site;
@@ -1654,6 +1611,7 @@ bool FVoxelCaveEntranceHeadingsTest::RunTest(const FString& Parameters)
 					{
 						Out.Add(FString::Printf(TEXT("candidate %d heading %d: the walk's site carries heading %d"), K, H, Site.Heading));
 					}
+					FirstArriving = FirstArriving < 0 ? H : FirstArriving;
 					if (!bArrived || Site.ArrivalDepth > Best.ArrivalDepth)
 					{
 						Best = Site;
@@ -1681,6 +1639,7 @@ bool FVoxelCaveEntranceHeadingsTest::RunTest(const FString& Parameters)
 					Cell.Site.Candidate));
 				break;
 			}
+			PastFirst[Index] = Cell.Site.Heading != FirstArriving ? 1 : 0;
 			FVoxelCaveEntranceCell Recomputed;
 			Recomputed.Cell = Cell.Cell;
 			Recomputed.bHasSite = true;
@@ -1699,9 +1658,11 @@ bool FVoxelCaveEntranceHeadingsTest::RunTest(const FString& Parameters)
 
 	FFailures Failures(*this);
 	int32 Walks = 0;
+	int32 DeeperThanFirst = 0;
 	for (int32 Index = 0; Index < Cells.Num(); ++Index)
 	{
 		Walks += Walked[Index];
+		DeeperThanFirst += PastFirst[Index];
 		for (const FString& Line : Lines[Index])
 		{
 			Failures.Add(FString::Printf(TEXT("cell (%d, %d): %s"), Cells[Index]->Cell.X, Cells[Index]->Cell.Y, *Line));
@@ -1742,10 +1703,12 @@ bool FVoxelCaveEntranceHeadingsTest::RunTest(const FString& Parameters)
 			++ByHeading[FMath::Clamp(Cell->Site.Heading, 0, Headings - 1)];
 		}
 	}
-	AddInfo(FString::Printf(TEXT("[EntranceHeadings] cells=%d sites=%d (one heading %d) walks=%d headings %s; candidates by reject: %s; one heading: %s"), Cells.Num(), Sites,
-		OneSites, Walks, *DescribeHeadings(ByHeading), *DescribeRejects(Cells), *DescribeRejects(OneCells)));
+	AddInfo(FString::Printf(TEXT("[EntranceHeadings] cells=%d sites=%d (one heading %d) walks=%d deeper_than_first=%d headings %s; candidates by reject: %s; one heading: %s"), Cells.Num(), Sites,
+		OneSites, Walks, DeeperThanFirst, *DescribeHeadings(ByHeading), *DescribeRejects(Cells), *DescribeRejects(OneCells)));
 	TestTrue(TEXT("one heading: not vacuous"), OneSites >= MinSites);
 	TestTrue(TEXT("a site takes a heading other than the first"), ByHeading[0] < Sites);
+	// Keeping the first arriving heading instead of the deepest would pass every check above but this one
+	TestTrue(TEXT("a site keeps a deeper heading than its candidate's first arriving one"), DeeperThanFirst > 0);
 	TestEqual(TEXT("cells computed again that differ"), Differ, 0);
 	TestEqual(TEXT("sites off the deepest heading of the steepest arriving candidate"), Failures.Count, 0);
 	return true;

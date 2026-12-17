@@ -45,6 +45,8 @@ namespace VoxelCaveEntranceRules
 	inline constexpr float HeadingPhaseStep = 37.0f;
 	/** Whether the tube's floor is probed at half the radius to either side of the centre line as well */
 	inline constexpr bool bProbeTubeSides = false;
+	/** The cells FVoxelCaveEntrances::IsPocket's fill looks at before it stops (a check, not part of the rule) */
+	inline constexpr int32 PocketFillCap = 400;
 }
 
 /** Why a candidate of a cell is not the cell's site (None: it is the site, or it was not walked because an earlier one reached) */
@@ -70,7 +72,10 @@ enum class EVoxelCaveEntranceReject : uint8
 	Floor,
 	/** A step with less than VoxelCaveEntranceRules::ShallowCover of ground over its tube failed a column rule at its column */
 	ShallowStep,
-	/** No heading of the candidate found a cave floor within the settings' drop of the tube's floor */
+	/**
+	 * No heading of the candidate arrived and the floor refused at least one: an opening in the tube's floor onto a drop over
+	 * the settings' (a cave's or the open's), or a cave reached with no floor within the drop of the tube's floor
+	 */
 	NoFloor,
 };
 
@@ -309,8 +314,8 @@ public:
 	 *
 	 * @param Context What the cell's computation reads
 	 * @param Cell The cell
-	 * @param Candidate The candidate's index k (0 for the first)
-	 * @param Heading The heading's index (0 the first; any index, not held to the settings' Headings)
+	 * @param Candidate The candidate's index k (0 for the first), held to 0 .. the settings' Candidates - 1 as ComputeCell walks them
+	 * @param Heading The heading's index (0 the first), held at 0 or over and not to the settings' Headings
 	 * @param OutSite The site the walk gives, filled (with its cell) when it arrives
 	 * @return None when the walk arrived, else why the candidate or this heading did not: a column, probability or slope
 	 *         reject, a walk's reject, or NoFloor where the floor refused the heading (Probability, with a warning, when the
@@ -333,6 +338,21 @@ public:
 	 *         opening whose drop is over the drop and the tolerance (none on a correct rule)
 	 */
 	static FVoxelCaveEntranceFloorProbe ProbeFloor(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site, float Tolerance);
+
+	/**
+	 * A check for tests and surveys, not part of the rule: whether a site that arrived through its floor opens into a
+	 * pocket. A 6-connected fill of cave air (air with the caves over rock without them, read by the single-voxel reader
+	 * without the tunnels; the reader sets no underground flag) on a voxel lattice from the arrival, stopped at
+	 * VoxelCaveEntranceRules::PocketFillCap cells, that reaches no cell farther than R + 2V from the tube's axis. The drop's
+	 * bound keeps a cave straight under an opening inside the tube's footprint, so only a cave that spreads sideways
+	 * reaches past that line; the rule asks for a floor, not for a cave that goes on.
+	 *
+	 * @param Context The context the site's cell was computed from
+	 * @param Site A site; one that arrived at its centre is no pocket
+	 * @return True when the site arrived through its floor and the fill reaches no cave air beyond R + 2V of the axis
+	 *         (false, with a warning, when the context has no world mode)
+	 */
+	static bool IsPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);
 
 	/**
 	 * A world's store, empty.

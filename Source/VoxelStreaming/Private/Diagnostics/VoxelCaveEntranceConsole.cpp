@@ -222,59 +222,6 @@ namespace VoxelCaveEntranceConsole
 	};
 
 	/**
-	 * Whether a tunnel that arrived through its floor opens into a pocket: a 6-connected fill of cave air (air with the caves
-	 * over rock without them, read by the single-voxel reader without the tunnels) on a voxel lattice from the arrival,
-	 * stopped at 400 cells, that reaches no cell farther than R + 2V from the tube's axis. The drop's bound keeps a cave
-	 * straight under an opening inside the tube's footprint, so only a cave that spreads sideways reaches past that line.
-	 * @param Context The context of the site's cell
-	 * @param Site A site through the floor
-	 * @return True when the fill reaches no cave air beyond R + 2V of the axis
-	 */
-	bool IsPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site)
-	{
-		const double V = Context.VoxelSize;
-		const double Tube = 0.5 * Context.Settings.Width + 2.0 * V;
-		const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
-		const auto FromAxis = [&Site](const FVector& P)
-		{
-			double Best = FVector::Dist(P, Site.Points[0]);
-			for (int32 Point = 1; Point < Site.Points.Num(); ++Point)
-			{
-				Best = FMath::Min(Best, static_cast<double>(FMath::PointDistToSegment(P, Site.Points[Point - 1], Site.Points[Point])));
-			}
-			return Best;
-		};
-		static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
-		TArray<FIntVector> Queue = { FIntVector::ZeroValue };
-		TSet<FIntVector> Seen = { FIntVector::ZeroValue };
-		for (int32 Head = 0; Head < Queue.Num() && Queue.Num() < 400; ++Head)
-		{
-			for (const FIntVector& Step : Steps)
-			{
-				const FIntVector Next = Queue[Head] + Step;
-				const FVector P = Site.Arrival + FVector(Next) * V;
-				if (Seen.Contains(Next))
-				{
-					continue;
-				}
-				Seen.Add(Next);
-				const FVoxelData Voxel = FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, P, V, Context.Noise, Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes);
-				// Cave air: air with the caves over rock without them (the reader sets no underground flag; open air is not a cave)
-				if (Voxel.IsSolid() || !FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, P, V, Context.Noise, Conditioning, nullptr, Context.Water, Context.bEnableBiomes).IsSolid())
-				{
-					continue;
-				}
-				if (FromAxis(P) > Tube)
-				{
-					return false;
-				}
-				Queue.Add(Next);
-			}
-		}
-		return true;
-	}
-
-	/**
 	 * A site's tube's floor read in the generated chunks (D245): at the middle of each segment of the axis and at each point
 	 * after the lifted mouth, under the centre line and half the radius to either side (the round tube's floor there), the
 	 * voxel nearest the point half a voxel under the floor is an opening where it is air; under an opening the nearest
@@ -491,7 +438,7 @@ namespace VoxelCaveEntranceConsole
 			{
 				Probes[Index] = FVoxelCaveEntrances::ProbeShallowSteps(Contexts[Index], Cells[Index]->Site);
 				Floors[Index] = FVoxelCaveEntrances::ProbeFloor(Contexts[Index], Cells[Index]->Site, Contexts[Index].VoxelSize);
-				Pockets[Index] = Cells[Index]->Site.bThroughFloor && IsPocket(Contexts[Index], Cells[Index]->Site);
+				Pockets[Index] = FVoxelCaveEntrances::IsPocket(Contexts[Index], Cells[Index]->Site);
 			}
 		}, EParallelForFlags::Unbalanced);
 

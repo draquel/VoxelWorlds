@@ -618,7 +618,8 @@ EVoxelCaveEntranceReject FVoxelCaveEntrances::WalkCandidate(const FVoxelCaveEntr
 	}
 	const FCellRun Run(Context);
 	FCellRun::FCandidate Walked;
-	const EVoxelCaveEntranceReject Column = Run.MakeCandidate(Cell, Candidate, Walked);
+	// Held to the candidates ComputeCell walks, as the heading is held at 0 or over
+	const EVoxelCaveEntranceReject Column = Run.MakeCandidate(Cell, FMath::Clamp(Candidate, 0, S.Candidates - 1), Walked);
 	if (Column != EVoxelCaveEntranceReject::None)
 	{
 		return Column;
@@ -725,6 +726,56 @@ FVoxelCaveEntranceShallowProbe FVoxelCaveEntrances::ProbeShallowSteps(const FVox
 		}
 	}
 	return Out;
+}
+
+bool FVoxelCaveEntrances::IsPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site)
+{
+	if (!Site.bThroughFloor || Site.Points.Num() == 0)
+	{
+		return false;
+	}
+	if (!Context.WorldMode.IsValid())
+	{
+		UE_LOG(LogVoxelGeneration, Warning, TEXT("Cave entrances: a pocket check of cell (%d, %d) with no world mode in its context: no pocket"), Site.Cell.X, Site.Cell.Y);
+		return false;
+	}
+	const IVoxelWorldMode& Mode = *Context.WorldMode;
+	const double V = Context.VoxelSize;
+	const double Tube = 0.5 * Context.Settings.Width + 2.0 * V;
+	const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
+	static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
+	TArray<FIntVector> Queue = { FIntVector::ZeroValue };
+	TSet<FIntVector> Seen = { FIntVector::ZeroValue };
+	for (int32 Head = 0; Head < Queue.Num() && Queue.Num() < VoxelCaveEntranceRules::PocketFillCap; ++Head)
+	{
+		for (const FIntVector& Step : Steps)
+		{
+			const FIntVector Next = Queue[Head] + Step;
+			if (Seen.Contains(Next))
+			{
+				continue;
+			}
+			Seen.Add(Next);
+			const FVector P = Site.Arrival + FVector(Next) * V;
+			// Cave air: air with the caves over rock without them (open air is not a cave)
+			if (FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, V, Context.Noise, Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes).IsSolid()
+				|| !FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, V, Context.Noise, Conditioning, nullptr, Context.Water, Context.bEnableBiomes).IsSolid())
+			{
+				continue;
+			}
+			double FromAxis = FVector::Dist(P, Site.Points[0]);
+			for (int32 Point = 1; Point < Site.Points.Num(); ++Point)
+			{
+				FromAxis = FMath::Min(FromAxis, static_cast<double>(FMath::PointDistToSegment(P, Site.Points[Point - 1], Site.Points[Point])));
+			}
+			if (FromAxis > Tube)
+			{
+				return false;
+			}
+			Queue.Add(Next);
+		}
+	}
+	return true;
 }
 
 FVoxelCaveEntranceFloorProbe FVoxelCaveEntrances::ProbeFloor(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site, float Tolerance)
