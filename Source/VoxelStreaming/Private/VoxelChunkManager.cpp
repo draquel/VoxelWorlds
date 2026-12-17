@@ -285,6 +285,20 @@ static TAutoConsoleVariable<int32> CVarGPUGenerationEnable(
 	TEXT("Master enable for GPU terrain generation. 1 = use bUseGPUGeneration from config; 0 = force CPU generation."),
 	ECVF_Default);
 
+#if !UE_BUILD_SHIPPING
+// The generation times' census (UVoxelChunkManager::GetGenerationTimeCensus): a measurement, read once where a generation's
+// result is stored; at 0 nothing is recorded and no time is read. Not in shipping builds.
+static TAutoConsoleVariable<int32> CVarStreamGenTimes(
+	TEXT("voxel.Stream.GenTimes"),
+	0,
+	TEXT("1: every chunk generation stored is recorded in its chunk manager's census: the time from its dispatch to its result,\n")
+	TEXT("the generator (CPU or GPU) and the chunk's depth class under its column's generated ground (above, 0-50, 50-100, 100-200,\n")
+	TEXT("200+ m, by the chunk's centre). Only results stored are recorded: a generation superseded, failed or whose chunk changed\n")
+	TEXT("state is not. Recording asks the generated surface once per new column, which moves the water gather's statistics.\n")
+	TEXT("voxel.Stream.GenTimes.Report [reset] prints it. 0 (default): nothing recorded; turning it off keeps what was recorded."),
+	ECVF_Default);
+#endif
+
 // ==================== High-speed traversal: stream throughput overrides ====================
 // The walk-speed fall-through is a collision-cook issue (see VoxelCollisionManager); at high speed the
 // limiter shifts UPSTREAM to chunk generation — the pawn outruns the load front, so terrain ahead isn't
@@ -1936,6 +1950,10 @@ void UVoxelChunkManager::Shutdown()
 	MeshingQueueSet.Empty();
 	UnloadQueue.Empty();
 	UnloadQueueSet.Empty();
+
+	// The generation times' census and its columns' grounds belong to this world: a manager initialised again (the world
+	// actor shuts down and initialises the same object) starts with none
+	ResetGenerationTimeCensus();
 
 	// Clear async generation state
 	// Note: In-flight async tasks will safely no-op due to weak pointer check
@@ -6221,7 +6239,8 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 	{
 		// Only the dispatch that owns the chunk's in-flight slot may complete it; this also removes
 		// the slot. A superseded result (unloaded chunk, watchdog re-queue) is discarded.
-		if (!AcceptAsyncResult(AsyncGenerationInProgress, Result.ChunkCoord, Result.DispatchSerial, WorstGenerationAsyncSeconds))
+		double DispatchedAtSeconds = 0.0;
+		if (!AcceptAsyncResult(AsyncGenerationInProgress, Result.ChunkCoord, Result.DispatchSerial, WorstGenerationAsyncSeconds, &DispatchedAtSeconds))
 		{
 			UE_LOG(LogVoxelStreaming, Verbose, TEXT("Chunk (%d,%d,%d) async generation discarded - superseded dispatch"),
 				Result.ChunkCoord.X, Result.ChunkCoord.Y, Result.ChunkCoord.Z);
@@ -6276,6 +6295,15 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 				OnChunkGenerationComplete(Result.ChunkCoord);
 				NotifySeconds += FPlatformTime::Seconds() - T1;
 				StoreSeconds += T1 - T0;
+#if !UE_BUILD_SHIPPING
+				// The generation times' census: the dispatch's stamp to the result's, both taken already (the CPU worker's end, the
+				// GPU readback's landing); at 0 this test is all it costs. After the store's span is summed, so the record's
+				// surface query is not counted as store time (the adaptive throttle reads it)
+				if (CVarStreamGenTimes.GetValueOnGameThread() != 0)
+				{
+					RecordGenerationTime(Result.ChunkCoord, Result.CompletedSeconds - DispatchedAtSeconds);
+				}
+#endif
 			}
 		}
 		else
@@ -6883,7 +6911,8 @@ uint32 UVoxelChunkManager::StampAsyncDispatch(TMap<FIntVector, FAsyncJobStamp>& 
 	return Stamp.Serial;
 }
 
-bool UVoxelChunkManager::AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InFlight, const FIntVector& ChunkCoord, uint32 Serial, double& WorstSeconds)
+bool UVoxelChunkManager::AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InFlight, const FIntVector& ChunkCoord, uint32 Serial, double& WorstSeconds,
+	double* OutDispatchedAtSeconds)
 {
 	const FAsyncJobStamp* Stamp = InFlight.Find(ChunkCoord);
 	if (!Stamp || Stamp->Serial != Serial)
@@ -6891,8 +6920,138 @@ bool UVoxelChunkManager::AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InF
 		return false;
 	}
 	WorstSeconds = FMath::Max(WorstSeconds, FPlatformTime::Seconds() - Stamp->DispatchedAtSeconds);
+	if (OutDispatchedAtSeconds)
+	{
+		*OutDispatchedAtSeconds = Stamp->DispatchedAtSeconds;
+	}
 	InFlight.Remove(ChunkCoord);
 	return true;
+}
+
+// ==================== The generation times' census (voxel.Stream.GenTimes) ====================
+
+void UVoxelChunkManager::FGenerationTimeCensus::FBucket::Add(double Ms)
+{
+	MinMs = Count == 0 ? Ms : FMath::Min(MinMs, Ms);
+	MaxMs = Count == 0 ? Ms : FMath::Max(MaxMs, Ms);
+	TotalMs += Ms;
+	++Count;
+	if (Samples.Num() < SampleCap)
+	{
+		Samples.Add(static_cast<float>(Ms));
+	}
+	else
+	{
+		Samples[NextSample] = static_cast<float>(Ms);
+		NextSample = (NextSample + 1) % SampleCap;
+	}
+}
+
+double UVoxelChunkManager::FGenerationTimeCensus::FBucket::GetPercentile(double Share) const
+{
+	if (Samples.Num() == 0)
+	{
+		return 0.0;
+	}
+	TArray<float> Sorted = Samples;
+	Sorted.Sort();
+	// The nearest rank: the smallest kept time with at least Share of the kept times at or under it (the 90th percentile
+	// of 10 times is the 9th, not the greatest)
+	return Sorted[FMath::Clamp(FMath::CeilToInt32(Share * Sorted.Num()) - 1, 0, Sorted.Num() - 1)];
+}
+
+int32 UVoxelChunkManager::FGenerationTimeCensus::GetDepthClass(double DepthMetres)
+{
+	if (DepthMetres < 0.0)
+	{
+		return 0;
+	}
+	return DepthMetres < 50.0 ? 1 : DepthMetres < 100.0 ? 2 : DepthMetres < 200.0 ? 3 : 4;
+}
+
+const TCHAR* UVoxelChunkManager::FGenerationTimeCensus::GetDepthClassName(int32 DepthClass)
+{
+	static const TCHAR* const Names[NumDepthClasses] = { TEXT("above"), TEXT("0-50"), TEXT("50-100"), TEXT("100-200"), TEXT("200+") };
+	return DepthClass >= 0 && DepthClass < NumDepthClasses ? Names[DepthClass] : TEXT("?");
+}
+
+const TCHAR* UVoxelChunkManager::FGenerationTimeCensus::GetGeneratorName(int32 Generator)
+{
+	return Generator == 1 ? TEXT("GPU") : TEXT("CPU");
+}
+
+int64 UVoxelChunkManager::FGenerationTimeCensus::GetTotalCount() const
+{
+	int64 Total = 0;
+	for (int32 Generator = 0; Generator < NumGenerators; ++Generator)
+	{
+		for (int32 DepthClass = 0; DepthClass < NumDepthClasses; ++DepthClass)
+		{
+			Total += Buckets[Generator][DepthClass].Count;
+		}
+	}
+	return Total;
+}
+
+void UVoxelChunkManager::FGenerationTimeCensus::Reset()
+{
+	for (int32 Generator = 0; Generator < NumGenerators; ++Generator)
+	{
+		for (int32 DepthClass = 0; DepthClass < NumDepthClasses; ++DepthClass)
+		{
+			Buckets[Generator][DepthClass] = FBucket();
+		}
+	}
+}
+
+void UVoxelChunkManager::ResetGenerationTimeCensus()
+{
+	GenerationTimeCensus.Reset();
+	GenerationTimeGroundByColumn.Reset();
+}
+
+void UVoxelChunkManager::RecordGenerationTime(const FIntVector& ChunkCoord, double Seconds)
+{
+	const IVoxelWorldMode* WM = GetWorldMode();
+	if (!WM || !Configuration)
+	{
+		return;
+	}
+	// The chunk's centre against the generated ground of its column: on a heightmap world one surface query a chunk column
+	// (every chunk of the column has the same centre X and Y), on a planet one a chunk, along its centre's own up
+	const FVector Centre = GetChunkWorldBox(ChunkCoord).GetCenter();
+	// A failed surface query (the manager not initialised) leaves the depth at 0: the record falls in the 0-50 m class,
+	// and on a heightmap world the column is not cached, so its ground is asked again next time
+	double DepthUU = 0.0;
+	if (WM->GetWorldModeType() == EWorldMode::SphericalPlanet)
+	{
+		FVoxelSurfaceSample Sample;
+		if (QuerySurfacePoint(Centre, EVoxelSurfaceLayer::Generated, Sample))
+		{
+			DepthUU = static_cast<double>(WM->GetAltitude(Sample.Position)) - WM->GetAltitude(Centre);
+		}
+	}
+	else
+	{
+		const FIntPoint Column(ChunkCoord.X, ChunkCoord.Y);
+		const double* Ground = GenerationTimeGroundByColumn.Find(Column);
+		if (!Ground)
+		{
+			FVoxelSurfaceSample Sample;
+			if (QuerySurfacePoint(Centre, EVoxelSurfaceLayer::Generated, Sample))
+			{
+				// Bounded: a long play's columns are let go past this many, and worked out again when they come back
+				if (GenerationTimeGroundByColumn.Num() >= 16384)
+				{
+					GenerationTimeGroundByColumn.Reset();
+				}
+				Ground = &GenerationTimeGroundByColumn.Add(Column, Sample.Position.Z);
+			}
+		}
+		DepthUU = Ground ? *Ground - Centre.Z : 0.0;
+	}
+	const int32 Generator = bUseGPUGenerationActive && GPUGeneratorPtr ? 1 : 0;
+	GenerationTimeCensus.Buckets[Generator][FGenerationTimeCensus::GetDepthClass(DepthUU / 100.0)].Add(Seconds * 1000.0);
 }
 
 void UVoxelChunkManager::CancelInFlightGeneration(const FIntVector& ChunkCoord)

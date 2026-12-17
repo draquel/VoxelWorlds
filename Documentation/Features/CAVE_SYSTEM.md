@@ -71,7 +71,7 @@ Each layer carves independently; layers compose by union (the largest carve).
 | `bEnabled` | true | enable this layer |
 | `CaveType` | Cheese | the cave type |
 | `SeedOffset` | 0 | added to the world seed |
-| `Frequency` | 0.005 | base noise frequency (lower = larger) |
+| `Frequency` | 0.005 | base noise frequency (lower = larger; the editor takes 0.00001 to 0.1) |
 | `Octaves` | 3 | fBm octaves |
 | `Persistence` | 0.5 | amplitude step per octave |
 | `Lacunarity` | 2.0 | frequency step per octave |
@@ -81,7 +81,7 @@ Each layer carves independently; layers compose by union (the largest carve).
 | `MinDepth` | 5.0 | minimum depth below the surface (voxels) |
 | `MaxDepth` | 0.0 | maximum depth (0 = unlimited) |
 | `DepthFadeWidth` | 4.0 | fade width at both depth limits |
-| `VerticalScale` | 0.5 | vertical squash (below 1 = flatter caves): world Z on a heightmap, the altitude along local up on a planet (`FSphericalPlanetWorldMode::ScaleAltitude`) |
+| `VerticalScale` | 0.5 | the noise is sampled at Z times this: below 1 stretches the caves vertically (taller, steeper), above 1 flattens them; world Z on a heightmap, the altitude along local up on a planet (`FSphericalPlanetWorldMode::ScaleAltitude`) |
 | `SecondNoiseSeedOffset` | 7777 | the second field's seed (Spaghetti, Noodle) |
 | `SecondNoiseFrequencyScale` | 1.2 | the second field's frequency ratio |
 
@@ -394,12 +394,77 @@ the reader, a world without sites, a timing measure) and `VoxelWorlds.Streaming.
 (`VoxelCaveEntranceStreamingTests.cpp`: the context, the hold, two orders of chunks, the synchronous request, the
 readers, the listing, a world without entrances, a teardown with a job in flight); each file's header lists its tests.
 In the editor: `Generation.GPUvsCPUCaveEntranceParity` (`TESTING_STRATEGY.md`). The consoles:
-`voxel.World.CaveEntrances.List` and `voxel.World.CaveEntrances.Survey` (`Documentation/EDITOR_CONSOLE_GUIDE.md`).
+`voxel.World.CaveEntrances.List` and `voxel.World.CaveEntrances.Survey` (`Documentation/EDITOR_CONSOLE_GUIDE.md`); the
+List prints each site's `wet=` (its arrival under water) and the Survey's file carries `arrival_wet`.
+
+## The route
+
+`voxel.World.Caves.Route` asks whether a player can walk from a cave mouth, or from any point, down through the
+generated caves, and how deep. It is a diagnostic (not in shipping builds), run in a play of a plane or an island
+meshed smooth with caves on, and it blocks the game thread for its run (on the demo terrain, a box 800 m across and
+260 m down at a cell of 0.75 m: 0.03 s to reach 150 m, and 1.4 s more to check 40 of the path's cells).
+
+- **The cells.** The box is cut into cubes of `grid=` metres (0.75 by default, the demo's voxel), on the lattice of the
+  world's voxels when the grid is the voxel size. A cell is open where `FVoxelSurfaceQuery::GenerateVoxelAt`, with the
+  world's conditioning, water and cave entrance store gathered once for the box, finds air at its centre more than one
+  voxel under its column's generated ground (the relief's top on a relief world), at or above the world's floor and,
+  with `dry=1` (the default), under no water. A cell is passable when the cube of `clear=` cells each way about it is
+  open (1 by default: 2.25 m at the demo's grid, a player's room).
+- **The search** (`FVoxelCaveRoute::Search`, VoxelGeneration, a pure function over an open test) floods the passable
+  cells from the start, the lowest first, to the deepest, or with `target=` to the first that far under its ground,
+  and takes a shortest path back. `mouth=<x>,<y>` starts at the first passable point of the tunnel of the site whose
+  mouth is nearest; a start in rock is snapped to a passable cell within four.
+- **The support rule** (on by default, `support=1.5` m) keeps the route where a player can stand. A cell is grounded
+  when a cell that is not open lies within the support's depth under its clearance cube (`FVoxelCaveRoute::IsGrounded`).
+  A step down is always taken; a step up only onto a grounded cell; a level step onto a grounded cell, or over cells
+  that are not grounded while the level steps since the last grounded one stay within `gap=` (1.5 m: a gap strided
+  over, or stepping off an edge); the route ends on a grounded cell. A support of S cells bounds an unbroken climb to
+  S - 1 cells, so a support of one cell is raised to two with a Warning. `fall=` limits a run of steps down (0: none),
+  `rise=` a run of steps up. Without the rule a route runs level through the air over a void, which no player walks.
+- **The check.** `check=<n>` compares n path cells, spread along the path, with the voxel nearest each in its chunk
+  generated on the CPU from the streaming's own request, and counts the cells that chunk holds solid; at the voxel's
+  grid and `clear=1` the count must be 0. A cell whose chunk was not generated is counted apart (`check_unchecked`).
+- **The file.** `Saved/Caves/<configuration>_<tag>.json`: the parameters, the start, the deepest cell, the path's
+  length, its tallest drop (`longest_fall_m`), its narrowest cube, the check, and each path cell with its depth, its
+  open cube, water, whether it is grounded and how far down its floor lies. `vox.WalkRoute` (the game module's) walks
+  a pawn along that file as a player walks, with movement input and jumps only, and logs its jumps, its falls and how
+  far it got.
+
+What the route does not say: whether a player can come back up. A route down may take drops a player cannot climb
+(the pawn's jump reaches about 1.1 m); the way back is a search of its own, from the deep end with one-cell climbs or
+from the mouth with one-cell drops (`rise=` or `fall=` at the grid), and a walk of it.
+
+Tests: `VoxelWorlds.Generation.Caves.Route.*` (`VoxelCaveRouteTests.cpp`, the search and the support rule on fields of
+cells written in the test; its header lists them) and `VoxelWorlds.Streaming.CaveRoute.OpenRule`
+(`VoxelCaveRouteOpenRuleTests.cpp`, the open rule on the entrance tests' plane at a depth of 200 m: the sky, the ground's
+skin, rock, a cave, the floor).
+
+## What a deep configuration costs
+
+Two diagnostics, neither in shipping builds:
+
+- `voxel.World.Caves.ChunkCost [x y | pawn] [depths=0,50,150,250] [reps=5] [tag=cost]`: for each depth under a
+  column's ground, the chunk holding that point, generated from the streaming's own request on a private CPU generator
+  on the game thread, reps times as it is and reps times with caves off (the request's caves and its entrance store
+  off), alternated after one untimed generation of each: the median of each, their ratio, the layers the chunk skip lets
+  through (`voxel.Gen.CaveLayerSkip`) and the air voxels of each. It writes `Saved/Caves/<configuration>_<tag>.json`.
+- `voxel.Stream.GenTimes 1` records, for every chunk generation the streaming stores, the time from its dispatch to its
+  result, by generator (CPU or GPU) and by the chunk centre's depth class under its column's generated ground (above,
+  0-50, 50-100, 100-200, 200+ m); `voxel.Stream.GenTimes.Report [reset]` prints the count, the median, the 90th percentile
+  and the extremes of each (`UVoxelChunkManager::GetGenerationTimeCensus`; `STREAMING_AND_SEAMS.md`, "Generation"). The
+  time includes the job's queueing and, on the GPU, the poll that finds the readback done.
+
+What the terrain variety plan's tuned configuration (below) measured on the demo terrain (the plan's section 9, T5d):
+on the CPU, 1.35 to 1.91 times the same chunk without caves under the ground (the worst the 50 m chunks that meet three
+layers at once), and no more at a ground chunk that is mostly air; on the GPU, one window fill each, the median 1 to 8 %
+over the same terrain with `DemoCaveConfig`; in the chord bench, the frame's 95th percentile about 20 % higher, with a
+wide spread between rounds. A layer samples its noise for every solid voxel in its depth window, so a chunk's cost
+grows with the windows its depths overlap.
 
 ## Tuning Guide
 
-- **Larger caves**: lower `Frequency` (e.g. 0.001); for Cheese raise `Threshold` slightly; lower `VerticalScale` for
-  flatter caverns.
+- **Larger caves**: lower `Frequency` (e.g. 0.001); for Cheese raise `Threshold` slightly; raise `VerticalScale` over 1
+  for flatter caverns, lower it under 1 for taller ones.
 - **More caves**: lower `Threshold` for Cheese, raise it for Spaghetti and Noodle; add layers.
 - **No surface openings**: raise `MinDepth`, and `DepthFadeWidth` for a softer start.
 - **Per biome**: an `FBiomeCaveOverride` with `CaveScale` 0 removes caves from a biome; `MinDepthOverride` pushes them
@@ -442,6 +507,36 @@ Under the demo's land about 15% of the rock 16 to 49 voxels down is cave, in 44%
 `MaxDepth` 60 matters: without a floor its caverns went on as deep as the world streams and gave chunks of uniform
 rock a surface (about 180 more chunks drawn, 17 to 28% more triangles); with it the caverns fade out by 66 voxels.
 History: `WORLD_MODES_REVIEW_PLAN.md` §19.15.
+
+### Tuning a deep configuration
+
+The terrain variety plan's T5d tuned a deeper configuration for the demo terrain at an underground depth of 200 m: a
+walkable way from a mouth to 150 m down, and no dark specks seen from the air that the demo's own caves do not make.
+It is not applied to `VoxelDemo` yet (the plan's T6); `Scripts/setup_demo_world.py` takes it as a control file's
+`caves.layers`. The values (depths in voxels of 0.75 m):
+
+| Layer | Type | Threshold | Falloff | Frequency | Depth (voxels) | Fade | Vertical scale |
+|---|---|---|---|---|---|---|---|
+| 0 | Noodle | 0.08 | 0.06 | 0.0003 | 40 to 60 | 3 | 0.45 |
+| 1 | Spaghetti | 0.15 | 0.1 | 0.0002 | 40 to 120 | 4 | 0.5 |
+| 2 | Cheese | 0.25 | 0.05 | 0.00025 | 80 to 293 | 6 | 1.5 |
+| 3 | Cheese | 0.3 | 0.2 | 0.00008 | from 240 | 8 | 0.8 |
+
+With `bOverridesOnlyDeepen` on and `UnderwaterMinDepth` 25. What the tuning found:
+
+- **A route needs caverns joined at a player's clearance.** The draft's caves under the tunnels joined only through
+  squeezes narrower than the clearance cube. The Cheese layer's lower `CarveFalloff`, lower `Threshold` and
+  `VerticalScale` over 1 (wider, flatter, more joined caverns, with floors the support rule calls ground) took the
+  route from 73.8 m to 150 m.
+- **The specks seen from the air come from caves near the ground.** A layer starting a few metres down shows as holes
+  on the coarse meshes at a distance; one starting 15 to 25 m down opens into the walls of ravines and steep faces,
+  where the ground falls below the cave (a layer's depth is counted from its own column's ground). Starting the
+  shallow layers at 30 m took them away.
+- **A layer's window moves as a pair.** Moving `MinDepth` past `MaxDepth` empties the window; move both.
+- **Tunnels and noodles meet.** Thick noodles in a window a cave entrance's tunnel crosses stop the tunnel short; a
+  lower Noodle threshold (thinner noodles) kept the tunnel's way open.
+- **A walker still drops where a tunnel meets a cave** with a ceiling within the tunnel's carve (G395): 20.6 m and 8.8
+  m at two of the demo's mouths.
 
 ## Underground Classification
 

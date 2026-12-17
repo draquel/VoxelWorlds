@@ -107,6 +107,26 @@ namespace VoxelCaveEntranceConsole
 	}
 
 	/**
+	 * Whether water stands over a column's generated ground (the relief's top where the column has relief), read from a
+	 * cell's context: the arrival's "wet" in the Survey.
+	 * @param Context The context of the cell whose site it is (its water gathered over the cell's gather bounds)
+	 * @param At A position on the column
+	 * @return True when a water body's surface stands over the column's ground
+	 */
+	bool IsColumnWet(const FVoxelCaveEntranceContext& Context, const FVector& At)
+	{
+		const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
+		float Height = 0.0f;
+		const float Amplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(*Context.WorldMode, At.X, At.Y, Context.VoxelSize, Context.Noise, Conditioning,
+			Context.Water, &Height);
+		const double Ground = Amplitude > 0.0f
+			? FVoxelSurfaceQuery::GetReliefTop(*Context.WorldMode, At.X, At.Y, Context.VoxelSize, Context.Noise, Conditioning, Context.Water, Context.GridOriginZ).Z
+			: Height;
+		FVoxelWaterSample Sample;
+		return Context.Water.Sample(FVector(At.X, At.Y, Ground), Sample) && Sample.bWater && Sample.SurfaceLevel > Ground;
+	}
+
+	/**
 	 * The request the check generates a chunk from: the streaming's request for the chunk with its store of cave entrance
 	 * cells taken off, so the ground has its caves and no tunnel. The check compares the walk with the terrain before any
 	 * tunnel: the walk found its arrival in the caves alone, and a carved tunnel would open the step before it.
@@ -397,9 +417,9 @@ namespace VoxelCaveEntranceConsole
 			Depths.Add(Site.ArrivalDepth);
 			if (Options.bSites)
 			{
-				SiteList += FString::Printf(TEXT("%s  {\"cell\": [%d, %d], \"candidate\": %d, \"mouth\": %s, \"slope\": %.2f, \"heading\": %.2f, \"arrival\": %s, \"depth\": %.2f, \"length\": %.1f}"),
+				SiteList += FString::Printf(TEXT("%s  {\"cell\": [%d, %d], \"candidate\": %d, \"mouth\": %s, \"slope\": %.2f, \"heading\": %.2f, \"arrival\": %s, \"depth\": %.2f, \"length\": %.1f, \"arrival_wet\": %d}"),
 					SiteList.IsEmpty() ? TEXT("") : TEXT(",\n"), Cell.Cell.X, Cell.Cell.Y, Site.Candidate, *JsonVector(Site.Mouth), Site.SlopeDegrees, Site.HeadingDegrees,
-					*JsonVector(Site.Arrival), Site.ArrivalDepth / 100.0f, Site.Length / 100.0f);
+					*JsonVector(Site.Arrival), Site.ArrivalDepth / 100.0f, Site.Length / 100.0f, IsColumnWet(Contexts[Index], Site.Arrival) ? 1 : 0);
 			}
 		}
 
@@ -500,10 +520,14 @@ namespace VoxelCaveEntranceConsole
 			*Config.GetName(), Sites.Num(), Radius, Centre.X, Centre.Y);
 		for (const FVoxelCaveEntranceSite& Site : Sites)
 		{
+			// The arrival's column under water: a water body's surface over its generated ground (the relief's top)
+			const double Ground = Manager.GetGeneratedSurfacePoint(Site.Arrival).Z;
+			FVoxelWaterSample Water;
+			const bool bWet = Manager.SampleWater(FVector(Site.Arrival.X, Site.Arrival.Y, Ground), Water) && Water.bWater && Water.SurfaceLevel > Ground;
 			UE_LOG(LogVoxelStreaming, Log,
-				TEXT("  cell (%d, %d) at %.0f uu: mouth (%.0f, %.0f, %.0f), slope %.1f deg, heading %.1f deg, arrival (%.0f, %.0f, %.0f) %.1f m deep, %.1f m long"),
+				TEXT("  cell (%d, %d) at %.0f uu: mouth (%.0f, %.0f, %.0f), slope %.1f deg, heading %.1f deg, arrival (%.0f, %.0f, %.0f) %.1f m deep, %.1f m long, wet=%d"),
 				Site.Cell.X, Site.Cell.Y, FVector2D::Distance(FVector2D(Site.Mouth), Centre), Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z, Site.SlopeDegrees,
-				Site.HeadingDegrees, Site.Arrival.X, Site.Arrival.Y, Site.Arrival.Z, Site.ArrivalDepth / 100.0f, Site.Length / 100.0f);
+				Site.HeadingDegrees, Site.Arrival.X, Site.Arrival.Y, Site.Arrival.Z, Site.ArrivalDepth / 100.0f, Site.Length / 100.0f, bWet ? 1 : 0);
 		}
 		const FVoxelCaveEntranceStats Stats = Manager.GetCaveEntranceStats();
 		UE_LOG(LogVoxelStreaming, Log,
@@ -519,7 +543,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceListCmd(
 	TEXT("voxel.World.CaveEntrances.List"),
 	TEXT("The cave entrances' sites within a radius of a point, nearest first (the cells there computed on the game thread where they are not stored): ")
 	TEXT("voxel.World.CaveEntrances.List [x y | pawn] [radius=80000]. Without a point, the pawn (else the origin). The radius is capped at 9.5 cells (about 400 cells computed at most; a Warning says so). ")
-	TEXT("Logs each site's mouth, slope, heading, arrival, its depth and the tunnel's length, then the store's cell count and size and the chunk manager's counts ")
+	TEXT("Logs each site's mouth, slope, heading, arrival, its depth, the tunnel's length and wet=1 where water stands over the arrival's column, then the store's cell count and size and the chunk manager's counts ")
 	TEXT("(requests put back for their cells, cell jobs, cells stored, the game thread's context time)."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
@@ -570,7 +594,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
 	TEXT("The keys override the world's entrance settings for the run (so it runs on a world whose entrances are off): candidates=<n> cell=<m> angle=<degrees> ")
 	TEXT("len=<m> width=<m> prob=<0..1> slope=<min>-<max> into=<degrees>, and check=<n> checks the first n sites against the chunks the CPU generator makes. ")
 	TEXT("A cell is in the window when its first candidate is. Logs the cells, the sites, how steep they stand, the rejects and a cell's cost; ")
-	TEXT("the numbers go to Saved/Caves/<configuration>_<tag>.json (sites: each site listed)."),
+	TEXT("the numbers go to Saved/Caves/<configuration>_<tag>.json (sites: each site listed, with arrival_wet: water over the arrival's column)."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);
