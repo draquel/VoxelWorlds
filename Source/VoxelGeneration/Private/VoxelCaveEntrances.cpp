@@ -637,12 +637,16 @@ void FVoxelChunkEntranceSegments::Build(const FVoxelNoiseGenerationRequest& Requ
 	const FVector Origin = Request.GetChunkWorldPosition();
 	const double ChunkWorldSize = static_cast<double>(Request.ChunkSize) * Request.VoxelSize;
 	BuildForBox(*Request.CaveEntrances, Origin, FBox(Origin, Origin + FVector(ChunkWorldSize)), Out, EVoxelCaveEntranceUnstored::Error);
+	// One box a segment, so a chunk's voxels are measured against the segments that can reach them alone (G393); the
+	// other builds read few points and leave the boxes empty
+	Out.FillBoxes(Request.CaveEntrances->GetVoxelSize());
 }
 
 void FVoxelChunkEntranceSegments::BuildForBox(const FVoxelCaveEntrances& Entrances, const FVector& Origin, const FBox& Box, FVoxelChunkEntranceSegments& Out,
 	EVoxelCaveEntranceUnstored Unstored)
 {
 	Out.Data.Reset();
+	Out.Boxes.Reset();
 	TArray<FIntPoint> InReach;
 	Entrances.GetCellsInReach(Box, InReach);
 	const double Radius = 0.5 * Entrances.GetSettings().Width;
@@ -683,8 +687,6 @@ void FVoxelChunkEntranceSegments::BuildForBox(const FVoxelCaveEntrances& Entranc
 			Out.Data.Add(FVector4f(FVector3f(B - Origin), 0.0f));
 		}
 	}
-	// One box a segment, so DistanceAt measures a voxel against the segments that can reach it alone (G393)
-	Out.FillBoxes(Entrances.GetVoxelSize());
 }
 
 void FVoxelChunkEntranceSegments::FillBoxes(float VoxelSize)

@@ -420,8 +420,9 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 	/**
 	 * One box a segment, relative to the rows' origin: the segment's box grown by its radius, two of the store's voxels and
 	 * BoxMargin (FillBoxes). A voxel outside a segment's box is farther than two voxels from its tube, where the carve uses
-	 * no value, so DistanceAt skips that segment (G393). Filled by BuildForBox; empty for rows built by hand, which
-	 * DistanceAt then measures against every row.
+	 * no value, so DistanceAt skips that segment (G393). Filled by Build, a chunk's rows; empty for the rows of BuildForBox
+	 * alone (a reader's point, scatter's columns) and for rows built by hand, which DistanceAt then measures against every
+	 * row. FillBoxes must follow any change to Data, or the boxes no longer match the rows.
 	 */
 	TArray<FBox3f> Boxes;
 
@@ -444,7 +445,7 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 	 * A chunk's rows from its request's store: the segments whose box grown by the radius and two voxels meets the
 	 * chunk's box, relative to the chunk's origin. Empty when the request has no store. A cell in the chunk's reach that
 	 * is not stored is left out with an error, logged once a store (the chunk manager stores a chunk's cells before it
-	 * generates the chunk).
+	 * generates the chunk). The rows' boxes are filled (FillBoxes), one a segment.
 	 *
 	 * @param Request The chunk's request (its CaveEntrances)
 	 * @param Out Set to the rows
@@ -453,7 +454,7 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 
 	/**
 	 * The rows of the stored tunnels whose segment box grown by the radius and two of the store's voxels meets a box,
-	 * relative to an origin.
+	 * relative to an origin. Boxes is left empty: a caller that reads many voxels fills it (FillBoxes), as Build does.
 	 *
 	 * @param Entrances The store
 	 * @param Origin The rows' origin (a chunk's, or a reader's point)

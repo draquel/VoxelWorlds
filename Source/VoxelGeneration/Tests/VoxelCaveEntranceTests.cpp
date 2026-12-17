@@ -3032,7 +3032,7 @@ bool FVoxelCaveEntranceRowBoxesTest::RunTest(const FString& Parameters)
 		}
 	};
 
-	// Rows built by BuildForBox (through Build) from the fixture's store: one box a segment
+	// A chunk's rows built by Build from the fixture's store: one box a segment
 	TArray<FVoxelChunkEntranceSegments> ChunkRows;
 	ChunkRows.SetNum(Coords.Num());
 	int32 WithoutBoxes = 0;
