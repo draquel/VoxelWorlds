@@ -31,8 +31,6 @@ namespace VoxelCaveEntranceFloorTestUtil
 
 	/** The sites a window reads in chunks */
 	constexpr int32 ChunkSites = 40;
-	/** How far over an arrival's voxel, in voxels, the column is read for the tube */
-	constexpr int32 ColumnVoxels = 12;
 	/** The sites whose chunks are generated at once (each site's chunks are about a megabyte apiece) */
 	constexpr int32 Batch = 8;
 
@@ -74,6 +72,9 @@ namespace VoxelCaveEntranceFloorTestUtil
 		const double V = S.V();
 		const double Drop = S.Context.Settings.ArrivalDrop;
 		const double SideDepth = R * FMath::Sqrt(0.75);
+		// The tube's diameter in voxels and two more, as the walk bounds its column reads: how far a column is read, down past
+		// the voxels the tube carves under a floor point and up from an arrival's voxel to the tube
+		const int32 ColumnVoxels = FMath::CeilToInt32(2.0 * R / V) + 2;
 		const int32 Columns = bSides ? 3 : 1;
 		for (int32 First = 0; First < Sites.Num(); First += Batch)
 		{
@@ -118,7 +119,7 @@ namespace VoxelCaveEntranceFloorTestUtil
 							const FVector Floor = Column == 0 ? FVector(Axis.X, Axis.Y, Axis.Z - R) : Axis + Left * (Side * 0.5 * R) - FVector(0.0, 0.0, SideDepth);
 							++Out.Probes;
 							FIntVector Under = Grid.Nearest(Floor - FVector(0.0, 0.0, 0.5 * V));
-							for (int32 Skipped = 0; Skipped < 16 && VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Under) * V); ++Skipped)
+							for (int32 Skipped = 0; Skipped < ColumnVoxels && VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Under) * V); ++Skipped)
 							{
 								--Under.Z;
 							}

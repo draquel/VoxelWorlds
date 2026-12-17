@@ -342,12 +342,13 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 			|| (MeshingMode == EMeshingMode::Cubic && VoxelSize > 0.0f);
 		const bool bHasDepth = !bIgnoresDepth && FMath::IsFinite(UndergroundDepth) && UndergroundDepth > 0.0f;
 
-		// An island's boundary wall keeps the surface's bound while the floor lies deeper, so its caves run under the wall
+		// An island's boundary wall keeps the surface's bound while the floor lies deeper, so its caves run under the wall.
+		// The depth named is the one the world takes: held to 1000 m, as FVoxelWorldModeFactory::GetUndergroundDepth holds it
 		if (bHasDepth && WorldMode == EWorldMode::IslandBowl)
 		{
 			Warnings.Add(FString::Printf(
 				TEXT("the island sets an underground depth (UndergroundDepth %s m): its boundary wall stops a chunk under the lowest ground, and its caves run under the wall"),
-				*FString::SanitizeFloat(UndergroundDepth, 0)));
+				*FString::SanitizeFloat(FMath::Min(UndergroundDepth, 1000.0f), 0)));
 		}
 
 		// With no floor a layer with no greatest depth carves to the world's bound; a planet has no such bound to name

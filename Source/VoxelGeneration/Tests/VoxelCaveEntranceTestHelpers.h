@@ -134,11 +134,10 @@ namespace VoxelCaveEntranceCarveTestUtil
 			return Size;
 		}
 
-		/** The global index of the voxel nearest a position */
+		/** The global index of the voxel nearest a position, as the rule's lattice rounds it (VoxelCaveEntranceLattice::Nearest) */
 		FIntVector Nearest(const FVector& P) const
 		{
-			const FVector G = (P - Origin) / VoxelSize;
-			return FIntVector(FMath::RoundToInt32(G.X), FMath::RoundToInt32(G.Y), FMath::RoundToInt32(G.Z));
+			return VoxelCaveEntranceLattice::Nearest(Origin, VoxelSize, P);
 		}
 
 		/** The global index of the voxel at or under a position on each axis */

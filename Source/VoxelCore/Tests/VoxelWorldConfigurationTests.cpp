@@ -193,6 +193,11 @@ bool FVoxelConfigCaveDepthWarningsTest::RunTest(const FString& Parameters)
 		UVoxelWorldConfiguration* Block = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::Cubic, 200.0f, 50.0f);
 		TestFalse(TEXT("A block island ignores the depth: no warning"), AnyWarningContains(Block->GetSettingsWarnings(), TEXT("its caves run under the wall")));
 
+		UVoxelWorldConfiguration* Deep = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::DualContouring, 5000.0f, 50.0f);
+		TestTrue(TEXT("An island set to 5000 m names the depth it takes, 1000 m"), AnyWarningContains(Deep->GetSettingsWarnings(),
+			TEXT("the island sets an underground depth (UndergroundDepth 1000 m): its boundary wall stops a chunk under the lowest ground, and its caves run under the wall")));
+		TestFalse(TEXT("... not the depth as set"), AnyWarningContains(Deep->GetSettingsWarnings(), TEXT("(UndergroundDepth 5000 m)")));
+
 		UVoxelWorldConfiguration* NoDepth = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::DualContouring, 0.0f, 50.0f);
 		TestFalse(TEXT("An island with no depth: no warning"), AnyWarningContains(NoDepth->GetSettingsWarnings(), TEXT("its caves run under the wall")));
 	}
