@@ -267,6 +267,20 @@ What that rule fixed:
   points are dropped and not masked at placement as an exclusion volume's are; points under the ground (a cave's floor
   under a road) are left. A set with no line pays one count test. Test
   `VoxelWorlds.Scatter.ConditioningLine.ClearWidth`.
+- **A cave mouth's clear ring** (G396; the terrain variety plan's T5e; `CAVE_SYSTEM.md`, "Entrances"). On a world with
+  cave entrances, `ExtractChunkSurfacePoints` drops the surface points on the ground within the entrance settings'
+  `ClearRadius` (600 uu by default, 0 = no ring) of a mouth, measured in X and Y, after the line's clear width and for
+  the same reason, so the mouth reads as bare ground; points under the ground (the tunnel's own floor, a cave under the
+  ring) are left. `MakeExtractionContext` fills the mouths (`FScatterExtractionContext::GatherEntranceMouths`) from the
+  world's store of cave entrance cells, not from the chunk's tunnel rows: a chunk holds rows only where a tube comes
+  within its reach, and a ring reaches chunks no row does; the cells are stored by then, since the chunk's generation
+  waited for them. The radius is read from the store's sanitised settings, held to 3000 and to `MaxLength` (the store is
+  sure to hold the mouths within the longest tunnel of a chunk, no farther), so a live edit of it does not re-scatter
+  chunks already scattered. The ring is not in the save fingerprint (it changes no voxel), and a world without
+  entrances, or with a ring of 0, scatters as before. Not honoured by the PCG surface sampler or the voxel tree injector
+  (G422); centred on the listed mouth point, while on steep relief the opening can lie 6 to 8 m along the heading
+  (G428); on grass it reads as a bald disc at some mouths (G417). Tests `VoxelWorlds.Scatter.CaveEntrances.ClearRing`
+  (at a radius of 1500, with its entrances-off twin) and `.ClearRadiusSetting`.
 - **The voxel over a heightmap chunk's top layer** (G26, G28). Solid, the chunk's top voxel is no surface (the chunk above
   extracts it) and the column below is covered; air, the crossing interpolates against it. Before G26 it was taken for
   air, which copied the surface onto the chunk's top face up to 1.5 voxels under the ground; before G28 it still was
