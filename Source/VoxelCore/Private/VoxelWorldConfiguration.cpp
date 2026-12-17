@@ -353,10 +353,13 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 		// With no floor a layer with no greatest depth carves to the world's bound; a planet has no such bound to name
 		if (!bHasDepth && WorldMode != EWorldMode::SphericalPlanet)
 		{
-			for (int32 LayerIndex = 0; LayerIndex < CaveConfiguration->CaveLayers.Num(); ++LayerIndex)
+			// Only the layers the world takes (GetGeneratedLayers, D243): a layer left out of the limit carves nothing
+			TArray<int32, TInlineAllocator<4>> Generated;
+			CaveConfiguration->GetGeneratedLayers(Generated);
+			for (const int32 LayerIndex : Generated)
 			{
 				const FCaveLayerConfig& Layer = CaveConfiguration->CaveLayers[LayerIndex];
-				if (Layer.bEnabled && Layer.MaxDepth <= 0.0f)
+				if (Layer.MaxDepth <= 0.0f)
 				{
 					Warnings.Add(FString::Printf(
 						TEXT("cave layer %d of %s has no greatest depth (MaxDepth 0) and the world has no underground depth: the layer carves down to the world's bound, where a cave can open onto the space under it"),

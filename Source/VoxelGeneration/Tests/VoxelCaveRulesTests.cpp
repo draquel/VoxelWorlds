@@ -439,6 +439,13 @@ bool FVoxelCavesLayerLimitTest::RunTest(const FString& Parameters)
 	}
 
 	// The description, the asset's validation and the world's settings warnings, at four enabled layers and at five
+	// The settings warnings below are asserted for the layer limit alone: every layer is given a greatest depth so the
+	// layer-with-no-greatest-depth sentence (a world with no underground depth) does not add warnings of its own here
+	// (the generation checks above needed layers without one, and are done).
+	for (FCaveLayerConfig& Layer : Caves->CaveLayers)
+	{
+		Layer.MaxDepth = 500.0f;
+	}
 	SetEnabled(*Caves, { true, true, true, true, false });
 	const FString AtFour = Caves->DescribeLayersOverLimit();
 	TestTrue(TEXT("Four enabled layers: no description"), AtFour.IsEmpty());

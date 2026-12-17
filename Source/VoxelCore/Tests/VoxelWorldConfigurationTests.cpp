@@ -223,6 +223,29 @@ bool FVoxelConfigCaveDepthWarningsTest::RunTest(const FString& Parameters)
 			AnyWarningContains(Plane->GetSettingsWarnings(), *(FString(TEXT("cave layer 1 of ")) + Plane->CaveConfiguration->GetName() + NoDepthSentenceTail)));
 		TestFalse(TEXT("The layer with a MaxDepth is not named"), AnyWarningContains(Plane->GetSettingsWarnings(), TEXT("cave layer 2 of ")));
 
+		// Five enabled layers: the world takes the first four (D243); the fifth is left out and carves nothing
+		UVoxelWorldConfiguration* Five = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, 0.0f, 0.0f);
+		FCaveLayerConfig More;
+		More.bEnabled = true;
+		More.MaxDepth = 0.0f;
+		for (int32 i = 0; i < 4; ++i)
+		{
+			Five->CaveConfiguration->CaveLayers.Add(More);
+		}
+		const TArray<FString> FiveWarnings = Five->GetSettingsWarnings();
+		int32 FiveCount = 0;
+		for (const FString& W : FiveWarnings)
+		{
+			FiveCount += W.Contains(TEXT("has no greatest depth (MaxDepth 0)")) ? 1 : 0;
+		}
+		TestEqual(TEXT("Five enabled layers with no MaxDepth: the sentence is raised four times"), FiveCount, 4);
+		for (int32 i = 0; i < 4; ++i)
+		{
+			TestTrue(*FString::Printf(TEXT("... for layer %d, which the world takes"), i),
+				AnyWarningContains(FiveWarnings, *FString::Printf(TEXT("cave layer %d of "), i)));
+		}
+		TestFalse(TEXT("... and not for layer 4, which the limit leaves out"), AnyWarningContains(FiveWarnings, TEXT("cave layer 4 of ")));
+
 		UVoxelWorldConfiguration* Island = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::DualContouring, 0.0f, 0.0f);
 		TestTrue(TEXT("An island with no depth warns too"), AnyWarningContains(Island->GetSettingsWarnings(), TEXT("has no greatest depth (MaxDepth 0)")));
 
