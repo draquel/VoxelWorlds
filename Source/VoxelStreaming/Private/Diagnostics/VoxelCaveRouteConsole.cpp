@@ -8,6 +8,7 @@
 #include "VoxelChunkManager.h"
 #include "VoxelStreaming.h"
 #include "Diagnostics/VoxelConsoleHelpers.h"
+#include "Diagnostics/VoxelCaveRouteReader.h"
 #include "VoxelCaveConfiguration.h"
 #include "VoxelCaveEntrances.h"
 #include "VoxelCaveRoute.h"
@@ -122,106 +123,6 @@ namespace VoxelCaveRouteConsole
 		return FString::Printf(TEXT("[%.1f, %.1f, %.1f]"), V.X, V.Y, V.Z);
 	}
 
-	/** A column of the lattice: its generated ground and whether water stands over it */
-	struct FColumn
-	{
-		/** World Z of the generated ground: the relief's top on a column with relief, else the generated height */
-		double Ground = 0.0;
-		/** A water body's surface stands over the ground */
-		bool bWet = false;
-	};
-
-	/**
-	 * The world's open rule over the route's lattice, with every piece the single-voxel reader takes gathered once for
-	 * the search's box: a cell is open when the reader's voxel at its centre is not solid, the centre lies more than one
-	 * voxel under its column's generated ground, at or above the world's floor (a world with an underground depth), and,
-	 * dry, its column has no water over the ground. Cells are lattice indices from the world's origin, Grid apart; each
-	 * cell's answer and each column are cached.
-	 */
-	struct FReader
-	{
-		const IVoxelWorldMode& WorldMode;
-		FVoxelNoiseParams Noise;
-		float VoxelSize = 100.0f;
-		bool bEnableBiomes = false;
-		const UVoxelCaveConfiguration* Caves = nullptr;
-		TSharedPtr<const FVoxelCaveEntrances> Entrances;
-		FVoxelConditioning Conditioning;
-		FVoxelWaterLevels Water;
-		FVector Origin = FVector::ZeroVector;
-		double Grid = 75.0;
-		double FloorZ = -TNumericLimits<double>::Max();
-		bool bDry = true;
-		TMap<FIntPoint, FColumn> Columns;
-		TMap<FIntVector, bool> Open;
-
-		explicit FReader(const IVoxelWorldMode& InWorldMode) : WorldMode(InWorldMode) {}
-
-		/** @return The world position of a cell's centre */
-		FVector PositionOf(const FIntVector& Cell) const
-		{
-			return Origin + FVector(Cell) * Grid;
-		}
-
-		/** @return The cell whose centre is nearest a world position */
-		FIntVector CellOf(const FVector& Position) const
-		{
-			const FVector G = (Position - Origin) / Grid;
-			return FIntVector(FMath::RoundToInt32(G.X), FMath::RoundToInt32(G.Y), FMath::RoundToInt32(G.Z));
-		}
-
-		/** @return The gathered conditioning, or null when there is none */
-		const FVoxelConditioning* ConditioningOrNull() const
-		{
-			return Conditioning.IsEmpty() ? nullptr : &Conditioning;
-		}
-
-		/** @return The column a cell stands in, computed once */
-		const FColumn& ColumnOf(const FIntVector& Cell)
-		{
-			const FIntPoint Key(Cell.X, Cell.Y);
-			if (const FColumn* Known = Columns.Find(Key))
-			{
-				return *Known;
-			}
-			const FVector At = PositionOf(Cell);
-			FColumn Column;
-			float Height = 0.0f;
-			const float Amplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(WorldMode, At.X, At.Y, VoxelSize, Noise, ConditioningOrNull(), Water, &Height);
-			Column.Ground = Amplitude > 0.0f
-				? FVoxelSurfaceQuery::GetReliefTop(WorldMode, At.X, At.Y, VoxelSize, Noise, ConditioningOrNull(), Water, Origin.Z).Z
-				: Height;
-			FVoxelWaterSample Sample;
-			Column.bWet = Water.Sample(FVector(At.X, At.Y, Column.Ground), Sample) && Sample.bWater && Sample.SurfaceLevel > Column.Ground;
-			return Columns.Add(Key, Column);
-		}
-
-		/** @return A cell's depth under its column's generated ground, m */
-		double DepthOf(const FIntVector& Cell)
-		{
-			return (ColumnOf(Cell).Ground - PositionOf(Cell).Z) / 100.0;
-		}
-
-		/** @return Whether a cell is open by the rule, computed once */
-		bool IsOpen(const FIntVector& Cell)
-		{
-			if (const bool* Known = Open.Find(Cell))
-			{
-				return *Known;
-			}
-			const FVector At = PositionOf(Cell);
-			const FColumn& Column = ColumnOf(Cell);
-			bool bOpen = At.Z < Column.Ground - VoxelSize && At.Z >= FloorZ && !(bDry && Column.bWet);
-			if (bOpen)
-			{
-				bOpen = !FVoxelSurfaceQuery::GenerateVoxelAt(WorldMode, At, VoxelSize, Noise, ConditioningOrNull(), Caves, Water, bEnableBiomes, -1,
-					nullptr, 0.0f, Entrances.Get()).IsSolid();
-			}
-			Open.Add(Cell, bOpen);
-			return bOpen;
-		}
-	};
-
 	/** The voxels of the chunks the check reads, each generated once by the CPU generator from the streaming's own request */
 	struct FCheckChunks
 	{
@@ -241,8 +142,13 @@ namespace VoxelCaveRouteConsole
 			Generator.Shutdown();
 		}
 
-		/** @return Whether the voxel nearest a world position is solid in its generated chunk (the tunnels' cells included) */
-		bool IsSolidNear(const FVector& Position)
+		/**
+		 * Whether the voxel nearest a world position is solid in its generated chunk (the tunnels' cells included).
+		 * @param Position The world position
+		 * @param bOutSolid Whether that voxel is solid, when the call returns true
+		 * @return False when the chunk did not generate or holds no voxel there: the cell is not checked
+		 */
+		bool TryIsSolidNear(const FVector& Position, bool& bOutSolid)
 		{
 			const FVector G = (Position - Config.WorldOrigin) / Config.VoxelSize;
 			const FIntVector Grid(FMath::RoundToInt32(G.X), FMath::RoundToInt32(G.Y), FMath::RoundToInt32(G.Z));
@@ -255,11 +161,20 @@ namespace VoxelCaveRouteConsole
 				FVoxelNoiseGenerationRequest Request;
 				Manager.GetGenerationRequestForChunk(Chunk, Request);
 				Data = &Chunks.Add(Chunk);
-				Generator.GenerateChunkCPU(Request, *Data);
+				if (!Generator.GenerateChunkCPU(Request, *Data))
+				{
+					// Kept empty: every cell asked in this chunk is unchecked, and the chunk is not generated again
+					Data->Reset();
+				}
 			}
 			const FIntVector Local = Grid - Chunk * N;
 			const int32 Index = Local.X + Local.Y * N + Local.Z * N * N;
-			return Data->IsValidIndex(Index) && (*Data)[Index].IsSolid();
+			if (!Data->IsValidIndex(Index))
+			{
+				return false;
+			}
+			bOutSolid = (*Data)[Index].IsSolid();
+			return true;
 		}
 	};
 
@@ -275,7 +190,7 @@ namespace VoxelCaveRouteConsole
 		const IVoxelWorldMode* WorldMode = Manager.GetWorldMode();
 		if (!WorldMode || !FVoxelCaveEntrances::AppliesToWorld(Config))
 		{
-			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.Caves.Route [%s]: not a plane or an island meshed smooth with caves on"), *Config.GetName());
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.Caves.Route [%s]: not a plane or an island meshed smooth with caves on; nothing run"), *Config.GetName());
 			return;
 		}
 		const double Grid = 100.0 * Options.GridM;
@@ -425,8 +340,10 @@ namespace VoxelCaveRouteConsole
 			}
 		}
 
-		// The check: path cells spread evenly, each compared with the voxel nearest its centre in the generated chunk
+		// The check: path cells spread evenly, each compared with the voxel nearest its centre in the generated chunk. A cell
+		// whose chunk did not generate is unchecked, not counted as air: Checked counts only the cells really compared
 		int32 Checked = 0;
+		int32 Unchecked = 0;
 		int32 Differing = 0;
 		TArray<FString> DifferingLines;
 		double CheckSeconds = 0.0;
@@ -442,9 +359,15 @@ namespace VoxelCaveRouteConsole
 			}
 			for (const int32 Index : Picked)
 			{
-				++Checked;
 				const FVector At = Reader.PositionOf(StartCell + Result.Path[Index]);
-				if (Chunks.IsSolidNear(At))
+				bool bSolid = false;
+				if (!Chunks.TryIsSolidNear(At, bSolid))
+				{
+					++Unchecked;
+					continue;
+				}
+				++Checked;
+				if (bSolid)
 				{
 					++Differing;
 					DifferingLines.Add(FString::Printf(TEXT("path cell %d at %s (%.1f m deep) is solid in its chunk"), Index, *JsonVector(At),
@@ -482,15 +405,16 @@ namespace VoxelCaveRouteConsole
 			: FString();
 		const double PathM = N > 0 ? (N - 1) * Options.GridM : 0.0;
 		const FString Json = FString::Printf(
-			TEXT("{\n \"world\": \"%s\", \"tag\": \"%s\", \"world_origin\": %s, \"voxel_size\": %.1f, \"floor_z\": %.1f,\n")
+			TEXT("{\n \"world\": \"%s\", \"tag\": \"%s\", \"world_origin\": %s, \"voxel_size\": %.1f, \"floor_z\": %s,\n")
 			TEXT(" \"params\": {\"grid\": %.3f, \"clear\": %d, \"half\": %.1f, \"down\": %.1f, \"up\": %.1f, \"max\": %d, \"rise\": %.2f, \"rise_cells\": %d, \"dry\": %d, \"target\": %.1f, \"check\": %d},\n")
 			TEXT(" \"support_m\": %.2f, \"support_cells\": %d, \"fall_m\": %.2f, \"fall_cells\": %d, \"gap_m\": %.2f, \"gap_cells\": %d,\n")
 			TEXT(" \"asked\": %s,\n%s")
 			TEXT(" \"start_found\": %s, \"goal_reached\": %s, \"capped\": %s, \"path_too_large\": %s, \"nodes\": %d, \"nodes_all_starts\": %d, \"reached\": %d, \"grounded\": %d,\n")
 			TEXT(" \"seconds\": %.2f, \"gather_seconds\": %.2f, \"check_seconds\": %.2f,\n")
 			TEXT(" \"start\": %s,\n \"deepest\": %s,\n \"path_m\": %.2f, \"cells\": %d, \"longest_fall_m\": %.2f,\n")
-			TEXT(" \"narrowest\": %s,\n \"checked\": %d, \"check_differing\": %d, \"differing\": [%s],\n \"path\": [\n%s\n ]\n}\n"),
-			*Config.GetName(), *Options.Tag, *JsonVector(Config.WorldOrigin), Config.VoxelSize, Reader.FloorZ > -1.0e300 ? Reader.FloorZ : 0.0,
+			TEXT(" \"narrowest\": %s,\n \"checked\": %d, \"check_unchecked\": %d, \"check_differing\": %d, \"differing\": [%s],\n \"path\": [\n%s\n ]\n}\n"),
+			*Config.GetName(), *Options.Tag, *JsonVector(Config.WorldOrigin), Config.VoxelSize,
+			Reader.FloorZ > -1.0e300 ? *FString::Printf(TEXT("%.1f"), Reader.FloorZ) : TEXT("null"),
 			Options.GridM, Options.Clear, Options.HalfM, Options.DownM, Options.UpM, Options.Max, Options.RiseM, Params.MaxRiseCells, Options.bDry ? 1 : 0,
 			Options.TargetM, Options.Check, Options.SupportM, SupportCells, Options.FallM, FallCells, Options.GapM, GapCells,
 			*JsonVector(Options.bMouth ? FVector(Options.MouthPoint, 0.0) : Point), *SiteJson,
@@ -498,7 +422,7 @@ namespace VoxelCaveRouteConsole
 			Result.bPathTooLarge ? TEXT("true") : TEXT("false"), Result.NodesPopped, NodesAll, Result.Reached, Result.Grounded, Seconds, GatherSeconds, CheckSeconds,
 			Result.bStartFound ? *CellJson(Result.Start) : TEXT("null"), Result.bStartFound ? *CellJson(Result.Deepest) : TEXT("null"), PathM, N, Result.LongestFallCells * Options.GridM,
 			Narrowest != INDEX_NONE ? *FString::Printf(TEXT("{\"i\": %d, \"cube\": %d, \"cell\": %s}"), Narrowest, Cubes[Narrowest], *CellJson(Result.Path[Narrowest])) : TEXT("null"),
-			Checked, Differing, *DifferingJson, *PathJson);
+			Checked, Unchecked, Differing, *DifferingJson, *PathJson);
 		const FString Folder = FPaths::ProjectSavedDir() / TEXT("Caves");
 		IFileManager::Get().MakeDirectory(*Folder, true);
 		const FString Path = Folder / FString::Printf(TEXT("%s_%s.json"), *Config.GetName(), *Options.Tag);
@@ -517,14 +441,14 @@ namespace VoxelCaveRouteConsole
 		UE_LOG(LogVoxelStreaming, Log,
 			TEXT("voxel.World.Caves.Route [%s] %s: grid %.2f m clear %d dry %d rise %d cells support %d cells fall %d cells gap %d cells target %.0f m; start found %d%s at (%.0f, %.0f, %.0f) %.1f m deep; ")
 			TEXT("goal reached %d, capped %d, %d nodes, %d reached, %d grounded; deepest (%.0f, %.0f, %.0f) %.1f m deep; path %.1f m (%d cells), longest_fall_m %.2f, narrowest cube %d at cell %d %.1f m deep; ")
-			TEXT("checked %d, %d differing; %.2f s (gather %.2f s, check %.2f s) -> %s"),
+			TEXT("checked %d, check_unchecked %d, %d differing; %.2f s (gather %.2f s, check %.2f s) -> %s"),
 			*Config.GetName(), *Options.Tag, Options.GridM, Options.Clear, Options.bDry ? 1 : 0, Params.MaxRiseCells, SupportCells, FallCells, GapCells, Options.TargetM, Result.bStartFound ? 1 : 0,
 			bSite ? *FString::Printf(TEXT(" (tube point %d of %d)"), StartIndex, Starts.Num()) : TEXT(""),
 			StartAt.X, StartAt.Y, StartAt.Z, Result.bStartFound ? Reader.DepthOf(StartCell + Result.Start) : 0.0,
 			Result.bGoalReached ? 1 : 0, Result.bCapped ? 1 : 0, Result.NodesPopped, Result.Reached, Result.Grounded,
 			DeepestAt.X, DeepestAt.Y, DeepestAt.Z, Result.bStartFound ? Reader.DepthOf(StartCell + Result.Deepest) : 0.0,
 			PathM, N, Result.LongestFallCells * Options.GridM, Narrowest != INDEX_NONE ? Cubes[Narrowest] : -1, Narrowest, Narrowest != INDEX_NONE ? Reader.DepthOf(StartCell + Result.Path[Narrowest]) : 0.0,
-			Checked, Differing, Seconds, GatherSeconds, CheckSeconds, *Path);
+			Checked, Unchecked, Differing, Seconds, GatherSeconds, CheckSeconds, *Path);
 		for (int32 Index = 0; Index < FMath::Min(DifferingLines.Num(), 20); ++Index)
 		{
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.Caves.Route [%s] %s: check: %s"), *Config.GetName(), *Options.Tag, *DifferingLines[Index]);
@@ -551,7 +475,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("it is raised to 2 cells at least, with a Warning. fall=<m> (default 0: no limit) limits a run of steps down. rise, support, fall and gap are rounded down to ")
 	TEXT("cells, at least one when over 0. ")
 	TEXT("check=<n> compares n path cells, spread evenly, with the voxel nearest each in its chunk generated on the CPU from the streaming's request (the tunnels in it) ")
-	TEXT("and counts the cells the chunk holds solid: at the voxel size's grid and clear=1 it must be 0. Blocks the game thread for its run. ")
+	TEXT("and counts the cells the chunk holds solid: at the voxel size's grid and clear=1 it must be 0; a cell whose chunk did not generate is counted in check_unchecked, ")
+	TEXT("not in checked. floor_z in the file is null on a world with no floor. Blocks the game thread for its run. ")
 	TEXT("Logs the numbers (longest_fall_m the tallest drop the path asks); the path (each cell's position, depth, distance along, open cube to 4, water, ")
 	TEXT("g: grounded, floor: metres down to the first cell that is not open, -1 past 40 cells) goes to Saved/Caves/<configuration>_<tag>.json."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)

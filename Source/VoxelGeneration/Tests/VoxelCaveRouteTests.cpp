@@ -37,14 +37,23 @@
 // - Caves.Route.Support.Stair: a stair of one-cell risers walked down and up; one of two-cell risers down, not up.
 // - Caves.Route.Support.Fall: a shaft of ten cells from the start to a floor: LongestFallCells 10; MaxFallCells 5 does
 //   not reach the floor, 10 does.
-// - Caves.Route.Support.Off: SupportCells 0 and MaxFallCells 0 written out give the Corridor's result.
+// - Caves.Route.Support.Off: on the bridge field, SupportCells 0 and MaxFallCells 0 written out give the result of the
+//   default parameters, the crossing in the air, which SupportCells 2 does not take.
 // - Caves.Route.Support.Deepest: a floor with a column open to the box's bottom: Deepest is the lowest grounded cell.
 // - Caves.Route.Support.Gap: a floor broken by a gap two cells across over a pit, a deeper well past it: MaxGapCells 1
 //   drops into the pit; 2 strides the gap and reaches the well, each level step over air within two of a grounded cell.
 // - Caves.Route.Support.OneCell: SupportCells 1 allows no climb (a cell one up has its own source cell under it, open):
 //   the stair of one-cell risers is walked down, not up.
 // - Caves.Route.Support.PathObeys: a corridor broken by a pit two cells across, a well past it; the rule's way round is a
-//   detour, the reached cells also admit the straight crossing over the pit, shorter and against the rule: the path is the detour.
+//   detour, the reached cells (every open cell, the pit's top cells among them) also admit the straight crossing over the
+//   pit, shorter and against the rule: the path is the detour.
+// - Caves.Route.Support.GoalGrounded: a shaft open from the start to a floor ten cells down, a goal five or more down: the
+//   goal is taken only at a grounded cell, the floor, not at the first cell five down.
+// - Caves.Route.Support.DropKeepsGap: a floor stepped off onto a cell over a pit, then down one cell, then level towards a
+//   lower floor: the step down keeps the gap count, so MaxGapCells 1 ends in the pit and 2 reaches the well past it.
+// - Caves.Route.Support.UngroundedStart: a start over a column open to the box's bottom beside another such column, a
+//   floor past them: the start's gap count is full, so no level step over air is taken from it and nothing is grounded;
+//   with the start grounded the floor and the well past it are reached.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRouteTests
@@ -700,20 +709,33 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteSupportOffTest, "VoxelWorlds.Gen
 bool FVoxelCaveRouteSupportOffTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveRouteTests;
-	FRouteField A = MakeCorridor();
-	FRouteField B = MakeCorridor();
-	const FVoxelCaveRouteResult Default = FVoxelCaveRoute::Search(SmallParams(0), [&A](const FIntVector& C) { return A.IsOpen(C); });
-	FVoxelCaveRouteParams Params = SmallParams(0);
+	// The bridge field, where the rule changes the answer: without it the path crosses the cavern in the air
+	FRouteField A = MakeBridge();
+	FRouteField B = MakeBridge();
+	FVoxelCaveRouteParams Defaults;
+	Defaults.Clearance = 0;
+	Defaults.BoxMin = FIntVector(-10, -10, -40);
+	Defaults.BoxMax = FIntVector(70, 10, 10);
+	const FVoxelCaveRouteResult Default = FVoxelCaveRoute::Search(Defaults, [&A](const FIntVector& C) { return A.IsOpen(C); });
+	FVoxelCaveRouteParams Params = Defaults;
 	Params.SupportCells = 0;
 	Params.MaxFallCells = 0;
 	const FVoxelCaveRouteResult Off = FVoxelCaveRoute::Search(Params, [&B](const FIntVector& C) { return B.IsOpen(C); });
-	TestEqual(TEXT("deepest"), Off.Deepest, FIntVector(10, 8, -13));
-	TestEqual(TEXT("path length"), Off.Path.Num(), 32);
-	TestTrue(TEXT("the same path"), Off.Path == Default.Path);
+	TestEqual(TEXT("deepest"), Off.Deepest, FIntVector(55, 0, -25));
+	TestTrue(TEXT("SupportCells 0: the path crosses the cavern in the air"), Off.Path.Contains(FIntVector(15, 0, 0)));
+	TestEqual(TEXT("SupportCells 0: the shortest path"), Off.Path.Num(), 55 + 25 + 1);
+	TestTrue(TEXT("the same path as the defaults"), Off.Path == Default.Path);
 	TestEqual(TEXT("the same nodes"), Off.NodesPopped, Default.NodesPopped);
 	TestEqual(TEXT("the same reached"), Off.Reached, Default.Reached);
 	TestEqual(TEXT("the same cells asked"), A.Asks.Num(), B.Asks.Num());
 	TestEqual(TEXT("no grounded count without the rule"), Off.Grounded, 0);
+
+	// The rule on: another answer on the same field, so the two runs above are the rule off and not a field it leaves alone
+	FRouteField C = MakeBridge();
+	Params.SupportCells = 2;
+	const FVoxelCaveRouteResult On = FVoxelCaveRoute::Search(Params, [&C](const FIntVector& Cell) { return C.IsOpen(Cell); });
+	TestFalse(TEXT("SupportCells 2: no crossing in the air"), On.Path.Contains(FIntVector(15, 0, 0)));
+	TestTrue(TEXT("SupportCells 2: another path"), On.Path != Off.Path);
 	return true;
 }
 
@@ -842,7 +864,8 @@ bool FVoxelCaveRouteSupportPathObeysTest::RunTest(const FString& Parameters)
 
 	const FVoxelCaveRouteResult Result = FVoxelCaveRoute::Search(Params, Open);
 	TestEqual(TEXT("the well's bottom"), Result.Deepest, FIntVector(10, 0, -10));
-	TestTrue(TEXT("the pit's top cells are reached"), Result.Reached > 0);
+	// Every open cell is reached under the rule: the pit's top cells (stepped onto from the corridor, not grounded) among them
+	TestEqual(TEXT("every open cell is reached, the pit's top cells among them"), Result.Reached, Field.Open.Num());
 	FString Why;
 	TestTrue(TEXT("the returned path obeys the rule"), FollowsSupport(Result.Path, 0, 2, Open, Why));
 	if (!Why.IsEmpty())
@@ -855,6 +878,101 @@ bool FVoxelCaveRouteSupportPathObeysTest::RunTest(const FString& Parameters)
 	Params.SupportCells = 0;
 	const FVoxelCaveRouteResult Free = FVoxelCaveRoute::Search(Params, Open);
 	TestEqual(TEXT("without the rule: the straight crossing (20 steps)"), Free.Path.Num(), 21);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteSupportGoalGroundedTest, "VoxelWorlds.Generation.Caves.Route.Support.GoalGrounded",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteSupportGoalGroundedTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	// A shaft one cell across from the start down to Z -10 (rock at Z -11): only the bottom cell is grounded
+	FRouteField Field;
+	Field.AddBox(FIntVector(0, 0, -10), FIntVector(0, 0, 0));
+	auto Open = [&Field](const FIntVector& C) { return Field.Open.Contains(C); };
+	FVoxelCaveRouteParams Params = SmallParams(0);
+	Params.SupportCells = 1;
+	auto FiveDown = [](const FIntVector& C) { return C.Z <= -5; };
+
+	const FVoxelCaveRouteResult Held = FVoxelCaveRoute::Search(Params, Open, FiveDown);
+	TestTrue(TEXT("with the rule: the goal is reached"), Held.bGoalReached);
+	TestEqual(TEXT("with the rule: at the grounded floor, not the first cell five down"), Held.Deepest, FIntVector(0, 0, -10));
+	TestTrue(TEXT("with the rule: the path ends there"), Held.Path.Num() > 0 && Held.Path.Last() == FIntVector(0, 0, -10));
+
+	Params.SupportCells = 0;
+	const FVoxelCaveRouteResult Free = FVoxelCaveRoute::Search(Params, Open, FiveDown);
+	TestEqual(TEXT("without the rule: the first cell five down"), Free.Deepest, FIntVector(0, 0, -5));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteSupportDropKeepsGapTest, "VoxelWorlds.Generation.Caves.Route.Support.DropKeepsGap",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteSupportDropKeepsGapTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	// A floor at Z 0 from X 0 to 9 (rock under it); X 10 open from Z 0 down to a pit's floor at Z -10, X 11 from Z -1
+	// down to it (rock at (11, 0, 0)); a lower floor at Z -1 from X 12 to 20 (rock under it); a well at X 21 from Z -1
+	// down to Z -15, the deepest place. The way to the lower floor steps off the floor onto (10, 0, 0), down to
+	// (10, 0, -1) and level onto (11, 0, -1): two steps over air, one of them after a step down
+	FRouteField Field;
+	AddRow(Field, 0, 9, 0);
+	Field.AddBox(FIntVector(10, 0, -10), FIntVector(10, 0, 0));
+	Field.AddBox(FIntVector(11, 0, -10), FIntVector(11, 0, -1));
+	AddRow(Field, 12, 20, -1);
+	Field.AddBox(FIntVector(21, 0, -15), FIntVector(21, 0, -1));
+	auto Open = [&Field](const FIntVector& C) { return Field.Open.Contains(C); };
+	FVoxelCaveRouteParams Params;
+	Params.Clearance = 0;
+	Params.SupportCells = 1;
+	Params.BoxMin = FIntVector(-10, -10, -30);
+	Params.BoxMax = FIntVector(40, 10, 10);
+	FString Why;
+
+	Params.MaxGapCells = 1;
+	const FVoxelCaveRouteResult One = FVoxelCaveRoute::Search(Params, Open);
+	TestEqual(TEXT("MaxGapCells 1: the step down keeps the count, the pit's floor"), One.Deepest.Z, -10);
+	TestTrue(TEXT("MaxGapCells 1: the deepest cell is in the pit"), One.Deepest.X == 10 || One.Deepest.X == 11);
+	TestTrue(TEXT("MaxGapCells 1: the path follows the rule"), FollowsSupport(One.Path, 0, 1, Open, Why, 1));
+
+	Params.MaxGapCells = 2;
+	const FVoxelCaveRouteResult Two = FVoxelCaveRoute::Search(Params, Open);
+	TestEqual(TEXT("MaxGapCells 2: the well's bottom past the lower floor"), Two.Deepest, FIntVector(21, 0, -15));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteSupportUngroundedStartTest, "VoxelWorlds.Generation.Caves.Route.Support.UngroundedStart",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteSupportUngroundedStartTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	// Columns at X 0 (the start's) and X 1 open from Z 0 to the box's bottom (no floor the search knows: never grounded);
+	// a floor at Z 0 from X 2 to 4 (rock under it); a well at X 5 from Z 0 down to Z -10. From the start the floor is a
+	// level step over (1, 0, 0), air
+	FRouteField Field;
+	Field.AddBox(FIntVector(0, 0, -20), FIntVector(1, 0, 0));
+	AddRow(Field, 2, 4, 0);
+	Field.AddBox(FIntVector(5, 0, -10), FIntVector(5, 0, 0));
+	auto Open = [&Field](const FIntVector& C) { return Field.Open.Contains(C); };
+	FVoxelCaveRouteParams Params;
+	Params.Clearance = 0;
+	Params.SupportCells = 1;
+	Params.MaxGapCells = 1;
+	Params.BoxMin = FIntVector(-10, -10, -20);
+	Params.BoxMax = FIntVector(20, 10, 10);
+
+	const FVoxelCaveRouteResult Loose = FVoxelCaveRoute::Search(Params, Open);
+	TestTrue(TEXT("an ungrounded start: found"), Loose.bStartFound);
+	TestEqual(TEXT("an ungrounded start: its gap count is full, nothing grounded is reached"), Loose.Grounded, 0);
+	TestEqual(TEXT("an ungrounded start: the deepest is the start"), Loose.Deepest, FIntVector::ZeroValue);
+	TestFalse(TEXT("an ungrounded start: no level step over air onto (1, 0, 0)"), Loose.Path.Contains(FIntVector(1, 0, 0)));
+
+	// The start grounded (the cell under it closed): the level step over air is taken, the floor and the well reached
+	Field.Open.Remove(FIntVector(0, 0, -1));
+	const FVoxelCaveRouteResult Held = FVoxelCaveRoute::Search(Params, Open);
+	TestEqual(TEXT("a grounded start: the well's bottom"), Held.Deepest, FIntVector(5, 0, -10));
 	return true;
 }
 
