@@ -17,10 +17,12 @@
 //   floor there), the first voxel under the floor is the voxel nearest the point half a voxel under it, or where the
 //   site's own tube carves that one (a steep first segment, a descending axis), the first down its column the tube leaves;
 //   where it is air, a solid voxel lies within the settings' drop and one voxel under the floor (the chunk is a grid: a
-//   voxel's rounding). Each arrival's nearest
-//   voxel is air in its chunk with the store and without it, and rock in the chunk generated with the caves off. The window
-//   is read twice: with the tube's sides probed (all three columns asserted) and with the centre line alone (the centre
-//   asserted). "[EntranceFloorChunks] ..." logs the sites, the probes, the openings and the deepest drop under one.
+//   voxel's rounding). Each arrival's nearest voxel is air in its chunk with the store and without it, and rock in the
+//   chunk generated with the caves off; and the arrival opens into its tunnel: with the store, every voxel from the
+//   arrival's up its column to the first voxel the site's tube carves (VoxelCaveEntranceCarve::CarvesToAir) is air. The
+//   window is read twice: with the tube's sides probed (all three columns asserted) and with the centre line alone (the
+//   centre asserted). "[EntranceFloorChunks] ..." logs the sites, the probes, the openings, the deepest drop under one and
+//   the arrivals with rock between the tube and the cave.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveEntranceFloorTestUtil
@@ -29,36 +31,10 @@ namespace VoxelCaveEntranceFloorTestUtil
 
 	/** The sites a window reads in chunks */
 	constexpr int32 ChunkSites = 40;
+	/** How far over an arrival's voxel, in voxels, the column is read for the tube */
+	constexpr int32 ColumnVoxels = 12;
 	/** The sites whose chunks are generated at once (each site's chunks are about a megabyte apiece) */
 	constexpr int32 Batch = 8;
-
-	/**
-	 * Whether a site's own tube carves a voxel to air: the carve's distance (VoxelCaveEntranceCarve::SegmentDistance over
-	 * the axis's segments, relative to its first point) through VoxelCaveEntranceCarve::Apply on a full density
-	 * @param Site The site
-	 * @param Radius The tube's radius
-	 * @param VoxelSize The voxel size
-	 * @param Position The voxel's world position
-	 * @return True where the carve leaves the voxel under the surface threshold
-	 */
-	bool CarvedBySite(const FVoxelCaveEntranceSite& Site, float Radius, float VoxelSize, const FVector& Position)
-	{
-		const TArray<FVector>& Points = Site.Points;
-		if (Points.Num() < 2)
-		{
-			return false;
-		}
-		const FVector3f P(Position - Points[0]);
-		float Distance = MAX_flt;
-		for (int32 Index = 0; Index + 1 < Points.Num(); ++Index)
-		{
-			Distance = FMath::Min(Distance, VoxelCaveEntranceCarve::SegmentDistance(P, FVector4f(FVector3f(Points[Index] - Points[0]), Radius),
-				FVector4f(FVector3f(Points[Index + 1] - Points[0]), 0.0f)));
-		}
-		uint8 Density = 255;
-		VoxelCaveEntranceCarve::Apply(Distance, VoxelSize, Density);
-		return Density < VOXEL_SURFACE_THRESHOLD;
-	}
 
 	/** What one window's read found */
 	struct FTally
@@ -69,6 +45,7 @@ namespace VoxelCaveEntranceFloorTestUtil
 		int32 Probes = 0;
 		int32 Openings = 0;
 		int32 FailingSites = 0;
+		int32 ShelledArrivals = 0;
 		double DeepestDrop = 0.0;
 	};
 
@@ -141,7 +118,7 @@ namespace VoxelCaveEntranceFloorTestUtil
 							const FVector Floor = Column == 0 ? FVector(Axis.X, Axis.Y, Axis.Z - R) : Axis + Left * (Side * 0.5 * R) - FVector(0.0, 0.0, SideDepth);
 							++Out.Probes;
 							FIntVector Under = Grid.Nearest(Floor - FVector(0.0, 0.0, 0.5 * V));
-							for (int32 Skipped = 0; Skipped < 16 && CarvedBySite(Site, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Under) * V); ++Skipped)
+							for (int32 Skipped = 0; Skipped < 16 && VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Under) * V); ++Skipped)
 							{
 								--Under.Z;
 							}
@@ -200,6 +177,36 @@ namespace VoxelCaveEntranceFloorTestUtil
 						*Site.Arrival.ToString()));
 					Failures.Expect(InCavesOff->IsSolid(), FString::Printf(TEXT("%s: the arrival's voxel %s is air with the caves off"), *Name, *Arrival.ToString()));
 				}
+				// The arrival opens into the tunnel: in the chunk with the store, every voxel from the arrival's up its column
+				// to the first voxel the site's tube carves is air (no rock left between the tube and its cave)
+				{
+					bool bReached = false;
+					for (FIntVector Up = Arrival; Up.Z <= Arrival.Z + ColumnVoxels; ++Up.Z)
+					{
+						if (VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Up) * V))
+						{
+							bReached = true;
+							break;
+						}
+						const FVoxelData* Voxel = VoxelAt(With, Grid, Up);
+						Voxel = Voxel ? Voxel : VoxelAt(ArrivalWith, Grid, Up);
+						if (!Voxel)
+						{
+							Failures.Add(FString::Printf(TEXT("%s: the chunk of voxel %s over the arrival was not generated"), *Name, *Up.ToString()));
+							bReached = true;
+							break;
+						}
+						if (Voxel->IsSolid())
+						{
+							++Out.ShelledArrivals;
+							Failures.Add(FString::Printf(TEXT("%s: the voxel %s, %d over the arrival's %s, is rock between the tube and its cave"), *Name, *Up.ToString(),
+								Up.Z - Arrival.Z, *Arrival.ToString()));
+							bReached = true;
+							break;
+						}
+					}
+					Failures.Expect(bReached, FString::Printf(TEXT("%s: no voxel the tube carves within %d over the arrival's %s"), *Name, ColumnVoxels, *Arrival.ToString()));
+				}
 				Out.FailingSites += Failures.Count > FailuresBefore ? 1 : 0;
 			}
 		}
@@ -218,8 +225,8 @@ bool FVoxelCaveEntranceFloorInChunksTest::RunTest(const FString& Parameters)
 	for (const bool bSides : { true, false })
 	{
 		const FTally Tally = ReadWindow(Failures, bSides);
-		AddInfo(FString::Printf(TEXT("[EntranceFloorChunks] sides=%d sites=%d through_floor=%d centre=%d probes=%d openings=%d deepest_drop=%.1f failing_sites=%d"),
-			bSides ? 1 : 0, Tally.Sites, Tally.Through, Tally.Centre, Tally.Probes, Tally.Openings, Tally.DeepestDrop, Tally.FailingSites));
+		AddInfo(FString::Printf(TEXT("[EntranceFloorChunks] sides=%d sites=%d through_floor=%d centre=%d probes=%d openings=%d deepest_drop=%.1f shelled_arrivals=%d failing_sites=%d"),
+			bSides ? 1 : 0, Tally.Sites, Tally.Through, Tally.Centre, Tally.Probes, Tally.Openings, Tally.DeepestDrop, Tally.ShelledArrivals, Tally.FailingSites));
 		TestEqual(FString::Printf(TEXT("sides=%d: sites read"), bSides ? 1 : 0), Tally.Sites, ChunkSites);
 		TestTrue(FString::Printf(TEXT("sides=%d: a site arrives through its floor"), bSides ? 1 : 0), Tally.Through > 0);
 		TestTrue(FString::Printf(TEXT("sides=%d: a site arrives at its centre"), bSides ? 1 : 0), Tally.Centre > 0);

@@ -164,7 +164,8 @@ struct FVoxelCaveEntranceSite
 	/**
 	 * Where the tunnel stood in a cave: the last step, whose nearest grid voxel is solid without the caves and air with
 	 * them; or where the tunnel arrived through its floor, the grid voxel under the tube's floor where the cave opened (the
-	 * first voxel the tube does not carve, at or under the one nearest the point half a voxel under the floor)
+	 * first voxel the tube does not carve, at or under the one nearest the point half a voxel under the floor), read with
+	 * the tube the tunnel ends with, and air up its column to the tube
 	 */
 	FVector Arrival = FVector::ZeroVector;
 	/** The generated height at the arrival's column less the arrival's Z */
@@ -591,6 +592,16 @@ namespace VoxelCaveEntranceCarve
 	 * @return True where the carve leaves the voxel under the surface threshold; false for an axis of fewer than two points
 	 */
 	VOXELGENERATION_API bool CarvesToAir(const TArray<FVector>& Points, float Radius, float VoxelSize, const FVector& Position);
+
+	/**
+	 * Whether the carve leaves a solid voxel air at a distance from a tube's wall: Apply to a full density with no floor's
+	 * fade, under the surface threshold. The walk's test of a voxel inside the tube and CarvesToAir both read it.
+	 *
+	 * @param Distance The voxel's distance from the tube's wall (SegmentDistance: negative inside)
+	 * @param VoxelSize The voxel size the density is converted with
+	 * @return True where the carve leaves the voxel under the surface threshold
+	 */
+	VOXELGENERATION_API bool LeavesAir(float Distance, float VoxelSize);
 }
 
 /**
