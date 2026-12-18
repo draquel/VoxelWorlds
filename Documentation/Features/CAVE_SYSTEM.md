@@ -521,8 +521,8 @@ and 40 lost on relief. The cleared area's tests are scatter's (`VoxelWorlds.Scat
 generated caves, and how deep. It is a diagnostic (not in shipping builds), run in a play of a plane or an island
 meshed smooth with caves on, and it blocks the game thread for its run. Since the terrain variety plan's T5f (D248;
 G416, G420) it measures with the pawn's capsule at a grid of 0.25 m, counts a fall from the last grounded cell and reads
-each cell's water as the game would show it; the route gates of the plan's section 6.6.1 are read by it, and a walk
-decides only a site it cannot settle (its start not found, or the search capped).
+each cell's water as the game would show it; the route gates of the plan's section 6.6.1 are to be read by it (not
+read yet: G435), and a walk decides only a site it cannot settle (its start not found, or the search capped).
 
 - **The cells.** The box is cut into cubes of `grid=` metres (0.25 by default; 0.75 before T5f), on the lattice of
   cells from the world's origin. A cell is open where `FVoxelSurfaceQuery::GenerateVoxelAt`, with the world's
@@ -592,7 +592,8 @@ decides only a site it cannot settle (its start not found, or the search capped)
 What it costs (the plan's T5f on its two candidates, the reference line `grid=0.25 dry=1 half=400 down=260 target=150
 fall=1`): 1177 s for the 103 dry mouths within 2 km on plain land and 1124 s for the 102 on relief, most of it in the
 wet rule's floods; a search that asks no cell under the water ends in seconds, one that runs several floods takes most
-of a minute, and two searches on each candidate ended at the cap of 4 million nodes (60 to 78 s each).
+of a minute, and two searches on each candidate ended at the cap of 4 million nodes (60 to 67 s each on plain, 74 to 78 s on
+relief).
 
 What the route does not say: whether a player can come back up. A route down may take drops a player cannot climb
 (the pawn's jump reaches about 1.1 m); the way back is a search of its own, from the deep end with one-cell climbs or
