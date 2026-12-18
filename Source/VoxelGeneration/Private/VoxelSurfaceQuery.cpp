@@ -26,7 +26,8 @@ namespace
 	/**
 	 * The depth, in voxels, a ravine's wall adds at a heightmap surface to the depth its material layer is chosen by
 	 * (D240): the network's GetRavineMaterialShiftAt from the natural height it carves (its ground's) and the generated
-	 * height there, over the voxel size, as the chunk's columns add it. 0 on a world without ravines.
+	 * height there, over the voxel size, as the chunk's columns add it. 0 on a world without ravines, and 0 at once where
+	 * no ravine piece reaches the column (FVoxelValleyNetwork::RavineReachesAt, asked when the network checks the reach; G380).
 	 * @param WorldMode A heightmap world mode
 	 * @param WorldX, WorldY The column
 	 * @param SurfaceHeight The column's generated height (the conditioning applied)
@@ -208,6 +209,12 @@ TSharedPtr<const FVoxelValleyNetwork> FVoxelSurfaceQuery::GetRavineNetwork(const
 float FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(const FVoxelValleyNetwork& Ravines, float WorldX, float WorldY, float SurfaceHeight, float VoxelSize)
 {
 	if (VoxelSize <= 0.0f || !Ravines.GetGround().Height)
+	{
+		return 0.0f;
+	}
+	// No ravine piece reaches the column: the shift is 0, so neither the natural height nor the valleys' carve is
+	// evaluated (G380)
+	if (Ravines.ChecksRavineReach() && !Ravines.RavineReachesAt(WorldX, WorldY))
 	{
 		return 0.0f;
 	}

@@ -3482,4 +3482,212 @@ bool FVoxelRavineWallMaterialQueryTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// The ravine readers' check (G380): a point reader of a wall's shift asks whether a ravine piece reaches the point
+// before it evaluates the natural height and the valleys' carve there.
+//
+// - Generation.Ravines.ReaderCheck: on the noise plane with ravines, a network made with the check and one made without
+//   (voxel.World.Valleys.RavineReaderCheck 0), read in turn sample by sample, at a jittered 192 x 192 grid over the
+//   2 x 2 valley tiles FindDeepRavinePiece searches, every column of the 3 x 3 chunks about the deep piece, and every
+//   bucket corner of those tiles with the points 1 uu either side of it on X and on Y: the shift
+//   (GetRavineLayerShiftVoxels, GetRavineMaterialShiftAt) is the same bits on the two, and exactly 0 wherever the
+//   predicate (RavineReachesAt) is false. A ravines-off network reaches nowhere and its mode reports no ravine network.
+// ---------------------------------------------------------------------------
+
+namespace VoxelRavineTest
+{
+	/** @return A float's bits */
+	inline uint32 FloatBits(float Value)
+	{
+		uint32 Bits = 0;
+		FMemory::Memcpy(&Bits, &Value, sizeof(Bits));
+		return Bits;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineReaderCheckTest,
+	"VoxelWorlds.Generation.Ravines.ReaderCheck",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineReaderCheckTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineTest;
+	using VoxelGenerationTestRequests::FValleyParityWorld;
+	FValleyParityWorld World(nullptr);
+	VoxelGenerationTestRequests::AddRavines(World);
+	const TSharedPtr<FVoxelValleyNetwork> Checked = World.Network;
+	TSharedPtr<FVoxelValleyNetwork> Full;
+	{
+		const VoxelGenerationTestRequests::FScopedRavineReaderCheck Off(0);
+		Full = MakeShared<FVoxelValleyNetwork>(VoxelGenerationTestRequests::MakeRavineParitySettings(), World.Ground);
+	}
+	TestTrue(TEXT("the network made with the cvar at its default checks the reach"), Checked->ChecksRavineReach());
+	TestFalse(TEXT("the network made with voxel.World.Valleys.RavineReaderCheck 0 does not"), Full->ChecksRavineReach());
+	FVoxelValleySegment Piece;
+	if (!TestTrue(TEXT("a ravine cut more than 1500 uu deep is found"), FindDeepRavinePiece(World, 1500.0, Piece)))
+	{
+		return false;
+	}
+	const FVector2D Middle = FVector2D(0.5 * (Piece.A + Piece.B));
+	FInfinitePlaneWorldMode Mode(World.Terrain);
+	Mode.SetValleyNetwork(Checked);
+	const float VoxelSize = World.VoxelSize;
+	const int32 N = World.ChunkSize;
+
+	// The samples: the grid over the 2 x 2 tiles, the columns about the deep piece, the bucket corners and their sides
+	const FVoxelValleySettings& Settings = Checked->GetSettings();
+	const double Side = static_cast<double>(Settings.TileCells) * Settings.CellSize;
+	const double BucketSize = Side / 8.0;
+	const FIntPoint OriginTile = Checked->TileOf(Checked->CellOf(FVector2D(World.PlaneOrigin)));
+	const FVector2D Low(OriginTile.X * Side, OriginTile.Y * Side);
+	TArray<FVector2D> Samples;
+	{
+		constexpr int32 Grid = 192;
+		const double Step = 2.0 * Side / Grid;
+		FRandomStream Random(380);
+		for (int32 J = 0; J < Grid; ++J)
+		{
+			for (int32 I = 0; I < Grid; ++I)
+			{
+				Samples.Add(Low + FVector2D((I + Random.FRand()) * Step, (J + Random.FRand()) * Step));
+			}
+		}
+	}
+	const int32 GridSamples = Samples.Num();
+	const FIntPoint MiddleChunk = ChunkOf(World, Middle);
+	for (int32 DY = -1; DY <= 1; ++DY)
+	{
+		for (int32 DX = -1; DX <= 1; ++DX)
+		{
+			const FIntPoint Chunk = MiddleChunk + FIntPoint(DX, DY);
+			for (int32 Y = 0; Y < N; ++Y)
+			{
+				for (int32 X = 0; X < N; ++X)
+				{
+					Samples.Add(FVector2D(World.PlaneOrigin.X + Chunk.X * World.ChunkWorldSize + X * VoxelSize,
+						World.PlaneOrigin.Y + Chunk.Y * World.ChunkWorldSize + Y * VoxelSize));
+				}
+			}
+		}
+	}
+	const int32 ColumnSamples = Samples.Num() - GridSamples;
+	for (int32 J = 0; J <= 16; ++J)
+	{
+		for (int32 I = 0; I <= 16; ++I)
+		{
+			const FVector2D Corner = Low + FVector2D(I * BucketSize, J * BucketSize);
+			for (const FVector2D& Offset : { FVector2D(0.0, 0.0), FVector2D(-1.0, 0.0), FVector2D(1.0, 0.0), FVector2D(0.0, -1.0), FVector2D(0.0, 1.0) })
+			{
+				Samples.Add(Corner + Offset);
+			}
+		}
+	}
+	const int32 CornerSamples = Samples.Num() - GridSamples - ColumnSamples;
+
+	// At each sample, the two networks read in turn (which goes first alternates)
+	TArray<float> Heights;
+	Heights.SetNumUninitialized(Samples.Num());
+	int32 Reached = 0, NotReached = 0, Shifted = 0, UnderSea = 0, LayerDiffer = 0, ShiftDiffer = 0, MissedLayer = 0, MissedShift = 0;
+	TArray<FString> Wrong;
+	for (int32 Index = 0; Index < Samples.Num(); ++Index)
+	{
+		const double X = Samples[Index].X, Y = Samples[Index].Y;
+		const float FX = static_cast<float>(X), FY = static_cast<float>(Y);
+		const float H = FVoxelSurfaceQuery::GetSurfaceHeight(Mode, FX, FY, World.Noise);
+		Heights[Index] = H;
+		const double Natural = World.Ground.Height(X, Y);
+		UnderSea += World.Ground.bSea && Natural < World.Ground.SeaLevel ? 1 : 0;
+		float LayerChecked = 0.0f, LayerFull = 0.0f, ShiftChecked = 0.0f, ShiftFull = 0.0f;
+		if (Index % 2 == 0)
+		{
+			LayerChecked = FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Checked, FX, FY, H, VoxelSize);
+			LayerFull = FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Full, FX, FY, H, VoxelSize);
+			ShiftChecked = Checked->GetRavineMaterialShiftAt(X, Y, Natural, H);
+			ShiftFull = Full->GetRavineMaterialShiftAt(X, Y, Natural, H);
+		}
+		else
+		{
+			LayerFull = FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Full, FX, FY, H, VoxelSize);
+			LayerChecked = FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Checked, FX, FY, H, VoxelSize);
+			ShiftFull = Full->GetRavineMaterialShiftAt(X, Y, Natural, H);
+			ShiftChecked = Checked->GetRavineMaterialShiftAt(X, Y, Natural, H);
+		}
+		// The predicate at the point each form reads: the layer's shift takes the float column
+		const bool bReaches = Checked->RavineReachesAt(X, Y);
+		const bool bReachesColumn = Checked->RavineReachesAt(FX, FY);
+		Reached += bReaches ? 1 : 0;
+		NotReached += bReaches ? 0 : 1;
+		Shifted += LayerFull != 0.0f ? 1 : 0;
+		const bool bLayerDiffers = FloatBits(LayerChecked) != FloatBits(LayerFull);
+		const bool bShiftDiffers = FloatBits(ShiftChecked) != FloatBits(ShiftFull);
+		const bool bMissedLayer = !bReachesColumn && LayerFull != 0.0f;
+		const bool bMissedShift = !bReaches && ShiftFull != 0.0f;
+		LayerDiffer += bLayerDiffers ? 1 : 0;
+		ShiftDiffer += bShiftDiffers ? 1 : 0;
+		MissedLayer += bMissedLayer ? 1 : 0;
+		MissedShift += bMissedShift ? 1 : 0;
+		if ((bLayerDiffers || bShiftDiffers || bMissedLayer || bMissedShift) && Wrong.Num() < 8)
+		{
+			Wrong.Add(FString::Printf(TEXT("(%.3f, %.3f): layer shift %.9g checked, %.9g full; shift %.9g checked, %.9g full; reaches %d (column %d)"),
+				X, Y, LayerChecked, LayerFull, ShiftChecked, ShiftFull, bReaches ? 1 : 0, bReachesColumn ? 1 : 0));
+		}
+	}
+
+	// The two times: the shift over every sample on each network, the median of five passes (logged, not asserted)
+	auto TimePass = [&Samples, &Heights, VoxelSize](const FVoxelValleyNetwork& Network)
+	{
+		double Sum = 0.0;
+		const double Start = FPlatformTime::Seconds();
+		for (int32 Index = 0; Index < Samples.Num(); ++Index)
+		{
+			Sum += FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(Network, static_cast<float>(Samples[Index].X), static_cast<float>(Samples[Index].Y), Heights[Index], VoxelSize);
+		}
+		const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0;
+		return TPair<double, double>(Ms, Sum);
+	};
+	TArray<double> FullMs, CheckedMs;
+	for (int32 Pass = 0; Pass < 5; ++Pass)
+	{
+		const TPair<double, double> F = TimePass(*Full);
+		const TPair<double, double> C = TimePass(*Checked);
+		FullMs.Add(F.Key);
+		CheckedMs.Add(C.Key);
+		TestEqual(TEXT("a timing pass sums the same shift on both networks"), C.Value, F.Value);
+	}
+	FullMs.Sort();
+	CheckedMs.Sort();
+
+	AddInfo(FString::Printf(TEXT("[ReaderCheck] samples=%d reached=%d shifted=%d under_sea=%d full_ms=%.3f checked_ms=%.3f"),
+		Samples.Num(), Reached, Shifted, UnderSea, FullMs[2], CheckedMs[2]));
+	AddInfo(FString::Printf(TEXT("the samples: %d on the grid, %d columns, %d at the bucket corners; %d not reached"), GridSamples, ColumnSamples, CornerSamples, NotReached));
+	for (const FString& Line : Wrong)
+	{
+		AddInfo(Line);
+	}
+	TestEqual(TEXT("the layer shift (GetRavineLayerShiftVoxels) is the same bits with the check and without"), LayerDiffer, 0);
+	TestEqual(TEXT("the shift (GetRavineMaterialShiftAt) is the same bits with the check and without"), ShiftDiffer, 0);
+	TestEqual(TEXT("where the predicate is false the full layer shift is 0"), MissedLayer, 0);
+	TestEqual(TEXT("where the predicate is false the full shift is 0"), MissedShift, 0);
+	TestTrue(FString::Printf(TEXT("1000 samples or more are reached (%d)"), Reached), Reached >= 1000);
+	TestTrue(FString::Printf(TEXT("1000 samples or more are not reached (%d)"), NotReached), NotReached >= 1000);
+	TestTrue(FString::Printf(TEXT("100 samples or more have a shift (%d)"), Shifted), Shifted >= 100);
+
+	// The ravines-off twin: no piece reaches anywhere, and a mode holding it reports no ravine network
+	{
+		FVoxelValleySettings OffSettings = VoxelGenerationTestRequests::MakeRavineParitySettings();
+		OffSettings.bEnableRavines = false;
+		const TSharedPtr<FVoxelValleyNetwork> Off = MakeShared<FVoxelValleyNetwork>(OffSettings, World.Ground);
+		int32 OffReached = 0;
+		for (const FVector2D& Sample : Samples)
+		{
+			OffReached += Off->RavineReachesAt(Sample.X, Sample.Y) ? 1 : 0;
+		}
+		TestEqual(TEXT("a network with ravines off reaches no sample"), OffReached, 0);
+		FInfinitePlaneWorldMode OffMode(World.Terrain);
+		OffMode.SetValleyNetwork(Off);
+		TestFalse(TEXT("a mode holding a network with ravines off reports no ravine network"), FVoxelSurfaceQuery::GetRavineNetwork(OffMode).IsValid());
+	}
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

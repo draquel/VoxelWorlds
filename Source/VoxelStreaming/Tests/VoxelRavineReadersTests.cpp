@@ -196,4 +196,218 @@ bool FVoxelRavineWallMaterialReadersTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// The ravine readers' check (G380) in the readers: the same answers with the check and without.
+//
+// - Generation.Ravines.ReaderCheckReaders: WallMaterialReaders' world, two plane world modes, one holding a network made
+//   with the check and one a network made without it (voxel.World.Valleys.RavineReaderCheck 0), each with its far field
+//   surface. At every second column of the 3 x 3 chunks about the deep piece and a 64 x 64 grid over the 2 x 2 valley
+//   tiles, read in turn on the two: the map's material, the surface sample's material, biome and position, the
+//   conditions' material and biome, the far field's conditions and its material mix are the same. Vacuous under 50
+//   samples whose shift is over the subsurface layer's depth.
+// ---------------------------------------------------------------------------
+
+namespace VoxelRavineReadersTest
+{
+	/** @return A float's bits */
+	inline uint32 FloatBits(float Value)
+	{
+		uint32 Bits = 0;
+		FMemory::Memcpy(&Bits, &Value, sizeof(Bits));
+		return Bits;
+	}
+
+	/** One world mode's readers: the mode, its far field surface */
+	struct FReaders
+	{
+		TSharedPtr<FInfinitePlaneWorldMode> Mode;
+		TSharedPtr<FVoxelFarFieldSurface> Surface;
+	};
+
+	/**
+	 * A plane world mode holding a network, and its far field surface made as WallMaterialReaders makes it.
+	 * @param World The ravine world
+	 * @param Network The network the mode holds
+	 * @return The readers; the surface null when the mode reports no ravine network
+	 */
+	FReaders MakeReaders(const FValleyParityWorld& World, const TSharedPtr<FVoxelValleyNetwork>& Network)
+	{
+		FReaders Out;
+		Out.Mode = MakeShared<FInfinitePlaneWorldMode>(World.Terrain);
+		Out.Mode->SetValleyNetwork(Network);
+		const TSharedPtr<const FVoxelValleyNetwork> Ravines = FVoxelSurfaceQuery::GetRavineNetwork(*Out.Mode);
+		if (!Ravines.IsValid())
+		{
+			return Out;
+		}
+		Out.Surface = MakeShared<FVoxelFarFieldSurface>();
+		Out.Surface->WorldMode = Out.Mode;
+		Out.Surface->NoiseParams = World.Noise;
+		Out.Surface->Biomes = FVoxelBiomeSnapshot::FromConfig(World.BiomeConfig);
+		Out.Surface->VoxelSize = World.VoxelSize;
+		Out.Surface->bHeightmap = true;
+		Out.Surface->WorldSeed = World.Noise.Seed;
+		Out.Surface->WorldOrigin = World.PlaneOrigin;
+		Out.Surface->Ravines = Ravines;
+		return Out;
+	}
+
+	/** What one world mode's readers answer at a column */
+	struct FReadersAnswer
+	{
+		uint8 MapMaterial = 0;
+		FVoxelSurfaceSample Sample;
+		uint8 ConditionsMaterial = 0, ConditionsBiome = 0;
+		float FarHeight = 0.0f;
+		uint8 FarMaterial = 0, FarBiome = 0;
+		FVoxelSurfaceMaterialMix Mix;
+
+		/** @return Whether two answers are the same (the floats by their bits) */
+		bool SameAs(const FReadersAnswer& Other) const
+		{
+			return MapMaterial == Other.MapMaterial
+				&& Sample.MaterialID == Other.Sample.MaterialID && Sample.BiomeID == Other.Sample.BiomeID
+				&& FMemory::Memcmp(&Sample.Position, &Other.Sample.Position, sizeof(FVector)) == 0
+				&& ConditionsMaterial == Other.ConditionsMaterial && ConditionsBiome == Other.ConditionsBiome
+				&& FloatBits(FarHeight) == FloatBits(Other.FarHeight)
+				&& FarMaterial == Other.FarMaterial && FarBiome == Other.FarBiome
+				&& Mix.Materials[0] == Other.Mix.Materials[0] && Mix.Materials[1] == Other.Mix.Materials[1]
+				&& FloatBits(Mix.Weight) == FloatBits(Other.Mix.Weight) && Mix.BiomeID == Other.Mix.BiomeID;
+		}
+	};
+
+	/**
+	 * Every reader of one world mode at a column.
+	 * @param World The ravine world
+	 * @param Readers The mode and its far field surface
+	 * @param P The column (world X, Y)
+	 * @return The answers
+	 */
+	FReadersAnswer ReadAt(const FValleyParityWorld& World, const FReaders& Readers, const FVector2D& P)
+	{
+		const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(World.BiomeConfig);
+		const FVoxelWaterLevels Water;
+		const FVoxelConditioning NoConditioning;
+		const float VoxelSize = World.VoxelSize;
+		FReadersAnswer Out;
+		Out.Sample = FVoxelSurfaceQuery::SampleSurfacePoint(*Readers.Mode, FVector(P.X, P.Y, 0.0), VoxelSize, World.Noise, Snapshot, Water);
+		FVoxelTerrainSurfacePoint Surface;
+		Surface.Position = Out.Sample.Position;
+		Surface.Altitude = Readers.Mode->GetAltitude(Out.Sample.Position);
+		FVoxelSurfaceQuery::QuerySurfaceConditionsAt(*Readers.Mode, Surface, 0.0f, VoxelSize, World.Noise, Snapshot, Water, Out.ConditionsMaterial, Out.ConditionsBiome);
+		Out.MapMaterial = FVoxelSurfaceQuery::QueryMapSurfaceMaterial(*Readers.Mode, Out.Sample.Position, FVector::UpVector, Surface.Altitude, VoxelSize,
+			World.Noise, Snapshot, true, Water, nullptr, FVoxelNoiseParams(), FVoxelNoiseParams());
+		const FVoxelFarFieldSample FarSample = FVoxelFarFieldSample::OfXY(P);
+		Out.FarHeight = Readers.Surface->SampleAltitude(FarSample, NoConditioning);
+		Readers.Surface->SampleConditions(FarSample, Out.FarHeight, 0.0f, Out.FarMaterial, Out.FarBiome);
+		Out.Mix = Readers.Surface->SampleMaterialMix(FarSample, Out.FarHeight, 0.0f);
+		return Out;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRavineReaderCheckReadersTest,
+	"VoxelWorlds.Generation.Ravines.ReaderCheckReaders",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRavineReaderCheckReadersTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRavineReadersTest;
+	FHeldRequest Held;
+	FValleyParityWorld World(Held.Hold(MakeLayeredBiomes()));
+	AddRavines(World);
+	const TSharedPtr<FVoxelValleyNetwork> Checked = World.Network;
+	TSharedPtr<FVoxelValleyNetwork> Full;
+	{
+		const FScopedRavineReaderCheck Off(0);
+		Full = MakeShared<FVoxelValleyNetwork>(MakeRavineParitySettings(), World.Ground);
+	}
+	if (!TestTrue(TEXT("one network checks the reach and the other does not"), Checked->ChecksRavineReach() && !Full->ChecksRavineReach()))
+	{
+		return false;
+	}
+	FVoxelValleySegment Piece;
+	if (!TestTrue(TEXT("a ravine cut more than 1500 uu deep is found"), FindDeepRavinePiece(World, 1500.0, Piece)))
+	{
+		return false;
+	}
+	const FReaders CheckedReaders = MakeReaders(World, Checked);
+	const FReaders FullReaders = MakeReaders(World, Full);
+	if (!TestTrue(TEXT("both plane world modes report their ravines"), CheckedReaders.Surface.IsValid() && FullReaders.Surface.IsValid()))
+	{
+		return false;
+	}
+
+	// The samples: every second column of the 3 x 3 chunks about the deep piece, a 64 x 64 grid over the 2 x 2 tiles
+	const int32 N = World.ChunkSize;
+	const float VoxelSize = World.VoxelSize;
+	TArray<FVector2D> Samples;
+	const FIntPoint MiddleChunk = ChunkOf(World, FVector2D(0.5 * (Piece.A + Piece.B)));
+	for (int32 DY = -1; DY <= 1; ++DY)
+	{
+		for (int32 DX = -1; DX <= 1; ++DX)
+		{
+			const FIntPoint Chunk = MiddleChunk + FIntPoint(DX, DY);
+			for (int32 Y = 0; Y < N; ++Y)
+			{
+				for (int32 X = (Y % 2); X < N; X += 2)
+				{
+					Samples.Add(FVector2D(World.PlaneOrigin.X + Chunk.X * World.ChunkWorldSize + X * VoxelSize,
+						World.PlaneOrigin.Y + Chunk.Y * World.ChunkWorldSize + Y * VoxelSize));
+				}
+			}
+		}
+	}
+	const int32 ColumnSamples = Samples.Num();
+	{
+		const FVoxelValleySettings& Settings = Checked->GetSettings();
+		const double Side = static_cast<double>(Settings.TileCells) * Settings.CellSize;
+		const FIntPoint OriginTile = Checked->TileOf(Checked->CellOf(FVector2D(World.PlaneOrigin)));
+		const FVector2D Low(OriginTile.X * Side, OriginTile.Y * Side);
+		constexpr int32 Grid = 64;
+		const double Step = 2.0 * Side / Grid;
+		for (int32 J = 0; J < Grid; ++J)
+		{
+			for (int32 I = 0; I < Grid; ++I)
+			{
+				Samples.Add(Low + FVector2D((I + 0.5) * Step, (J + 0.5) * Step));
+			}
+		}
+	}
+
+	int32 Deep = 0, Differ = 0;
+	TArray<FString> Wrong;
+	for (int32 Index = 0; Index < Samples.Num(); ++Index)
+	{
+		const FVector2D& P = Samples[Index];
+		const bool bCheckedFirst = Index % 2 == 0;
+		const FReadersAnswer First = ReadAt(World, bCheckedFirst ? CheckedReaders : FullReaders, P);
+		const FReadersAnswer Second = ReadAt(World, bCheckedFirst ? FullReaders : CheckedReaders, P);
+		const FReadersAnswer& OnChecked = bCheckedFirst ? First : Second;
+		const FReadersAnswer& OnFull = bCheckedFirst ? Second : First;
+		const float Shift = FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Full, static_cast<float>(P.X), static_cast<float>(P.Y), OnFull.FarHeight, VoxelSize);
+		Deep += Shift > WallSubsurfaceDepth ? 1 : 0;
+		if (!OnChecked.SameAs(OnFull))
+		{
+			++Differ;
+			if (Wrong.Num() < 8)
+			{
+				Wrong.Add(FString::Printf(TEXT("(%.3f, %.3f): map %d / %d, sample %d %d / %d %d, conditions %d %d / %d %d, far field %d %d / %d %d, mix %d %d %.9g / %d %d %.9g (shift %.2f voxels)"),
+					P.X, P.Y, OnChecked.MapMaterial, OnFull.MapMaterial, OnChecked.Sample.MaterialID, OnChecked.Sample.BiomeID, OnFull.Sample.MaterialID, OnFull.Sample.BiomeID,
+					OnChecked.ConditionsMaterial, OnChecked.ConditionsBiome, OnFull.ConditionsMaterial, OnFull.ConditionsBiome,
+					OnChecked.FarMaterial, OnChecked.FarBiome, OnFull.FarMaterial, OnFull.FarBiome,
+					OnChecked.Mix.Materials[0], OnChecked.Mix.Materials[1], OnChecked.Mix.Weight, OnFull.Mix.Materials[0], OnFull.Mix.Materials[1], OnFull.Mix.Weight, Shift));
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("[ReaderCheckReaders] samples=%d (%d columns, %d on the grid) deep=%d differ=%d"),
+		Samples.Num(), ColumnSamples, Samples.Num() - ColumnSamples, Deep, Differ));
+	for (const FString& Line : Wrong)
+	{
+		AddInfo(Line);
+	}
+	TestTrue(FString::Printf(TEXT("50 samples or more have a shift over the subsurface layer's depth (%d)"), Deep), Deep >= 50);
+	TestEqual(TEXT("every reader answers the same with the check and without"), Differ, 0);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

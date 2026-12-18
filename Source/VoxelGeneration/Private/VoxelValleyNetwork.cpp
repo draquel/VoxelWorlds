@@ -2,6 +2,7 @@
 
 #include "VoxelValleyNetwork.h"
 #include "VoxelChunkValleySegments.h"
+#include "VoxelGeneration.h"
 #include "IVoxelWorldMode.h"
 #include "InfinitePlaneWorldMode.h"
 #include "IslandBowlWorldMode.h"
@@ -21,6 +22,13 @@ namespace VoxelValleyNetworkPrivate
 		TEXT("1: the valleys' point queries (every ground read of a world with valleys) keep the tile's reach a thread asked for last and read it again with no lock ")
 		TEXT("and no reference count (G318: with every worker reading the ground the valleys' carve went from 0.05 us to 2.3 us a read on that lock and count). ")
 		TEXT("0: every query takes the reaches' read lock and a reference, as until G318. The same heights either way. Read when a world's valley network is made. A/B."),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<int32> CVarRavineReaderCheck(
+		TEXT("voxel.World.Valleys.RavineReaderCheck"), 1,
+		TEXT("1: the point readers of a ravine wall's material shift (the map tile, the far field, the surface query, the tree injector) ask whether a ravine piece ")
+		TEXT("reaches the point (FVoxelValleyNetwork::RavineReachesAt) before they evaluate the natural height and the valleys' carve there, and take 0 where none does (G380). ")
+		TEXT("0: they evaluate both at every point, as until G380. The same values either way. Read when a world's valley network is made. A/B."),
 		ECVF_Default);
 
 	/** The ids of the networks made in the process: never 0, never used twice */
@@ -349,7 +357,12 @@ FVoxelValleyNetwork::FVoxelValleyNetwork(const FVoxelValleySettings& InSettings,
 	, Lattice(Settings, Ground)
 	, InstanceId(VoxelValleyNetworkPrivate::GNextNetworkId.fetch_add(1, std::memory_order_relaxed))
 	, bReachPerThread(VoxelValleyNetworkPrivate::CVarReachPerThread.GetValueOnAnyThread() != 0)
+	, bRavineReaderCheck(VoxelValleyNetworkPrivate::CVarRavineReaderCheck.GetValueOnAnyThread() != 0)
 {
+	if (!bRavineReaderCheck && HasRavines())
+	{
+		UE_LOG(LogVoxelGeneration, Log, TEXT("Valley network %llu: the ravine readers' check is off (voxel.World.Valleys.RavineReaderCheck 0)"), InstanceId);
+	}
 }
 
 bool FVoxelValleyNetwork::IsEnabled(const UVoxelWorldConfiguration& Config)
@@ -1225,10 +1238,29 @@ float FVoxelValleyNetwork::GetRavineMaterialShiftAt(double X, double Y, double N
 	const FReach& Reach = FindReach(TileOf(CellOf(FVector2D(X, Y))));
 	FVector3f Local;
 	const int32 Bucket = HeightmapBucket(Reach, X, Y, Local);
+	// No piece of the bucket with a weight over 0 here: the fold below cuts nothing and the shift is 0, so the valleys'
+	// carve is not evaluated (G380)
+	if (bRavineReaderCheck && !(GreatestRavineWeight(Reach, Bucket, X, Y) > 0.0f))
+	{
+		return 0.0f;
+	}
 	const float Carved = static_cast<float>(Evaluate(Reach, Bucket, Local, Natural));
 	float Weight = 0.0f;
 	const float RavineCut = FoldRavinesAt(Reach, Bucket, X, Y, Carved, Weight);
 	return RavineCut < 0.0f ? VoxelValleyCarve::RavineMaterialShift(Weight, RavineCut, Carved, static_cast<float>(FinalHeight)) : 0.0f;
+}
+
+bool FVoxelValleyNetwork::RavineReachesAt(double X, double Y) const
+{
+	if (!HasRavines())
+	{
+		return false;
+	}
+	// GetRavineMaterialShiftAt's reach and bucket; a piece cuts there only with a weight over 0 (FoldRavinesAt)
+	const FReach& Reach = FindReach(TileOf(CellOf(FVector2D(X, Y))));
+	FVector3f Local;
+	const int32 Bucket = HeightmapBucket(Reach, X, Y, Local);
+	return GreatestRavineWeight(Reach, Bucket, X, Y) > 0.0f;
 }
 
 double FVoxelValleyNetwork::ApplyToAltitude(const FVector& Direction, double Natural) const
