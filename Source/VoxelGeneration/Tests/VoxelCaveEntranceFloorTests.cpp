@@ -236,4 +236,619 @@ bool FVoxelCaveEntranceFloorInChunksTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Cave entrances: the tube's floor read across its full width (G433; FVoxelCaveEntrances::ProbeFloorWidth).
+//
+// - Generation.CaveEntrances.FloorWidth. Synthetic tubes on hand-written fields, their truth computed apart from the
+//   read: the tube's floor in a column by a brute-force march down the column against the point-to-segment distance.
+//   - A tube descending at 30 degrees and one at 60 (the steepest the settings allow), off the grid and on a heading no
+//     axis follows, arriving at its centre: bored through rock, no cut by either measure; with a cave under its floor
+//     within the drop everywhere, no cut; with one 3 m under its floor everywhere, every column read is cut, at the
+//     truth's depth within a voxel.
+//   - The 30 degree tube arriving through its floor at its last point, its designed opening deep: the opening is not
+//     counted; a hole beside the floor 0.75 m back from the opening is classed at the join, one 3 m back before it, each
+//     with its offset and depth within a voxel of the truth. Arriving through its floor half a step past its last point:
+//     no station is the arrival's, and a hole at the last point is at the join.
+//   - A whole floor reports none; a hole in the centre line's own columns is found by the rule's three lines (bThreeLines)
+//     and by the full width as on the lines, not between them; the class is underground under a buried tube and at the
+//     surface where the ground without the caves lies under the opening.
+// - The entrance fixture's main window, read by the single-voxel reader (classed by it without the caves):
+//   - the read restricted to the rule's three lines fails a site exactly where the survey's floor probe (ProbeFloor, a
+//     voxel of tolerance) does, at the default drop (no site fails) and at a drop of 0 (sites fail: the comparison is not
+//     of zeros), the arrival's own station left out of ProbeFloor's lines;
+//   - no site has a cut on the three lines. "[EntranceFloorWidth] ..." logs the window's counts.
+// - The first sites again on chunks the CPU generator makes lazily, as the survey's check makes them: MakeWorldRequest
+//   puts no cave entrance store on a request, so the chunks hold no tunnel, neither other sites' nor this site's own (the
+//   read applies the site's own carve itself). The three lines first and then the full width: "[EntranceFloorWidthCost]
+//   ..." logs the chunks and the time the full width adds; per site the chunks and the reader give the same cut columns by
+//   each measure and the same deepest drop (each difference named).
+// ---------------------------------------------------------------------------
+
+namespace VoxelCaveEntranceFloorWidthTestUtil
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+
+	/** The synthetic context: a 75 uu grid off the origin, the default width (350) and drop (100), no world mode */
+	FVoxelCaveEntranceContext MakeSyntheticContext()
+	{
+		FVoxelCaveEntranceContext Context;
+		Context.VoxelSize = 75.0f;
+		Context.GridOrigin = FVector(12.5, -31.0, 7.0);
+		Context.Settings.Width = 350.0f;
+		Context.Settings.ArrivalDrop = 100.0f;
+		return Context;
+	}
+
+	/** How a synthetic site arrives */
+	enum class EArrival : uint8 { Centre, FloorAtLast, FloorPastLast };
+
+	/** A straight synthetic tube and the frame its holes are placed in */
+	struct FTube
+	{
+		FVoxelCaveEntranceSite Site;
+		/** The axis's horizontal heading and its left */
+		FVector2D Heading = FVector2D::ZeroVector;
+		FVector2D Left = FVector2D::ZeroVector;
+		/** The point holes are placed from: the axis point over the opening (the last point at a centre arrival) */
+		FVector From = FVector::ZeroVector;
+		/** The brute-force floor of a column, cached by its grid X and Y */
+		TMap<FIntPoint, double> Floors;
+	};
+
+	/**
+	 * A straight tube of a number of steps from an off-grid point, heading 23 degrees, descending at an angle
+	 * @param Context The synthetic context
+	 * @param DescentDegrees The descent
+	 * @param Steps The steps after the first point
+	 * @param Arrival How it arrives: at its centre (the last point), or through its floor under the last point or under the
+	 *        middle half a step past it (the voxel nearest the point half a voxel under that point's floor, or the first
+	 *        down its column the tube does not carve, as the rule finds an opening)
+	 * @param StartOffset Moves the first point horizontally (against the grid)
+	 * @return The tube
+	 */
+	FTube MakeTube(const FVoxelCaveEntranceContext& Context, double DescentDegrees, int32 Steps, EArrival Arrival, const FVector2D& StartOffset = FVector2D::ZeroVector)
+	{
+		FTube Tube;
+		const double Heading = FMath::DegreesToRadians(23.0);
+		const double Descent = FMath::DegreesToRadians(DescentDegrees);
+		const FVector Direction(FMath::Cos(Descent) * FMath::Cos(Heading), FMath::Cos(Descent) * FMath::Sin(Heading), -FMath::Sin(Descent));
+		Tube.Heading = FVector2D(FMath::Cos(Heading), FMath::Sin(Heading));
+		Tube.Left = FVector2D(-Tube.Heading.Y, Tube.Heading.X);
+		for (int32 Index = 0; Index <= Steps; ++Index)
+		{
+			Tube.Site.Points.Add(FVector(1013.7 + StartOffset.X, -2029.1 + StartOffset.Y, 541.3) + Direction * (VoxelCaveEntranceRules::StepLength * Index));
+		}
+		const double R = 0.5 * Context.Settings.Width;
+		Tube.From = Tube.Site.Points.Last();
+		Tube.Site.Arrival = Tube.From;
+		if (Arrival != EArrival::Centre)
+		{
+			Tube.Site.bThroughFloor = true;
+			if (Arrival == EArrival::FloorPastLast)
+			{
+				Tube.From += Direction * (0.5 * VoxelCaveEntranceRules::StepLength);
+			}
+			FIntVector Under = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, Context.VoxelSize, Tube.From - FVector(0.0, 0.0, R + 0.5 * Context.VoxelSize));
+			for (int32 Skipped = 0; Skipped < 10 && VoxelCaveEntranceCarve::CarvesToAir(Tube.Site.Points, static_cast<float>(R), Context.VoxelSize,
+				VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Under)); ++Skipped)
+			{
+				--Under.Z;
+			}
+			Tube.Site.Arrival = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Under);
+		}
+		return Tube;
+	}
+
+	/**
+	 * The truth: the tube's floor in a grid column by a march up it every quarter of a unit from under the tube, the first
+	 * point within the radius of a segment (FMath::PointDistToSegment), apart from the read's bisection
+	 * @param Tube The tube (its cache filled)
+	 * @param Context The synthetic context
+	 * @param Index A voxel of the column
+	 * @param OutFloor The column's floor
+	 * @return Whether the column meets the tube
+	 */
+	bool TruthFloor(FTube& Tube, const FVoxelCaveEntranceContext& Context, const FIntVector& Index, double& OutFloor)
+	{
+		const FIntPoint Key(Index.X, Index.Y);
+		if (const double* Found = Tube.Floors.Find(Key))
+		{
+			OutFloor = *Found;
+			return *Found > -1.0e8;
+		}
+		const double R = 0.5 * Context.Settings.Width;
+		const FVector P = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Index);
+		const TArray<FVector>& Points = Tube.Site.Points;
+		double Floor = -1.0e9;
+		for (int32 S = 1; S < Points.Num(); ++S)
+		{
+			// Only the segments that reach the column, each marched from under it up to its top
+			const FVector& A = Points[S - 1];
+			const FVector& B = Points[S];
+			if (FMath::PointDistToSegment(FVector(P.X, P.Y, 0.0), FVector(A.X, A.Y, 0.0), FVector(B.X, B.Y, 0.0)) > R)
+			{
+				continue;
+			}
+			for (double Z = FMath::Min(A.Z, B.Z) - R - 1.0; Z <= FMath::Max(A.Z, B.Z) + R; Z += 0.25)
+			{
+				if (FMath::PointDistToSegment(FVector(P.X, P.Y, Z), A, B) <= R)
+				{
+					Floor = Floor < -1.0e8 ? Z : FMath::Min(Floor, Z);
+					break;
+				}
+			}
+		}
+		Tube.Floors.Add(Key, Floor);
+		OutFloor = Floor;
+		return Floor > -1.0e8;
+	}
+
+	/** A box of the tube's frame: horizontal distance along the axis from Tube.From (negative back), across it (left positive) */
+	struct FHole
+	{
+		double AlongMin;
+		double AlongMax;
+		double AcrossMin;
+		double AcrossMax;
+		/** Air from the tube's floor (the truth) down to this depth under it */
+		double Depth;
+	};
+
+	/**
+	 * @param Tube The tube (held by reference: the field fills its cache)
+	 * @param Context The synthetic context (held by reference)
+	 * @param Holes The holes
+	 * @param OnlyColumns Where set, a hole holds only the grid columns in this set (by grid X and Y; held by reference)
+	 * @return A field of rock but for the holes: a voxel in a hole's columns is air from the tube's floor (the truth) down to
+	 *         the hole's depth under it, and over the floor
+	 */
+	TFunction<bool(const FIntVector&)> MakeField(FTube& Tube, const FVoxelCaveEntranceContext& Context, const TArray<FHole>& Holes,
+		const TSet<FIntPoint>* OnlyColumns = nullptr)
+	{
+		return [&Tube, &Context, Holes, OnlyColumns](const FIntVector& Index)
+		{
+			if (OnlyColumns && !OnlyColumns->Contains(FIntPoint(Index.X, Index.Y)))
+			{
+				return true;
+			}
+			const FVector P = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Index);
+			const FVector2D D(P.X - Tube.From.X, P.Y - Tube.From.Y);
+			const double Along = FVector2D::DotProduct(D, Tube.Heading);
+			const double Across = FVector2D::DotProduct(D, Tube.Left);
+			for (const FHole& Hole : Holes)
+			{
+				if (Along < Hole.AlongMin || Along > Hole.AlongMax || Across < Hole.AcrossMin || Across > Hole.AcrossMax)
+				{
+					continue;
+				}
+				double Floor = 0.0;
+				if (TruthFloor(Tube, Context, Index, Floor) && P.Z > Floor - Hole.Depth)
+				{
+					return false;
+				}
+			}
+			return true;
+		};
+	}
+
+	/** The chunks a lazy read generates, each once, as the survey's check makes them: the caves on, no tunnels */
+	struct FLazyChunks
+	{
+		FStoreWorld& S;
+		FGrid Grid;
+		FChunks Chunks;
+
+		explicit FLazyChunks(FStoreWorld& InS) : S(InS), Grid(InS.Config()) {}
+
+		/**
+		 * @param Global A voxel's global grid index
+		 * @return Whether it is solid in its chunk, the chunk generated on first use
+		 */
+		bool IsSolid(const FIntVector& Global)
+		{
+			const FIntVector Chunk = Grid.ChunkOfVoxel(Global);
+			TArray<FVoxelData>* Voxels = Chunks.Find(Chunk);
+			if (!Voxels)
+			{
+				// MakeWorldRequest sets no CaveEntrances: no tunnel in the chunk, the site's own included
+				const FVoxelNoiseGenerationRequest Request = MakeWorldRequest(S.Config(), Chunk);
+				Voxels = &Chunks.Add(Chunk);
+				S.Generator.GenerateChunkCPU(Request, *Voxels);
+			}
+			const int32 Index = Grid.Index(Global - Chunk * Grid.ChunkSize);
+			return Voxels->IsValidIndex(Index) && (*Voxels)[Index].IsSolid();
+		}
+	};
+
+	/** The fixture's sites read on lazily generated chunks for the cost line */
+	constexpr int32 CostSites = 16;
+
+	/**
+	 * @param Probe ProbeFloor's answer for a site
+	 * @param Width ProbeFloorWidth's for the same site (its excluded station)
+	 * @return ProbeFloor's violations at stations other than the one ProbeFloorWidth excluded as the arrival's
+	 */
+	int32 ViolationsOffArrival(const FVoxelCaveEntranceFloorProbe& Probe, const FVoxelCaveEntranceFloorWidth& Width)
+	{
+		if (Width.ExcludedStep == INDEX_NONE)
+		{
+			return Probe.Violations.Num();
+		}
+		const FString Prefix = FString::Printf(TEXT("step %d, %s"), Width.ExcludedStep, Width.bExcludedMiddle ? TEXT("the middle") : TEXT("the step"));
+		int32 Count = 0;
+		for (const FString& Violation : Probe.Violations)
+		{
+			Count += Violation.StartsWith(Prefix) ? 0 : 1;
+		}
+		return Count;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceFloorWidthTest,
+	"VoxelWorlds.Generation.CaveEntrances.FloorWidth",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceFloorWidthTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceFloorWidthTestUtil;
+	const FVoxelCaveEntranceContext Synthetic = MakeSyntheticContext();
+	const double V = Synthetic.VoxelSize;
+	const double R = 0.5 * Synthetic.Settings.Width;
+	const double Everywhere = 1.0e6;
+	const auto Read = [&Synthetic, V](const FTube& Tube, const TFunction<bool(const FIntVector&)>& Field, bool bThreeLines = false,
+		const TFunction<bool(const FIntVector&)>& WithoutCaves = TFunction<bool(const FIntVector&)>())
+	{
+		return FVoxelCaveEntrances::ProbeFloorWidth(Synthetic, Tube.Site, [&Field](const FIntVector& I) { return Field(I); }, V, bThreeLines, WithoutCaves);
+	};
+	const auto Describe = [](const FVoxelCaveEntranceFloorWidth& W)
+	{
+		return FString::Printf(TEXT("stations=%d columns=%d outside=%d round=%d (join %d, before %d, deepest %.1f at %.1f back, offset %.1f) centre=%d (deepest %.1f) on_lines=%d between=%d"),
+			W.Stations, W.Columns, W.OutsideTube, W.Round.Columns, W.Round.AtJoin, W.Round.BeforeJoin, W.Round.DeepestDrop, W.Round.DeepestBack, W.Round.DeepestOffset,
+			W.Centre.Columns, W.Centre.DeepestDrop, W.OnLines, W.BetweenLines);
+	};
+
+	// (a) Sloped tubes off the grid, arriving at their centre
+	for (const double Descent : { 30.0, 60.0 })
+	{
+		const FString Label = FString::Printf(TEXT("%.0f degrees"), Descent);
+		FTube Tube = MakeTube(Synthetic, Descent, 16, EArrival::Centre);
+		const FVoxelCaveEntranceFloorWidth InRock = Read(Tube, [](const FIntVector&) { return true; });
+		AddInfo(FString::Printf(TEXT("%s, in rock: %s"), *Label, *Describe(InRock)));
+		TestTrue(Label + TEXT(", in rock: columns read"), InRock.Columns > 0);
+		TestEqual(Label + TEXT(", in rock: no cut from the round floor"), InRock.Round.Columns, 0);
+		TestEqual(Label + TEXT(", in rock: no cut from the centre floor"), InRock.Centre.Columns, 0);
+		TestEqual(Label + TEXT(", the arrival's station is the last point"), InRock.ExcludedStep, Tube.Site.Points.Num() - 1);
+
+		const FVoxelCaveEntranceFloorWidth WithinDrop = Read(Tube, MakeField(Tube, Synthetic, { FHole{ -Everywhere, Everywhere, -Everywhere, Everywhere, 90.0 } }));
+		AddInfo(FString::Printf(TEXT("%s, a cave 0.9 m under the floor: %s"), *Label, *Describe(WithinDrop)));
+		TestEqual(Label + TEXT(", a cave within the drop: no cut from the round floor"), WithinDrop.Round.Columns, 0);
+		TestEqual(Label + TEXT(", a cave within the drop: no cut from the centre floor"), WithinDrop.Centre.Columns, 0);
+
+		const FVoxelCaveEntranceFloorWidth Under3 = Read(Tube, MakeField(Tube, Synthetic, { FHole{ -Everywhere, Everywhere, -Everywhere, Everywhere, 300.0 } }));
+		AddInfo(FString::Printf(TEXT("%s, a cave 3 m under the floor: %s"), *Label, *Describe(Under3)));
+		TestEqual(Label + TEXT(", a cave 3 m under: every column read is cut"), Under3.Round.Columns, Under3.Columns);
+		TestTrue(FString::Printf(TEXT("%s, a cave 3 m under: the deepest drop (%.1f) within a voxel of 300"), *Label, Under3.Round.DeepestDrop),
+			FMath::Abs(Under3.Round.DeepestDrop - 300.0) <= V);
+	}
+
+	// (b) The 30 degree tube arriving through its floor at its last point; its designed opening deep
+	{
+		FTube Tube = MakeTube(Synthetic, 30.0, 16, EArrival::FloorAtLast);
+		const FHole Opening{ -20.0, 100.0, -R, R, 400.0 };
+		const FVoxelCaveEntranceFloorWidth Designed = Read(Tube, MakeField(Tube, Synthetic, { Opening }));
+		AddInfo(FString::Printf(TEXT("through the floor, the designed opening: %s"), *Describe(Designed)));
+		TestEqual(TEXT("through the floor: the arrival's station is the last point"), Designed.ExcludedStep, Tube.Site.Points.Num() - 1);
+		TestEqual(TEXT("through the floor: the designed opening is not counted"), Designed.Round.Columns, 0);
+
+		// The holes beside the floor, 0.6 m to the radius across. At 30 degrees a station's axis point lies 0.65 m horizontally
+		// along per 0.75 m back; a grid column lies within 0.53 m of the point an offset falls at. The hole at the join spans
+		// -0.75 to -0.2 m along: the station 0.75 m back reads columns in it, the one 1.5 m back (-1.3 m) none (to -0.77 m)
+		struct FCase { const TCHAR* Name; double AlongMin; double AlongMax; bool bAtJoin; double Back; };
+		for (const FCase& Case : { FCase{ TEXT("0.75 m back"), -75.0, -20.0, true, 75.0 }, FCase{ TEXT("3 m back"), -285.0, -235.0, false, 300.0 } })
+		{
+			const FHole Hole{ Case.AlongMin, Case.AlongMax, 60.0, R, 300.0 };
+			const FVoxelCaveEntranceFloorWidth W = Read(Tube, MakeField(Tube, Synthetic, { Opening, Hole }));
+			const FString Label = FString::Printf(TEXT("through the floor, a hole %s"), Case.Name);
+			AddInfo(FString::Printf(TEXT("%s: %s"), *Label, *Describe(W)));
+			TestTrue(Label + TEXT(": cut"), W.Round.Columns > 0);
+			TestEqual(Label + TEXT(": at the join"), W.Round.AtJoin > 0, Case.bAtJoin);
+			TestEqual(Label + TEXT(": before the join"), W.Round.BeforeJoin > 0, !Case.bAtJoin);
+			TestTrue(FString::Printf(TEXT("%s: back %.1f within a voxel of %.0f"), *Label, W.Round.DeepestBack, Case.Back), FMath::Abs(W.Round.DeepestBack - Case.Back) <= V);
+			TestTrue(FString::Printf(TEXT("%s: offset %.1f within a voxel of the hole's side"), *Label, W.Round.DeepestOffset),
+				W.Round.DeepestOffset >= 60.0 - 1.0 && W.Round.DeepestOffset <= R);
+			TestTrue(FString::Printf(TEXT("%s: depth %.1f within a voxel of 300"), *Label, W.Round.DeepestDrop), FMath::Abs(W.Round.DeepestDrop - 300.0) <= V);
+			// The hole spans the line half the radius to the left (0.875 m): the rule's three lines see it too
+			TestTrue(Label + TEXT(": the three lines see it too"), W.OnLines > 0);
+		}
+	}
+	{
+		FTube Tube = MakeTube(Synthetic, 30.0, 16, EArrival::FloorPastLast);
+		const FHole Opening{ 45.0, 160.0, -R, R, 400.0 };
+		const FVoxelCaveEntranceFloorWidth Designed = Read(Tube, MakeField(Tube, Synthetic, { Opening }));
+		AddInfo(FString::Printf(TEXT("through the floor past the last point, the designed opening: %s"), *Describe(Designed)));
+		TestEqual(TEXT("through the floor past the last point: no station is the arrival's"), Designed.ExcludedStep, static_cast<int32>(INDEX_NONE));
+		TestEqual(TEXT("through the floor past the last point: the designed opening is under no station"), Designed.Round.Columns, 0);
+		// A hole at the last point's station, half a step (65 uu horizontally) back from the opening's axis point
+		const FHole AtLast{ -75.0, -20.0, 60.0, R, 300.0 };
+		const FVoxelCaveEntranceFloorWidth W = Read(Tube, MakeField(Tube, Synthetic, { Opening, AtLast }));
+		AddInfo(FString::Printf(TEXT("through the floor past the last point, a hole at the last point: %s"), *Describe(W)));
+		TestTrue(TEXT("past the last point: the hole at the last point is cut at the join"), W.Round.AtJoin > 0 && W.Round.BeforeJoin == 0);
+		TestTrue(FString::Printf(TEXT("past the last point: back %.1f is half a step"), W.Round.DeepestBack), FMath::Abs(W.Round.DeepestBack - 75.0) <= 1.0);
+	}
+
+	// Openings whose voxel snaps the far way along the heading. The old placement (the opening's reach past the last point
+	// along the heading, against a quarter step: 37.5 uu of axis, 32.5 horizontally at 30 degrees) classed each wrongly:
+	// - start + (65, 25), arriving under the last point: the opening's voxel lies 33.0 uu horizontally past it (38.1 of
+	//   axis), so the old placement took the middle; its column is the last point's centre column alone;
+	// - start + (50, 25), arriving under the last point: 46.8 (54.0); its column is also the middle's centre column, at the
+	//   same voxel down it, so it matches at both axis points and the last point decides;
+	// - start + (47.5, 72.5), arriving under the middle half a step past the last point: 30.5 (35.3), so the old placement
+	//   took the last point; its column is none of the last point's three.
+	// With the old placement the hole 0.75 m back would read 1.5 m back (before the join) in the first two and the last
+	// point's station (0.75 m back) would be the one excluded in the third
+	{
+		struct FFar { const TCHAR* Name; FVector2D Offset; EArrival Arrival; bool bMiddle; bool bAmbiguous; };
+		for (const FFar& Case : { FFar{ TEXT("last point, 38.1 past"), FVector2D(65.0, 25.0), EArrival::FloorAtLast, false, false },
+			FFar{ TEXT("last point, 54.0 past, matched at both"), FVector2D(50.0, 25.0), EArrival::FloorAtLast, false, true },
+			FFar{ TEXT("the middle, 35.3 past the last point"), FVector2D(47.5, 72.5), EArrival::FloorPastLast, true, false } })
+		{
+			const FString Label = FString::Printf(TEXT("far snap, %s"), Case.Name);
+			FTube Tube = MakeTube(Synthetic, 30.0, 16, Case.Arrival, Case.Offset);
+			const FIntVector Arrival = VoxelCaveEntranceLattice::Nearest(Synthetic.GridOrigin, V, Tube.Site.Arrival);
+			const TSet<FIntPoint> OpeningColumn = { FIntPoint(Arrival.X, Arrival.Y) };
+			const TFunction<bool(const FIntVector&)> Opening = MakeField(Tube, Synthetic, { FHole{ -Everywhere, Everywhere, -Everywhere, Everywhere, 400.0 } }, &OpeningColumn);
+			// The hole 0.75 m back across the whole width (the opening's column lies ahead of it, and is not read)
+			const TFunction<bool(const FIntVector&)> Join = MakeField(Tube, Synthetic, { FHole{ -75.0, -20.0, -R, R, 300.0 } });
+			const FVoxelCaveEntranceFloorWidth Designed = Read(Tube, Opening);
+			AddInfo(FString::Printf(TEXT("%s, the designed opening: %s"), *Label, *Describe(Designed)));
+			TestEqual(Label + TEXT(": at the middle"), Designed.bArrivalAtMiddle, Case.bMiddle);
+			TestEqual(Label + TEXT(": matched at both axis points"), Designed.bArrivalAmbiguous, Case.bAmbiguous);
+			TestFalse(Label + TEXT(": matched"), Designed.bArrivalUnmatched);
+			TestEqual(Label + TEXT(": the designed opening is not counted"), Designed.Round.Columns, 0);
+			const FVoxelCaveEntranceFloorWidth W = Read(Tube, [&Opening, &Join](const FIntVector& I) { return Opening(I) && Join(I); });
+			AddInfo(FString::Printf(TEXT("%s, a hole 0.75 m back: %s"), *Label, *Describe(W)));
+			TestTrue(Label + TEXT(": the hole 0.75 m back is cut at the join alone"), W.Round.AtJoin > 0 && W.Round.BeforeJoin == 0);
+			TestTrue(FString::Printf(TEXT("%s: back %.1f is half a step"), *Label, W.Round.DeepestBack), FMath::Abs(W.Round.DeepestBack - 75.0) <= 1.0);
+		}
+	}
+
+	// A hole about 1 m back, between two stations 0.65 m apart horizontally: a column under both is counted once (the
+	// columns the field answers air in, each a cut, against the columns cut)
+	{
+		FTube Tube = MakeTube(Synthetic, 30.0, 16, EArrival::Centre);
+		const TFunction<bool(const FIntVector&)> Hole = MakeField(Tube, Synthetic, { FHole{ -115.0, -80.0, -R, R, 300.0 } });
+		TSet<FIntPoint> AirColumns;
+		const FVoxelCaveEntranceFloorWidth W = Read(Tube, [&Hole, &AirColumns](const FIntVector& I)
+		{
+			const bool bSolid = Hole(I);
+			if (!bSolid)
+			{
+				AirColumns.Add(FIntPoint(I.X, I.Y));
+			}
+			return bSolid;
+		});
+		AddInfo(FString::Printf(TEXT("a hole about 1 m back: %s; %d columns air, %d columns under two stations"), *Describe(W), AirColumns.Num(), W.SharedColumns));
+		TestTrue(TEXT("about 1 m back: columns under two stations"), W.SharedColumns > 0);
+		TestTrue(TEXT("about 1 m back: cut"), W.Round.Columns > 0);
+		TestEqual(TEXT("about 1 m back: each column cut once"), W.Round.Columns, AirColumns.Num());
+	}
+
+	// (c) A whole floor; a hole in the centre line's own columns; the class
+	{
+		FTube Tube = MakeTube(Synthetic, 30.0, 16, EArrival::Centre);
+		const FVoxelCaveEntranceFloorWidth Whole = Read(Tube, [](const FIntVector&) { return true; });
+		TestEqual(TEXT("whole floor: no cut"), Whole.Round.Columns + Whole.Centre.Columns + Whole.OnLines, 0);
+		// The centre line's columns at the stations 2.25 to 3.75 m back: the grid columns its floor points fall in
+		TSet<FIntPoint> CentreColumns;
+		const TArray<FVector>& Points = Tube.Site.Points;
+		for (int32 Index = 1; Index < Points.Num(); ++Index)
+		{
+			for (const FVector& Axis : { (Points[Index - 1] + Points[Index]) * 0.5, Points[Index] })
+			{
+				const double Back = FVector::Dist(Axis, Tube.From);
+				if (Back > 220.0 && Back < 380.0)
+				{
+					const FIntVector Column = VoxelCaveEntranceLattice::Nearest(Synthetic.GridOrigin, V, Axis - FVector(0.0, 0.0, R + 0.5 * V));
+					CentreColumns.Add(FIntPoint(Column.X, Column.Y));
+				}
+			}
+		}
+		const TFunction<bool(const FIntVector&)> OnLine = MakeField(Tube, Synthetic, { FHole{ -Everywhere, Everywhere, -R, R, 300.0 } }, &CentreColumns);
+		const FVoxelCaveEntranceFloorWidth Three = Read(Tube, OnLine, true);
+		const FVoxelCaveEntranceFloorWidth Full = Read(Tube, OnLine);
+		AddInfo(FString::Printf(TEXT("a hole on the centre line: three lines %s; full width %s"), *Describe(Three), *Describe(Full)));
+		TestTrue(TEXT("on the centre line: the three lines find the cut"), Three.OnLines > 0);
+		TestTrue(TEXT("on the centre line: the full width counts it on the lines"), Full.OnLines > 0);
+		TestTrue(TEXT("on the centre line: the full width cuts the column"), Full.Round.Columns > 0);
+		TestEqual(TEXT("on the centre line: none between the lines"), Full.BetweenLines, 0);
+
+		const TFunction<bool(const FIntVector&)> Beside = MakeField(Tube, Synthetic, { FHole{ -285.0, -235.0, 60.0, R, 300.0 } });
+		const FVoxelCaveEntranceFloorWidth Buried = Read(Tube, Beside, false, [](const FIntVector&) { return true; });
+		TestTrue(TEXT("buried: a column is cut"), Buried.Round.Columns > 0);
+		TestEqual(TEXT("buried: every cut column underground"), Buried.Round.Underground, Buried.Round.Columns);
+		TestEqual(TEXT("buried: every underground column before the join"), Buried.Round.UndergroundBeforeJoin, Buried.Round.Columns);
+		TestEqual(TEXT("buried: none at the surface"), Buried.Round.AtSurface, 0);
+		const FVoxelCaveEntranceFloorWidth Surfaced = Read(Tube, Beside, false, Beside);
+		TestEqual(TEXT("at the surface: every cut column at the surface"), Surfaced.Round.AtSurface, Surfaced.Round.Columns);
+		TestEqual(TEXT("at the surface: none underground"), Surfaced.Round.Underground, 0);
+		TestEqual(TEXT("at the surface: the same columns as buried"), Surfaced.Round.Columns, Buried.Round.Columns);
+		const FVoxelCaveEntranceFloorWidth Unclassed = Read(Tube, Beside);
+		TestEqual(TEXT("unclassed without the test without the caves"), Unclassed.Round.Underground + Unclassed.Round.AtSurface, 0);
+	}
+
+	// The fixture's main window by the single-voxel reader
+	FStoreWorld S(MakeEntranceWorld());
+	const FVoxelCaveEntranceContext& Context = S.Context;
+	const TArray<FCellRef> Cells = MainWindowCells(*this, Context);
+	if (Cells.Num() == 0 || !Context.WorldMode.IsValid())
+	{
+		AddError(TEXT("the main window is empty or the context has no world mode"));
+		return false;
+	}
+	const IVoxelWorldMode& Mode = *Context.WorldMode;
+	const FVoxelConditioning* Conditioning = ConditioningOf(Context);
+	const auto Reader = [&](const FIntVector& Index)
+	{
+		const FVector P = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Index);
+		return FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, Context.VoxelSize, Context.Noise, Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes).IsSolid();
+	};
+	// The class's test: the single-voxel reader without the caves
+	const TFunction<bool(const FIntVector&)> WithoutCaves = [&Context, &Mode, Conditioning](const FIntVector& Index)
+	{
+		const FVector P = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Index);
+		return FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, Context.VoxelSize, Context.Noise, Conditioning, nullptr, Context.Water, Context.bEnableBiomes).IsSolid();
+	};
+	// The same context at a drop of 0, for a comparison of the three lines with ProbeFloor that has failing sites
+	FVoxelCaveEntranceContext NoDrop = Context;
+	NoDrop.Settings.ArrivalDrop = 0.0f;
+	TArray<FVoxelCaveEntranceFloorWidth> Full, Three, ThreeNoDrop;
+	TArray<FVoxelCaveEntranceFloorProbe> Probes, ProbesNoDrop;
+	Full.SetNum(Cells.Num());
+	Three.SetNum(Cells.Num());
+	ThreeNoDrop.SetNum(Cells.Num());
+	Probes.SetNum(Cells.Num());
+	ProbesNoDrop.SetNum(Cells.Num());
+	ParallelFor(Cells.Num(), [&](int32 Index)
+	{
+		if (Cells[Index]->bHasSite)
+		{
+			const FVoxelCaveEntranceSite& Site = Cells[Index]->Site;
+			Full[Index] = FVoxelCaveEntrances::ProbeFloorWidth(Context, Site, Reader, Context.VoxelSize, false, WithoutCaves);
+			Three[Index] = FVoxelCaveEntrances::ProbeFloorWidth(Context, Site, Reader, Context.VoxelSize, true);
+			ThreeNoDrop[Index] = FVoxelCaveEntrances::ProbeFloorWidth(NoDrop, Site, Reader, Context.VoxelSize, true);
+			Probes[Index] = FVoxelCaveEntrances::ProbeFloor(Context, Site, Context.VoxelSize);
+			ProbesNoDrop[Index] = FVoxelCaveEntrances::ProbeFloor(NoDrop, Site, Context.VoxelSize);
+		}
+	}, EParallelForFlags::Unbalanced);
+
+	FFailures Failures(*this);
+	int32 Sites = 0, CutRound = 0, CutCentre = 0, BeforeJoin = 0, AtJoin = 0, OnLines = 0, BetweenLines = 0, BetweenColumns = 0, Columns = 0, CutColumns = 0, Outside = 0;
+	int32 CentreBefore = 0, CentreAt = 0, RoundCentreArrivals = 0, RoundThrough = 0, ThroughSites = 0;
+	int32 Underground = 0, AtSurface = 0, UndergroundAtJoin = 0, UndergroundBefore = 0, UndergroundColumns = 0, SurfaceColumns = 0;
+	int32 CentreUnderground = 0, CentreUndergroundAtJoin = 0, CentreUndergroundBefore = 0, CentreAtSurface = 0, BeforeCentre = 0, BeforeRoundOnly = 0;
+	int32 NoDropFailing = 0, ArrivalUnmatched = 0, ArrivalAmbiguous = 0, SharedColumns = 0;
+	for (int32 Index = 0; Index < Cells.Num(); ++Index)
+	{
+		const FVoxelCaveEntranceCell& Cell = *Cells[Index];
+		if (!Cell.bHasSite)
+		{
+			continue;
+		}
+		++Sites;
+		ThroughSites += Cell.Site.bThroughFloor ? 1 : 0;
+		const FVoxelCaveEntranceFloorWidth& W = Full[Index];
+		Columns += W.Columns;
+		Outside += W.OutsideTube;
+		ArrivalUnmatched += W.bArrivalUnmatched ? 1 : 0;
+		ArrivalAmbiguous += W.bArrivalAmbiguous ? 1 : 0;
+		SharedColumns += W.SharedColumns;
+		CutColumns += W.Round.Columns;
+		CutRound += W.Round.Columns > 0 ? 1 : 0;
+		CutCentre += W.Centre.Columns > 0 ? 1 : 0;
+		BeforeJoin += W.Round.BeforeJoin > 0 ? 1 : 0;
+		AtJoin += W.Round.AtJoin > 0 ? 1 : 0;
+		CentreBefore += W.Centre.BeforeJoin > 0 ? 1 : 0;
+		CentreAt += W.Centre.AtJoin > 0 ? 1 : 0;
+		RoundCentreArrivals += W.Round.Columns > 0 && !Cell.Site.bThroughFloor ? 1 : 0;
+		RoundThrough += W.Round.Columns > 0 && Cell.Site.bThroughFloor ? 1 : 0;
+		OnLines += W.OnLines > 0 ? 1 : 0;
+		BetweenLines += W.BetweenLines > 0 ? 1 : 0;
+		BetweenColumns += W.BetweenLines;
+		Underground += W.Round.Underground > 0 ? 1 : 0;
+		AtSurface += W.Round.AtSurface > 0 ? 1 : 0;
+		UndergroundAtJoin += W.Round.UndergroundAtJoin > 0 ? 1 : 0;
+		UndergroundBefore += W.Round.UndergroundBeforeJoin > 0 ? 1 : 0;
+		UndergroundColumns += W.Round.Underground;
+		SurfaceColumns += W.Round.AtSurface;
+		CentreUnderground += W.Centre.Underground > 0 ? 1 : 0;
+		CentreUndergroundAtJoin += W.Centre.UndergroundAtJoin > 0 ? 1 : 0;
+		CentreUndergroundBefore += W.Centre.UndergroundBeforeJoin > 0 ? 1 : 0;
+		CentreAtSurface += W.Centre.AtSurface > 0 ? 1 : 0;
+		BeforeCentre += W.Centre.UndergroundBeforeJoin > 0 ? 1 : 0;
+		BeforeRoundOnly += W.Round.UndergroundBeforeJoin > 0 && W.Centre.UndergroundBeforeJoin == 0 ? 1 : 0;
+		Failures.Expect(W.Round.Underground + W.Round.AtSurface == W.Round.Columns, FString::Printf(TEXT("cell (%d, %d): a cut column not classed"), Cell.Cell.X, Cell.Cell.Y));
+		if (W.Round.Columns > 0)
+		{
+			AddInfo(FString::Printf(TEXT("cell (%d, %d)%s: %d columns cut from the round floor (%d at the join; %d underground, %d of them at the join; %d at the surface), deepest %.0f at %.2f m back, offset %.2f m; from the centre floor %d (%d underground), deepest %.0f; between the lines %d"),
+				Cell.Cell.X, Cell.Cell.Y, Cell.Site.bThroughFloor ? TEXT(" through the floor") : TEXT(" at its centre"), W.Round.Columns, W.Round.AtJoin, W.Round.Underground,
+				W.Round.UndergroundAtJoin, W.Round.AtSurface, W.Round.DeepestDrop, W.Round.DeepestBack / 100.0f, W.Round.DeepestOffset / 100.0f, W.Centre.Columns,
+				W.Centre.Underground, W.Centre.DeepestDrop, W.BetweenLines));
+		}
+		// The three lines fail a site exactly where ProbeFloor does (its lines at the arrival's own station left out), at the
+		// default drop and at a drop of 0
+		const int32 ProbeFails = ViolationsOffArrival(Probes[Index], Three[Index]);
+		Failures.Expect((Three[Index].OnLines > 0) == (ProbeFails > 0), FString::Printf(TEXT("cell (%d, %d): the three lines cut %d columns, the floor probe fails %d"),
+			Cell.Cell.X, Cell.Cell.Y, Three[Index].OnLines, ProbeFails));
+		const int32 NoDropFails = ViolationsOffArrival(ProbesNoDrop[Index], ThreeNoDrop[Index]);
+		NoDropFailing += NoDropFails > 0 ? 1 : 0;
+		Failures.Expect((ThreeNoDrop[Index].OnLines > 0) == (NoDropFails > 0), FString::Printf(TEXT("cell (%d, %d), drop 0: the three lines cut %d columns, the floor probe fails %d%s"),
+			Cell.Cell.X, Cell.Cell.Y, ThreeNoDrop[Index].OnLines, NoDropFails, NoDropFails > 0 ? *(FString(TEXT(": ")) + ProbesNoDrop[Index].Violations.Last()) : TEXT("")));
+		Failures.Expect(W.Centre.Columns <= W.Round.Columns, FString::Printf(TEXT("cell (%d, %d): more columns cut from the centre floor than from the round floor"), Cell.Cell.X, Cell.Cell.Y));
+	}
+	AddInfo(FString::Printf(TEXT("[EntranceFloorWidth] sites=%d cut_round=%d cut_centre=%d before_join=%d at_join=%d on_probed_lines=%d between_lines=%d underground=%d at_surface=%d ")
+		TEXT("underground_before_centre=%d underground_before_round_only=%d outside_tube=%d arrival_unmatched=%d"),
+		Sites, CutRound, CutCentre, BeforeJoin, AtJoin, OnLines, BetweenLines, Underground, AtSurface, BeforeCentre, BeforeRoundOnly, Outside, ArrivalUnmatched));
+	AddInfo(FString::Printf(TEXT("[EntranceFloorWidthDetail] through_floor=%d columns=%d cut_columns_round=%d between_lines_columns=%d round_centre_arrivals=%d round_through_floor=%d ")
+		TEXT("underground_at_join=%d underground_before_join=%d underground_columns=%d at_surface_columns=%d centre_before_join=%d centre_at_join=%d ")
+		TEXT("centre_underground=%d centre_underground_at_join=%d centre_underground_before_join=%d centre_at_surface=%d no_drop_probe_failing=%d arrival_ambiguous=%d shared_columns=%d"),
+		ThroughSites, Columns, CutColumns, BetweenColumns, RoundCentreArrivals, RoundThrough, UndergroundAtJoin, UndergroundBefore, UndergroundColumns, SurfaceColumns,
+		CentreBefore, CentreAt, CentreUnderground, CentreUndergroundAtJoin, CentreUndergroundBefore, CentreAtSurface, NoDropFailing, ArrivalAmbiguous, SharedColumns));
+	TestTrue(TEXT("the window has sites"), Sites >= MinSites);
+	TestEqual(TEXT("sites with a cut on the rule's three lines"), OnLines, 0);
+	TestEqual(TEXT("through-floor openings that match none of the rule's floor points"), ArrivalUnmatched, 0);
+	TestTrue(TEXT("at a drop of 0 the floor probe fails sites (the comparison is not of zeros)"), NoDropFailing > 0);
+	TestEqual(TEXT("sites where the three lines and the floor probe disagree, or a column unclassed"), Failures.Count, 0);
+
+	// The cost and the chunks against the reader: the first sites on chunks generated lazily, the three lines first
+	{
+		FLazyChunks Lazy(S);
+		const FSiteList First = FirstSites(Cells, CostSites);
+		const auto ChunkSolid = [&Lazy](const FIntVector& Index) { return Lazy.IsSolid(Index); };
+		const double T0 = FPlatformTime::Seconds();
+		int32 ThreeCut = 0;
+		for (const FVoxelCaveEntranceSite* Site : First)
+		{
+			ThreeCut += FVoxelCaveEntrances::ProbeFloorWidth(Context, *Site, ChunkSolid, Context.VoxelSize, true).OnLines > 0 ? 1 : 0;
+		}
+		const double T1 = FPlatformTime::Seconds();
+		const int32 ThreeChunks = Lazy.Chunks.Num();
+		int32 FullCut = 0;
+		int32 FullOnLines = 0;
+		TArray<FVoxelCaveEntranceFloorWidth> ChunkWidths;
+		for (const FVoxelCaveEntranceSite* Site : First)
+		{
+			const FVoxelCaveEntranceFloorWidth W = FVoxelCaveEntrances::ProbeFloorWidth(Context, *Site, ChunkSolid, Context.VoxelSize);
+			FullCut += W.Round.Columns > 0 ? 1 : 0;
+			FullOnLines += W.OnLines > 0 ? 1 : 0;
+			ChunkWidths.Add(W);
+		}
+		const double T2 = FPlatformTime::Seconds();
+		TMap<const FVoxelCaveEntranceSite*, int32> IndexOf;
+		for (int32 Index = 0; Index < Cells.Num(); ++Index)
+		{
+			IndexOf.Add(&Cells[Index]->Site, Index);
+		}
+		int32 Disagree = 0;
+		for (int32 K = 0; K < First.Num(); ++K)
+		{
+			const FVoxelCaveEntranceFloorWidth& ByReader = Full[IndexOf.FindChecked(First[K])];
+			const FVoxelCaveEntranceFloorWidth& ByChunks = ChunkWidths[K];
+			if (ByReader.Round.Columns != ByChunks.Round.Columns || ByReader.Centre.Columns != ByChunks.Centre.Columns
+				|| FMath::Abs(ByReader.Round.DeepestDrop - ByChunks.Round.DeepestDrop) > 0.5f || FMath::Abs(ByReader.Centre.DeepestDrop - ByChunks.Centre.DeepestDrop) > 0.5f)
+			{
+				++Disagree;
+				AddInfo(FString::Printf(TEXT("[EntranceFloorWidthParity] cell (%d, %d): the reader cuts %d round / %d centre columns, deepest %.1f / %.1f; the chunks %d / %d, deepest %.1f / %.1f"),
+					First[K]->Cell.X, First[K]->Cell.Y, ByReader.Round.Columns, ByReader.Centre.Columns, ByReader.Round.DeepestDrop, ByReader.Centre.DeepestDrop,
+					ByChunks.Round.Columns, ByChunks.Centre.Columns, ByChunks.Round.DeepestDrop, ByChunks.Centre.DeepestDrop));
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[EntranceFloorWidthCost] sites=%d chunks_three_lines=%d chunks_added=%d three_lines_ms=%.0f full_width_ms=%.0f three_lines_cut=%d full_width_cut=%d on_probed_lines=%d reader_chunks_disagree=%d"),
+			First.Num(), ThreeChunks, Lazy.Chunks.Num() - ThreeChunks, (T1 - T0) * 1.0e3, (T2 - T1) * 1.0e3, ThreeCut, FullCut, FullOnLines, Disagree));
+		TestEqual(TEXT("chunks: no site cut on the three lines"), ThreeCut, 0);
+		TestEqual(TEXT("chunks: no site cut on the three lines in the full read"), FullOnLines, 0);
+		TestEqual(TEXT("chunks: the sites the reader and the chunks read differently (cut columns, deepest drop)"), Disagree, 0);
+	}
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

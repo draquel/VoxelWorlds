@@ -1011,32 +1011,45 @@ EVoxelCaveEntrancePocket FVoxelCaveEntrances::IsPocket(const FVoxelCaveEntranceC
 	}
 	const IVoxelWorldMode& Mode = *Context.WorldMode;
 	const double V = Context.VoxelSize;
-	const double Tube = 0.5 * Context.Settings.Width + 2.0 * V;
-	const int32 Cap = VoxelCaveEntranceRules::PocketFillCap(Context.Settings.Width, V);
 	const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
-	// Cave air: air with the caves over rock without them (open air is not a cave)
+	// Cave air: air with the caves over rock without them (open air is not a cave), read by the single-voxel reader with no tunnels
 	const auto IsCaveAir = [&](const FIntVector& Index)
 	{
 		const FVector P = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, Index);
 		return !FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, V, Context.Noise, Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes).IsSolid()
 			&& FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, V, Context.Noise, Conditioning, nullptr, Context.Water, Context.bEnableBiomes).IsSolid();
 	};
+	int32 Visited = 0;
+	return FillPocket(Context, Site, IsCaveAir, VoxelCaveEntranceRules::PocketFillCap(Context.Settings.Width, V), Visited);
+}
+
+EVoxelCaveEntrancePocket FVoxelCaveEntrances::FillPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site,
+	TFunctionRef<bool(const FIntVector&)> IsCaveAir, int32 Cap, int32& OutVisited)
+{
+	OutVisited = 0;
+	if (Site.Points.Num() == 0)
+	{
+		return EVoxelCaveEntrancePocket::Open;
+	}
+	const double V = Context.VoxelSize;
+	const double Tube = 0.5 * Context.Settings.Width + 2.0 * V;
 	static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
 	// On the voxel grid, from the arrival's nearest voxel (a through-floor arrival is a grid voxel itself; a centre arrival
 	// is the step the walk read as cave air, its nearest voxel the one the fill starts from)
 	const FIntVector Start = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Site.Arrival);
+	OutVisited = 1;
 	if (!IsCaveAir(Start))
 	{
 		return EVoxelCaveEntrancePocket::NotCaveAir;
 	}
 	TArray<FIntVector> Queue = { Start };
 	TSet<FIntVector> Seen = { Start };
+	if (Queue.Num() >= Cap)
+	{
+		return EVoxelCaveEntrancePocket::Capped;
+	}
 	for (int32 Head = 0; Head < Queue.Num(); ++Head)
 	{
-		if (Queue.Num() >= Cap)
-		{
-			return EVoxelCaveEntrancePocket::Capped;
-		}
 		for (const FIntVector& Step : Steps)
 		{
 			const FIntVector Next = Queue[Head] + Step;
@@ -1045,6 +1058,7 @@ EVoxelCaveEntrancePocket FVoxelCaveEntrances::IsPocket(const FVoxelCaveEntranceC
 				continue;
 			}
 			Seen.Add(Next);
+			OutVisited = Seen.Num();
 			if (!IsCaveAir(Next))
 			{
 				continue;
@@ -1060,9 +1074,43 @@ EVoxelCaveEntrancePocket FVoxelCaveEntrances::IsPocket(const FVoxelCaveEntranceC
 				return EVoxelCaveEntrancePocket::Open;
 			}
 			Queue.Add(Next);
+			// The cap counts the voxels held, and stops the fill as it reaches them (G430's ceiling bounds it)
+			if (Queue.Num() >= Cap)
+			{
+				return EVoxelCaveEntrancePocket::Capped;
+			}
 		}
 	}
 	return EVoxelCaveEntrancePocket::Pocket;
+}
+
+int32 FVoxelCaveEntrances::GetKeptRank(const FVoxelCaveEntranceCell& Cell, float& OutSteepestValidSlope)
+{
+	OutSteepestValidSlope = -1.0f;
+	if (!Cell.bHasSite)
+	{
+		return INDEX_NONE;
+	}
+	const FVoxelCaveEntranceSite& Site = Cell.Site;
+	int32 Rank = 0;
+	for (int32 K = 0; K < Cell.CandidateRejects.Num() && K < Cell.CandidateSlopes.Num(); ++K)
+	{
+		// Valid: the walk read it (the site, a candidate after it, or one whose walk was rejected), not a column, probability or slope reject
+		const EVoxelCaveEntranceReject Reject = Cell.CandidateRejects[K];
+		const bool bValid = Reject == EVoxelCaveEntranceReject::None || Reject == EVoxelCaveEntranceReject::Surfaced || Reject == EVoxelCaveEntranceReject::TooLong
+			|| Reject == EVoxelCaveEntranceReject::Floor || Reject == EVoxelCaveEntranceReject::ShallowStep || Reject == EVoxelCaveEntranceReject::NoFloor;
+		if (!bValid)
+		{
+			continue;
+		}
+		const float Slope = Cell.CandidateSlopes[K];
+		OutSteepestValidSlope = FMath::Max(OutSteepestValidSlope, Slope);
+		if (K != Site.Candidate && (Slope > Site.SlopeDegrees || (Slope == Site.SlopeDegrees && K < Site.Candidate)))
+		{
+			++Rank;
+		}
+	}
+	return Rank;
 }
 
 FVoxelCaveEntranceFloorProbe FVoxelCaveEntrances::ProbeFloor(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site, float Tolerance)
@@ -1170,6 +1218,407 @@ FVoxelCaveEntranceFloorProbe FVoxelCaveEntrances::ProbeFloor(const FVoxelCaveEnt
 			}
 		}
 	}
+	return Out;
+}
+
+FVoxelCaveEntranceFloorWidth FVoxelCaveEntrances::ProbeFloorWidth(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site,
+	TFunctionRef<bool(const FIntVector&)> IsSolid, float Tolerance, bool bThreeLines, const TFunction<bool(const FIntVector&)>& IsSolidWithoutCaves)
+{
+	FVoxelCaveEntranceFloorWidth Out;
+	const TArray<FVector>& Points = Site.Points;
+	if (Points.Num() < 2 || !(Context.VoxelSize > 0.0f))
+	{
+		return Out;
+	}
+	const double Radius = 0.5 * Context.Settings.Width;
+	const double V = Context.VoxelSize;
+	const double Half = 0.5 * V;
+	const double Limit = static_cast<double>(Context.Settings.ArrivalDrop) + FMath::Max(Tolerance, 0.0f);
+	const double Scan = FMath::Max(Limit, static_cast<double>(FVoxelCaveEntranceFloorWidth::ScanDepth));
+	const double BandEdge = 0.5 * Radius + 1.0;
+	const double StepLength = VoxelCaveEntranceRules::StepLength;
+	const double HalfStep = 0.5 * StepLength;
+	// The stations stand every half step from the arrival (below); the join's boundary lies midway between the station at
+	// JoinDistance and the one before it, so a station's rounding never decides its side: at the join under 1.5 m, before it
+	// from 1.5 m on
+	const double JoinBoundary = FVoxelCaveEntranceFloorWidth::JoinDistance - 0.5 * HalfStep;
+	const auto GridPoint = [&](const FIntVector& Index)
+	{
+		return VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, Index);
+	};
+	const auto NearestIndex = [&](const FVector& Position)
+	{
+		return VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Position);
+	};
+	// Air in a chunk generated with the site's tunnel: air in the field, or a voxel the site's own tube carves
+	const auto Carved = [&](const FIntVector& Index)
+	{
+		return VoxelCaveEntranceCarve::CarvesToAir(Points, static_cast<float>(Radius), Context.VoxelSize, GridPoint(Index));
+	};
+	const int32 MostSkipped = FMath::CeilToInt32(2.0 * Radius / V) + 2;
+
+	TArray<double, TInlineAllocator<64>> Along;
+	Along.Add(0.0);
+	for (int32 Index = 1; Index < Points.Num(); ++Index)
+	{
+		Along.Add(Along.Last() + FVector::Dist(Points[Index - 1], Points[Index]));
+	}
+
+	// The distance back from the arrival is measured where the tunnel opens, on the axis:
+	// - at a centre arrival the arrival is the last point itself (the step in the cave);
+	// - through the floor the axis point over the opening is the last point (the walk arrived at the step) or the middle of
+	//   the segment it would have walked next, half a step past it (it arrived at that middle, ProbeTubeFloor's probe before
+	//   the step). Which one is read from the opening's voxel itself: the rule's opening is the first voxel under one of
+	//   ProbeTubeFloor's floor points (the centre line, and with bProbeTubeSides half the radius to either side, under the
+	//   axis by R and by R sqrt(3/4)), the voxel nearest the point half a voxel under it and then down its column
+	//   (FirstUnderFloor), so its grid X and Y are exactly those of Nearest of one of the floor points at its axis point.
+	//   The arrival's grid X and Y are compared with them at the last point (its axis and the last segment's direction, as
+	//   the walk probed the step) and at the middle past it. The next segment is not in the site: its direction is the
+	//   last's with the heading turned on by the turn between the last two segments (the wander is smooth, about 1.5
+	//   degrees a step) at the settings' descent, as the walk steps. Where both match (the two axis points lie 0.65 m apart
+	//   horizontally at 30 degrees, less than a voxel, so they can share a column), the opening's Z picks (the first voxel
+	//   down the column the end's two segments leave, MakeTubeEnd), and then the last point (the probe the walk made
+	//   first). Where neither matches (not expected), the old placement holds (the opening's reach past the last point
+	//   along the heading, in axis length, against a quarter step) and the site is counted in ArrivalUnmatched.
+	// Every station then lies a whole number of half steps back from the arrival.
+	double ArrivalAlong = Along.Last();
+	FIntPoint ArrivalColumn(TNumericLimits<int32>::Max(), TNumericLimits<int32>::Max());
+	if (Site.bThroughFloor)
+	{
+		const FIntVector ArrivalIndex = NearestIndex(Site.Arrival);
+		ArrivalColumn = FIntPoint(ArrivalIndex.X, ArrivalIndex.Y);
+		const FVector& Last = Points.Last();
+		const FVector LastAlong = Last - Points[Points.Num() - 2];
+		const double LastHeading = FMath::Atan2(LastAlong.Y, LastAlong.X);
+		double Turn = 0.0;
+		if (Points.Num() >= 3)
+		{
+			const FVector Before = Points[Points.Num() - 2] - Points[Points.Num() - 3];
+			Turn = FMath::UnwindRadians(LastHeading - FMath::Atan2(Before.Y, Before.X));
+		}
+		const double Pitch = FMath::DegreesToRadians(static_cast<double>(Context.Settings.DescentAngle));
+		const double NextHeading = LastHeading + Turn;
+		const FVector Next = Last + FVector(FMath::Cos(Pitch) * FMath::Cos(NextHeading), FMath::Cos(Pitch) * FMath::Sin(NextHeading), -FMath::Sin(Pitch)) * StepLength;
+		// The end's tube (MakeTubeEnd): the last two segments, the carve's air test
+		const auto EndCarves = [&](const FIntVector& Index)
+		{
+			const FVector P = GridPoint(Index);
+			double Nearest = TNumericLimits<double>::Max();
+			for (int32 Index2 = Points.Num() - 1, Segments = 0; Index2 >= 1 && Segments < 2; --Index2, ++Segments)
+			{
+				Nearest = FMath::Min(Nearest, FMath::PointDistToSegment(P, Points[Index2 - 1], Points[Index2]));
+			}
+			return VoxelCaveEntranceCarve::LeavesAir(static_cast<float>(Nearest - Radius), Context.VoxelSize);
+		};
+		// 0 no floor point matches the arrival's column, 1 one matches it, 2 one matches its voxel too
+		const auto Match = [&](const FVector& Axis, const FVector& AxisAlong)
+		{
+			const FVector Across = FVector(-AxisAlong.Y, AxisAlong.X, 0.0).GetSafeNormal();
+			const int32 Columns = Context.bProbeTubeSides ? 3 : 1;
+			int32 Best = 0;
+			for (int32 Column = 0; Column < Columns; ++Column)
+			{
+				const double Side = Column == 0 ? 0.0 : (Column == 1 ? 1.0 : -1.0);
+				const FVector Floor = Column == 0
+					? FVector(Axis.X, Axis.Y, Axis.Z - Radius)
+					: Axis + Across * (Side * 0.5 * Radius) - FVector(0.0, 0.0, Radius * FMath::Sqrt(0.75));
+				FIntVector Under = NearestIndex(FVector(Floor.X, Floor.Y, Floor.Z - Half));
+				if (Under.X != ArrivalIndex.X || Under.Y != ArrivalIndex.Y)
+				{
+					continue;
+				}
+				for (int32 Skipped = 0; Skipped < MostSkipped && EndCarves(Under); ++Skipped)
+				{
+					--Under.Z;
+				}
+				Best = FMath::Max(Best, Under.Z == ArrivalIndex.Z ? 2 : 1);
+			}
+			return Best;
+		};
+		const int32 AtLast = Match(Last, LastAlong);
+		const int32 AtMiddle = Match((Last + Next) * 0.5, Next - Last);
+		Out.bArrivalAmbiguous = AtLast > 0 && AtMiddle > 0;
+		if (AtLast == 0 && AtMiddle == 0)
+		{
+			Out.bArrivalUnmatched = true;
+			const FVector2D Heading(LastAlong.X, LastAlong.Y);
+			const double HorizontalShare = LastAlong.Size() > 0.0 ? Heading.Size() / LastAlong.Size() : 1.0;
+			const double Reach = Heading.Size() > 0.0 ? FVector2D::DotProduct(FVector2D(Site.Arrival - Last), Heading.GetSafeNormal()) : 0.0;
+			const double ReachAlong = HorizontalShare > 1.0e-3 ? Reach / HorizontalShare : 0.0;
+			Out.bArrivalAtMiddle = ReachAlong >= 0.5 * HalfStep;
+		}
+		else
+		{
+			Out.bArrivalAtMiddle = AtMiddle > AtLast;
+		}
+		ArrivalAlong += Out.bArrivalAtMiddle ? HalfStep : 0.0;
+	}
+	// The arrival's own station (the opening by design, the function's comment) is the one within a quarter step of it
+	const double ArrivalStation = 0.5 * HalfStep;
+
+	// The tube's floor in a vertical grid column: the lowest point of the column the carve removes. The carve is a capsule of
+	// the radius about each segment (VoxelCaveEntranceCarve::SegmentDistance), so the column meets each segment's capsule in
+	// one interval of Z, found by bisection from the column's nearest approach down; the lowest over the segments. On a
+	// descending axis this lies R / cos(descent) under the axis at the column, deeper than the circle across the axis
+	// (Axis.Z - R), and on the column, not at a nominal offset
+	const auto TubeFloorAt = [&](const FVector2D& Column, double& OutFloor)
+	{
+		bool bFound = false;
+		OutFloor = TNumericLimits<double>::Max();
+		for (int32 Index = 1; Index < Points.Num(); ++Index)
+		{
+			const FVector& A = Points[Index - 1];
+			const FVector& B = Points[Index];
+			const FVector2D A2(A.X, A.Y);
+			const FVector2D AB(B.X - A.X, B.Y - A.Y);
+			const double Length2 = AB.SizeSquared();
+			const double T = Length2 > 1.0e-6 ? FMath::Clamp(FVector2D::DotProduct(Column - A2, AB) / Length2, 0.0, 1.0) : 0.0;
+			const FVector Nearest = A + (B - A) * T;
+			if (FVector2D::Distance(Column, FVector2D(Nearest.X, Nearest.Y)) > Radius)
+			{
+				continue;
+			}
+			// Inside at the nearest approach's height, outside a radius under the segment's lower end
+			double Inside = Nearest.Z;
+			double Outside = FMath::Min(A.Z, B.Z) - Radius - 1.0;
+			for (int32 Step = 0; Step < 40; ++Step)
+			{
+				const double Mid = 0.5 * (Inside + Outside);
+				(FMath::PointDistToSegment(FVector(Column.X, Column.Y, Mid), A, B) <= Radius ? Inside : Outside) = Mid;
+			}
+			OutFloor = FMath::Min(OutFloor, Inside);
+			bFound = true;
+		}
+		return bFound;
+	};
+
+	// Class: 1 underground, 0 at the surface, -1 not classed
+	const auto Tally = [JoinBoundary](FVoxelCaveEntranceFloorCuts& Cuts, double Drop, double Back, double Offset, int32 Class)
+	{
+		++Cuts.Columns;
+		const bool bAtJoin = Back < JoinBoundary;
+		(bAtJoin ? Cuts.AtJoin : Cuts.BeforeJoin) += 1;
+		if (Class == 1)
+		{
+			++Cuts.Underground;
+			(bAtJoin ? Cuts.UndergroundAtJoin : Cuts.UndergroundBeforeJoin) += 1;
+		}
+		Cuts.AtSurface += Class == 0 ? 1 : 0;
+		if (Drop > Cuts.DeepestDrop || Cuts.Columns == 1)
+		{
+			Cuts.DeepestDrop = static_cast<float>(Drop);
+			Cuts.DeepestBack = static_cast<float>(Back);
+			Cuts.DeepestOffset = static_cast<float>(Offset);
+		}
+	};
+
+	// One opening's column read down from its first voxel under the floor: the first solid voxel the tube does not carve, as
+	// far as the scan reads below the round floor; tallied by both measures
+	const auto ReadOpening = [&](const FIntVector& Under, double RoundZ, double CentreZ, double Back, double Offset, bool& bOutRoundCut)
+	{
+		double Solid = RoundZ - Scan;
+		bool bFound = false;
+		for (FIntVector Below = Under - FIntVector(0, 0, 1); RoundZ - GridPoint(Below).Z <= Scan; --Below.Z)
+		{
+			if (IsSolid(Below) && !Carved(Below))
+			{
+				Solid = GridPoint(Below).Z;
+				bFound = true;
+				break;
+			}
+		}
+		const double Top = bFound ? Solid + Half : Solid;
+		bOutRoundCut = RoundZ - Solid > Limit;
+		const bool bCentreCut = CentreZ - Solid > Limit;
+		// The opening's class, as the rule classes one: its voxel rock without the caves is a cave's
+		const int32 Class = (bOutRoundCut || bCentreCut) && IsSolidWithoutCaves ? (IsSolidWithoutCaves(Under) ? 1 : 0) : -1;
+		if (bOutRoundCut)
+		{
+			Tally(Out.Round, RoundZ - Top, Back, Offset, Class);
+		}
+		if (bCentreCut)
+		{
+			Tally(Out.Centre, CentreZ - Top, Back, Offset, Class);
+		}
+	};
+
+	TArray<double, TInlineAllocator<16>> Offsets = { 0.0, 0.5 * Radius, -0.5 * Radius };
+	if (!bThreeLines)
+	{
+		for (int32 K = 1; K * V < Radius; ++K)
+		{
+			Offsets.Add(K * V);
+			Offsets.Add(-K * V);
+		}
+	}
+
+	// The stations: the middle of each segment and each point after the first, with their distance back from the arrival
+	struct FStation
+	{
+		FVector Axis;
+		FVector2D Heading;
+		FVector Left;
+		double Back;
+		bool bExcluded;
+	};
+	TArray<FStation, TInlineAllocator<64>> Stations;
+	for (int32 Index = 1; Index < Points.Num(); ++Index)
+	{
+		const FVector& A = Points[Index - 1];
+		const FVector& B = Points[Index];
+		for (int32 Place = 0; Place < 2; ++Place)
+		{
+			FStation& Station = Stations.AddDefaulted_GetRef();
+			Station.Axis = Place == 0 ? (A + B) * 0.5 : B;
+			Station.Heading = FVector2D(B.X - A.X, B.Y - A.Y).GetSafeNormal();
+			Station.Left = FVector(-(B - A).Y, (B - A).X, 0.0).GetSafeNormal();
+			Station.Back = ArrivalAlong - (Place == 0 ? 0.5 * (Along[Index - 1] + Along[Index]) : Along[Index]);
+			Station.bExcluded = FMath::Abs(Station.Back) < ArrivalStation;
+			if (Station.bExcluded)
+			{
+				Out.ExcludedStep = Index;
+				Out.bExcludedMiddle = Place == 0;
+			}
+			else
+			{
+				++Out.Stations;
+			}
+		}
+	}
+
+	if (bThreeLines)
+	{
+		// The rule's floor point on each line (the existing check's: the circle under the axis), its drop from there, each
+		// station's own columns
+		for (const FStation& Station : Stations)
+		{
+			if (Station.bExcluded)
+			{
+				continue;
+			}
+			for (const double Offset : Offsets)
+			{
+				++Out.Columns;
+				const FVector Floor = Station.Axis + Station.Left * Offset
+					- FVector(0.0, 0.0, FMath::Sqrt(FMath::Max(Radius * Radius - Offset * Offset, 0.0)));
+				FIntVector Under = NearestIndex(FVector(Floor.X, Floor.Y, Floor.Z - Half));
+				for (int32 Skipped = 0; Skipped < MostSkipped && Carved(Under); ++Skipped)
+				{
+					--Under.Z;
+				}
+				if (IsSolid(Under))
+				{
+					continue;
+				}
+				bool bRoundCut = false;
+				ReadOpening(Under, Floor.Z, Station.Axis.Z - Radius, Station.Back, FVector::DotProduct(GridPoint(Under) - Station.Axis, Station.Left), bRoundCut);
+				Out.OnLines += bRoundCut ? 1 : 0;
+			}
+		}
+		return Out;
+	}
+
+	// Each grid column an offset falls in is read once a site, at one station: of the stations whose offsets fall in it and
+	// whose radius reaches it, the nearest along the axis (the column's horizontal distance along the station's heading);
+	// a tie goes to the station read first, the one farther back. Two stations lie 0.65 m apart horizontally at 30 degrees,
+	// less than a voxel, so a column can fall under both. A column the excluded station claims is not read; nor is the
+	// opening's own column wherever it falls (its drop is the rule's own).
+	struct FClaim
+	{
+		int32 Station;
+		double Distance;
+		/** Whether one of the rule's three lines fell in the column at the claiming station */
+		bool bOnLine;
+	};
+	TMap<FIntPoint, FClaim> Claims;
+	TMap<FIntPoint, int32> StationsOver;
+	TSet<FIntPoint> Beside;
+	for (int32 StationIndex = 0; StationIndex < Stations.Num(); ++StationIndex)
+	{
+		const FStation& Station = Stations[StationIndex];
+		TArray<FIntPoint, TInlineAllocator<16>> Seen;
+		for (int32 OffsetIndex = 0; OffsetIndex < Offsets.Num(); ++OffsetIndex)
+		{
+			const FIntVector Snapped = NearestIndex(Station.Axis + Station.Left * Offsets[OffsetIndex]);
+			const FIntPoint Key(Snapped.X, Snapped.Y);
+			const FVector ColumnPoint = GridPoint(Snapped);
+			const FVector2D FromAxis = FVector2D(ColumnPoint.X, ColumnPoint.Y) - FVector2D(Station.Axis.X, Station.Axis.Y);
+			if (FMath::Abs(FVector2D::DotProduct(FromAxis, FVector2D(Station.Left.X, Station.Left.Y))) > Radius)
+			{
+				// Beside the tube at this station: rock the tube does not reach, not its floor
+				Beside.Add(Key);
+				continue;
+			}
+			const bool bOnLine = OffsetIndex < 3;
+			if (Seen.Contains(Key))
+			{
+				FClaim* Claim = Claims.Find(Key);
+				if (Claim && Claim->Station == StationIndex)
+				{
+					Claim->bOnLine |= bOnLine;
+				}
+				continue;
+			}
+			Seen.Add(Key);
+			StationsOver.FindOrAdd(Key) += 1;
+			const double Distance = FMath::Abs(FVector2D::DotProduct(FromAxis, Station.Heading));
+			FClaim* Claim = Claims.Find(Key);
+			if (!Claim)
+			{
+				Claims.Add(Key, FClaim{ StationIndex, Distance, bOnLine });
+			}
+			else if (Distance < Claim->Distance)
+			{
+				*Claim = FClaim{ StationIndex, Distance, bOnLine };
+			}
+		}
+	}
+	for (const TPair<FIntPoint, int32>& Over : StationsOver)
+	{
+		Out.SharedColumns += Over.Value > 1 ? 1 : 0;
+	}
+	for (const FIntPoint& Key : Beside)
+	{
+		Out.OutsideTube += Claims.Contains(Key) ? 0 : 1;
+	}
+
+	for (const TPair<FIntPoint, FClaim>& Pair : Claims)
+	{
+		const FStation& Station = Stations[Pair.Value.Station];
+		if (Station.bExcluded || Pair.Key == ArrivalColumn)
+		{
+			continue;
+		}
+		const FVector ColumnPoint = GridPoint(FIntVector(Pair.Key.X, Pair.Key.Y, 0));
+		const FVector2D Column(ColumnPoint.X, ColumnPoint.Y);
+		const FVector2D FromAxis = Column - FVector2D(Station.Axis.X, Station.Axis.Y);
+		const double Across = FVector2D::DotProduct(FromAxis, FVector2D(Station.Left.X, Station.Left.Y));
+		double RoundZ = 0.0;
+		if (!TubeFloorAt(Column, RoundZ))
+		{
+			++Out.OutsideTube;
+			continue;
+		}
+		// The centre floor: the tube's floor under the axis at the column's place along it
+		double CentreZ = RoundZ;
+		TubeFloorAt(FVector2D(Station.Axis.X, Station.Axis.Y) + Station.Heading * FVector2D::DotProduct(FromAxis, Station.Heading), CentreZ);
+		CentreZ = FMath::Min(CentreZ, RoundZ);
+		++Out.Columns;
+		FIntVector Under = NearestIndex(FVector(Column.X, Column.Y, RoundZ - Half));
+		for (int32 Skipped = 0; Skipped < MostSkipped && Carved(Under); ++Skipped)
+		{
+			--Under.Z;
+		}
+		if (IsSolid(Under))
+		{
+			continue;
+		}
+		bool bRoundCut = false;
+		ReadOpening(Under, RoundZ, CentreZ, Station.Back, Across, bRoundCut);
+		Out.BetweenLines += bRoundCut && !Pair.Value.bOnLine && FMath::Abs(Across) <= BandEdge ? 1 : 0;
+	}
+	// The rule's three lines as the existing check reads them
+	Out.OnLines = ProbeFloorWidth(Context, Site, IsSolid, Tolerance, true).OnLines;
 	return Out;
 }
 

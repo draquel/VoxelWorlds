@@ -267,20 +267,30 @@ What that rule fixed:
   points are dropped and not masked at placement as an exclusion volume's are; points under the ground (a cave's floor
   under a road) are left. A set with no line pays one count test. Test
   `VoxelWorlds.Scatter.ConditioningLine.ClearWidth`.
-- **A cave mouth's clear ring** (G396; the terrain variety plan's T5e; `CAVE_SYSTEM.md`, "Entrances"). On a world with
-  cave entrances, `ExtractChunkSurfacePoints` drops the surface points on the ground within the entrance settings'
-  `ClearRadius` (600 uu by default, 0 = no ring) of a mouth, measured in X and Y, after the line's clear width and for
-  the same reason, so the mouth reads as bare ground; points under the ground (the tunnel's own floor, a cave under the
-  ring) are left. `MakeExtractionContext` fills the mouths (`FScatterExtractionContext::GatherEntranceMouths`) from the
+- **A cave mouth's cleared area** (G396; the terrain variety plan's T5e, a capsule since its T5f, D249 and G428;
+  `CAVE_SYSTEM.md`, "Entrances"). On a world with cave entrances, `ExtractChunkSurfacePoints` drops the surface points
+  on the ground within the entrance settings' `ClearRadius` (600 uu by default, 0 = nothing cleared) of a capsule along
+  the tunnel's first 8 m: the segment, in X and Y, from the listed mouth point to the point `ScatterEntranceClearLength`
+  (800 uu) along the tube's first step (`FScatterEntranceClearSegment`; the mouth alone when the first step is
+  vertical or the site has one point), after the line's clear width and for the same reason, so the mouth and the
+  ground over the tunnel's start read as bare ground; points under the ground (the tunnel's own floor, a cave under the
+  area) are left. On steep relief the opening can lie 6 to 8 m along the heading from the listed point, which the old
+  disc about the point missed: in the test chunks it left 154 ground points by that end uncleared.
+  `MakeExtractionContext` fills the segments
+  (`FScatterExtractionContext::GatherEntranceMouths`, into `FScatterExtractionContext::EntranceClearSegments`) from the
   world's store of cave entrance cells, not from the chunk's tunnel rows: a chunk holds rows only where a tube comes
-  within its reach, and a ring reaches chunks no row does; the cells are stored by then, since the chunk's generation
-  waited for them. The radius is read from the store's sanitised settings, held to 3000 and to `MaxLength` (the store is
-  sure to hold the mouths within the longest tunnel of a chunk, no farther), so a live edit of it does not re-scatter
-  chunks already scattered. The ring is not in the save fingerprint (it changes no voxel), and a world without
-  entrances, or with a ring of 0, scatters as before. Not honoured by the PCG surface sampler or the voxel tree injector
-  (G422); centred on the listed mouth point, while on steep relief the opening can lie 6 to 8 m along the heading
-  (G428); on grass it reads as a bald disc at some mouths (G417). Tests `VoxelWorlds.Scatter.CaveEntrances.ClearRing`
-  (at a radius of 1500, with its entrances-off twin) and `.ClearRadiusSetting`.
+  within its reach, and the cleared area reaches chunks no row does. It reads the cells within `ClearRadius` and 800 uu
+  of the chunk's columns and keeps a site whose segment comes within `ClearRadius` of them. The cells are stored by
+  then, since the chunk's generation waited for those within `MaxLength`, R and two voxels of it: where `MaxLength` is
+  under about 10 m that is less than the capsule's reach, and a chunk can scatter before the cell of a site whose
+  capsule reaches it is stored, leaving trees in the cleared area at a chunk's border (G441; the default `MaxLength` is
+  200 m). The radius is read from the store's sanitised settings, held to 3000 and to `MaxLength`, so a live edit of it
+  does not re-scatter chunks already scattered. It is not in the save fingerprint (it changes no voxel), and a world
+  without entrances, or with a radius of 0, scatters as before. Not honoured by the PCG surface sampler or the voxel
+  tree injector (G422); on grass it reads as a bald patch at some mouths (G417). Tests
+  `VoxelWorlds.Scatter.CaveEntrances.ClearRing` (at a radius of 1500, with its entrances-off twin), `.ClearCapsule` (the
+  ground by the segment's far end that the disc kept is removed, and the gather on two small boxes finds the site's
+  segment) and `.ClearRadiusSetting`.
 - **The voxel over a heightmap chunk's top layer** (G26, G28). Solid, the chunk's top voxel is no surface (the chunk above
   extracts it) and the column below is covered; air, the crossing interpolates against it. Before G26 it was taken for
   air, which copied the surface onto the chunk's top face up to 1.5 voxels under the ground; before G28 it still was

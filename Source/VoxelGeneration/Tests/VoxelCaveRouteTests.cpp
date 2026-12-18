@@ -54,6 +54,19 @@
 // - Caves.Route.Support.UngroundedStart: a start over a column open to the box's bottom beside another such column, a
 //   floor past them: the start's gap count is full, so no level step over air is taken from it and nothing is grounded;
 //   with the start grounded the floor and the well past it are reached.
+//
+// The pawn's shape, the fall since the ground and the starts:
+// - Caves.Route.Capsule: CapsuleCells against the analytic capsule (radius 34, half height 88) at grids 25, 50 and 75:
+//   every returned centre inside it, every centre of the box about it left out outside it, 35, 4 and 2 cells. At grid 25
+//   a corridor 0.75 m wide and 2 m high is passed end to end with the capsule; one 0.5 m wide or 1.5 m high is not.
+// - Caves.Route.FallSinceGrounded: with bFallSinceGrounded and MaxFallCells 4, a drop of 4 is taken and one of 5 is not;
+//   a drop of 2, a level stride over air and 2 more down is a fall of 4, taken; with 3 more down it is 5, not taken, which
+//   the rule without the flag (a level step ends the run) takes; a long stair of one-cell steps is walked down.
+// - Caves.Route.TubeStart: a tube 4 m across falling at 30 degrees, at grids 25, 50, 60 and 75 with the capsule, the
+//   reference line's support, gap and fall in metres: SearchFromStarts from points one cell over the tube's floor leaves
+//   its start by 2 m at every grid, and from points on the tube's axis too. The cube search (one cell each way, the fall
+//   a run in a row) from the axis also leaves at every grid with a fall of 1 m in cells or none; with a fall of one cell
+//   (G420 (b)) it does not at grid 25. This straight tube does not reproduce G420 (d).
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRouteTests
@@ -973,6 +986,266 @@ bool FVoxelCaveRouteSupportUngroundedStartTest::RunTest(const FString& Parameter
 	Field.Open.Remove(FIntVector(0, 0, -1));
 	const FVoxelCaveRouteResult Held = FVoxelCaveRoute::Search(Params, Open);
 	TestEqual(TEXT("a grounded start: the well's bottom"), Held.Deepest, FIntVector(5, 0, -10));
+	return true;
+}
+
+namespace VoxelCaveRouteTests
+{
+	/** The pawn's capsule, in world units */
+	constexpr double PawnRadius = 34.0;
+	constexpr double PawnHalfHeight = 88.0;
+
+	/**
+	 * Whether a cell's centre, as an offset from cell (0,0,0), lies in the vertical capsule standing on that cell's bottom
+	 * face and centred on its axis: within the radius of the segment between the two caps' centres.
+	 */
+	bool InCapsule(const FIntVector& Offset, double Radius, double HalfHeight, double Grid)
+	{
+		const double X = Offset.X * Grid;
+		const double Y = Offset.Y * Grid;
+		const double Z = Offset.Z * Grid;
+		const double Bottom = -0.5 * Grid;
+		const FVector3d Low(0.0, 0.0, Bottom + Radius);
+		const FVector3d High(0.0, 0.0, Bottom + 2.0 * HalfHeight - Radius);
+		const FVector3d Point(X, Y, Z);
+		// Within the radius of the cylinder's axis between the caps, or of either cap's centre
+		const bool bInCylinder = Z >= Low.Z && Z <= High.Z && X * X + Y * Y <= Radius * Radius;
+		return bInCylinder || FVector3d::DistSquared(Point, Low) <= Radius * Radius || FVector3d::DistSquared(Point, High) <= Radius * Radius;
+	}
+
+	/** @return The search's parameters in cells for a grid: the capsule, the support and gap of 1.5 m and a fall of 1 m counted since the ground */
+	FVoxelCaveRouteParams PawnParams(double Grid, int32 BoxCells)
+	{
+		auto Cells = [Grid](double Metres) { return FMath::Max(1, FMath::RoundToInt(Metres * 100.0 / Grid)); };
+		FVoxelCaveRouteParams Params;
+		Params.Clearance = 0;
+		Params.ClearanceCells = FVoxelCaveRoute::CapsuleCells(PawnRadius, PawnHalfHeight, Grid);
+		Params.BoxMin = FIntVector(-BoxCells, -BoxCells, -BoxCells);
+		Params.BoxMax = FIntVector(BoxCells, BoxCells, BoxCells);
+		// A support of one cell allows no climb: the console raises it to two, as here
+		Params.SupportCells = FMath::Max(2, Cells(1.5));
+		Params.MaxGapCells = Cells(1.5);
+		Params.MaxFallCells = Cells(1.0);
+		Params.bFallSinceGrounded = true;
+		return Params;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteCapsuleTest, "VoxelWorlds.Generation.Caves.Route.Capsule",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteCapsuleTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	// The cells by the definition: at grid 25 five columns ((0,0), (+-1,0), (0,+-1); (1,1) lies 35.4 off the axis) of seven
+	// cells (centres 0 to 150 over a bottom face at -12.5; the top is at 163.5); at grid 50 one column of four (the top at
+	// 151, the centre at 150 inside); at grid 75 one column of two (the top at 138.5, the centre at 150 outside)
+	const TPair<double, int32> Expected[] = { { 25.0, 35 }, { 50.0, 4 }, { 75.0, 2 } };
+	for (const TPair<double, int32>& Grid : Expected)
+	{
+		const TArray<FIntVector> Cells = FVoxelCaveRoute::CapsuleCells(PawnRadius, PawnHalfHeight, Grid.Key);
+		TestEqual(*FString::Printf(TEXT("grid %.0f: the cell count"), Grid.Key), Cells.Num(), Grid.Value);
+		TestTrue(*FString::Printf(TEXT("grid %.0f: the cell itself is included"), Grid.Key), Cells.Contains(FIntVector::ZeroValue));
+		const TSet<FIntVector> Set(Cells);
+		TestEqual(*FString::Printf(TEXT("grid %.0f: no cell twice"), Grid.Key), Set.Num(), Cells.Num());
+		// The box about the capsule, one cell wider each way than it reaches
+		const int32 Side = FMath::CeilToInt(PawnRadius / Grid.Key) + 1;
+		const int32 Top = FMath::CeilToInt(2.0 * PawnHalfHeight / Grid.Key) + 1;
+		int32 Wrong = 0;
+		for (int32 Z = -2; Z <= Top; ++Z)
+		{
+			for (int32 Y = -Side; Y <= Side; ++Y)
+			{
+				for (int32 X = -Side; X <= Side; ++X)
+				{
+					const FIntVector Offset(X, Y, Z);
+					if (Set.Contains(Offset) != InCapsule(Offset, PawnRadius, PawnHalfHeight, Grid.Key))
+					{
+						++Wrong;
+						AddError(FString::Printf(TEXT("grid %.0f: (%d, %d, %d) %s"), Grid.Key, X, Y, Z,
+							Set.Contains(Offset) ? TEXT("returned, its centre outside the capsule") : TEXT("left out, its centre inside the capsule")));
+					}
+				}
+			}
+		}
+		TestEqual(*FString::Printf(TEXT("grid %.0f: the cells are those whose centres lie in the capsule"), Grid.Key), Wrong, 0);
+	}
+
+	// Corridors along X at grid 25 over a rock floor (the cells at Z 0 stand on it): Y from -1 for Width cells, Z from 0
+	// for Height cells
+	auto Corridor = [](int32 Width, int32 Height)
+	{
+		FRouteField Field;
+		Field.AddBox(FIntVector(-2, -1, 0), FIntVector(30, -1 + Width - 1, Height - 1));
+		FVoxelCaveRouteParams Params = SmallParams(0);
+		Params.ClearanceCells = FVoxelCaveRoute::CapsuleCells(PawnRadius, PawnHalfHeight, 25.0);
+		Params.SupportCells = 6;
+		return FVoxelCaveRoute::Search(Params, [&Field](const FIntVector& C) { return Field.IsOpen(C); },
+			[](const FIntVector& C) { return C.X >= 28; });
+	};
+	const FVoxelCaveRouteResult Wide = Corridor(3, 8);
+	TestTrue(TEXT("0.75 m wide, 2 m high: the start is found"), Wide.bStartFound);
+	TestTrue(TEXT("0.75 m wide, 2 m high: passed end to end"), Wide.bGoalReached);
+	TestTrue(TEXT("0.75 m wide, 2 m high: the path ends at the far end"), Wide.Path.Num() > 0 && Wide.Path.Last().X >= 28);
+	TestFalse(TEXT("0.5 m wide: not passed"), Corridor(2, 8).bGoalReached);
+	TestFalse(TEXT("1.5 m high: not passed"), Corridor(3, 6).bGoalReached);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteFallSinceGroundedTest, "VoxelWorlds.Generation.Caves.Route.FallSinceGrounded",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteFallSinceGroundedTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	FVoxelCaveRouteParams Params = SmallParams(0);
+	Params.SupportCells = 1;
+	Params.MaxGapCells = 2;
+	Params.MaxFallCells = 4;
+	Params.bFallSinceGrounded = true;
+	auto Reaches = [&Params](const FRouteField& Field, const FIntVector& Goal, int32* OutLongestFall = nullptr)
+	{
+		const FVoxelCaveRouteResult Result = FVoxelCaveRoute::Search(Params, [&Field](const FIntVector& C) { return Field.Open.Contains(C); },
+			[Goal](const FIntVector& C) { return C == Goal; });
+		if (OutLongestFall)
+		{
+			*OutLongestFall = Result.LongestFallCells;
+		}
+		return Result.bGoalReached;
+	};
+
+	// A floor at Z 0 from X 0 to 4 (rock under it), and at X 5 a drop to a floor Drop cells down
+	for (const int32 Drop : { 4, 5 })
+	{
+		FRouteField Field;
+		AddRow(Field, 0, 4, 0);
+		Field.AddBox(FIntVector(5, 0, -Drop), FIntVector(5, 0, 0));
+		TestTrue(*FString::Printf(TEXT("a drop of %d: taken only within 4"), Drop), Reaches(Field, FIntVector(5, 0, -Drop)) == (Drop <= 4));
+	}
+
+	// The floor at Z 0, then at X 5 a column open to the box's bottom (no floor the search knows), and at X 6 a column from
+	// Z -2 down to a floor Lower cells further: off the edge, 2 down, a level stride over air onto X 6, and Lower down
+	for (const int32 Lower : { 2, 3 })
+	{
+		FRouteField Field;
+		AddRow(Field, 0, 4, 0);
+		Field.AddBox(FIntVector(5, 0, -40), FIntVector(5, 0, 0));
+		Field.AddBox(FIntVector(6, 0, -2 - Lower), FIntVector(6, 0, -2));
+		const FIntVector Floor(6, 0, -2 - Lower);
+		int32 Longest = 0;
+		Params.bFallSinceGrounded = true;
+		const bool bSince = Reaches(Field, Floor, &Longest);
+		TestTrue(*FString::Printf(TEXT("2 down, a stride, %d down: a fall of %d since the ground, taken only within 4"), Lower, 2 + Lower), bSince == (2 + Lower <= 4));
+		if (bSince)
+		{
+			TestEqual(TEXT("2 down, a stride, 2 down: the longest fall since the ground is 4"), Longest, 4);
+		}
+		Params.bFallSinceGrounded = false;
+		TestTrue(*FString::Printf(TEXT("2 down, a stride, %d down: without the flag the level step ends the run, taken"), Lower), Reaches(Field, Floor));
+		Params.bFallSinceGrounded = true;
+	}
+
+	// A stair of twelve one-cell risers walked down from its top tread, each step onto a grounded cell, with a fall of 1
+	{
+		constexpr int32 Steps = 12;
+		FRouteField Field = MakeStair(Steps, 1);
+		const FIntVector Top(2 * Steps + 1, 0, Steps);
+		Field.RemoveBox(FIntVector(2 * Steps + 2, 0, -5), FIntVector(2 * Steps + 2, 0, Steps));
+		FVoxelCaveRouteParams StairParams = Params;
+		StairParams.MaxFallCells = 1;
+		StairParams.MaxGapCells = 1;
+		const FVoxelCaveRouteResult Walked = FVoxelCaveRoute::Search(StairParams, [&Field, Top](const FIntVector& C) { return Field.Open.Contains(C + Top); });
+		TestEqual(TEXT("a stair of twelve: walked down to the bottom tread"), (Walked.Deepest + Top).Z, 0);
+		TestTrue(TEXT("a stair of twelve: no fall over 1"), Walked.LongestFallCells <= 1);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteTubeStartTest, "VoxelWorlds.Generation.Caves.Route.TubeStart",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteTubeStartTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	// A tube 4 m across from the origin along +X, falling at the entrances' default descent of 30 degrees, 25 m long: a
+	// point is open within its radius of the axis segment. Cells are the grid's lattice in world units from the origin
+	constexpr double Radius = 200.0;
+	constexpr double Length = 2500.0;
+	const double Angle = FMath::DegreesToRadians(30.0);
+	const FVector3d Direction(FMath::Cos(Angle), 0.0, -FMath::Sin(Angle));
+	auto AxisAt = [&Direction](double T) { return Direction * T; };
+	auto InTube = [&Direction, Length](const FVector3d& Point)
+	{
+		const double T = FMath::Clamp(FVector3d::DotProduct(Point, Direction), 0.0, Length);
+		return FVector3d::DistSquared(Point, Direction * T) <= Radius * Radius;
+	};
+	const double Along[] = { 200.0, 400.0, 600.0 };
+
+	for (const double Grid : { 25.0, 50.0, 60.0, 75.0 })
+	{
+		auto CellOf = [Grid](const FVector3d& Point)
+		{
+			return FIntVector(FMath::RoundToInt(Point.X / Grid), FMath::RoundToInt(Point.Y / Grid), FMath::RoundToInt(Point.Z / Grid));
+		};
+		auto IsOpen = [&InTube, Grid](const FIntVector& C) { return InTube(FVector3d(C) * Grid); };
+		const FVoxelCaveRouteParams Params = PawnParams(Grid, FMath::CeilToInt(3000.0 / Grid));
+		const int32 LeaveCells = FMath::CeilToInt(200.0 / Grid);
+
+		// On the floor (the axis less the radius) plus one cell, and on the axis
+		TArray<FIntVector> FloorStarts;
+		TArray<FIntVector> AxisStarts;
+		for (const double T : Along)
+		{
+			FloorStarts.Add(CellOf(AxisAt(T) - FVector3d(0.0, 0.0, Radius)) + FIntVector(0, 0, 1));
+			AxisStarts.Add(CellOf(AxisAt(T)));
+		}
+		int32 FloorIndex = INDEX_NONE;
+		const FVoxelCaveRouteResult Floor = FVoxelCaveRoute::SearchFromStarts(Params, FloorStarts, LeaveCells, IsOpen,
+			[](const FIntVector&) { return false; }, FloorIndex);
+		const bool bFloorLeaves = Floor.bStartFound && Floor.Start.Z - Floor.Deepest.Z >= LeaveCells;
+		TestTrue(*FString::Printf(TEXT("grid %.0f: from the floor the route leaves its start by 2 m (start %s, deepest %s)"), Grid,
+			*Floor.Start.ToString(), *Floor.Deepest.ToString()), bFloorLeaves);
+		TestTrue(*FString::Printf(TEXT("grid %.0f: the start index names a start"), Grid), FloorStarts.IsValidIndex(FloorIndex));
+		TestTrue(*FString::Printf(TEXT("grid %.0f: the path starts at the start taken"), Grid), Floor.Path.Num() > 0 && Floor.Path[0] == Floor.Start);
+
+		int32 AxisIndex = INDEX_NONE;
+		const FVoxelCaveRouteResult Axis = FVoxelCaveRoute::SearchFromStarts(Params, AxisStarts, LeaveCells, IsOpen,
+			[](const FIntVector&) { return false; }, AxisIndex);
+		const bool bAxisLeaves = Axis.bStartFound && Axis.Start.Z - Axis.Deepest.Z >= LeaveCells;
+		TestTrue(*FString::Printf(TEXT("grid %.0f: from the axis the capsule's route leaves its start by 2 m too (start %s, deepest %s)"), Grid,
+			*Axis.Start.ToString(), *Axis.Deepest.ToString()), bAxisLeaves);
+
+		// The cube search (one cell each way, the fall a run in a row, as before the capsule) from the axis points, with a
+		// fall of 1 m in cells, with none, and with one cell (the console's old fall=1, G420 (b)). On this straight tube the
+		// cube and the axis start alone do not hold the search: with an honest fall it leaves at every grid. Only the fall
+		// of one cell, 0.25 m at grid 25, holds it there (the start drops one cell and is left over air). This tube does not
+		// reproduce G420 (d), seen at a 0.6 m grid on a relief tube (i=101) whose shape this one lacks
+		const TPair<const TCHAR*, int32> Falls[] = { { TEXT("1 m"), FMath::Max(1, FMath::RoundToInt(100.0 / Grid)) }, { TEXT("no limit"), 0 }, { TEXT("one cell"), 1 } };
+		for (const TPair<const TCHAR*, int32>& Fall : Falls)
+		{
+			FVoxelCaveRouteParams Cube = Params;
+			Cube.ClearanceCells.Reset();
+			Cube.Clearance = 1;
+			Cube.MaxFallCells = Fall.Value;
+			Cube.bFallSinceGrounded = false;
+			int32 CubeIndex = INDEX_NONE;
+			const FVoxelCaveRouteResult Old = FVoxelCaveRoute::SearchFromStarts(Cube, AxisStarts, LeaveCells, IsOpen,
+				[](const FIntVector&) { return false; }, CubeIndex);
+			const bool bOldLeaves = Old.bStartFound && Old.Start.Z - Old.Deepest.Z >= LeaveCells;
+			const bool bOneCellFall = Fall.Value == 1 && FMath::RoundToInt(100.0 / Grid) > 1;
+			AddInfo(FString::Printf(TEXT("grid %.0f: the cube from the axis, a fall of %s (%d cells): %s (start %s, deepest %s)"), Grid, Fall.Key, Fall.Value,
+				bOldLeaves ? TEXT("leaves") : TEXT("does not leave"), *Old.Start.ToString(), *Old.Deepest.ToString()));
+			if (!bOneCellFall)
+			{
+				TestTrue(*FString::Printf(TEXT("grid %.0f: the cube from the axis with a fall of %s leaves its start by 2 m (the cube and the axis start do not hold it)"),
+					Grid, Fall.Key), bOldLeaves);
+			}
+			else if (Grid == 25.0)
+			{
+				TestFalse(TEXT("grid 25: the cube from the axis with a fall of one cell (0.25 m, G420 (b)) does not leave: the fall in cells holds it, not the cube"), bOldLeaves);
+			}
+		}
+	}
 	return true;
 }
 
