@@ -3112,19 +3112,97 @@ FVoxelData FScatterExtractionContext::GetVoxelOutsideChunk(const FIntVector& Loc
 	return Generated;
 }
 
+FScatterEntranceClearSegment FScatterEntranceClearSegment::FromSite(const FVoxelCaveEntranceSite& Site)
+{
+	FScatterEntranceClearSegment Segment;
+	Segment.A = FVector2D(Site.Mouth.X, Site.Mouth.Y);
+	Segment.B = Segment.A;
+	// Along the XY of the tube's first step: the opening lies on the tunnel's side of the mouth (D249). One point, or a
+	// first step with no XY to speak of (a vertical one), leaves the disc about the mouth.
+	if (Site.Points.Num() >= 2)
+	{
+		const FVector Step = Site.Points[1] - Site.Points[0];
+		const FVector2D Heading(Step.X, Step.Y);
+		if (Heading.SizeSquared() > UE_KINDA_SMALL_NUMBER)
+		{
+			Segment.B = Segment.A + Heading.GetSafeNormal() * static_cast<double>(ScatterEntranceClearLength);
+		}
+	}
+	return Segment;
+}
+
+namespace VoxelScatterEntranceClear
+{
+	/** Whether a segment crosses an XY box (an end inside it included): the slab test along the segment */
+	static bool SegmentMeetsBox(const FVector2D& A, const FVector2D& B, const FBox2D& Box)
+	{
+		double TMin = 0.0;
+		double TMax = 1.0;
+		const FVector2D D = B - A;
+		for (int32 Axis = 0; Axis < 2; ++Axis)
+		{
+			const double Start = Axis == 0 ? A.X : A.Y;
+			const double Delta = Axis == 0 ? D.X : D.Y;
+			const double Low = Axis == 0 ? Box.Min.X : Box.Min.Y;
+			const double High = Axis == 0 ? Box.Max.X : Box.Max.Y;
+			if (FMath::IsNearlyZero(Delta))
+			{
+				if (Start < Low || Start > High)
+				{
+					return false;
+				}
+				continue;
+			}
+			double T0 = (Low - Start) / Delta;
+			double T1 = (High - Start) / Delta;
+			if (T0 > T1)
+			{
+				Swap(T0, T1);
+			}
+			TMin = FMath::Max(TMin, T0);
+			TMax = FMath::Min(TMax, T1);
+			if (TMin > TMax)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * The squared XY distance from a segment to a box: 0 when they meet, else the least of the ends' distances to the box
+	 * and the box's corners' distances to the segment (both are convex, so the nearest pair has an end or a corner in it)
+	 */
+	static double SegmentDistSquaredToBox(const FScatterEntranceClearSegment& Segment, const FBox2D& Box)
+	{
+		if (SegmentMeetsBox(Segment.A, Segment.B, Box))
+		{
+			return 0.0;
+		}
+		double Best = FMath::Min(Box.ComputeSquaredDistanceToPoint(Segment.A), Box.ComputeSquaredDistanceToPoint(Segment.B));
+		const FVector2D Corners[4] = { Box.Min, FVector2D(Box.Max.X, Box.Min.Y), Box.Max, FVector2D(Box.Min.X, Box.Max.Y) };
+		for (const FVector2D& Corner : Corners)
+		{
+			Best = FMath::Min(Best, Segment.DistSquaredTo(Corner));
+		}
+		return Best;
+	}
+}
+
 bool FScatterExtractionContext::GatherEntranceMouths(const FVoxelCaveEntrances* Store, const FBox& ChunkBox)
 {
-	EntranceMouths.Reset();
+	EntranceClearSegments.Reset();
 	EntranceClearRadius = 0.0f;
 	const float Radius = Store ? Store->GetSettings().ClearRadius : 0.0f;
 	if (Radius <= 0.0f)
 	{
 		return false;
 	}
-	// A mouth lies in its own cell (FVoxelCaveEntrances::CellAt): the stored cells under the chunk's columns grown by the
-	// radius, and of their sites those whose ring (the points under the radius from the mouth) meets the columns themselves
+	// A mouth lies in its own cell (FVoxelCaveEntrances::CellAt) and a segment's far end at most ScatterEntranceClearLength
+	// from it: the stored cells under the chunk's columns grown by the radius and that length, and of their sites those
+	// whose capsule (the points under the radius from the segment) meets the columns themselves (D249)
 	const FBox2D Columns(FVector2D(ChunkBox.Min.X, ChunkBox.Min.Y), FVector2D(ChunkBox.Max.X, ChunkBox.Max.Y));
-	const FBox2D Reach = Columns.ExpandBy(Radius);
+	const FBox2D Reach = Columns.ExpandBy(static_cast<double>(Radius) + ScatterEntranceClearLength);
 	const FIntPoint Low = FVoxelCaveEntrances::CellAt(Store->GetSettings(), Reach.Min.X, Reach.Min.Y);
 	const FIntPoint High = FVoxelCaveEntrances::CellAt(Store->GetSettings(), Reach.Max.X, Reach.Max.Y);
 	const double RadiusSquared = FMath::Square(static_cast<double>(Radius));
@@ -3137,18 +3215,18 @@ bool FScatterExtractionContext::GatherEntranceMouths(const FVoxelCaveEntrances* 
 			{
 				continue;
 			}
-			const FVector2D Mouth(Cell->Site.Mouth.X, Cell->Site.Mouth.Y);
-			if (Columns.ComputeSquaredDistanceToPoint(Mouth) < RadiusSquared)
+			const FScatterEntranceClearSegment Segment = FScatterEntranceClearSegment::FromSite(Cell->Site);
+			if (VoxelScatterEntranceClear::SegmentDistSquaredToBox(Segment, Columns) < RadiusSquared)
 			{
-				EntranceMouths.Add(Mouth);
+				EntranceClearSegments.Add(Segment);
 			}
 		}
 	}
-	if (EntranceMouths.Num() > 0)
+	if (EntranceClearSegments.Num() > 0)
 	{
 		EntranceClearRadius = Radius;
 	}
-	return EntranceMouths.Num() > 0;
+	return EntranceClearSegments.Num() > 0;
 }
 
 void UVoxelScatterManager::ExtractChunkSurfacePoints(
@@ -3217,23 +3295,24 @@ void UVoxelScatterManager::ExtractChunkSurfacePoints(
 		}
 	}
 
-	// A cave entrance's clear ring (G396): no surface point on the ground within the ring's radius of a mouth, in XY, so the
-	// mouth reads as bare ground; dropped here for the reason the line's clear width is. Points under the ground (the
-	// tunnel's own floor, a cave under the ring) are left. Mouths exist only on the heightmap worlds with smooth meshing.
-	if (Context.EntranceMouths.Num() > 0 && Context.EntranceClearRadius > 0.0f)
+	// A cave entrance's clear area (G396; a capsule along the tunnel's first metres, D249, G428): no surface point on the
+	// ground within the radius of a site's clear segment, in XY, so the mouth and the opening past it read as bare ground;
+	// dropped here for the reason the line's clear width is. Points under the ground (the tunnel's own floor, a cave under
+	// the capsule) are left. Sites exist only on the heightmap worlds with smooth meshing.
+	if (Context.EntranceClearSegments.Num() > 0 && Context.EntranceClearRadius > 0.0f)
 	{
 		const double RadiusSquared = FMath::Square(static_cast<double>(Context.EntranceClearRadius));
-		const TArray<FVector2D>& Mouths = Context.EntranceMouths;
-		OutSurfaceData.SurfacePoints.RemoveAll([&Mouths, RadiusSquared](const FVoxelSurfacePoint& Point)
+		const TArray<FScatterEntranceClearSegment>& Segments = Context.EntranceClearSegments;
+		OutSurfaceData.SurfacePoints.RemoveAll([&Segments, RadiusSquared](const FVoxelSurfacePoint& Point)
 		{
 			if (Point.bIsUnderground)
 			{
 				return false;
 			}
 			const FVector2D Position(Point.Position.X, Point.Position.Y);
-			for (const FVector2D& Mouth : Mouths)
+			for (const FScatterEntranceClearSegment& Segment : Segments)
 			{
-				if (FVector2D::DistSquared(Position, Mouth) < RadiusSquared)
+				if (Segment.DistSquaredTo(Position) < RadiusSquared)
 				{
 					return true;
 				}
