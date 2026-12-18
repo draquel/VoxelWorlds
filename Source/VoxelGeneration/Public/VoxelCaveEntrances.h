@@ -323,7 +323,10 @@ struct FVoxelCaveEntranceFloorCuts
 {
 	/** The columns cut by this measure */
 	int32 Columns = 0;
-	/** Of them, those whose station lies less than FVoxelCaveEntranceFloorWidth::JoinDistance back from the arrival */
+	/**
+	 * Of them, those whose station lies less than FVoxelCaveEntranceFloorWidth::JoinDistance back from the arrival (the
+	 * boundary midway between two stations, a quarter step under JoinDistance: the stations stand every half step)
+	 */
 	int32 AtJoin = 0;
 	/** Of them, those whose station lies JoinDistance or more back from the arrival */
 	int32 BeforeJoin = 0;
@@ -360,15 +363,21 @@ struct FVoxelCaveEntranceFloorWidth
 
 	/** The stations read along the axis */
 	int32 Stations = 0;
-	/** The columns read (stations times offsets) */
+	/** The columns read (the grid columns the offsets fall in, each once a station) */
 	int32 Columns = 0;
+	/** The columns an offset fell in that lie beside the tube at the station (outside its radius there): not read as floor */
+	int32 OutsideTube = 0;
+	/** The arrival's own station, not read: the axis point's index (the step), INDEX_NONE where no station is the arrival's */
+	int32 ExcludedStep = INDEX_NONE;
+	/** Whether the excluded station is the middle of the segment before ExcludedStep (else the step itself) */
+	bool bExcludedMiddle = false;
 	/** The cuts measured from the round floor at each column */
 	FVoxelCaveEntranceFloorCuts Round;
 	/** The cuts measured from the centre floor */
 	FVoxelCaveEntranceFloorCuts Centre;
 	/**
-	 * The columns cut from the round floor on the rule's three lines (the centre and half the radius either side): the read
-	 * restricted to them is the existing check's (0 on a correct rule)
+	 * The columns cut on the rule's three lines (the centre and half the radius either side) read as the existing check
+	 * reads them (bThreeLines: the rule's floor points, the drop from them): 0 on a correct rule
 	 */
 	int32 OnLines = 0;
 	/** The columns cut from the round floor within half the radius of the axis and on none of the three lines (the rule reads none of them) */
@@ -549,31 +558,51 @@ public:
 
 	/**
 	 * A check for tests and surveys, not part of the rule (G433): the tube's floor read across its full width over any solid
-	 * test, as ProbeFloor reads its three lines. At the middle of each segment of the axis and at each point after the lifted
-	 * mouth, columns at every voxel across the floor (offsets of a voxel times k inside the radius, both sides) and at the
-	 * rule's three lines (the centre and half the radius either side). At each, the floor point on the round tube's circle;
-	 * the first voxel under the floor is the voxel nearest the point half a voxel under it, or the first down its column the
-	 * site's own tube leaves (VoxelCaveEntranceCarve::CarvesToAir), and an opening where it is air; under an opening the
-	 * column is read down to the first solid voxel the tube does not carve. The column is cut from the round floor where that
-	 * voxel's grid point lies more than the drop and the tolerance under the round floor, and from the centre floor where it
-	 * lies that far under the centre floor. The arrival's own station (within a quarter step of the arrival along the axis) is
-	 * not read: there the tube's floor is the opening by design, through the floor the opening the rule arrived through
-	 * (whose column the rule holds within the drop and OpensIntoTube joins to the tube), at a centre arrival the step that
-	 * stands in the cave, whose floor the rule reads in the step's column alone (CaveFloorWithinDrop) and which may lie under
-	 * the tube's floor about it. Reads only the context's grid origin, voxel size, width and drop.
+	 * test. Stations: the middle of each segment of the axis and each point after the lifted mouth, every half step.
+	 *
+	 * The full width (the default): at each station the grid columns that the rule's three lines (the centre and half the
+	 * radius either side) and every voxel across inside the radius (offsets of a voxel times k, both sides) fall in, each
+	 * column read once. Everything is taken at the column actually read: its offset from the axis, and the tube's floor in
+	 * it, the lowest point of the vertical column that the carve removes (VoxelCaveEntranceCarve: a capsule of the radius
+	 * about each segment), which on a descending axis lies R / cos(descent) under the axis at the centre, deeper than the
+	 * circle across the axis; the floor a walker meets in that column, so a drop is right at any descent angle. A column
+	 * outside the radius at the station is beside the tube, not under it: counted in OutsideTube, not read. The first voxel
+	 * under the floor is the voxel nearest the point half a voxel under it, or the first down the column the site's own tube
+	 * leaves (CarvesToAir), and an opening where it is air; under an opening the column is read down to the first solid voxel
+	 * the tube does not carve. Cut from the round floor where that voxel's grid point lies more than the drop and the
+	 * tolerance under the column's floor; cut from the centre floor where it lies that far under the tube's floor under the
+	 * axis at the column's place along it (the lowest line of the tube, what a walker stands on).
+	 *
+	 * bThreeLines: the rule's three lines as the existing check reads them (CheckTubeFloor, ProbeFloor): the rule's floor
+	 * points (under the axis by R, and R sqrt(3)/2 at the sides), the drop measured from them. The full width also runs this
+	 * read for OnLines.
+	 *
+	 * The arrival, from which the distance back is measured along the axis, is placed where the tunnel opens: at a centre
+	 * arrival the last point (the step standing in the cave); through the floor, the axis point over the opening (the opening
+	 * is a voxel about R + V/2 under the axis), which is the last point where the rule arrived at the step and the middle of
+	 * the segment it would have walked next, half a step past the last point, where it arrived at that middle (picked by the
+	 * opening's horizontal reach past the last point). The arrival's own station is not read: through the floor it is the
+	 * opening the rule arrived through (whose column the rule holds within the drop, joined to the tube by OpensIntoTube);
+	 * at a centre arrival the step stands in the cave, whose floor the rule reads in the step's column alone
+	 * (CaveFloorWithinDrop) and which may lie under the tube's about it. A through-floor arrival at the middle has no station
+	 * of its own; its last point, half a step back, is read. Every station lies a whole number of half steps back from the
+	 * arrival, and a cut is at the join where its station is under JoinDistance back (the boundary a quarter step under it).
+	 *
+	 * Reads only the context's grid origin, voxel size, width and drop.
 	 *
 	 * @param Context The context the site's cell was computed from
 	 * @param Site A site of either kind
 	 * @param IsSolid Whether a lattice voxel (VoxelCaveEntranceLattice) is solid with the caves and without the tunnels (a chunk
 	 *        generated without the store, or the single-voxel reader); the site's own carve is applied here
 	 * @param Tolerance Added to the settings' drop (a voxel of tolerance is the chunk check's limit, and ProbeFloor's with it)
-	 * @param bThreeLines Read the rule's three lines alone (the centre and half the radius either side)
+	 * @param bThreeLines Read the rule's three lines alone, as the existing check reads them
 	 * @param IsSolidWithoutCaves Where set, whether a lattice voxel is solid without the caves: each cut is classed by its
 	 *        opening's voxel (the first under the floor), as the rule classes an opening (ProbeTubeFloor's cave or open):
 	 *        underground where it is rock without the caves (a cave cuts the floor), at the surface where it is air without
 	 *        them too. A cave that breaks the surface there reads underground where its first voxel is still rock without
 	 *        the caves; open air under an overhang of the 3D relief reads at the surface. Unset: the cuts are not classed
-	 * @return The stations and columns read, the cuts by each measure and class, and those on and between the rule's lines
+	 * @return The stations and columns read, the cuts by each measure and class, those on and between the rule's lines, the
+	 *         columns beside the tube, and the station not read
 	 */
 	static FVoxelCaveEntranceFloorWidth ProbeFloorWidth(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site,
 		TFunctionRef<bool(const FIntVector&)> IsSolid, float Tolerance, bool bThreeLines = false,

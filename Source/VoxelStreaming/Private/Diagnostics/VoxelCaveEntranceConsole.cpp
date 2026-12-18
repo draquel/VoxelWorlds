@@ -319,11 +319,23 @@ namespace VoxelCaveEntranceConsole
 		/** Sites, and columns, cut within half the radius on none of the three lines */
 		int32 BetweenLines = 0;
 		int32 BetweenLinesColumns = 0;
+		/**
+		 * Of the sites with an underground cut before the join: those cut so from the centre floor, and those cut so from the
+		 * round floor only (the split a fix's choice of measure reads)
+		 */
+		int32 UndergroundBeforeCentre = 0;
+		int32 UndergroundBeforeRoundOnly = 0;
+		/** The columns beside the tube, not read */
+		int32 OutsideTube = 0;
 		/** The chunks the read generated past those the rest of the check did, and its time */
 		int32 ChunksAdded = 0;
 		double Ms = 0.0;
 
-		/** Counts one site's read */
+		/**
+		 * Counts one site's read
+		 * @param Width The site's read
+		 * @param bThroughFloor Whether the site arrived through its floor
+		 */
 		void Add(const FVoxelCaveEntranceFloorWidth& Width, bool bThroughFloor)
 		{
 			++Sites;
@@ -344,19 +356,28 @@ namespace VoxelCaveEntranceConsole
 				UndergroundBeforeJoin[M] += Measures[M]->UndergroundBeforeJoin > 0 ? 1 : 0;
 				AtSurface[M] += Measures[M]->AtSurface > 0 ? 1 : 0;
 			}
+			UndergroundBeforeCentre += Width.Centre.UndergroundBeforeJoin > 0 ? 1 : 0;
+			UndergroundBeforeRoundOnly += Width.Round.UndergroundBeforeJoin > 0 && Width.Centre.UndergroundBeforeJoin == 0 ? 1 : 0;
+			OutsideTube += Width.OutsideTube;
 			OnLines += Width.OnLines > 0 ? 1 : 0;
 			BetweenLines += Width.BetweenLines > 0 ? 1 : 0;
 			BetweenLinesColumns += Width.BetweenLines;
 		}
 
-		/** @return One measure's site counts as a JSON object */
+		/**
+		 * @param M The measure: 0 from the round floor, 1 from the centre floor
+		 * @return One measure's site counts as a JSON object
+		 */
 		FString MeasureJson(int32 M) const
 		{
 			return FString::Printf(TEXT("{\"sites\": %d, \"at_join\": %d, \"before_join\": %d, \"centre_arrivals\": %d, \"through_floor\": %d, \"underground\": %d, \"underground_at_join\": %d, \"underground_before_join\": %d, \"at_surface\": %d}"),
 				Cut[M], AtJoin[M], BeforeJoin[M], CentreArrivals[M], ThroughFloor[M], Underground[M], UndergroundAtJoin[M], UndergroundBeforeJoin[M], AtSurface[M]);
 		}
 
-		/** @return One measure's site counts for the log line */
+		/**
+		 * @param M The measure: 0 from the round floor, 1 from the centre floor
+		 * @return One measure's site counts for the log line
+		 */
 		FString MeasureLine(int32 M) const
 		{
 			return FString::Printf(TEXT("%d (at the join %d, before it %d; centre arrivals %d, through the floor %d; underground %d: at the join %d, before it %d; at the surface %d)"),
@@ -364,7 +385,10 @@ namespace VoxelCaveEntranceConsole
 		}
 	};
 
-	/** @return One site's full-width read as the JSON object "floor_width" of its entry (drops, distances and offsets in m) */
+	/**
+	 * @param Width One site's full-width read
+	 * @return It as the JSON object "floor_width" of the site's entry (drops, distances and offsets in m)
+	 */
 	FString FloorWidthJson(const FVoxelCaveEntranceFloorWidth& Width)
 	{
 		const auto Measure = [](const FVoxelCaveEntranceFloorCuts& Cuts)
@@ -373,8 +397,8 @@ namespace VoxelCaveEntranceConsole
 				Cuts.Columns > 0 ? 1 : 0, Cuts.Columns, Cuts.AtJoin, Cuts.BeforeJoin, Cuts.Underground, Cuts.UndergroundAtJoin, Cuts.UndergroundBeforeJoin, Cuts.AtSurface,
 				Cuts.DeepestDrop / 100.0f, Cuts.DeepestBack / 100.0f, Cuts.DeepestOffset / 100.0f);
 		};
-		return FString::Printf(TEXT("{\"round\": %s, \"centre\": %s, \"on_probed_lines\": %d, \"between_lines\": %d, \"columns_read\": %d}"), *Measure(Width.Round), *Measure(Width.Centre),
-			Width.OnLines, Width.BetweenLines, Width.Columns);
+		return FString::Printf(TEXT("{\"round\": %s, \"centre\": %s, \"on_probed_lines\": %d, \"between_lines\": %d, \"columns_read\": %d, \"outside_tube\": %d}"), *Measure(Width.Round), *Measure(Width.Centre),
+			Width.OnLines, Width.BetweenLines, Width.Columns, Width.OutsideTube);
 	}
 
 	/**
@@ -744,7 +768,7 @@ namespace VoxelCaveEntranceConsole
 			TEXT(" \"share_slope_15\": %.4f, \"slope_classes\": {\"under_15\": %d, \"15_to_30\": %d, \"30_to_45\": %d, \"45_up\": %d},\n")
 			TEXT(" \"land_share\": %.4f, \"per_km2_land\": %.3f,\n \"length_m\": %s, \"arrival_depth_m\": %s,\n \"gather_ms\": %s, \"cell_ms\": %s, \"compute_ms\": %.1f,\n")
 			TEXT(" \"checked\": %d, \"check_failures\": %d, \"check_notes\": %d, \"shallow_steps\": %d, \"shallow_violations\": %d,\n")
-			TEXT(" \"floor_width\": {\"sites\": %d, \"stations\": %d, \"columns\": %d, \"tolerance_m\": %.2f, \"round\": %s, \"centre\": %s, \"on_probed_lines\": %d, \"between_lines\": %d, \"between_lines_columns\": %d, \"chunks_added\": %d, \"ms\": %.1f}%s\n}\n"),
+			TEXT(" \"floor_width\": {\"sites\": %d, \"stations\": %d, \"columns\": %d, \"tolerance_m\": %.2f, \"round\": %s, \"centre\": %s, \"on_probed_lines\": %d, \"between_lines\": %d, \"between_lines_columns\": %d, \"underground_before_join_centre\": %d, \"underground_before_join_round_only\": %d, \"outside_tube\": %d, \"chunks_added\": %d, \"ms\": %.1f}%s\n}\n"),
 			*Config.GetName(), *Tag, FVoxelCaveEntrances::Version, Centre.X, Centre.Y, Half, Origin.X, Origin.Y, Origin.Z, Contexts[0].FloorZ,
 			S.Candidates, S.CellSize, S.Probability, S.DescentAngle, S.MaxLength, S.Width, S.SlopeMin, S.SlopeMax, S.IntoSlopeMinAngle,
 			S.ArrivalDrop / 100.0f, S.Headings, Options.bProbeTubeSides ? 1 : 0,
@@ -754,7 +778,7 @@ namespace VoxelCaveEntranceConsole
 			LandShare, PerKm2Land, *Spread(Lengths, 0.01), *Spread(Depths, 0.01), *Spread(GatherMs, 1.0, true), *Spread(CellMs, 1.0, true), ComputeMs,
 			Checked, CheckFailures, CheckNoteCount, ShallowSteps, ShallowViolations,
 			WidthTally.Sites, WidthTally.Stations, WidthTally.Columns, Config.VoxelSize / 100.0f, *WidthTally.MeasureJson(0), *WidthTally.MeasureJson(1), WidthTally.OnLines,
-			WidthTally.BetweenLines, WidthTally.BetweenLinesColumns,
+			WidthTally.BetweenLines, WidthTally.BetweenLinesColumns, WidthTally.UndergroundBeforeCentre, WidthTally.UndergroundBeforeRoundOnly, WidthTally.OutsideTube,
 			WidthTally.ChunksAdded, WidthTally.Ms,
 			Options.bSites ? *FString::Printf(TEXT(",\n \"site_list\": [\n%s\n ]"), *SiteList) : TEXT(""));
 		const FString Folder = FPaths::ProjectSavedDir() / TEXT("Caves");
@@ -764,11 +788,12 @@ namespace VoxelCaveEntranceConsole
 
 		UE_LOG(LogVoxelStreaming, Log,
 			TEXT("voxel.World.CaveEntrances.Survey [%s]: (%.0f, %.0f) +- %.0f uu, %d candidates a cell, %d headings, drop %.0f uu, sides %d: %d cells, %d sites (%.1f %% at 15 degrees or more, %.2f a km2 of land; %d through the floor; %d into a pocket, %d of them through the floor, %d whose pocket fill hit its cap, %d whose arrival is not cave air; %d with a floor probe violation); ")
-			TEXT("rejects %s; headings walked %s, %d cells with no site on a valid candidate of 15 degrees or more; a cell's context %s ms, a cell %s ms; checked %d, %d failing, %d passing only by the tolerance of the 8; the floor across its full width on %d checked sites: cut from the round floor %s, from the centre floor %s, %d on the rule's three lines, %d between them (%d columns), %d chunks added, %.0f ms; %d shallow steps, %d violating -> %s"),
+			TEXT("rejects %s; headings walked %s, %d cells with no site on a valid candidate of 15 degrees or more; a cell's context %s ms, a cell %s ms; checked %d, %d failing, %d passing only by the tolerance of the 8; the floor across its full width on %d checked sites: cut from the round floor %s, from the centre floor %s, %d on the rule's three lines, %d between them (%d columns); underground before the join from the centre floor %d, from the round floor only %d; %d columns beside the tube not read; %d chunks added, %.0f ms; %d shallow steps, %d violating -> %s"),
 			*Config.GetName(), Centre.X, Centre.Y, Half, S.Candidates, S.Headings, S.ArrivalDrop, Options.bProbeTubeSides ? 1 : 0, CellCoords.Num(), Sites,
 			100.0 * ShareSlope15, PerKm2Land, ThroughFloor, PocketCount, PocketThroughFloor, PocketCapped, PocketNotCave, FloorViolations, *RejectJson, *RefusalJson, MouthlessSteep,
 			*Spread(GatherMs, 1.0, true), *Spread(CellMs, 1.0, true), Checked, CheckFailures, CheckNoteCount, WidthTally.Sites, *WidthTally.MeasureLine(0), *WidthTally.MeasureLine(1),
-			WidthTally.OnLines, WidthTally.BetweenLines, WidthTally.BetweenLinesColumns, WidthTally.ChunksAdded, WidthTally.Ms, ShallowSteps, ShallowViolations, *Path);
+			WidthTally.OnLines, WidthTally.BetweenLines, WidthTally.BetweenLinesColumns, WidthTally.UndergroundBeforeCentre,
+			WidthTally.UndergroundBeforeRoundOnly, WidthTally.OutsideTube, WidthTally.ChunksAdded, WidthTally.Ms, ShallowSteps, ShallowViolations, *Path);
 		for (int32 Index = 0; Index < FMath::Min(CheckLines.Num(), 20); ++Index)
 		{
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.CaveEntrances.Survey [%s]: check: %s"), *Config.GetName(), *CheckLines[Index]);
@@ -894,13 +919,14 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
 	TEXT("len=<m> width=<m> prob=<0..1> slope=<min>-<max> into=<degrees> drop=<m> headings=<n>, sides=0|1 (the walk and the floor probe read the tube's floor to either side too), ")
 	TEXT("and check=<n> checks the first n sites against the chunks the CPU generator makes (the arrival, the step before it, and the tube's floor at the centre and half the radius either side), ")
 		TEXT("and reads each checked site's floor across its full width in the same chunks (G433: a column at every voxel across, cut where no solid voxel lies within the drop and a voxel under the floor, ")
-		TEXT("measured from the round floor at the column and from the centre floor; the arrival's own station not read; at the join under 1.5 m back from the arrival, else before it; ")
+		TEXT("measured from the tube's floor in the column read (the lowest point the carve removes there) and from the tube's floor under the axis; columns beside the tube not read (outside_tube); ")
+		TEXT("the arrival's own station not read; at the join under 1.5 m back from the arrival (through the floor, from the axis point over the opening), else before it; ")
 		TEXT("underground where the opening's voxel is rock without the caves, a cave's, else at the surface; a diagnostic, it fails nothing). ")
 	TEXT("A cell is in the window when its first candidate is. Logs the cells, the sites, how steep they stand, those through the floor, the rejects and a cell's cost; ")
 	TEXT("the numbers go to Saved/Caves/<configuration>_<tag>.json (sites: each site listed, with arrival_wet: water over the arrival's column, heading_index, through_floor, ")
 	TEXT("floor_drop: the deepest drop under an opening in the tube's floor and arrival_rise, in m; pocket: a tunnel of either kind, through the floor or at its centre, whose cave reaches no further than R + 2V from its axis; pocket_state: open, pocket, capped (the fill hit its cap before it could tell) or not_cave (the arrival's nearest voxel is not cave air); pockets counts both kinds, pockets_through_floor the first, pockets_capped and pockets_not_cave the other two states; floor_width on a checked site: round and centre, each cut, columns, at_join, before_join, underground (with underground_at_join, underground_before_join), at_surface and the deepest cut's deepest_m, back_m from the arrival and offset_m from the axis, left positive, ")
 		TEXT("on_probed_lines, the columns cut on the rule's three lines, and between_lines, those cut within half the radius on none of them; the summary's floor_width counts the sites with a cut by measure, at the join, before it, centre arrivals, through the floor, underground (at the join, before it) and at the surface, ")
-		TEXT("the sites cut on the lines and between them (and those columns), the chunks the read added and its time)."),
+		TEXT("the sites cut on the lines and between them (and those columns), of the sites with an underground cut before the join those cut from the centre floor and those from the round floor only, the columns beside the tube, the chunks the read added and its time)."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);
