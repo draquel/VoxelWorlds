@@ -46,6 +46,11 @@ namespace VoxelCaveEntranceRules
 	/** Whether the tube's floor is probed at half the radius to either side of the centre line as well */
 	inline constexpr bool bProbeTubeSides = true;
 	/**
+	 * The most voxels a pocket fill may hold, whatever the tube and the voxel (G430): it changes no cap on a 75 uu voxel
+	 * for a width to 1600, and bounds the fill at a small voxel (the formula gives about 1.4 million at 1600 on 10 uu)
+	 */
+	inline constexpr int32 PocketFillCeiling = 16384;
+	/**
 	 * The cells FVoxelCaveEntrances::IsPocket's fill may hold before it stops and answers Capped, for a site of either kind
 	 * (through the floor or at its centre; a check, not part of the rule). The cap grows with the tube so that in open cave
 	 * air the fill always reaches past T = R + 2V of the axis first. Of the grid's three axes one makes an angle with the
@@ -53,7 +58,8 @@ namespace VoxelCaveEntranceRules
 	 * away from the axis, lead from the fill's first voxel to one more than n V sqrt(2/3) > T from the segment's line (the
 	 * axis near its arrival is nearly straight: the walk turns about 1.5 degrees a step). A 6-connected fill takes every
 	 * voxel within n steps of its first before any farther one, and there are (2n + 1)(2n^2 + 2n + 3) / 3 of those: the cap
-	 * (575 at the default width of 350 on a 75 uu voxel, 4089 at a width of 1200 on it; held to the int32 range).
+	 * (575 at the default width of 350 on a 75 uu voxel, 4089 at a width of 1200 on it, 7175 at 1600), held to
+	 * PocketFillCeiling: a small voxel's fill then answers Capped where the formula's would have told (G430).
 	 *
 	 * @param Width The tunnel's width, world units (the sanitised settings')
 	 * @param VoxelSize The voxel size, world units (7, the cells one step from the first, where it is not over 0)
@@ -65,7 +71,7 @@ namespace VoxelCaveEntranceRules
 		const double Steps = VoxelSize > 0.0 ? FMath::Min(FMath::Sqrt(1.5) * Tube / VoxelSize, 1.0e6) : 0.0;
 		const int64 N = VoxelSize > 0.0 ? FMath::CeilToInt64(Steps) + 1 : 1;
 		const int64 Cells = (2 * N + 1) * (2 * N * N + 2 * N + 3) / 3;
-		return static_cast<int32>(FMath::Min<int64>(Cells, MAX_int32));
+		return static_cast<int32>(FMath::Min<int64>(Cells, PocketFillCeiling));
 	}
 }
 
@@ -487,7 +493,7 @@ public:
 	 * by the single-voxel reader without the tunnels; the reader sets no underground flag) on the voxel grid
 	 * (VoxelCaveEntranceLattice) from the arrival's nearest voxel, which must itself be cave air, until it reaches a voxel
 	 * farther than R + 2V from the tube's axis, runs out of cave air, or holds VoxelCaveEntranceRules::PocketFillCap
-	 * voxels. The drop's bound keeps a cave straight under an opening inside the tube's footprint, so only a cave that
+	 * voxels (FillPocket over that test). The drop's bound keeps a cave straight under an opening inside the tube's footprint, so only a cave that
 	 * spreads sideways reaches past that line; a centre arrival can likewise end in a cave no wider than the tube. The rule
 	 * asks for a floor, not for a cave that goes on.
 	 *
@@ -498,6 +504,32 @@ public:
 	 *         Open for a site with no points, and (with a warning) for a context with no world mode
 	 */
 	static EVoxelCaveEntrancePocket IsPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site);
+
+	/**
+	 * The pocket fill from a site's arrival over any cave-air test (the one pocket definition, G419; IsPocket is it over the
+	 * single-voxel reader): a 6-connected fill on the voxel grid (VoxelCaveEntranceLattice) from the arrival's nearest voxel.
+	 * Open when a cave voxel lies past R + 2V of the tube's axis, Pocket when the fill ends first, Capped at Cap voxels
+	 * held, NotCaveAir when the start is not cave air. Reads only the context's grid origin, voxel size and width.
+	 *
+	 * @param Context The context the site's cell was computed from
+	 * @param Site A site of either kind
+	 * @param IsCaveAir Whether a lattice voxel (VoxelCaveEntranceLattice) is cave air
+	 * @param Cap The fill's limit, voxels
+	 * @param OutVisited Voxels the fill looked at (each asked of IsCaveAir once; for the cost line)
+	 * @return The fill's verdict (Open, with no voxel looked at, for a site with no points)
+	 */
+	static EVoxelCaveEntrancePocket FillPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site,
+		TFunctionRef<bool(const FIntVector&)> IsCaveAir, int32 Cap, int32& OutVisited);
+
+	/**
+	 * A cell's site's rank among its valid candidates (those the walk read: no column, probability or slope reject),
+	 * steepest first, ties by the lower k (0: the steepest), as ComputeCell walks them. A diagnostic for surveys.
+	 *
+	 * @param Cell A computed cell
+	 * @param OutSteepestValidSlope The steepest valid candidate's slope, degrees (-1 for a cell with no site)
+	 * @return The rank; INDEX_NONE without a site
+	 */
+	static int32 GetKeptRank(const FVoxelCaveEntranceCell& Cell, float& OutSteepestValidSlope);
 
 	/**
 	 * A world's store, empty.

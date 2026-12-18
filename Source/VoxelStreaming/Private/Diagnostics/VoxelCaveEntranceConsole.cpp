@@ -526,6 +526,8 @@ namespace VoxelCaveEntranceConsole
 		int32 SlopeClasses[4] = {};
 		TArray<int32> KeptRank;
 		KeptRank.Init(0, S.Candidates);
+		int32 NotSteepest[4] = {};
+		int32 NotSteepestLost15 = 0;
 		TArray<double> Lengths, Depths;
 		TArray<FString> ShallowLines;
 		FString SiteList;
@@ -572,20 +574,16 @@ namespace VoxelCaveEntranceConsole
 			++ByHeading[FMath::Clamp(Site.Heading, 0, ByHeading.Num() - 1)];
 			Steep += Site.SlopeDegrees >= 15.0f ? 1 : 0;
 			++SlopeClasses[Site.SlopeDegrees < 15.0f ? 0 : Site.SlopeDegrees < 30.0f ? 1 : Site.SlopeDegrees < 45.0f ? 2 : 3];
-			// The site's rank among its cell's valid candidates (no column, probability or slope reject), the steepest first
-			int32 Rank = 0;
-			for (int32 K = 0; K < Cell.CandidateRejects.Num(); ++K)
+			// The site's rank among its cell's valid candidates (no column, probability or slope reject), the steepest first; a
+			// site not on its steepest valid candidate counted by that candidate's slope class, and apart where it fell under 15 degrees from 15 or more (G431)
+			float SteepestValid = -1.0f;
+			const int32 Rank = FVoxelCaveEntrances::GetKeptRank(Cell, SteepestValid);
+			++KeptRank[FMath::Clamp(Rank, 0, KeptRank.Num() - 1)];
+			if (Rank > 0)
 			{
-				const EReject Reject = Cell.CandidateRejects[K];
-				const bool bValid = Reject == EReject::None || Reject == EReject::Surfaced || Reject == EReject::TooLong || Reject == EReject::Floor
-					|| Reject == EReject::ShallowStep || Reject == EReject::NoFloor;
-				const float Slope = Cell.CandidateSlopes[K];
-				if (bValid && K != Site.Candidate && (Slope > Site.SlopeDegrees || (Slope == Site.SlopeDegrees && K < Site.Candidate)))
-				{
-					++Rank;
-				}
+				++NotSteepest[SteepestValid < 15.0f ? 0 : SteepestValid < 30.0f ? 1 : SteepestValid < 45.0f ? 2 : 3];
+				NotSteepestLost15 += Site.SlopeDegrees < 15.0f && SteepestValid >= 15.0f ? 1 : 0;
 			}
-			++KeptRank[FMath::Min(Rank, KeptRank.Num() - 1)];
 			Lengths.Add(Site.Length);
 			Depths.Add(Site.ArrivalDepth);
 			if (Options.bSites)
@@ -628,6 +626,7 @@ namespace VoxelCaveEntranceConsole
 			TEXT("{\n \"world\": \"%s\", \"tag\": \"%s\", \"version\": %d, \"centre\": [%.0f, %.0f], \"half\": %.0f, \"world_origin\": [%.1f, %.1f, %.1f], \"floor_z\": %.0f,\n")
 			TEXT(" \"settings\": {\"candidates\": %d, \"cell\": %.0f, \"probability\": %.3f, \"angle\": %.2f, \"len\": %.0f, \"width\": %.0f, \"slope\": [%.2f, %.2f], \"into\": %.2f, \"drop\": %.2f, \"headings\": %d, \"sides\": %d},\n")
 			TEXT(" \"cells\": %d, \"sites\": %d, \"no_site\": %d, \"through_floor\": %d, \"by_heading\": [%s], \"floor_violations\": %d, \"pockets\": %d, \"pockets_through_floor\": %d, \"pockets_capped\": %d, \"pockets_not_cave\": %d,\n \"rejects\": {%s},\n \"refusals\": {%s}, \"mouthless_steep\": %d,\n \"kept_rank\": [%s],\n")
+			TEXT(" \"not_steepest\": {\"under_15\": %d, \"15_to_30\": %d, \"30_to_45\": %d, \"45_up\": %d}, \"not_steepest_lost_15\": %d,\n")
 			TEXT(" \"share_slope_15\": %.4f, \"slope_classes\": {\"under_15\": %d, \"15_to_30\": %d, \"30_to_45\": %d, \"45_up\": %d},\n")
 			TEXT(" \"land_share\": %.4f, \"per_km2_land\": %.3f,\n \"length_m\": %s, \"arrival_depth_m\": %s,\n \"gather_ms\": %s, \"cell_ms\": %s, \"compute_ms\": %.1f,\n")
 			TEXT(" \"checked\": %d, \"check_failures\": %d, \"check_notes\": %d, \"shallow_steps\": %d, \"shallow_violations\": %d%s\n}\n"),
@@ -635,6 +634,7 @@ namespace VoxelCaveEntranceConsole
 			S.Candidates, S.CellSize, S.Probability, S.DescentAngle, S.MaxLength, S.Width, S.SlopeMin, S.SlopeMax, S.IntoSlopeMinAngle,
 			S.ArrivalDrop / 100.0f, S.Headings, Options.bProbeTubeSides ? 1 : 0,
 			CellCoords.Num(), Sites, CellCoords.Num() - Sites, ThroughFloor, *HeadingJson, FloorViolations, PocketCount, PocketThroughFloor, PocketCapped, PocketNotCave, *RejectJson, *RefusalJson, MouthlessSteep, *RankJson,
+			NotSteepest[0], NotSteepest[1], NotSteepest[2], NotSteepest[3], NotSteepestLost15,
 			ShareSlope15, SlopeClasses[0], SlopeClasses[1], SlopeClasses[2], SlopeClasses[3],
 			LandShare, PerKm2Land, *Spread(Lengths, 0.01), *Spread(Depths, 0.01), *Spread(GatherMs, 1.0, true), *Spread(CellMs, 1.0, true), ComputeMs,
 			Checked, CheckFailures, CheckNoteCount, ShallowSteps, ShallowViolations,

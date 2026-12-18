@@ -1011,32 +1011,45 @@ EVoxelCaveEntrancePocket FVoxelCaveEntrances::IsPocket(const FVoxelCaveEntranceC
 	}
 	const IVoxelWorldMode& Mode = *Context.WorldMode;
 	const double V = Context.VoxelSize;
-	const double Tube = 0.5 * Context.Settings.Width + 2.0 * V;
-	const int32 Cap = VoxelCaveEntranceRules::PocketFillCap(Context.Settings.Width, V);
 	const FVoxelConditioning* Conditioning = Context.Conditioning.IsEmpty() ? nullptr : &Context.Conditioning;
-	// Cave air: air with the caves over rock without them (open air is not a cave)
+	// Cave air: air with the caves over rock without them (open air is not a cave), read by the single-voxel reader with no tunnels
 	const auto IsCaveAir = [&](const FIntVector& Index)
 	{
 		const FVector P = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, Index);
 		return !FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, V, Context.Noise, Conditioning, Context.Caves, Context.Water, Context.bEnableBiomes).IsSolid()
 			&& FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, V, Context.Noise, Conditioning, nullptr, Context.Water, Context.bEnableBiomes).IsSolid();
 	};
+	int32 Visited = 0;
+	return FillPocket(Context, Site, IsCaveAir, VoxelCaveEntranceRules::PocketFillCap(Context.Settings.Width, V), Visited);
+}
+
+EVoxelCaveEntrancePocket FVoxelCaveEntrances::FillPocket(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site,
+	TFunctionRef<bool(const FIntVector&)> IsCaveAir, int32 Cap, int32& OutVisited)
+{
+	OutVisited = 0;
+	if (Site.Points.Num() == 0)
+	{
+		return EVoxelCaveEntrancePocket::Open;
+	}
+	const double V = Context.VoxelSize;
+	const double Tube = 0.5 * Context.Settings.Width + 2.0 * V;
 	static const FIntVector Steps[6] = { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1) };
 	// On the voxel grid, from the arrival's nearest voxel (a through-floor arrival is a grid voxel itself; a centre arrival
 	// is the step the walk read as cave air, its nearest voxel the one the fill starts from)
 	const FIntVector Start = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Site.Arrival);
+	OutVisited = 1;
 	if (!IsCaveAir(Start))
 	{
 		return EVoxelCaveEntrancePocket::NotCaveAir;
 	}
 	TArray<FIntVector> Queue = { Start };
 	TSet<FIntVector> Seen = { Start };
+	if (Queue.Num() >= Cap)
+	{
+		return EVoxelCaveEntrancePocket::Capped;
+	}
 	for (int32 Head = 0; Head < Queue.Num(); ++Head)
 	{
-		if (Queue.Num() >= Cap)
-		{
-			return EVoxelCaveEntrancePocket::Capped;
-		}
 		for (const FIntVector& Step : Steps)
 		{
 			const FIntVector Next = Queue[Head] + Step;
@@ -1045,6 +1058,7 @@ EVoxelCaveEntrancePocket FVoxelCaveEntrances::IsPocket(const FVoxelCaveEntranceC
 				continue;
 			}
 			Seen.Add(Next);
+			OutVisited = Seen.Num();
 			if (!IsCaveAir(Next))
 			{
 				continue;
@@ -1060,9 +1074,43 @@ EVoxelCaveEntrancePocket FVoxelCaveEntrances::IsPocket(const FVoxelCaveEntranceC
 				return EVoxelCaveEntrancePocket::Open;
 			}
 			Queue.Add(Next);
+			// The cap counts the voxels held, and stops the fill as it reaches them (G430's ceiling bounds it)
+			if (Queue.Num() >= Cap)
+			{
+				return EVoxelCaveEntrancePocket::Capped;
+			}
 		}
 	}
 	return EVoxelCaveEntrancePocket::Pocket;
+}
+
+int32 FVoxelCaveEntrances::GetKeptRank(const FVoxelCaveEntranceCell& Cell, float& OutSteepestValidSlope)
+{
+	OutSteepestValidSlope = -1.0f;
+	if (!Cell.bHasSite)
+	{
+		return INDEX_NONE;
+	}
+	const FVoxelCaveEntranceSite& Site = Cell.Site;
+	int32 Rank = 0;
+	for (int32 K = 0; K < Cell.CandidateRejects.Num() && K < Cell.CandidateSlopes.Num(); ++K)
+	{
+		// Valid: the walk read it (the site, a candidate after it, or one whose walk was rejected), not a column, probability or slope reject
+		const EVoxelCaveEntranceReject Reject = Cell.CandidateRejects[K];
+		const bool bValid = Reject == EVoxelCaveEntranceReject::None || Reject == EVoxelCaveEntranceReject::Surfaced || Reject == EVoxelCaveEntranceReject::TooLong
+			|| Reject == EVoxelCaveEntranceReject::Floor || Reject == EVoxelCaveEntranceReject::ShallowStep || Reject == EVoxelCaveEntranceReject::NoFloor;
+		if (!bValid)
+		{
+			continue;
+		}
+		const float Slope = Cell.CandidateSlopes[K];
+		OutSteepestValidSlope = FMath::Max(OutSteepestValidSlope, Slope);
+		if (K != Site.Candidate && (Slope > Site.SlopeDegrees || (Slope == Site.SlopeDegrees && K < Site.Candidate)))
+		{
+			++Rank;
+		}
+	}
+	return Rank;
 }
 
 FVoxelCaveEntranceFloorProbe FVoxelCaveEntrances::ProbeFloor(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site, float Tolerance)
