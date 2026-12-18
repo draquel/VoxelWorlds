@@ -5,7 +5,12 @@
 #include "Misc/ScopeExit.h"
 #include "Diagnostics/VoxelCaveRouteReader.h"
 #include "IVoxelWorldMode.h"
+#include "HAL/PlatformTime.h"
+#include "Testing/VoxelTestChunkWorld.h"
+#include "VoxelCaveConfiguration.h"
+#include "VoxelChunkManager.h"
 #include "VoxelCPUNoiseGenerator.h"
+#include "VoxelWaterPropagation.h"
 #include "VoxelData.h"
 #include "VoxelSurfaceQuery.h"
 #include "VoxelWaterLevels.h"
@@ -28,7 +33,12 @@
 //   column with a cave cell 40 m or more under it: the cave cell is open with dry=1 and not wet (the fill keeps caves
 //   dry); a cell of the sea over the ground is wet and closed; a cell over the sea's level is dry. Then the water pull's
 //   rule on hand-written chunks: dry air beside water across a chunk face is wet (the pull floods it), dry air beside
-//   water in its own chunk is not; a flood a cap stops reads its air as dry, counted once.
+//   water in its own chunk is not; a flood a cap stops leaves its air not shown (Unresolved), counted once. The cave
+//   cell's flood is held to the 27 chunks about it, so its dry is the pull's answer; with the chunks unbounded and the cap
+//   at 8 it is Unresolved and closed with dry=1. Logs the cost of a flood from the cave cell under the land at the caps.
+// - Streaming.CaveRoute.WetRuleStreamed: the small plane's sea over caves streamed and settled (the game's pulls run): every
+//   air voxel of every loaded chunk, the reader's answer from fresh chunks of the loaded set against the resident water
+//   flag: none differs, none is not shown, and more than 1,000 of them are voxels the pull flooded.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRouteOpenRuleTests
@@ -69,6 +79,38 @@ namespace VoxelCaveRouteOpenRuleTests
 		{
 			return Generator.GenerateChunkCPU(VoxelGenerationTestRequests::MakeWorldRequest(Config, Chunk), OutVoxels);
 		};
+	}
+
+	/**
+	 * Holds a reader's chunks to a set: a chunk outside it does not generate (as a chunk the streaming has not loaded).
+	 * @param Reader The reader, its GenerateChunk set
+	 * @param Allowed The chunks it may generate
+	 */
+	void RestrictChunks(VoxelCaveRouteConsole::FReader& Reader, TSet<FIntVector> Allowed)
+	{
+		Reader.GenerateChunk = [Inner = MoveTemp(Reader.GenerateChunk), Allowed = MoveTemp(Allowed)](const FIntVector& Chunk, TArray<FVoxelData>& OutVoxels)
+		{
+			return Allowed.Contains(Chunk) && Inner(Chunk, OutVoxels);
+		};
+	}
+
+	/** Tick until streaming and the water's propagation have been idle for 90 ticks and the second pulls drained (the water pull-order tests' settle). */
+	bool SettleAll(VoxelTesting::FTestChunkWorld& W)
+	{
+		if (!W.Settle())
+		{
+			return false;
+		}
+		const UVoxelWaterPropagation* Water = W.Manager->GetWaterPropagation();
+		int32 Idle = 0;
+		for (int32 Tick = 0; Tick < 3000 && Idle < 90; ++Tick)
+		{
+			W.Manager->TickComponent(1.0f / 60.0f, LEVELTICK_All, nullptr);
+			const bool bIdle = W.IsIdle() && W.Manager->GetWaterRepullStats().Pending == 0 && (!Water || !Water->HasPendingWork());
+			Idle = bIdle ? Idle + 1 : 0;
+			FPlatformProcess::Sleep(0.001f);
+		}
+		return Idle >= 90;
 	}
 
 	/**
@@ -243,31 +285,88 @@ bool FVoxelCaveRouteWetRuleTest::RunTest(const FString& Parameters)
 		return false;
 	}
 
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	ON_SCOPE_EXIT { Generator.Shutdown(); };
+
+	// The cost of asking under the world's own sea (its level over the cave): the cell lies under the water, so the pull's
+	// flood runs from it at the default caps through the deep draft's network under the land
+	{
+		VoxelCaveRouteConsole::FReader Land = MakeReader(*WorldMode, Config, NoFloor);
+		SetWorldChunks(Land, Config, Generator);
+		const double T0 = FPlatformTime::Seconds();
+		const VoxelCaveRouteConsole::EWet Answer = Land.WetOf(Land.PositionOf(Cave));
+		AddInfo(FString::Printf(TEXT("under the land, the sea at %.0f: the cave cell's answer %d (0 dry, 1 wet, 2 not shown) in %.1f s, %d chunks generated, %d floods capped"),
+			Config.WaterLevel, static_cast<int32>(Answer), FPlatformTime::Seconds() - T0, Land.WetChunks.Num(), Land.WetUnresolvedFloods));
+	}
+
 	// The sea raised 5 m over that column's ground
 	VoxelCaveRouteConsole::FReader Probe = MakeReader(*WorldMode, Config, NoFloor);
 	const double Ground = Probe.ColumnOf(Cave).Ground;
 	Config.bEnableWaterLevel = true;
 	Config.WaterLevel = Ground + 500.0;
-	FVoxelCPUNoiseGenerator Generator;
-	Generator.Initialize();
-	ON_SCOPE_EXIT { Generator.Shutdown(); };
-	VoxelCaveRouteConsole::FReader Reader = MakeReader(*WorldMode, Config, NoFloor);
-	SetWorldChunks(Reader, Config, Generator);
-	const FVector CaveAt = Reader.PositionOf(Cave);
-	AddInfo(FString::Printf(TEXT("the cave cell at %s, %.1f m under its ground; the sea at %.0f"), *CaveAt.ToString(), Reader.DepthOf(Cave), Config.WaterLevel));
-	TestTrue(TEXT("the cave's column is under the sea (the column's rule would close it)"), Reader.ColumnOf(Cave).bWet);
-	TestTrue(TEXT("the cave cell lies under the sea's level"), CaveAt.Z < Config.WaterLevel);
-	TestFalse(TEXT("the cave cell is not wet (the fill keeps caves dry)"), Reader.IsWetCell(CaveAt));
-	TestTrue(TEXT("the cave cell is open with dry=1"), Reader.IsOpen(Cave));
-	// The deep draft's caves under a sea are one large network: the pull's flood from the cave cell may stop at a cap, and
-	// then the cell's dry is the fill's answer (the chunk's own flag), counted in WetUnresolved
-	AddInfo(FString::Printf(TEXT("the cave's flood read %d chunks, %d floods stopped by a cap"), Reader.WetChunks.Num(), Reader.WetUnresolved));
+	const FVector CaveAt = Probe.PositionOf(Cave);
+	AddInfo(FString::Printf(TEXT("the cave cell at %s, %.1f m under its ground; the sea raised to %.0f"), *CaveAt.ToString(), Probe.DepthOf(Cave), Config.WaterLevel));
+
+	// The cave under the sea, its flood held to the 27 chunks about the cave's (as a streamed region holds a bounded set):
+	// the flood ends inside them, so its answer is the pull's own
+	{
+		VoxelCaveRouteConsole::FReader Reader = MakeReader(*WorldMode, Config, NoFloor);
+		SetWorldChunks(Reader, Config, Generator);
+		const FIntVector Home = Reader.ChunkOfVoxel(Reader.VoxelOf(CaveAt));
+		TSet<FIntVector> Region;
+		for (int32 Z = -1; Z <= 1; ++Z)
+		{
+			for (int32 Y = -1; Y <= 1; ++Y)
+			{
+				for (int32 X = -1; X <= 1; ++X)
+				{
+					Region.Add(Home + FIntVector(X, Y, Z));
+				}
+			}
+		}
+		RestrictChunks(Reader, MoveTemp(Region));
+		TestTrue(TEXT("the cave's column is under the sea (the column's rule would close it)"), Reader.ColumnOf(Cave).bWet);
+		TestTrue(TEXT("the cave cell lies under the sea's level"), CaveAt.Z < Config.WaterLevel);
+		TestEqual(TEXT("the cave cell is dry by the pull's rule (the fill keeps caves dry; no water across a face reaches it)"),
+			static_cast<int32>(Reader.WetOf(CaveAt)), static_cast<int32>(VoxelCaveRouteConsole::EWet::Dry));
+		TestEqual(TEXT("that flood ended inside its region, not at a cap"), Reader.WetUnresolvedFloods, 0);
+		TestTrue(TEXT("the cave cell is open with dry=1"), Reader.IsOpen(Cave));
+		int32 Generated = 0;
+		for (const TPair<FIntVector, TUniquePtr<VoxelCaveRouteConsole::FReader::FWetChunk>>& Pair : Reader.WetChunks)
+		{
+			Generated += Pair.Value->Voxels.Num() > 0 ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("the cave's flood reached %d chunks, %d of them in its region and generated"), Reader.WetChunks.Num(), Generated));
+	}
+
+	// The same cave with the chunks unbounded and the cap at 8 chunks: the flood stops, the cell is not shown, and dry=1 closes it
+	{
+		VoxelCaveRouteConsole::FReader Capped = MakeReader(*WorldMode, Config, NoFloor);
+		SetWorldChunks(Capped, Config, Generator);
+		Capped.WetMaxChunks = 8;
+		TestEqual(TEXT("past the cap the cave cell is not shown"), static_cast<int32>(Capped.WetOf(CaveAt)),
+			static_cast<int32>(VoxelCaveRouteConsole::EWet::Unresolved));
+		TestEqual(TEXT("one flood capped"), Capped.WetUnresolvedFloods, 1);
+		TestEqual(TEXT("one cell asked not shown"), Capped.WetUnresolvedVoxels.Num(), 1);
+		TestFalse(TEXT("the cell not shown is closed with dry=1"), Capped.IsOpen(Cave));
+		VoxelCaveRouteConsole::FReader Wet = MakeReader(*WorldMode, Config, NoFloor);
+		SetWorldChunks(Wet, Config, Generator);
+		Wet.WetMaxChunks = 8;
+		Wet.bDry = false;
+		TestTrue(TEXT("and open with dry=0"), Wet.IsOpen(Cave));
+	}
 
 	// The sea itself, 2.5 m over the ground, and the air 10 m over it
-	const FVector SeaAt(CaveAt.X, CaveAt.Y, Ground + 250.0);
-	TestTrue(TEXT("a cell of the sea over the ground is wet"), Reader.IsWetCell(SeaAt));
-	TestFalse(TEXT("a cell of the sea over the ground is closed"), Reader.IsOpen(Reader.CellOf(SeaAt)));
-	TestFalse(TEXT("a cell over the sea's level is dry"), Reader.IsWetCell(FVector(CaveAt.X, CaveAt.Y, Ground + 1000.0)));
+	{
+		VoxelCaveRouteConsole::FReader Reader = MakeReader(*WorldMode, Config, NoFloor);
+		SetWorldChunks(Reader, Config, Generator);
+		const FVector SeaAt(CaveAt.X, CaveAt.Y, Ground + 250.0);
+		TestTrue(TEXT("a cell of the sea over the ground is wet"), Reader.IsWetCell(SeaAt));
+		TestFalse(TEXT("a cell of the sea over the ground is closed"), Reader.IsOpen(Reader.CellOf(SeaAt)));
+		TestEqual(TEXT("a cell over the sea's level is dry"), static_cast<int32>(Reader.WetOf(FVector(CaveAt.X, CaveAt.Y, Ground + 1000.0))),
+			static_cast<int32>(VoxelCaveRouteConsole::EWet::Dry));
+	}
 
 	// The water pull on hand-written chunks of 4: a row of air through Base, its chunk starting at Base
 	const FIntVector Base(FMath::FloorToInt32(Cave.X / 4.0) * 4, FMath::FloorToInt32(Cave.Y / 4.0) * 4, FMath::FloorToInt32(Cave.Z / 4.0) * 4);
@@ -275,7 +374,7 @@ bool FVoxelCaveRouteWetRuleTest::RunTest(const FString& Parameters)
 		VoxelCaveRouteConsole::FReader Across = MakeReader(*WorldMode, Config, NoFloor);
 		SetRowChunks(Across, Base, -2, 2, -2, -1);
 		const FVector At = Across.Origin + FVector(Base) * Voxel;
-		TestTrue(TEXT("the row's column is under the sea (non-vacuous)"), Across.ColumnOf(Across.CellOf(At)).bWet);
+		TestTrue(TEXT("the row lies under the sea (non-vacuous)"), At.Z + 4.0 * Voxel < Config.WaterLevel);
 		TestTrue(TEXT("dry air beside water across a chunk face is wet (the pull)"), Across.IsWetCell(At));
 		TestTrue(TEXT("the rest of its air is wet too"), Across.IsWetCell(At + FVector(2.0 * Voxel, 0.0, 0.0)));
 	}
@@ -284,20 +383,146 @@ bool FVoxelCaveRouteWetRuleTest::RunTest(const FString& Parameters)
 		SetRowChunks(Within, Base, 0, 3, 3, 3);
 		const FVector At = Within.Origin + FVector(Base) * Voxel;
 		TestTrue(TEXT("the water of the row is wet"), Within.IsWetCell(At + FVector(3.0 * Voxel, 0.0, 0.0)));
-		TestFalse(TEXT("dry air beside water in its own chunk is dry"), Within.IsWetCell(At));
-		TestEqual(TEXT("that flood ended within its caps"), Within.WetUnresolved, 0);
+		TestEqual(TEXT("dry air beside water in its own chunk is dry"), static_cast<int32>(Within.WetOf(At)), static_cast<int32>(VoxelCaveRouteConsole::EWet::Dry));
+		TestEqual(TEXT("that flood ended within its caps"), Within.WetUnresolvedFloods, 0);
 	}
 	{
-		// A row of dry air 6 chunks long with the chunk cap at 2: the flood stops, the air is read as dry and counted
+		// A row of dry air 6 chunks long with the chunk cap at 2: the flood stops, its air is not shown, counted once
 		VoxelCaveRouteConsole::FReader Capped = MakeReader(*WorldMode, Config, NoFloor);
 		SetRowChunks(Capped, Base, 0, 23, 30, 30);
 		Capped.WetMaxChunks = 2;
 		const FVector At = Capped.Origin + FVector(Base) * Voxel;
-		TestFalse(TEXT("air a capped flood holds is read as dry"), Capped.IsWetCell(At));
-		TestEqual(TEXT("the capped flood is counted"), Capped.WetUnresolved, 1);
-		TestFalse(TEXT("asked again, the answer is kept"), Capped.IsWetCell(At + FVector(Voxel, 0.0, 0.0)));
-		TestEqual(TEXT("and not flooded again"), Capped.WetUnresolved, 1);
+		TestEqual(TEXT("air a capped flood holds is not shown"), static_cast<int32>(Capped.WetOf(At)), static_cast<int32>(VoxelCaveRouteConsole::EWet::Unresolved));
+		TestEqual(TEXT("the capped flood is counted"), Capped.WetUnresolvedFloods, 1);
+		TestEqual(TEXT("asked again, the answer is kept"), static_cast<int32>(Capped.WetOf(At + FVector(Voxel, 0.0, 0.0))),
+			static_cast<int32>(VoxelCaveRouteConsole::EWet::Unresolved));
+		TestEqual(TEXT("and not flooded again"), Capped.WetUnresolvedFloods, 1);
+		TestEqual(TEXT("two cells asked not shown"), Capped.WetUnresolvedVoxels.Num(), 2);
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteWetRuleStreamedTest, "VoxelWorlds.Streaming.CaveRoute.WetRuleStreamed",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteWetRuleStreamedTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteOpenRuleTests;
+	// The small plane's sea over caves as the water pull-order tests stream it (the default cave layers, no depth kept under
+	// the water: generation leaves the caves dry and the pulls flood those a neighbour's water touches across a face)
+	UVoxelCaveConfiguration* Caves = NewObject<UVoxelCaveConfiguration>();
+	Caves->AddToRoot();
+	ON_SCOPE_EXIT { Caves->RemoveFromRoot(); };
+	Caves->bEnableCaves = true;
+	Caves->UnderwaterMinDepth = 0.0f;
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("CaveRouteWetRule"));
+	W.ConfigureSmallPlane();
+	W.Config->bEnableWaterLevel = true;
+	W.Config->WaterLevel = 2900.0f;
+	W.Config->bEnableCaves = true;
+	W.Config->CaveConfiguration = Caves;
+	W.StartManager();
+	W.SetViewer(FVector(0.0, 0.0, -1200.0));
+	if (!TestTrue(TEXT("the pipeline settled"), SettleAll(W)))
+	{
+		W.Stop();
+		return false;
+	}
+	const UVoxelWorldConfiguration& Config = *W.Config;
+	const int32 CS = Config.ChunkSize;
+	TArray<FIntVector> Loaded;
+	W.Manager->GetLoadedChunks(Loaded);
+	TMap<FIntVector, TSharedPtr<const TArray<FVoxelData>>> Resident;
+	for (const FIntVector& Coord : Loaded)
+	{
+		if (TSharedPtr<const TArray<FVoxelData>> Snapshot = W.Manager->GetVoxelSnapshot(Coord))
+		{
+			Resident.Add(Coord, Snapshot);
+		}
+	}
+
+	// The reader as the console fills it, its chunks generated fresh from the streaming's requests (no pull in them), and
+	// only the loaded ones: water comes from no chunk the streaming has not loaded, in the game as here
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	ON_SCOPE_EXIT { Generator.Shutdown(); };
+	VoxelCaveRouteConsole::FReader Reader(*W.Manager->GetWorldMode());
+	Reader.Noise = Config.GetNoiseParams();
+	Reader.VoxelSize = Config.VoxelSize;
+	Reader.bEnableBiomes = Config.bEnableBiomes;
+	Reader.Caves = Config.CaveConfiguration.Get();
+	Reader.Water = W.Manager->GetWaterLevels();
+	Reader.Origin = Config.WorldOrigin;
+	Reader.Grid = Config.VoxelSize;
+	Reader.ChunkSize = CS;
+	Reader.WetMaxChunks = Resident.Num() * 7 + 1;
+	Reader.WetMaxVoxels = MAX_int32;
+	UVoxelChunkManager* Manager = W.Manager;
+	Reader.GenerateChunk = [Manager, &Resident, &Generator](const FIntVector& Chunk, TArray<FVoxelData>& OutVoxels)
+	{
+		if (!Resident.Contains(Chunk))
+		{
+			return false;
+		}
+		FVoxelNoiseGenerationRequest Request;
+		Manager->GetGenerationRequestForChunk(Chunk, Request);
+		return Generator.GenerateChunkCPU(Request, OutVoxels);
+	};
+
+	// Every air voxel of every loaded chunk: the reader's answer against the chunk's resident water flag
+	int64 Asked = 0, Agree = 0, WetGameDryReader = 0, DryGameWetReader = 0, Unresolved = 0, Pulled = 0;
+	TArray<FString> Lines;
+	for (const TPair<FIntVector, TSharedPtr<const TArray<FVoxelData>>>& Pair : Resident)
+	{
+		const TArray<FVoxelData>& Voxels = *Pair.Value;
+		for (int32 Index = 0; Index < Voxels.Num(); ++Index)
+		{
+			if (Voxels[Index].IsSolid())
+			{
+				continue;
+			}
+			const FIntVector Global = Pair.Key * CS + FIntVector(Index % CS, (Index / CS) % CS, Index / (CS * CS));
+			const FVector At = Config.WorldOrigin + FVector(Global) * Config.VoxelSize;
+			const VoxelCaveRouteConsole::EWet Answer = Reader.WetOf(At);
+			const bool bGame = Voxels[Index].HasWaterFlag();
+			++Asked;
+			if (Answer == VoxelCaveRouteConsole::EWet::Unresolved)
+			{
+				++Unresolved;
+				continue;
+			}
+			const bool bReader = Answer == VoxelCaveRouteConsole::EWet::Wet;
+			if (bReader == bGame)
+			{
+				++Agree;
+				if (bGame)
+				{
+					// Wet in the game and dry as generated: the pull flooded it, and the reader's flood found it
+					const TUniquePtr<VoxelCaveRouteConsole::FReader::FWetChunk>* Held = Reader.WetChunks.Find(Pair.Key);
+					const VoxelCaveRouteConsole::FReader::FWetChunk* Fresh = Held ? Held->Get() : nullptr;
+					Pulled += (Fresh && Fresh->Voxels.IsValidIndex(Index) && !Fresh->Voxels[Index].HasWaterFlag()) ? 1 : 0;
+				}
+				continue;
+			}
+			(bGame ? WetGameDryReader : DryGameWetReader)++;
+			if (Lines.Num() < 10)
+			{
+				Lines.Add(FString::Printf(TEXT("voxel %s (chunk %s): the game %d, the reader %d"), *Global.ToString(), *Pair.Key.ToString(), bGame ? 1 : 0, bReader ? 1 : 0));
+			}
+		}
+	}
+	for (const FString& Line : Lines)
+	{
+		AddInfo(Line);
+	}
+	AddInfo(FString::Printf(TEXT("%d chunks loaded, %lld air voxels asked: %lld agree (%lld of them flooded by the pull), %lld wet in the game and dry in the reader, %lld the reverse, %lld not shown; %d floods"),
+		Resident.Num(), Asked, Agree, Pulled, WetGameDryReader, DryGameWetReader, Unresolved, Reader.WetUnresolvedFloods));
+	TestTrue(TEXT("voxels the pull flooded were compared (non-vacuous)"), Pulled > 1000);
+	TestEqual(TEXT("no voxel wet in the game reads dry"), WetGameDryReader, static_cast<int64>(0));
+	TestEqual(TEXT("no voxel dry in the game reads wet"), DryGameWetReader, static_cast<int64>(0));
+	TestEqual(TEXT("every voxel's water is shown (the caps are past the loaded chunks)"), Unresolved, static_cast<int64>(0));
+	W.Stop();
 	return true;
 }
 

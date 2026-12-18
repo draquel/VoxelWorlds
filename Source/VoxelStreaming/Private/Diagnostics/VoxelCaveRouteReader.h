@@ -19,6 +19,14 @@
 
 namespace VoxelCaveRouteConsole
 {
+	/** What the game holds at a cell: no water, water, or not shown (the water pull's flood stopped at a cap first) */
+	enum class EWet : uint8
+	{
+		Dry = 0,
+		Wet = 1,
+		Unresolved = 2,
+	};
+
 	/** A column of the lattice: its generated ground and whether water stands over it */
 	struct FColumn
 	{
@@ -32,8 +40,9 @@ namespace VoxelCaveRouteConsole
 	 * The world's open rule over the route's lattice, with every piece the single-voxel reader takes gathered once for
 	 * the search's box: a cell is open when the reader's voxel at its centre is not solid, the centre lies more than one
 	 * voxel under its column's generated ground, at or above the world's floor (a world with an underground depth), and,
-	 * dry, its column has no water over the ground. Cells are lattice indices from the world's origin, Grid apart; each
-	 * cell's answer and each column are cached.
+	 * with bDry, the game holds no water there (WetOf is Dry; Unresolved closes the cell). Cells are lattice indices from the
+	 * world's origin, Grid apart; each cell's answer and each column are cached. Single-threaded: the caches are unguarded,
+	 * so one reader is asked from one thread at a time (the console runs it on the game thread).
 	 */
 	struct FReader
 	{
@@ -112,17 +121,19 @@ namespace VoxelCaveRouteConsole
 		int32 ChunkSize = 64;
 		/**
 		 * Makes a chunk's voxels as the streaming generates them (its request, GenerateChunkCPU, the water fill included);
-		 * false when it did not. Unset: IsWetCell keeps the column's rule (a cell is wet where water stands over its column)
+		 * false when it did not. Unset: WetOf keeps the column's rule (a cell is wet where water stands over its column)
 		 */
 		TFunction<bool(const FIntVector& Chunk, TArray<FVoxelData>& OutVoxels)> GenerateChunk;
-		/** The most chunks one flood of the water pull's rule reads before it stops, its air left dry and counted in WetUnresolved */
+		/** The most chunks one flood of the water pull's rule reads before it stops, its air then Unresolved */
 		int32 WetMaxChunks = 64;
 		/** The most voxels one flood holds before it stops, as WetMaxChunks */
 		int32 WetMaxVoxels = 2000000;
-		/** Floods the caps stopped: their air was read as dry */
-		int32 WetUnresolved = 0;
-		/** Wet tests whose chunk did not generate: the column's rule answered */
-		int32 WetUngenerated = 0;
+		/** Floods a cap stopped */
+		int32 WetUnresolvedFloods = 0;
+		/** The voxels (grid indices from Origin) of the cells asked whose answer was Unresolved, each once */
+		TSet<FIntVector> WetUnresolvedVoxels;
+		/** Asks whose chunk did not generate (answered Unresolved) */
+		int32 WetUngeneratedAsks = 0;
 		/** The chunks the wet test generated, by chunk coordinate */
 		TMap<FIntVector, TUniquePtr<FWetChunk>> WetChunks;
 
@@ -176,7 +187,8 @@ namespace VoxelCaveRouteConsole
 		/**
 		 * The water pull's rule over the chunks this reader generates, from one voxel of dry air under the water: a flood
 		 * through dry air under the water (six neighbours, across chunks) that ends wet when it meets a water voxel across a
-		 * chunk face. Every voxel it held takes the answer: 2 wet, 1 dry, 3 when a cap stopped it first.
+		 * chunk face. Every voxel it held takes the answer: 2 wet, 1 dry, 3 (Unresolved) when a cap stopped it first. Water
+		 * comes only from generated chunks: a chunk GenerateChunk refuses brings none, as a chunk the streaming has not loaded.
 		 * @param Start The voxel, dry air under the water, not asked before
 		 */
 		void FloodPull(const FIntVector& Start)
@@ -262,7 +274,7 @@ namespace VoxelCaveRouteConsole
 				}
 			}
 			const uint8 Answer = bWet ? 2 : (bCapped ? 3 : 1);
-			WetUnresolved += Answer == 3 ? 1 : 0;
+			WetUnresolvedFloods += Answer == 3 ? 1 : 0;
 			for (const FIntVector& Held : Queue)
 			{
 				const FIntVector Chunk = ChunkOfVoxel(Held);
@@ -271,55 +283,73 @@ namespace VoxelCaveRouteConsole
 		}
 
 		/**
-		 * Whether the game holds water at a cell: false without generating when its column is under no water level (the
-		 * column's rule, ColumnOf().bWet); else the water flag of the voxel nearest the centre in its chunk as the streaming
-		 * generates it (GenerateChunk: the fill, which keeps caves' and tunnels' air dry), and for dry air under the water
-		 * the water pull's rule over the generated chunks (FloodPull).
+		 * What the game holds at a cell: the voxel nearest the centre in its chunk as the streaming generates it
+		 * (GenerateChunk: the fill, which keeps caves' and tunnels' air dry), and for dry air under the water the water pull's
+		 * rule over the generated chunks (FloodPull).
 		 *
 		 * The pull (UVoxelChunkManager::PropagateWaterFromNeighbors, run when a chunk's mesh lands and again when a
 		 * neighbour's water changes) reaches cave cells: the fill clears the cave flags it used as barriers, and the pull
 		 * seeds any dry air under the water beside a neighbour's water voxel across a chunk face, then floods all dry air
-		 * under the water in the chunk, with no cave barrier. So a cave whose air under the water meets the water across a
-		 * chunk face fills, from chunk to chunk; one that meets it only inside a chunk stays dry. FloodPull runs that rule
-		 * over the chunks this reader generates. What it does not see: a chunk not generated (beyond the caps, counted in
-		 * WetUnresolved), a cell under a column with no water over its ground (never asked, false), and edits.
+		 * under the water in the chunk, with no cave barrier and whatever the column over it. So a cave whose air under the
+		 * water meets the water across a chunk face fills, from chunk to chunk; one that meets it only inside a chunk stays
+		 * dry. A cell is answered Dry without generating only where it lies above every water level (the fill and the pull
+		 * flag only voxels at or under the water: FVoxelWaterLevels::IsUnder at the voxel); no cheaper test is sound, since a
+		 * flood under a dry column can reach water far off. What it does not see: edits, and water past the caps (Unresolved).
 		 *
 		 * @param Centre The cell's centre, world position
-		 * @return True where the game holds water there
+		 * @return Dry, Wet, or Unresolved where a cap stopped the flood or the chunk did not generate. With no GenerateChunk,
+		 *         the column's rule (Wet where water stands over the column's ground)
 		 */
-		bool IsWetCell(const FVector& Centre)
+		EWet WetOf(const FVector& Centre)
 		{
-			if (!ColumnOf(CellOf(Centre)).bWet)
-			{
-				return false;
-			}
 			if (!GenerateChunk)
 			{
-				return true;
+				return ColumnOf(CellOf(Centre)).bWet ? EWet::Wet : EWet::Dry;
 			}
 			const FIntVector Voxel = VoxelOf(Centre);
+			if (!IsVoxelUnderWater(Voxel))
+			{
+				return EWet::Dry;
+			}
 			const FIntVector Chunk = ChunkOfVoxel(Voxel);
 			FWetChunk& Data = WetChunkOf(Chunk);
 			if (Data.Voxels.Num() == 0)
 			{
-				++WetUngenerated;
-				return true;
+				++WetUngeneratedAsks;
+				WetUnresolvedVoxels.Add(Voxel);
+				return EWet::Unresolved;
 			}
 			const int32 Index = IndexInChunk(Voxel, Chunk);
 			const FVoxelData& At = Data.Voxels[Index];
 			if (At.HasWaterFlag())
 			{
-				return true;
+				return EWet::Wet;
 			}
-			if (At.IsSolid() || !IsVoxelUnderWater(Voxel))
+			if (At.IsSolid())
 			{
-				return false;
+				return EWet::Dry;
 			}
 			if (Data.Pulled[Index] == 0)
 			{
 				FloodPull(Voxel);
 			}
-			return Data.Pulled[Index] == 2;
+			switch (Data.Pulled[Index])
+			{
+			case 2: return EWet::Wet;
+			case 1: return EWet::Dry;
+			default:
+				WetUnresolvedVoxels.Add(Voxel);
+				return EWet::Unresolved;
+			}
+		}
+
+		/**
+		 * @param Centre The cell's centre, world position
+		 * @return Whether the game is shown to hold water at a cell (WetOf is Wet; Unresolved is not)
+		 */
+		bool IsWetCell(const FVector& Centre)
+		{
+			return WetOf(Centre) == EWet::Wet;
 		}
 
 		/** @return Whether a cell is open by the rule, computed once */
@@ -330,16 +360,16 @@ namespace VoxelCaveRouteConsole
 				return *Known;
 			}
 			const FVector At = PositionOf(Cell);
-			const FColumn Column = ColumnOf(Cell);
-			bool bOpen = At.Z < Column.Ground - VoxelSize && At.Z >= FloorZ;
+			bool bOpen = At.Z < ColumnOf(Cell).Ground - VoxelSize && At.Z >= FloorZ;
 			if (bOpen)
 			{
 				bOpen = !FVoxelSurfaceQuery::GenerateVoxelAt(WorldMode, At, VoxelSize, Noise, ConditioningOrNull(), Caves, Water, bEnableBiomes, -1,
 					nullptr, 0.0f, Entrances.Get()).IsSolid();
 			}
-			if (bOpen && bDry && Column.bWet)
+			// Dry: a cell whose water is not shown absent (Wet or Unresolved) is closed
+			if (bOpen && bDry)
 			{
-				bOpen = !IsWetCell(At);
+				bOpen = WetOf(At) == EWet::Dry;
 			}
 			Open.Add(Cell, bOpen);
 			return bOpen;
