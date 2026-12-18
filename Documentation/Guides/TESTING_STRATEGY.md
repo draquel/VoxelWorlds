@@ -227,9 +227,15 @@ and the single-voxel reader's µs a call without and with the store near tunnels
 only that the crossed chunks differ with the store and the unreached ones neither differ nor hold a row. Never compare a crossed chunk's time with an unreached one's: they are
 different chunks.
 
-Cave entrances (the terrain variety plan's T5b) are tested headless by `VoxelWorlds.Generation.CaveEntrances.*`
-(`VoxelCaveEntranceTests.cpp`) and `VoxelWorlds.Streaming.CaveEntrances.*` (`VoxelCaveEntranceStreamingTests.cpp`),
-whose headers list each: the settings' ranges and the fingerprint with a planet's and a block world's warning
+Cave entrances (the terrain variety plan's T5b) are tested headless by `VoxelWorlds.Generation.CaveEntrances.*` and
+`VoxelWorlds.Streaming.CaveEntrances.*` (`VoxelCaveEntranceStreamingTests.cpp`). Since the plan's T5f (G429) the
+generation tests are in three files: `VoxelCaveEntranceTests.cpp` (the settings, the carve, the reader, the row boxes,
+the timing), `VoxelCaveEntranceRuleTests.cpp` (the rule's tests, the pockets and the kept rank) and
+`VoxelCaveEntranceFloorTests.cpp` (the floor in chunks and across its full width), sharing
+`VoxelCaveEntranceTestHelpers.h`. The fixture's main window (its 400 cells) is computed once for the tests that read
+it (`MainWindow`), from a context the helper builds itself, and each of them checks the window's `Describe` and seed
+against its own context before it reads the cells; the group's time is still held by two tests, `.Timing` (about
+177 s) and `.ReachesCave` (about 135 s), not by the window (G429 stays open). Each file's header lists its tests: the settings' ranges and the fingerprint with a planet's and a block world's warning
 (`.Settings`, `.Fingerprint`); the rule's invariants over every site of a window, with a lake, a line, a zone and a
 raised sea each dropping a candidate for their reason and a dense lattice (`.Rules`); every shallow step probed on a
 100 uu grid independent of the rule's own reach (`.ShallowSteps`, through `FVoxelCaveEntrances::ProbeShallowSteps`); a
