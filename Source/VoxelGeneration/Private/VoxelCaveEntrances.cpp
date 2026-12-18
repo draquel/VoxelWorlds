@@ -1221,6 +1221,148 @@ FVoxelCaveEntranceFloorProbe FVoxelCaveEntrances::ProbeFloor(const FVoxelCaveEnt
 	return Out;
 }
 
+FVoxelCaveEntranceFloorWidth FVoxelCaveEntrances::ProbeFloorWidth(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site,
+	TFunctionRef<bool(const FIntVector&)> IsSolid, float Tolerance, bool bThreeLines, const TFunction<bool(const FIntVector&)>& IsSolidWithoutCaves)
+{
+	FVoxelCaveEntranceFloorWidth Out;
+	const TArray<FVector>& Points = Site.Points;
+	if (Points.Num() < 2 || !(Context.VoxelSize > 0.0f))
+	{
+		return Out;
+	}
+	const double Radius = 0.5 * Context.Settings.Width;
+	const double V = Context.VoxelSize;
+	const double Half = 0.5 * V;
+	const double Limit = static_cast<double>(Context.Settings.ArrivalDrop) + FMath::Max(Tolerance, 0.0f);
+	const double Scan = FMath::Max(Limit, static_cast<double>(FVoxelCaveEntranceFloorWidth::ScanDepth));
+	const double BandEdge = 0.5 * Radius + 1.0;
+	// The rule's three lines are the first three offsets
+	constexpr int32 RuleLines = 3;
+	const auto GridPoint = [&](const FIntVector& Index)
+	{
+		return VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, Index);
+	};
+	// Air in a chunk generated with the site's tunnel: air in the field, or a voxel the site's own tube carves
+	const auto Carved = [&](const FIntVector& Index)
+	{
+		return VoxelCaveEntranceCarve::CarvesToAir(Points, static_cast<float>(Radius), Context.VoxelSize, GridPoint(Index));
+	};
+	const int32 MostSkipped = FMath::CeilToInt32(2.0 * Radius / V) + 2;
+
+	// The offsets across: the rule's three lines, and (unless bThreeLines) every voxel inside the radius on both sides
+	TArray<double, TInlineAllocator<16>> Offsets = { 0.0, 0.5 * Radius, -0.5 * Radius };
+	if (!bThreeLines)
+	{
+		for (int32 K = 1; K * V < Radius; ++K)
+		{
+			for (const double Sign : { 1.0, -1.0 })
+			{
+				const double Offset = Sign * K * V;
+				if (FMath::Abs(FMath::Abs(Offset) - 0.5 * Radius) > 1.0)
+				{
+					Offsets.Add(Offset);
+				}
+			}
+		}
+	}
+
+	// Each station's distance back from the arrival along the axis: the axis's length to its last point, and past it the
+	// arrival's projection on the last segment (a through-floor arrival may lie half a step past the last point)
+	TArray<double, TInlineAllocator<64>> Along;
+	Along.Add(0.0);
+	for (int32 Index = 1; Index < Points.Num(); ++Index)
+	{
+		Along.Add(Along.Last() + FVector::Dist(Points[Index - 1], Points[Index]));
+	}
+	const FVector LastDirection = (Points.Last() - Points[Points.Num() - 2]).GetSafeNormal();
+	const double ArrivalAlong = Along.Last() + FMath::Max(FVector::DotProduct(Site.Arrival - Points.Last(), LastDirection), 0.0);
+	const double ArrivalStation = 0.25 * VoxelCaveEntranceRules::StepLength;
+
+	// Class: 1 underground, 0 at the surface, -1 not classed
+	const auto Tally = [](FVoxelCaveEntranceFloorCuts& Cuts, double Drop, double Back, double Offset, int32 Class)
+	{
+		++Cuts.Columns;
+		const bool bAtJoin = Back < FVoxelCaveEntranceFloorWidth::JoinDistance;
+		(bAtJoin ? Cuts.AtJoin : Cuts.BeforeJoin) += 1;
+		if (Class == 1)
+		{
+			++Cuts.Underground;
+			(bAtJoin ? Cuts.UndergroundAtJoin : Cuts.UndergroundBeforeJoin) += 1;
+		}
+		Cuts.AtSurface += Class == 0 ? 1 : 0;
+		if (Drop > Cuts.DeepestDrop || Cuts.Columns == 1)
+		{
+			Cuts.DeepestDrop = static_cast<float>(Drop);
+			Cuts.DeepestBack = static_cast<float>(Back);
+			Cuts.DeepestOffset = static_cast<float>(Offset);
+		}
+	};
+
+	for (int32 Index = 1; Index < Points.Num(); ++Index)
+	{
+		const FVector& A = Points[Index - 1];
+		const FVector& B = Points[Index];
+		const FVector Left = FVector(-(B - A).Y, (B - A).X, 0.0).GetSafeNormal();
+		for (int32 Place = 0; Place < 2; ++Place)
+		{
+			const FVector Axis = Place == 0 ? (A + B) * 0.5 : B;
+			const double Back = ArrivalAlong - (Place == 0 ? 0.5 * (Along[Index - 1] + Along[Index]) : Along[Index]);
+			// The arrival's own station is the opening by design (the function's comment)
+			if (Back < ArrivalStation)
+			{
+				continue;
+			}
+			++Out.Stations;
+			const double CentreZ = Axis.Z - Radius;
+			for (int32 OffsetIndex = 0; OffsetIndex < Offsets.Num(); ++OffsetIndex)
+			{
+				const double Offset = Offsets[OffsetIndex];
+				++Out.Columns;
+				const FVector Floor = Axis + Left * Offset - FVector(0.0, 0.0, FMath::Sqrt(FMath::Max(Radius * Radius - Offset * Offset, 0.0)));
+				FIntVector Under = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, FVector(Floor.X, Floor.Y, Floor.Z - Half));
+				for (int32 Skipped = 0; Skipped < MostSkipped && Carved(Under); ++Skipped)
+				{
+					--Under.Z;
+				}
+				if (IsSolid(Under))
+				{
+					continue;
+				}
+				// An opening: down the column to the first solid voxel the tube does not carve, as far as the scan reads
+				double Solid = Floor.Z - Scan;
+				bool bFound = false;
+				for (FIntVector Below = Under - FIntVector(0, 0, 1); Floor.Z - GridPoint(Below).Z <= Scan; --Below.Z)
+				{
+					if (IsSolid(Below) && !Carved(Below))
+					{
+						Solid = GridPoint(Below).Z;
+						bFound = true;
+						break;
+					}
+				}
+				const double Top = bFound ? Solid + Half : Solid;
+				// The column's actual offset: the grid column read, against the axis
+				const double ColumnOffset = FVector::DotProduct(GridPoint(Under) - Axis, Left);
+				const bool bRoundCut = Floor.Z - Solid > Limit;
+				const bool bCentreCut = CentreZ - Solid > Limit;
+				// The opening's class, as the rule classes one: its voxel rock without the caves is a cave's
+				const int32 Class = (bRoundCut || bCentreCut) && IsSolidWithoutCaves ? (IsSolidWithoutCaves(Under) ? 1 : 0) : -1;
+				if (bRoundCut)
+				{
+					Tally(Out.Round, Floor.Z - Top, Back, ColumnOffset, Class);
+					Out.OnLines += OffsetIndex < RuleLines ? 1 : 0;
+					Out.BetweenLines += OffsetIndex >= RuleLines && FMath::Abs(Offset) <= BandEdge ? 1 : 0;
+				}
+				if (bCentreCut)
+				{
+					Tally(Out.Centre, CentreZ - Top, Back, ColumnOffset, Class);
+				}
+			}
+		}
+	}
+	return Out;
+}
+
 FVoxelCaveEntrances::FVoxelCaveEntrances(const FVoxelCaveEntranceSettings& InSettings, float InVoxelSize)
 	: Settings(InSettings)
 	, VoxelSize(InVoxelSize)

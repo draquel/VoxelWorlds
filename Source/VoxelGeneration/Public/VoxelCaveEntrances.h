@@ -316,6 +316,66 @@ struct FVoxelCaveEntranceFloorProbe
 };
 
 /**
+ * The columns of a tube's floor one measure of FVoxelCaveEntrances::ProbeFloorWidth finds cut: a diagnostic for tests and
+ * surveys, not part of the rule. Distances in world units.
+ */
+struct FVoxelCaveEntranceFloorCuts
+{
+	/** The columns cut by this measure */
+	int32 Columns = 0;
+	/** Of them, those whose station lies less than FVoxelCaveEntranceFloorWidth::JoinDistance back from the arrival */
+	int32 AtJoin = 0;
+	/** Of them, those whose station lies JoinDistance or more back from the arrival */
+	int32 BeforeJoin = 0;
+	/** Of them, those whose opening is cave air: its voxel solid without the caves (classed only where the read had that test) */
+	int32 Underground = 0;
+	/** Of the underground ones, those at the join and those before it */
+	int32 UndergroundAtJoin = 0;
+	int32 UndergroundBeforeJoin = 0;
+	/** Of them, those whose opening is open air: its voxel air without the caves too (the ground at the mouth, an overhang) */
+	int32 AtSurface = 0;
+	/**
+	 * The deepest cut's drop: from this measure's floor to the top face of the first solid voxel under the opening (its grid
+	 * point plus half a voxel), or to the scan's end (FVoxelCaveEntranceFloorWidth::ScanDepth under the round floor) where none
+	 */
+	float DeepestDrop = 0.0f;
+	/** The deepest cut's station: its distance back from the arrival along the axis */
+	float DeepestBack = 0.0f;
+	/** The deepest cut's column: its horizontal offset from the axis, positive to the left (the rule's left, (-dir.Y, dir.X)) */
+	float DeepestOffset = 0.0f;
+};
+
+/**
+ * What FVoxelCaveEntrances::ProbeFloorWidth found across one site's tube (G433): a diagnostic for tests and surveys, not
+ * part of the rule. A column is cut where its first voxel under the tube's floor is an opening and no solid voxel lies
+ * within the drop and the tolerance under the floor, by two measures: from the round floor at the column (the tube's
+ * circle, rising toward the wall) and from the centre floor (the axis less the radius).
+ */
+struct FVoxelCaveEntranceFloorWidth
+{
+	/** How far back from the arrival a cut is still at the join, world units */
+	static constexpr float JoinDistance = 150.0f;
+	/** How far under the round floor a cut column is read for its depth, world units (past it the drop is reported as this) */
+	static constexpr float ScanDepth = 2000.0f;
+
+	/** The stations read along the axis */
+	int32 Stations = 0;
+	/** The columns read (stations times offsets) */
+	int32 Columns = 0;
+	/** The cuts measured from the round floor at each column */
+	FVoxelCaveEntranceFloorCuts Round;
+	/** The cuts measured from the centre floor */
+	FVoxelCaveEntranceFloorCuts Centre;
+	/**
+	 * The columns cut from the round floor on the rule's three lines (the centre and half the radius either side): the read
+	 * restricted to them is the existing check's (0 on a correct rule)
+	 */
+	int32 OnLines = 0;
+	/** The columns cut from the round floor within half the radius of the axis and on none of the three lines (the rule reads none of them) */
+	int32 BetweenLines = 0;
+};
+
+/**
  * What the shallow-step probe (FVoxelCaveEntrances::ProbeShallowSteps) found along one site's walk: a check for tests and
  * surveys, not part of the rule.
  */
@@ -486,6 +546,38 @@ public:
 	 *         opening over the limit (none on a correct rule)
 	 */
 	static FVoxelCaveEntranceFloorProbe ProbeFloor(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site, float Tolerance);
+
+	/**
+	 * A check for tests and surveys, not part of the rule (G433): the tube's floor read across its full width over any solid
+	 * test, as ProbeFloor reads its three lines. At the middle of each segment of the axis and at each point after the lifted
+	 * mouth, columns at every voxel across the floor (offsets of a voxel times k inside the radius, both sides) and at the
+	 * rule's three lines (the centre and half the radius either side). At each, the floor point on the round tube's circle;
+	 * the first voxel under the floor is the voxel nearest the point half a voxel under it, or the first down its column the
+	 * site's own tube leaves (VoxelCaveEntranceCarve::CarvesToAir), and an opening where it is air; under an opening the
+	 * column is read down to the first solid voxel the tube does not carve. The column is cut from the round floor where that
+	 * voxel's grid point lies more than the drop and the tolerance under the round floor, and from the centre floor where it
+	 * lies that far under the centre floor. The arrival's own station (within a quarter step of the arrival along the axis) is
+	 * not read: there the tube's floor is the opening by design, through the floor the opening the rule arrived through
+	 * (whose column the rule holds within the drop and OpensIntoTube joins to the tube), at a centre arrival the step that
+	 * stands in the cave, whose floor the rule reads in the step's column alone (CaveFloorWithinDrop) and which may lie under
+	 * the tube's floor about it. Reads only the context's grid origin, voxel size, width and drop.
+	 *
+	 * @param Context The context the site's cell was computed from
+	 * @param Site A site of either kind
+	 * @param IsSolid Whether a lattice voxel (VoxelCaveEntranceLattice) is solid with the caves and without the tunnels (a chunk
+	 *        generated without the store, or the single-voxel reader); the site's own carve is applied here
+	 * @param Tolerance Added to the settings' drop (a voxel of tolerance is the chunk check's limit, and ProbeFloor's with it)
+	 * @param bThreeLines Read the rule's three lines alone (the centre and half the radius either side)
+	 * @param IsSolidWithoutCaves Where set, whether a lattice voxel is solid without the caves: each cut is classed by its
+	 *        opening's voxel (the first under the floor), as the rule classes an opening (ProbeTubeFloor's cave or open):
+	 *        underground where it is rock without the caves (a cave cuts the floor), at the surface where it is air without
+	 *        them too. A cave that breaks the surface there reads underground where its first voxel is still rock without
+	 *        the caves; open air under an overhang of the 3D relief reads at the surface. Unset: the cuts are not classed
+	 * @return The stations and columns read, the cuts by each measure and class, and those on and between the rule's lines
+	 */
+	static FVoxelCaveEntranceFloorWidth ProbeFloorWidth(const FVoxelCaveEntranceContext& Context, const FVoxelCaveEntranceSite& Site,
+		TFunctionRef<bool(const FIntVector&)> IsSolid, float Tolerance, bool bThreeLines = false,
+		const TFunction<bool(const FIntVector&)>& IsSolidWithoutCaves = TFunction<bool(const FIntVector&)>());
 
 	/**
 	 * A check for tests and surveys, not part of the rule: whether a site opens into a pocket, whichever way it arrived
