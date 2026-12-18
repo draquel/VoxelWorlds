@@ -629,9 +629,9 @@ public:
 	 * by the single-voxel reader without the tunnels; the reader sets no underground flag) on the voxel grid
 	 * (VoxelCaveEntranceLattice) from the arrival's nearest voxel, which must itself be cave air, until it reaches a voxel
 	 * farther than R + 2V from the tube's axis, runs out of cave air, or holds VoxelCaveEntranceRules::PocketFillCap
-	 * voxels (FillPocket over that test). The drop's bound keeps a cave straight under an opening inside the tube's footprint, so only a cave that
-	 * spreads sideways reaches past that line; a centre arrival can likewise end in a cave no wider than the tube. The rule
-	 * asks for a floor, not for a cave that goes on.
+	 * voxels (FillPocket over that test). The drop's bound keeps a cave straight under an opening inside the tube's
+	 * footprint, so only a cave that spreads sideways reaches past that line; a centre arrival can likewise end in a cave
+	 * no wider than the tube. The rule asks for a floor, not for a cave that goes on.
 	 *
 	 * @param Context The context the site's cell was computed from
 	 * @param Site A site of either kind
