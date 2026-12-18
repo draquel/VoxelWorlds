@@ -2006,7 +2006,7 @@ namespace VoxelGenerationTestRequests
 		return Held;
 	}
 
-	// ---- Cave entrances (VoxelCaveEntranceTests.cpp) ----
+	// ---- Cave entrances (VoxelCaveEntranceTests.cpp, VoxelCaveEntranceRuleTests.cpp) ----
 
 	/**
 	 * A world configuration with the objects it points at, each rooted while the holder lives and removed from the root
