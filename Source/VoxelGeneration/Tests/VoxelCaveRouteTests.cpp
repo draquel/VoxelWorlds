@@ -64,8 +64,9 @@
 //   the rule without the flag (a level step ends the run) takes; a long stair of one-cell steps is walked down.
 // - Caves.Route.TubeStart: a tube 4 m across falling at 30 degrees, at grids 25, 50, 60 and 75 with the capsule, the
 //   reference line's support, gap and fall in metres: SearchFromStarts from points one cell over the tube's floor leaves
-//   its start by 2 m at every grid, and from points on the tube's axis too; from the axis with today's search (the cube
-//   of one cell each way, a fall of one cell in a row) at least one grid does not (G420 (d): grid 25).
+//   its start by 2 m at every grid, and from points on the tube's axis too. The cube search (one cell each way, the fall
+//   a run in a row) from the axis also leaves at every grid with a fall of 1 m in cells or none; with a fall of one cell
+//   (G420 (b)) it does not at grid 25. This straight tube does not reproduce G420 (d).
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRouteTests
@@ -1180,7 +1181,6 @@ bool FVoxelCaveRouteTubeStartTest::RunTest(const FString& Parameters)
 	};
 	const double Along[] = { 200.0, 400.0, 600.0 };
 
-	int32 AxisFailures = 0;
 	for (const double Grid : { 25.0, 50.0, 60.0, 75.0 })
 	{
 		auto CellOf = [Grid](const FVector3d& Point)
@@ -1215,21 +1215,37 @@ bool FVoxelCaveRouteTubeStartTest::RunTest(const FString& Parameters)
 		TestTrue(*FString::Printf(TEXT("grid %.0f: from the axis the capsule's route leaves its start by 2 m too (start %s, deepest %s)"), Grid,
 			*Axis.Start.ToString(), *Axis.Deepest.ToString()), bAxisLeaves);
 
-		// Today's search from today's points: the cube of one cell each way and a fall of one cell in a row
-		FVoxelCaveRouteParams Today = Params;
-		Today.ClearanceCells.Reset();
-		Today.Clearance = 1;
-		Today.MaxFallCells = 1;
-		Today.bFallSinceGrounded = false;
-		int32 TodayIndex = INDEX_NONE;
-		const FVoxelCaveRouteResult Old = FVoxelCaveRoute::SearchFromStarts(Today, AxisStarts, LeaveCells, IsOpen,
-			[](const FIntVector&) { return false; }, TodayIndex);
-		const bool bOldLeaves = Old.bStartFound && Old.Start.Z - Old.Deepest.Z >= LeaveCells;
-		AddInfo(FString::Printf(TEXT("grid %.0f: from the axis with the cube and a fall of one cell the route %s (start %s, deepest %s)"), Grid,
-			bOldLeaves ? TEXT("leaves") : TEXT("does not leave"), *Old.Start.ToString(), *Old.Deepest.ToString()));
-		AxisFailures += bOldLeaves ? 0 : 1;
+		// The cube search (one cell each way, the fall a run in a row, as before the capsule) from the axis points, with a
+		// fall of 1 m in cells, with none, and with one cell (the console's old fall=1, G420 (b)). On this straight tube the
+		// cube and the axis start alone do not hold the search: with an honest fall it leaves at every grid. Only the fall
+		// of one cell, 0.25 m at grid 25, holds it there (the start drops one cell and is left over air). This tube does not
+		// reproduce G420 (d), seen at a 0.6 m grid on a relief tube (i=101) whose shape this one lacks
+		const TPair<const TCHAR*, int32> Falls[] = { { TEXT("1 m"), FMath::Max(1, FMath::RoundToInt(100.0 / Grid)) }, { TEXT("no limit"), 0 }, { TEXT("one cell"), 1 } };
+		for (const TPair<const TCHAR*, int32>& Fall : Falls)
+		{
+			FVoxelCaveRouteParams Cube = Params;
+			Cube.ClearanceCells.Reset();
+			Cube.Clearance = 1;
+			Cube.MaxFallCells = Fall.Value;
+			Cube.bFallSinceGrounded = false;
+			int32 CubeIndex = INDEX_NONE;
+			const FVoxelCaveRouteResult Old = FVoxelCaveRoute::SearchFromStarts(Cube, AxisStarts, LeaveCells, IsOpen,
+				[](const FIntVector&) { return false; }, CubeIndex);
+			const bool bOldLeaves = Old.bStartFound && Old.Start.Z - Old.Deepest.Z >= LeaveCells;
+			const bool bOneCellFall = Fall.Value == 1 && FMath::RoundToInt(100.0 / Grid) > 1;
+			AddInfo(FString::Printf(TEXT("grid %.0f: the cube from the axis, a fall of %s (%d cells): %s (start %s, deepest %s)"), Grid, Fall.Key, Fall.Value,
+				bOldLeaves ? TEXT("leaves") : TEXT("does not leave"), *Old.Start.ToString(), *Old.Deepest.ToString()));
+			if (!bOneCellFall)
+			{
+				TestTrue(*FString::Printf(TEXT("grid %.0f: the cube from the axis with a fall of %s leaves its start by 2 m (the cube and the axis start do not hold it)"),
+					Grid, Fall.Key), bOldLeaves);
+			}
+			else if (Grid == 25.0)
+			{
+				TestFalse(TEXT("grid 25: the cube from the axis with a fall of one cell (0.25 m, G420 (b)) does not leave: the fall in cells holds it, not the cube"), bOldLeaves);
+			}
+		}
 	}
-	TestTrue(TEXT("G420 (d): from the tube's axis with today's cube and a fall of one cell, at least one grid does not leave"), AxisFailures > 0);
 	return true;
 }
 
