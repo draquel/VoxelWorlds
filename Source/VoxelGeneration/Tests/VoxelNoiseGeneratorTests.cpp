@@ -995,6 +995,24 @@ namespace VoxelCaveEntranceParity
 		}
 		return Water;
 	}
+
+	/**
+	 * A voxel's metadata byte as text: the flag bits set by name (the unnamed one as F8), then the ambient occlusion.
+	 * @param Metadata The metadata byte
+	 * @return The flags joined by '|', ending in the occlusion as AO<n>
+	 */
+	FString DescribeMeta(uint8 Metadata)
+	{
+		const FVoxelData Voxel(0, 0, 0, Metadata);
+		FString Out;
+		const auto Add = [&Out](const TCHAR* Name) { Out += Out.IsEmpty() ? FString(Name) : FString(TEXT("|")) + Name; };
+		if (Voxel.HasCaveFlag()) { Add(TEXT("CAVE")); }
+		if (Voxel.HasUndergroundFlag()) { Add(TEXT("UNDERGROUND")); }
+		if (Voxel.HasWaterFlag()) { Add(TEXT("WATER")); }
+		if (Voxel.GetFlags() & 0x08) { Add(TEXT("F8")); }
+		Add(*FString::Printf(TEXT("AO%d"), Voxel.GetAO()));
+		return Out;
+	}
 }
 
 // The cave entrances on the GPU (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.6; D241): a chunk's tube rows
@@ -1501,6 +1519,28 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 				DensityOver2 += FMath::Abs(static_cast<int32>(C.Density) - static_cast<int32>(G.Density)) > 2 ? 1 : 0;
 				Material += C.MaterialID != G.MaterialID ? 1 : 0;
 				Meta += C.Metadata != G.Metadata ? 1 : 0;
+			}
+			// The voxels the metadata byte differs on, named (G432): up to 8 lines, none carrying the parity record's text
+			{
+				const int32 N = Case.Request.ChunkSize;
+				const FVector Origin = Case.Request.GetChunkWorldPosition();
+				const double Step = Case.Request.GetEffectiveVoxelSize();
+				int32 Named = 0;
+				for (int32 Index = 0; Index < CPUData.Num() && Index < GPUData.Num() && Index < Case.Without.Num() && Named < 8; ++Index)
+				{
+					const FVoxelData& C = CPUData[Index];
+					const FVoxelData& G = GPUData[Index];
+					if (C.Metadata == G.Metadata)
+					{
+						continue;
+					}
+					++Named;
+					const int32 X = Index % N, Y = (Index / N) % N, Z = Index / (N * N);
+					AddInfo(FString::Printf(TEXT("[EntranceMeta] case=%s lod=%d local=(%d,%d,%d) world=(%.1f,%.1f,%.1f) cpu=(%d,meta:%s) gpu=(%d,meta:%s) nostore_meta=%s in_tube=%d"),
+						*Case.Name, LOD, X, Y, Z, Origin.X + X * Step, Origin.Y + Y * Step, Origin.Z + Z * Step,
+						C.Density, *DescribeMeta(C.Metadata), G.Density, *DescribeMeta(G.Metadata), *DescribeMeta(Case.Without[Index].Metadata),
+						SameVoxel(C, Case.Without[Index]) ? 0 : 1));
+				}
 			}
 			AddInfo(FString::Printf(TEXT("%s LOD%d: %d voxels the tube changes on the CPU; on the GPU %d of them differ (%d in density by more than 2, %d in material, %d in metadata)"),
 				*Case.Name, LOD, Tube, Differ, DensityOver2, Material, Meta));
