@@ -363,7 +363,7 @@ struct FVoxelCaveEntranceFloorWidth
 
 	/** The stations read along the axis */
 	int32 Stations = 0;
-	/** The columns read (the grid columns the offsets fall in, each once a station) */
+	/** The columns read (the grid columns the offsets fall in, each once a site) */
 	int32 Columns = 0;
 	/** The columns an offset fell in that lie beside the tube at the station (outside its radius there): not read as floor */
 	int32 OutsideTube = 0;
@@ -371,6 +371,14 @@ struct FVoxelCaveEntranceFloorWidth
 	int32 ExcludedStep = INDEX_NONE;
 	/** Whether the excluded station is the middle of the segment before ExcludedStep (else the step itself) */
 	bool bExcludedMiddle = false;
+	/** Through the floor: whether the opening lies under the middle half a step past the last point (else under the last point) */
+	bool bArrivalAtMiddle = false;
+	/** Through the floor: whether the opening's column matched the rule's floor points at both axis points (the Z, then the last point, decided) */
+	bool bArrivalAmbiguous = false;
+	/** Through the floor: whether the opening's column matched none of the rule's floor points (the reach past the last point decided) */
+	bool bArrivalUnmatched = false;
+	/** The grid columns more than one station's offsets fell in (each read once, at the nearest station) */
+	int32 SharedColumns = 0;
 	/** The cuts measured from the round floor at each column */
 	FVoxelCaveEntranceFloorCuts Round;
 	/** The cuts measured from the centre floor */
@@ -561,8 +569,10 @@ public:
 	 * test. Stations: the middle of each segment of the axis and each point after the lifted mouth, every half step.
 	 *
 	 * The full width (the default): at each station the grid columns that the rule's three lines (the centre and half the
-	 * radius either side) and every voxel across inside the radius (offsets of a voxel times k, both sides) fall in, each
-	 * column read once. Everything is taken at the column actually read: its offset from the axis, and the tube's floor in
+	 * radius either side) and every voxel across inside the radius (offsets of a voxel times k, both sides) fall in. Each
+	 * column is read once a site, at the station nearest it along the axis of those whose offsets fall in it and whose radius
+	 * reaches it (a tie to the station farther back): two stations lie under a voxel apart horizontally, so one hole is not
+	 * counted both at the join and before it. Everything is taken at the column actually read: its offset from the axis, and the tube's floor in
 	 * it, the lowest point of the vertical column that the carve removes (VoxelCaveEntranceCarve: a capsule of the radius
 	 * about each segment), which on a descending axis lies R / cos(descent) under the axis at the centre, deeper than the
 	 * circle across the axis; the floor a walker meets in that column, so a drop is right at any descent angle. A column
@@ -580,15 +590,20 @@ public:
 	 * The arrival, from which the distance back is measured along the axis, is placed where the tunnel opens: at a centre
 	 * arrival the last point (the step standing in the cave); through the floor, the axis point over the opening (the opening
 	 * is a voxel about R + V/2 under the axis), which is the last point where the rule arrived at the step and the middle of
-	 * the segment it would have walked next, half a step past the last point, where it arrived at that middle (picked by the
-	 * opening's horizontal reach past the last point). The arrival's own station is not read: through the floor it is the
+	 * the segment it would have walked next, half a step past the last point, where it arrived at that middle. Which is read
+	 * from the opening's voxel: its grid X and Y are those of the voxel nearest one of the rule's floor points
+	 * (ProbeTubeFloor: the centre line and half the radius either side) at its axis point, compared at both (the next
+	 * segment's direction carried on from the turn between the last two, at the settings' descent); where both match, the
+	 * opening's Z (the first voxel down the column the end's tube leaves), then the last point; where neither matches, the
+	 * opening's reach past the last point against a quarter step, and bArrivalUnmatched is set. The arrival's own station
+	 * is not read, nor the opening's own column wherever it falls: through the floor it is the
 	 * opening the rule arrived through (whose column the rule holds within the drop, joined to the tube by OpensIntoTube);
 	 * at a centre arrival the step stands in the cave, whose floor the rule reads in the step's column alone
 	 * (CaveFloorWithinDrop) and which may lie under the tube's about it. A through-floor arrival at the middle has no station
 	 * of its own; its last point, half a step back, is read. Every station lies a whole number of half steps back from the
 	 * arrival, and a cut is at the join where its station is under JoinDistance back (the boundary a quarter step under it).
 	 *
-	 * Reads only the context's grid origin, voxel size, width and drop.
+	 * Reads only the context's grid origin, voxel size, width, drop, descent and bProbeTubeSides.
 	 *
 	 * @param Context The context the site's cell was computed from
 	 * @param Site A site of either kind
