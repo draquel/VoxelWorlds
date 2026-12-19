@@ -851,4 +851,160 @@ bool FVoxelCaveEntranceFloorWidthTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Cave entrances: the walk's two measures (G425, G426).
+//
+// - Generation.CaveEntrances.Floor.MiddleArrival: at an arrival through the floor half a step past the last point (the
+//   walk's probe at the middle of the segment it would have walked next), the drop is measured from the lowest point the
+//   end cap's carve removes in the opening's column (the last two segments, a capsule of the radius: the truth by a march
+//   up the column every quarter unit), not from the axis less the radius there. Over the main window every such arrival's
+//   drop from the cap's bottom to the top face of the first solid voxel under its opening is within the settings' drop.
+//   On the first such arrivals with that drop at the bound (within 10 of the drop: the walk replays as it did at the
+//   default) and the rest of their tube's floor well within it (no opening ProbeFloor reads, or its deepest drop and a
+//   voxel under the lowered ArrivalDrop - 30), the heading is walked again with the floor ArrivalDrop + 30 under the cap's bottom (the drop set
+//   30 under the measured one): refused through the floor (NoFloor, the refusal CaveDrop: an opening onto a cave over a
+//   greater drop); and with it ArrivalDrop - 10 under (the drop set 10 over): it arrives at the same voxel.
+// ---------------------------------------------------------------------------
+
+namespace VoxelCaveEntranceMeasureTestUtil
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+
+	/**
+	 * The lowest point of a vertical column that the end cap's carve removes: the column marched up every quarter unit
+	 * from under the tube, against the radius about each of the axis's last two segments
+	 * @param Points The axis, of two points or more
+	 * @param Column The column's X and Y
+	 * @param R The tube's radius
+	 * @param OutZ The lowest point
+	 * @return Whether the column meets the end's tube
+	 */
+	bool CapBottom(const TArray<FVector>& Points, const FVector2D& Column, double R, double& OutZ)
+	{
+		bool bFound = false;
+		OutZ = TNumericLimits<double>::Max();
+		for (int32 Index = Points.Num() - 1, Segments = 0; Index >= 1 && Segments < 2; --Index, ++Segments)
+		{
+			const FVector& A = Points[Index - 1];
+			const FVector& B = Points[Index];
+			for (double Z = FMath::Min(A.Z, B.Z) - R - 1.0; Z <= FMath::Max(A.Z, B.Z) + R; Z += 0.25)
+			{
+				if (FMath::PointDistToSegment(FVector(Column.X, Column.Y, Z), A, B) <= R)
+				{
+					OutZ = FMath::Min(OutZ, Z);
+					bFound = true;
+					break;
+				}
+			}
+		}
+		return bFound;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceFloorMiddleArrivalTest,
+	"VoxelWorlds.Generation.CaveEntrances.Floor.MiddleArrival",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceFloorMiddleArrivalTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceMeasureTestUtil;
+	constexpr int32 MostCases = 4;
+	FFailures Failures(*this);
+	FHeldWorld World = MakeEntranceWorld();
+	const FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+	const TArray<FCellRef> Cells = MainWindowCells(*this, Context);
+	const double R = 0.5 * Context.Settings.Width;
+	const double V = Context.VoxelSize;
+	const double Drop = Context.Settings.ArrivalDrop;
+	const auto Solid = [&Context](const FIntVector& Index)
+	{
+		return IsSolidAt(Context, VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Index), true);
+	};
+
+	int32 Middles = 0;
+	int32 OverDrop = 0;
+	int32 Cases = 0;
+	double Deepest = 0.0;
+	FString DeepestAt;
+	for (const FCellRef& Cell : Cells)
+	{
+		if (!Cell->bHasSite || !Cell->Site.bThroughFloor || Cell->Site.Points.Num() < 2)
+		{
+			continue;
+		}
+		const FVoxelCaveEntranceSite& Site = Cell->Site;
+		const FVoxelCaveEntranceFloorWidth Width = FVoxelCaveEntrances::ProbeFloorWidth(Context, Site, Solid, 0.0f, true);
+		if (!Width.bArrivalAtMiddle || Width.bArrivalAmbiguous || Width.bArrivalUnmatched)
+		{
+			continue;
+		}
+		++Middles;
+		const FString Name = FString::Printf(TEXT("cell (%d, %d) candidate %d heading %d"), Site.Cell.X, Site.Cell.Y, Site.Candidate, Site.Heading);
+
+		// The drop from the cap's bottom in the opening's column to the top face of the first solid voxel under the opening
+		const FIntVector Opening = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Site.Arrival);
+		const FVector OpeningPoint = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, Opening);
+		double Bottom = 0.0;
+		if (!CapBottom(Site.Points, FVector2D(OpeningPoint.X, OpeningPoint.Y), R, Bottom))
+		{
+			Failures.Add(FString::Printf(TEXT("%s: the opening's column misses the end's tube"), *Name));
+			continue;
+		}
+		double Top = 0.0;
+		bool bFound = false;
+		for (FIntVector Below = Opening - FIntVector(0, 0, 1); Below.Z > Opening.Z - 40; --Below.Z)
+		{
+			if (Solid(Below))
+			{
+				Top = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, Below).Z + 0.5 * V;
+				bFound = true;
+				break;
+			}
+		}
+		if (!bFound)
+		{
+			Failures.Add(FString::Printf(TEXT("%s: no solid voxel within 40 under the opening %s"), *Name, *Opening.ToString()));
+			continue;
+		}
+		const double Measured = Bottom - Top;
+		if (Measured > Deepest)
+		{
+			Deepest = Measured;
+			DeepestAt = Name;
+		}
+		if (Measured > Drop)
+		{
+			++OverDrop;
+			Failures.Add(FString::Printf(TEXT("%s: the cave's floor lies %.1f under the cap's bottom, over the drop %.0f"), *Name, Measured, Drop));
+		}
+
+		// The cases: a drop at the bound, the rest of the tube's floor well within the lowered drop
+		const float RestDeepest = FVoxelCaveEntrances::ProbeFloor(Context, Site, 0.0f).DeepestDrop;
+		if (Cases >= MostCases || Measured < Drop - 10.0 || Measured > Drop || (RestDeepest > 0.0f && RestDeepest + V >= Measured - 30.0))
+		{
+			continue;
+		}
+		++Cases;
+		FVoxelCaveEntranceContext Lowered = Context;
+		Lowered.Settings.ArrivalDrop = static_cast<float>(Measured - 30.0);
+		FVoxelCaveEntranceSite Walked;
+		EVoxelCaveEntranceFloorRefusal Refusal = EVoxelCaveEntranceFloorRefusal::None;
+		const EReject Deep = FVoxelCaveEntrances::WalkCandidate(Lowered, Site.Cell, Site.Candidate, Site.Heading, Walked, &Refusal);
+		Failures.Expect(Deep == EReject::NoFloor && Refusal == EVoxelCaveEntranceFloorRefusal::CaveDrop,
+			FString::Printf(TEXT("%s: the floor %.1f under the cap's bottom with the drop %.1f: %s, refusal %d (refused, CaveDrop, wanted)"), *Name, Measured,
+				Lowered.Settings.ArrivalDrop, RejectName(Deep), static_cast<int32>(Refusal)));
+		FVoxelCaveEntranceContext Raised = Context;
+		Raised.Settings.ArrivalDrop = static_cast<float>(Measured + 10.0);
+		const EReject Within = FVoxelCaveEntrances::WalkCandidate(Raised, Site.Cell, Site.Candidate, Site.Heading, Walked);
+		Failures.Expect(Within == EReject::None && Walked.Arrival.Equals(Site.Arrival, 0.01),
+			FString::Printf(TEXT("%s: the floor %.1f under the cap's bottom with the drop %.1f: %s at %s (arrives at %s wanted)"), *Name, Measured,
+				Raised.Settings.ArrivalDrop, RejectName(Within), *Walked.Arrival.ToString(), *Site.Arrival.ToString()));
+	}
+	AddInfo(FString::Printf(TEXT("[EntranceMiddleArrival] middle_arrivals=%d over_drop=%d deepest=%.1f (%s) cases=%d"), Middles, OverDrop, Deepest, *DeepestAt, Cases));
+	TestTrue(TEXT("the window has arrivals at the middle"), Middles > 0);
+	TestTrue(TEXT("a middle arrival at the bound is walked again"), Cases > 0);
+	TestEqual(TEXT("failures of a middle arrival's drop"), Failures.Count, 0);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

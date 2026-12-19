@@ -295,6 +295,45 @@ namespace VoxelCaveEntrancesPrivate
 				}
 				return VoxelCaveEntranceCarve::LeavesAir(static_cast<float>(FMath::Sqrt(Nearest) - Radius), VoxelSize);
 			}
+
+			/**
+			 * The lowest point of a vertical column that the carve about the segments removes (the ray not counted): the
+			 * column meets each segment's capsule of the radius in one interval of Z, found by bisection from the column's
+			 * nearest approach down; the lowest over the segments. Past a tunnel's end (MakeTubeEnd) it is the end cap's bottom.
+			 * @param X The column's world X
+			 * @param Y The column's world Y
+			 * @param OutZ Set to the lowest point where the column meets the tube
+			 * @return Whether the column meets the tube
+			 */
+			bool LowestIn(double X, double Y, double& OutZ) const
+			{
+				const FVector2D Column(X, Y);
+				bool bFound = false;
+				for (int32 Index = 0; Index < Segments; ++Index)
+				{
+					const FVector& A = SegmentA[Index];
+					const FVector& B = SegmentB[Index];
+					const FVector2D AB(B.X - A.X, B.Y - A.Y);
+					const double Length2 = AB.SizeSquared();
+					const double T = Length2 > 1.0e-6 ? FMath::Clamp(FVector2D::DotProduct(Column - FVector2D(A.X, A.Y), AB) / Length2, 0.0, 1.0) : 0.0;
+					const FVector Nearest = A + (B - A) * T;
+					if (FVector2D::Distance(Column, FVector2D(Nearest.X, Nearest.Y)) > Radius)
+					{
+						continue;
+					}
+					// Inside at the nearest approach's height, outside a radius under the segment's lower end
+					double Inside = Nearest.Z;
+					double Outside = FMath::Min(A.Z, B.Z) - Radius - 1.0;
+					for (int32 Step = 0; Step < 40; ++Step)
+					{
+						const double Mid = 0.5 * (Inside + Outside);
+						(FMath::PointDistToSegment(FVector(X, Y, Mid), A, B) <= Radius ? Inside : Outside) = Mid;
+					}
+					OutZ = bFound ? FMath::Min(OutZ, Inside) : Inside;
+					bFound = true;
+				}
+				return bFound;
+			}
 		};
 
 		/**
@@ -363,9 +402,14 @@ namespace VoxelCaveEntrancesPrivate
 		 * @param OutArrival Set to the opening's voxel, and OutArrivalHeight to its column's generated height, where the
 		 *        verdict is Arrive (the first opening onto a cave: the centre, then the side to the left, then the right)
 		 * @param OutRefusal Set to the refusal's kind where the verdict is Refuse
+		 * @param bDropFromCap Where set (the arrival half a step past a tunnel's end, its tube MakeTubeEnd's), each opening's
+		 *        drop is measured from the lowest point the tube's carve removes in the opening's grid column, the end cap's
+		 *        bottom (FTubeNear::LowestIn; G425), not from the floor point, which lies under it (by about 50 on the
+		 *        centre line at the default descent, more in a grid column off the line). The floor point still picks the opening's voxel. Elsewhere the drop is measured from the floor point
+		 * @return Arrive, Refuse or Pass
 		 */
 		EFloorVerdict ProbeTubeFloor(const FVector& Axis, const FVector& Along, const FTubeNear& Tube, FVector& OutArrival, double& OutArrivalHeight,
-			EVoxelCaveEntranceFloorRefusal& OutRefusal) const
+			EVoxelCaveEntranceFloorRefusal& OutRefusal, bool bDropFromCap = false) const
 		{
 			const FVector Across = FVector(-Along.Y, Along.X, 0.0).GetSafeNormal();
 			const int32 Columns = Context.bProbeTubeSides ? 3 : 1;
@@ -386,7 +430,13 @@ namespace VoxelCaveEntrancesPrivate
 				}
 				// An opening: its kind, then the drop from the floor to the first solid voxel under the opening's own
 				const bool bCave = IsSolid(UnderPoint, false, Surface);
-				if (!FloorWithinDrop(Floor.Z, Under - FIntVector(0, 0, 1), Surface))
+				double DropFrom = Floor.Z;
+				double CapBottom = 0.0;
+				if (bDropFromCap && Tube.LowestIn(UnderPoint.X, UnderPoint.Y, CapBottom))
+				{
+					DropFrom = CapBottom;
+				}
+				if (!FloorWithinDrop(DropFrom, Under - FIntVector(0, 0, 1), Surface))
 				{
 					OutRefusal = bCave ? EVoxelCaveEntranceFloorRefusal::CaveDrop : EVoxelCaveEntranceFloorRefusal::OpenDrop;
 					return EFloorVerdict::Refuse;
@@ -501,10 +551,12 @@ namespace VoxelCaveEntrancesPrivate
 		 * @param Along The axis's direction there
 		 * @param OutArrival Set to the opening's voxel where the verdict is Arrive, and OutArrivalHeight to its column's height
 		 * @param OutRefusal Set to the refusal's kind where the verdict is Refuse
+		 * @param bAtMiddle Whether the axis point is the middle half a step past the last point: there the tube is the end
+		 *        cap's, and the probe there measures each opening's drop from the cap's bottom in its column (G425)
 		 * @return Arrive, Refuse, or Pass where the tunnel does not arrive there
 		 */
 		EFloorVerdict ArriveAtEnd(const TArray<FVector>& Points, const FVector& Axis, const FVector& Along, FVector& OutArrival, double& OutArrivalHeight,
-			EVoxelCaveEntranceFloorRefusal& OutRefusal) const
+			EVoxelCaveEntranceFloorRefusal& OutRefusal, bool bAtMiddle) const
 		{
 			if (EndRefuses(Points, OutRefusal))
 			{
@@ -513,7 +565,7 @@ namespace VoxelCaveEntrancesPrivate
 			const FTubeNear Tube = MakeTubeEnd(Points);
 			FVector Opening;
 			double OpeningHeight = 0.0;
-			const EFloorVerdict Verdict = ProbeTubeFloor(Axis, Along, Tube, Opening, OpeningHeight, OutRefusal);
+			const EFloorVerdict Verdict = ProbeTubeFloor(Axis, Along, Tube, Opening, OpeningHeight, OutRefusal, bAtMiddle);
 			if (Verdict != EFloorVerdict::Arrive)
 			{
 				return Verdict;
@@ -655,7 +707,7 @@ namespace VoxelCaveEntrancesPrivate
 					if (Middle == EFloorVerdict::Arrive)
 					{
 						// The tunnel would end at the step before: the opening read again with the tube it ends with
-						const EFloorVerdict AtEnd = ArriveAtEnd(Points, (Previous + Position) * 0.5, Along, Opening, OpeningHeight, Refusal);
+						const EFloorVerdict AtEnd = ArriveAtEnd(Points, (Previous + Position) * 0.5, Along, Opening, OpeningHeight, Refusal, true);
 						if (AtEnd == EFloorVerdict::Refuse)
 						{
 							return Refuse();
@@ -728,7 +780,7 @@ namespace VoxelCaveEntrancesPrivate
 				if (AtStep == EFloorVerdict::Arrive)
 				{
 					// The tunnel would end at the step: the opening read again with the tube it ends with
-					const EFloorVerdict AtEnd = ArriveAtEnd(Points, Position, Along, Opening, OpeningHeight, Refusal);
+					const EFloorVerdict AtEnd = ArriveAtEnd(Points, Position, Along, Opening, OpeningHeight, Refusal, false);
 					if (AtEnd == EFloorVerdict::Refuse)
 					{
 						return Refuse();
