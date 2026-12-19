@@ -83,7 +83,7 @@ without running them:
 | `VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity` | GPU generation (the steep-face density: the density shader's neighbour heights and slope divisor against the CPU's) | yes |
 | `VoxelWorlds.Generation.GPUvsCPURelief3DParity` | GPU generation (the 3D relief: the density shader's relief field, its gradient, the keep table and the two depths against the CPU's, on nine cases: the plain relief, the region mask, a zone and a line, a valley, a lake, caves under water, the same with the slope weight, the island, the shaped field) | yes |
 | `VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity` | GPU generation (relief per region: the fine bake, the erosion field's terms, the shape curve and its weight, a biome's erosion range in the density shader against the CPU's, on 20 cases, a planet's that ignores them among them, and six of VoxelDemo's terrain with every setting off, whose lines are the base's) | yes |
-| `VoxelWorlds.Generation.GPUvsCPURavineParity` | GPU generation (the ravines' cut in the density shader's variant with ravines against the CPU's, on ten ravine cases: a floor, a wall, a head in its taper, an end, a tile's border, a valley's side, the island, the 3D relief, relief per region, far from the origin; since T4c a wall's material with three biome layers, `wall_layers`; and six of VoxelDemo's terrain without ravines, whose lines are `GPUvsCPUTerrainRegionsParity`'s) | yes |
+| `VoxelWorlds.Generation.GPUvsCPURavineParity` | GPU generation (the ravines' cut in the density shader's variant with ravines against the CPU's, on ten ravine cases: a floor, a wall, a head in its taper, an end, a tile's border, a valley's side, the island, the 3D relief, relief per region, far from the origin; since T4c a wall's material with three biome layers, `wall_layers`; and six of VoxelDemo's terrain without ravines, whose lines are `GPUvsCPUTerrainRegionsParity`'s). A voxel whose densities differ by exactly one step at a tie is left out of the 32 the hold allows (D235): a tie is a voxel whose CPU density before rounding, rebuilt from `FVoxelColumnHeights::Build` and trusted only where the rebuild gives the CPU's bytes at every voxel of the case, lies within 0.001 of the byte's step, with material, biome and metadata equal; the info line says how many. On the turned gradient table the `regions` case's floor lies one float step (1.4e-5 uu) under a byte's step, flat to the bit (of the case's 88 ravines' floors the only one within 0.001), and 52 of its 53 differing voxels lie within 0.00044 of the step: 53 differing, 52 ties, 1 counted | yes |
 | `VoxelWorlds.Generation.GPUvsCPURavineBrookParity` | GPU generation (a brook the hydrology lays down a ravine's wall and onto its floor, its bed among the chunk's lines and its body among its water levels, in the density shader's variant with ravines against the CPU's: a chunk across the wall and one on the floor, at LOD 0/1/2) | yes |
 | `VoxelWorlds.Generation.GPUvsCPUCaveEntranceParity` | GPU generation (the cave entrances' tube in the density shader's variant with entrances against the CPU's: a mouth, a joint, an arrival, the two sides of a chunk's face, the wall material, a chunk under a water level, the 3D relief, a ravine, far from the origin; and six of VoxelDemo's terrain without a store, whose lines are `GPUvsCPURavineParity`'s) | yes |
 | `VoxelWorlds.Rendering.Crossfade.SwapReachesProxy` | a scene proxy | yes |
@@ -151,10 +151,13 @@ GPU against the CPU:
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's T5c `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` in the parent repository
-   (483 lines: T5b's 465 unchanged and T5c's 18, six cases at three LODs: `GPUvsCPUCavesParity`'s "Caves five layers",
+   variety plan's D235 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-18_d235.txt` in the parent repository
+   (486 lines: T5e's 483 with the 27 lines of the nine cases that reach the ridged sum's turned gradient table moved, and
+   `GPUvsCPUTerrainRegionsParity`'s `ridged_world` case at three LODs added; T5e's record,
+   `gpu_parity_lines_2026-12-17_t5e.txt`, moved the cave entrance cases' 33 lines). T5c's record,
+   `gpu_parity_lines_2026-12-15_t5c.txt`, had 483 lines: T5b's 465 unchanged and T5c's 18, six cases at three LODs: `GPUvsCPUCavesParity`'s "Caves five layers",
    "Caves overrides deepen", "Caves deepen under the sea" and "Caves floor", `GPUvsCPUSphericalParity`'s "Planet
-   overrides deepen" and `GPUvsCPUCaveEntranceParity`'s "Entrances floor"). T5b's record,
+   overrides deepen" and `GPUvsCPUCaveEntranceParity`'s "Entrances floor". T5b's record,
    `gpu_parity_lines_2026-12-15_t5b.txt`, had 465 lines: T4c's 417 unchanged and `GPUvsCPUCaveEntranceParity`'s 48, 16
    cases at three LODs. T4c's record,
    `gpu_parity_lines_2026-12-14_t4c.txt`, had 417 lines: T3's 360, `GPUvsCPURavineParity`'s 51, 17 cases at three LODs, which today give one result per case,
@@ -312,6 +315,15 @@ height's terms, the bounds, the copies of the height agreeing, a planet ignoring
 `VoxelWorlds.Biome.CurveBake.*` (the 32- and 256-sample bakes and their lookup) and `VoxelWorlds.Biome.ErosionRange.*`
 (the blend's erosion gate, off with the field off, and the climate query agreeing with generation); the extra digest's
 case `regions` (`VoxelWorlds.Generation.DigestExtra`) holds its chunks.
+
+The ridged sum's turned gradient table (the terrain variety plan's D235, G378; `NOISE_LIBRARY.md`, "Creases") is tested
+headless by `VoxelWorlds.Noise.RidgedCreases.Table` (the turned rows' length and angle to the simplex's edges),
+`VoxelWorlds.Noise.RidgedCreases.Octave` (one octave's zero contour traced and its straight runs measured in every
+direction, on both tables), `VoxelWorlds.Noise.RidgedCreases.Profile` (the T3 candidate's two crease lines crossed with
+its noise, kinked on the classic table and smooth on the turned), `VoxelWorlds.Generation.RidgedNoise.Heightmap` (which
+table each heightmap sum reads, bit for bit) and `VoxelWorlds.Generation.RidgedNoise.Fingerprint` (the `RidgedNoise=2`
+term against `FVoxelWorldModeFactory::ReachesRidgedNoise`, the old string refused); on the GPU by
+`GPUvsCPUClimateShapingParity`'s plane and `GPUvsCPUTerrainRegionsParity`'s `ridged_world` and ridged cases.
 
 The readers of the 3D relief (the terrain variety plan's T2b) are tested headless: `VoxelWorlds.Generation.Relief3D.Top.*`
 (the relief's top against generated chunks; `VoxelWorlds.Generation.Relief3D.Top.InsideItsCell`: the top never lies

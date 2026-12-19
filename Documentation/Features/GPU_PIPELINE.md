@@ -96,7 +96,8 @@ the CPU). Per voxel, in the CPU generator's order:
    chunk's erosion origin plus the column's offset, equalised with `ErosionEqualize`) and the erosion's three tables
    there (`GpuCurveTableEval`, `FVoxelCurveBake::Eval`'s arithmetic), the terrain noise in the forms the ridge weight
    needs (the world's form and the ridged one, in one `[loop]` with one call site of the noise, so FXC inlines one
-   copy; with the field off the loop runs the world's form alone), the blend, then with `NoiseShapeEnabled` the shape
+   copy; with the field off the loop runs the world's form alone; form 0 passes the uploaded `NoiseRidged`, form 1
+   `VOXELGEN_RIDGED_TURNED`), the blend, then with `NoiseShapeEnabled` the shape
    curve weighted by the erosion's shape weight (1 without the field), and the height with the erosion's scale
    multiplier. It returns the erosion with the continentalness (`OutErosion`), which the biome blend's erosion gate
    reads.
@@ -115,6 +116,15 @@ the CPU). Per voxel, in the CPU generator's order:
      `ContinentalnessCurveSamples` is 32 for the 32-sample bake (the shader reads the two 32-float arrays, as before) and
      256 with the fine bake (`GpuContinentalnessCurves` reads the first two tables behind one `[branch]`; its index and
      lerps unchanged).
+   - **The ridged mode** (D235, G378). The terrain's `NoiseRidged` is a mode of three values, the
+     `VOXELGEN_RIDGED_*` constants (`VoxelGenerationShared.ush`): 0 the plain sum, 1 the ridged sum on the classic
+     gradient table (a ridged planet), 2 the ridged sum on the turned table (a ridged heightmap world; the upload in
+     `VoxelGPUNoiseGenerator.cpp` reads `FVoxelNoise::HeightmapGradients`, the CPU's rule). `NoiseFBM3DRidged`
+     (`VoxelNoise.ush`) passes a table base down the one Simplex: the noise shader's table `NoiseGrad3` has 24 rows,
+     the classic twelve (`VOXELGEN_SIMPLEX_GRAD3_ROWS`) then the turned twelve (`VOXELGEN_SIMPLEX_GRAD3_TURNED_ROWS`),
+     and mode 2 reads from row 12, modes 0 and 1 from row 0, so the classic path keeps its bits. No noise origin moved
+     and no origin slot was added; the planet branch and the plain variant pass the uploaded mode as before
+     (`NOISE_LIBRARY.md`, "Creases").
    - **The origin slot.** The erosion field's origin is added to `NoiseOrigins` last, and only with the field on
      (`BuildNoiseOrigins`), so every other field's slot is where it is without it.
    - **The variant.** The region terms are a permutation of the density shader, `FGenerateVoxelDensityCS::FTerrainRegions`

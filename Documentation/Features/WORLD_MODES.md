@@ -1185,7 +1185,8 @@ three off generates the bits it did.
      with the field off).
   3. N0, the terrain noise as the world configures it, and N1, the same noise with the ridged flag forced on: N is N0
      where Ridge is 0 or less, N1 where it is 1 or more, else N0 + Ridge (N1 - N0); only the forms needed are
-     evaluated.
+     evaluated. On Simplex N1 reads the turned gradient table (`NOISE_LIBRARY.md`, "Creases"; D235), as N0 does when
+     the world itself is ridged; a plain N0 reads the classic table.
   4. With the shape curve on, N + Weight (Shape(N) - N) (`ApplyNoiseShape`; skipped where Weight is 0 or less).
   5. SeaLevel + (BaseHeight + Offset) + N ((HeightScale x ContScale) x EroScale); with the field off the last
      multiplication is not made.
@@ -1215,14 +1216,24 @@ three off generates the bits it did.
   every world kind.
 - **Saves.** The fingerprint gains `TerrainRegions=1:<hash>` (`UVoxelBiomeConfiguration::DescribeTerrainRegions`: the
   fine bake on every world; the field's settings and its three tables' hash, and the shape table's hash, on a heightmap
-  world only, so turning them on for a planet refuses no save). `GenerationVersion` does not move.
+  world only, so turning them on for a planet refuses no save). `GenerationVersion` does not move. A heightmap world
+  that reaches the ridged form on Simplex (its terrain noise ridged, or its erosion field on with a ridge curve over
+  0 somewhere: `FVoxelWorldModeFactory::ReachesRidgedNoise`, `UVoxelBiomeConfiguration::ErosionReachesRidgedForm`) also
+  gains `RidgedNoise=2`, right after the regions term, since the turned gradient table gives it other voxels (D235); a
+  planet, a plain world, a ridged world on another noise type and a ridge curve of 0 have no term, and their saves load
+  as before.
 - **Tuning.** A shape curve's step is in the hill noise's units, so its height in metres follows the local height scale
   (continentalness's and the erosion's multipliers): on the plan's candidate world one curve gave 26 m cliffs where
   continentalness was high and 5 m benches where it was low. The candidate's final curve, twenty levels 0.1 of the noise
   apart with risers 0.03 wide, gave steps of 7 to 13 m; its values are in the plan's section 9 (T3) and the shots in
   `Documentation/TerrainVariety/` (`t3_*`).
-- **Known.** Where the ridge weight is over 0 the ridged form's straight creases along the noise's lattice lines show
-  (G378; older than T3, made reachable in every rugged region by the default ridge curve). The cost against the plan's
+- **Known.** Since D235 the two forms are two different fields on a Simplex world (the plain form on the classic
+  gradient table, the ridged on the turned), so where the ridge weight is between 0 and 1 the blend lays one over the
+  other rather than reshaping one field. On the plan's candidate at its blend band's site the height's standard
+  deviation over a 50 m square fell from 651.2 to 543.7 uu (0.835 of before), and over a 2 km grid rose from 3433.6 to
+  3812.8 uu (1.110); the shots show no seam and no second relief over the gentle ground, and the user accepted the
+  look (the plan's section 9, D235's result). The ridged form's long straight creases (G378) are gone; short straight
+  crests of tens of metres that end in bends stay (`NOISE_LIBRARY.md`, "Creases"; G446). The cost against the plan's
   budget is G377: about 0.2 ms more a chunk on the CPU with the field on, +20 % of the cheapest chunk (the heightmap
   alone) and, by arithmetic, 1 to 4 % of a full one.
 

@@ -64,8 +64,12 @@ least 1 unless `Persistence` is negative, the guard's only case (`VoxelWorlds.No
 `bRidged` turns the zero crossings of every octave into crests. With a world's terrain parameters it gives mountain
 ranges with sharp ridges and wide valleys; the continentalness height-scale curve keeps them to the interior.
 - **CPU:** `FVoxelNoise::RidgedOctave` and `FinishFBM`, in both `FBM3D` forms and in `ReferenceFBM3D`.
-- **GPU:** `NoiseFBM3DRidged`, called with `NoiseRidged` at the terrain's three calls (the plane, the default branch
-  and the planet).
+- **GPU:** `NoiseFBM3DRidged`, called at the terrain's three calls (the region variant's form loop, the plain variant
+  and the planet). Its last argument is a ridged mode, not a flag: `VOXELGEN_RIDGED_OFF` (0) the plain sum,
+  `VOXELGEN_RIDGED_CLASSIC` (1) the ridged sum on the classic gradient table, `VOXELGEN_RIDGED_TURNED` (2) the ridged
+  sum on the turned table (below, "Creases"). The terrain's `NoiseRidged` is the mode the CPU uploads: 0 for a world
+  that is not ridged, 1 for a ridged planet, 2 for a ridged heightmap world (only Simplex reads a table, so on another
+  noise type 2 gives the sum 1 gives).
 - Every other field (caves, ores, climate, continentalness) builds its own parameters and calls `NoiseFBM3D`, which is
   the ridged form with ridging off, so ridging reaches only the terrain.
 - It is a flag, not an `EVoxelNoiseType`. A new type would have split on the cube lattice and then sampled as Simplex.
@@ -77,13 +81,51 @@ ranges with sharp ridges and wide valleys; the continentalness height-scale curv
 - **Per region.** With the biome configuration's erosion field (`WORLD_MODES.md`, "Relief per region") the height
   reads the terrain noise in both forms, the world's and the ridged one, and blends them by the erosion's ridge weight,
   so a world that is not ridged has ridged ground where the field is high (the default ridge curve: from erosion 0.7
-  up). The ridged form is the terrain's own parameters with `bRidged` forced on (`FInfinitePlaneWorldMode`, the shader's
-  `GpuHeightmapHeightAt` with `NoiseRidged` 1), so the two forms sample the same points.
-- **Creases (G378).** The heightmap samples the noise on the plane z = 0, a lattice plane at every octave. On lattice
-  lines in it the Simplex value is 0 over long runs, and the ridged octave turns such a line into a straight crease: a
-  kink in the slope with no step in the height, on the CPU and the GPU alike. It has been so since the ridged form came;
-  the region blend makes it reachable on any heightmap world with the field. Whether to change it is D235 (the terrain
-  variety plan's section 5).
+  up). The ridged form is the terrain's own parameters with `bRidged` forced on (`FInfinitePlaneWorldMode`; the
+  shader's `GpuHeightmapHeightAt` passes `VOXELGEN_RIDGED_TURNED` for it). It samples the same points as the world's
+  form, but on a Simplex world it reads the turned gradient table and the plain form the classic one, so the two forms
+  are two different fields, not two shapes of one: where the ridge weight is between 0 and 1 the blend lays them over
+  each other (`WORLD_MODES.md`, "Relief per region", "Known").
+- **Creases (G378, D235).** The cause: the heightmap samples the noise on the plane z = 0, and the classic twelve
+  gradients (the edge midpoints of a cube) are the normals of the simplex lattice's face planes (x - y = k, y - z = k,
+  x - z = k and their like). A corner whose gradient is its face's normal is 0 on the whole plane and changes sign
+  across it, so where every corner in the kernel's reach has such a gradient the noise is exactly 0 on a patch of the
+  plane. Any flat sample plane cuts those patches in straight segments, which also coincide between octaves, and the
+  ridged octave (1 - |n|)^2 turns each into a crease: a kink in the slope with no step in the height. Moving the sample
+  plane off the lattice (z = 0.25 was measured) only slides the lines a quarter of a lattice unit, and does not move the
+  family x - y = k at all, which contains the z axis.
+  - **The rule.** A heightmap world's ridged sum on Simplex reads a second table, `EVoxelSimplexGradients::Turned`:
+    the classic twelve, row by row, turned by one fixed rotation, the quaternion (w, x, y, z) = (-0.041592073,
+    0.848428654, 0.498931851, -0.171772894). The rows keep their length (the square root of 2), so the noise's spread
+    and the kernel's scale stay. `FVoxelNoise::HeightmapGradients` is the one rule (`Turned` where the parameters are
+    ridged, else `Classic`), read by `FInfinitePlaneWorldMode::SampleTerrainNoise2D` on the CPU and by the
+    `NoiseRidged` upload on the GPU (only the Simplex kernel reads it); the rows are defined once, `VOXELGEN_SIMPLEX_GRAD3_TURNED_ROWS` in
+    `Shaders/Shared/VoxelGenerationShared.ush`, which C++ includes too. The shader's one Simplex reads a table of 24
+    rows (`NoiseGrad3`, the classic twelve then the turned) at a base of 0 or 12. Every other field, the plain form
+    and every planet read the classic table, with the bits they had; the other noise types read no table and do not
+    move.
+  - **The rotation.** Picked by a seeded search as the rotation whose gradients stay furthest from orthogonal to all
+    seven edge directions of the simplex, with the six gradient axes' directions on a horizontal plane at least 20
+    degrees apart: the least |cos| of a turned gradient to an edge is 0.1295 (7.4 degrees off orthogonal; the classic
+    table's is 0) and the axes on the plane are at least 23.8 degrees apart. One octave's zero contour traced over 16
+    by 16 lattice units, in every direction: straight runs of 0.75 units or more, 6 and 11 on the classic table (two
+    seeds; longest 1.69 and 1.36 units), 0 and 0 on the turned (longest 0.55 and 0.58).
+  - **What stays.** Short straight pieces of up to about 0.6 lattice units, in the six directions of the turned axes:
+    within about 0.16 units of a lattice point only that corner is in the kernel's reach, and one corner's zero set is
+    a plane. The plain form has the same. A table of 64 directions measured the same floor (longest 0.55 and 0.58), so
+    a larger table buys nothing. In the world these show as crests of tens of metres that end in bends (on the terrain
+    variety plan's T3 candidate about 140 m and 170 m at the longest). Ridged Perlin, Cellular and Voronoi heightmap
+    worlds and ridged planets keep the classic table and were not examined for creases (G446).
+  - **Saves.** A world that reaches the turned table has other voxels, so its fingerprint gains `RidgedNoise=2`
+    (`WORLD_MODES.md`, "Saves"); `GenerationVersion` does not move.
+  - **Tests.** `VoxelWorlds.Noise.RidgedCreases.Table` pins the cause (no turned gradient near orthogonal to a simplex
+    edge; the rows' length); `.Octave` traces one octave's zero contour and measures its straight runs in every
+    direction on both tables; `.Profile` crosses the T3 candidate's two crease lines with its noise at every octave,
+    kinked on the classic table and smooth on the turned; `VoxelWorlds.Generation.RidgedNoise.Heightmap` checks which
+    table each heightmap sum reads, bit for bit; `.Fingerprint` checks the term against `ReachesRidgedNoise` and that
+    the old string is refused; `VoxelWorlds.Noise.Ridged` checks that the classic table named gives the default's bits.
+    GPU and CPU agree on both tables in `GPUvsCPUClimateShapingParity` and `GPUvsCPUTerrainRegionsParity` (its
+    `ridged_world` case).
 
 ## How it samples
 
@@ -130,7 +172,9 @@ within 2 steps on 99% of the voxels with materials, biomes and flags equal (`GPU
 Changing this noise changes every world's terrain, so it bumps a generation version (`DATA_STRUCTURES.md`, "Version
 fingerprints"): `PlanetGenerationVersion` 5 for the planet noise (D21, D22) and 6 for the continuous kernel (G43, D27);
 `GenerationVersion` 3 for MP4's move of the heightmap worlds onto it. Every save from before is refused and kept on
-disk.
+disk. A change that moves only some worlds takes a fingerprint term instead, present on those worlds alone: the
+turned table of the ridged sum (D235) is `RidgedNoise=2`, so a save of a world that never reaches the ridged form loads
+as before.
 
 ## Usage
 
