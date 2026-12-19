@@ -298,7 +298,10 @@ The readers at a ravine (the terrain variety plan's T4c) are tested headless by 
 (`Generation.Ravines.WallShift`: the share and the shift; `.WallMaterial`: a deep ravine's wall voxels read stone and its
 floor and a filled zone grass on the CPU, a chunk no piece reaches unchanged; `.WallMaterialQuery`: the surface
 query's material is the chunk's top voxel's over the ravine; `VoxelStreaming`'s `.WallMaterialReaders`: the far field's
-and the tree injector's too), the brooks (`Generation.Hydrology.Ravines.*`, `Generation.RiverProfile.Zones` and
+and the tree injector's too; `Generation.Ravines.ReaderCheck`: a network with the readers' check and one without give
+the same bits of the shift, and the shift is 0 wherever the check's predicate is false; `VoxelStreaming`'s
+`.ReaderCheckReaders`: the map's, the surface query's and the far field's readers give the same answers with the check
+on and off), the brooks (`Generation.Hydrology.Ravines.*`, `Generation.RiverProfile.Zones` and
 `.ZonedBanks`, `Core.WaterLevels.ReachSteep`, `Streaming.Hydrology.RavineSurvey`; `WATER_SYSTEM.md`, "Brooks at a
 ravine"), the POIs (`POI.Placement.Ravines`, in `VoxelWorldPOI`) and the swimmer at a steep stretch
 (`VoxelCharacter.Water.Steep.Rule`, `.Plane`). `Generation.Hydrology.Ravines.Reaches` takes about 22 s of the suite

@@ -894,11 +894,21 @@ its walls show the ground's layers (below).
     `FVoxelSurfaceQuery`'s `QuerySurfaceConditionsAt`, `QuerySurfaceMaterialMixAt`, `QueryMapSurfaceMaterial` and
     `SampleSurface`, and the readers that take their own depth, the far field (`FVoxelFarFieldSurface::Ravines`) and the
     tree injector, through `FVoxelSurfaceQuery::GetRavineNetwork` and `GetRavineLayerShiftVoxels`.
+  Before these point readers evaluate the natural height and the valleys' carve, they ask whether a ravine piece
+  reaches the point (`FVoxelValleyNetwork::RavineReachesAt`: a piece of the point's bucket with a weight over 0 there,
+  as the fold reads it; false without ravines and on a planet), and take 0 where none does (under the sea the check takes the tile's reach, built on first use, where the readers took
+  none before, with the same values): the same bits as the full
+  evaluation (`Generation.Ravines.ReaderCheck`, `Generation.Ravines.ReaderCheckReaders`). The console variable
+  `voxel.World.Valleys.RavineReaderCheck` (1; read when a world's valley network is made) at 0 evaluates both at every
+  point, for an A/B (G380).
   No ravine has a material or a setting of its own, and the drawn slope rock still applies to whatever material a face
   has. On the plan's T4 candidate, at the bend where T4b drew both walls soil-brown like the floor, the walls read grey
   rock from a little over their foot up, the same on the GPU and the CPU; the map draws the ravine greyer; far, in a
-  blurred frame, the wall is dark grey as near (the plan's section 9). Its cost in the readers is in the findings register
-  (G380).
+  blurred frame, the wall is dark grey as near (the plan's section 9). Its cost in the readers, with the check, on the
+  plan's `T4_B` against the same world without ravines: a map tile +8.9 % on a worker (5.865 ms against 5.385; 7.815
+  without the check) and a far field patch build +8.3 % (1.630 ms against 1.505; 1.745 without), within the plan's
+  nearest line of 15 %; the CPU and GPU density generators take their own column's shift, not the point readers'. The rest is in
+  the findings register (G380).
 - **Roads and trees.** Nothing of theirs changed: the road router reads the carved ground and goes round a ravine, or
   dips through a part shallow enough for a trail's step, and is kept off a ravine brook's footprint as off any river
   reach; trees stand on a floor's surface material, and a brook's clear width takes them off its banks there as
