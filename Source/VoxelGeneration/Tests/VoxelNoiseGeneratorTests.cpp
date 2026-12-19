@@ -3761,9 +3761,10 @@ namespace VoxelRavineParity
 
 	/**
 	 * How far from a byte's step a voxel's density may lie before rounding for a one-step GPU/CPU difference to count as a
-	 * tie, in density units. A floor column's height is the cancellation Carved + (Floor - Carved), which rounds to a float
-	 * step of the cut's magnitude: about 2.4e-4 uu at a cut of 7,000 uu, about 4e-4 of a byte at the density's 1.7 bytes per
-	 * uu (V = 75). On the regions case's floor the differing voxels lay within 0.00044 of the step (D235, G378).
+	 * tie, in density units. A floor column's height is the cancellation Carved + (Floor - Carved), which rounds by up to
+	 * half a float step of the cut's magnitude: about 2.4e-4 uu at a cut of 7,000 uu, about 4e-4 of a byte at the
+	 * density's 1.7 bytes per uu (V = 75). On the regions case's floor the differing voxels lay within 0.00044 of the step
+	 * (D235, G378).
 	 */
 	static constexpr float TieDistance = 0.001f;
 
@@ -3772,10 +3773,12 @@ namespace VoxelRavineParity
 	 * the generator reads (FVoxelColumnHeights::Build) with the operations of its voxel loop and of
 	 * FInfinitePlaneWorldMode::SignedDistanceToDensity, without the truncation. Trusted only where it reproduces the
 	 * generator: the rebuilt bytes must equal the CPU's bytes at every voxel, so a chunk the rebuild cannot follow (the
-	 * 3D relief's band, a cave, a tube, a post-pass) is not rebuilt.
+	 * 3D relief's band, a cave, a tube, a post-pass) is not rebuilt. The value is kept before the clamp to the density's
+	 * range, so a voxel deep in the ground or high in the air lies far from a byte's step and is never a tie; the bytes
+	 * are clamped as the generator clamps them.
 	 * @param Request The chunk's request (a heightmap world mode)
 	 * @param CPU The CPU generator's voxels for the request, at the LOD compared
-	 * @param OutValues The value before rounding per voxel (valid when true is returned)
+	 * @param OutValues The value before the clamp and the rounding per voxel (valid when true is returned)
 	 * @param OutReproduced How many voxels' rebuilt byte equals the CPU's
 	 * @return Whether the rebuild reproduces the CPU's bytes at every voxel
 	 */
@@ -3822,8 +3825,8 @@ namespace VoxelRavineParity
 					{
 						SignedDistance = SignedDistance / Columns.SlopeDivisors[Column];
 					}
-					// SignedDistanceToDensity before its truncation
-					const float Value = (FMath::Clamp(SignedDistance / VoxelSize, -1.0f, 1.0f) + 1.0f) * 127.5f;
+					// SignedDistanceToDensity before its clamp and its truncation: the clamp is applied to the byte below
+					const float Value = (SignedDistance / VoxelSize + 1.0f) * 127.5f;
 					OutValues[Index] = Value;
 					OutReproduced += static_cast<uint8>(FMath::Clamp(Value, 0.0f, 255.0f)) == CPU[Index].Density ? 1 : 0;
 				}
@@ -3836,8 +3839,11 @@ namespace VoxelRavineParity
 	 * The voxels of a chunk whose GPU and CPU densities are a tie on a byte's step: they differ by exactly one step, the
 	 * CPU's density before rounding (RebuildDensityBeforeRounding) lies within TieDistance of the value at which the
 	 * truncation changes between the two bytes, and the two sides agree on the material, the biome and the metadata.
-	 * @param Values The CPU's values before rounding
-	 * @param CPU, GPU The two sides' voxels
+	 * The tie is judged on the CPU's value alone: where a site's floor lies on a byte's step, a GPU offset of that floor
+	 * under half a byte shows only as ties; the other ravine cases, whose floors lie off the steps, still count it.
+	 * @param Values The CPU's values before the clamp and the rounding
+	 * @param CPU The CPU generator's voxels
+	 * @param GPU The GPU generator's voxels
 	 * @return How many voxels are ties
 	 */
 	static int32 CountTies(const TArray<float>& Values, const TArray<FVoxelData>& CPU, const TArray<FVoxelData>& GPU)
@@ -3883,8 +3889,10 @@ namespace VoxelRavineParity
 // CPU's bytes at every voxel of the chunk) lies within VoxelRavineParity::TieDistance of that step, and whose material,
 // biome and metadata agree. A ravine floor is flat to the bit; where it lies a float step from a byte's step, the two
 // generators' natural heights, which differ in the last bits, round its height to either side and the truncation gives
-// either byte across the whole floor (the regions case: D235, G378). The line per LOD gives every differing voxel and,
-// where there are ties, how many.
+// either byte across the whole floor (the regions case: D235, G378). What the hold cannot see: a tie is judged on the
+// CPU's value alone, so at a site whose floor lies on a byte's step (regions) a GPU offset of that floor under half a byte
+// shows only as ties; the other ravine cases, whose floors lie off the steps, still count it. The line per LOD gives
+// every differing voxel and, where there are ties, how many.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPURavineParityTest, "VoxelWorlds.Generation.GPUvsCPURavineParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

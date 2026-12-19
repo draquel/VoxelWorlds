@@ -354,11 +354,11 @@ a shaped field; each is also generated on the CPU without the relief to show it 
 DirectX 11 every case passes at the default thresholds (at most 85 voxels of the zone and line case's 32,768 differ in
 density, none by more than 2 steps), and its 27 lines joined the record
 (`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-10_t2a.txt`).
-`GPUvsCPUTerrainRegionsParity` holds relief per region to the CPU's at LOD 0, 1 and 2 on 20 cases at the default
+`GPUvsCPUTerrainRegionsParity` holds relief per region to the CPU's at LOD 0, 1 and 2 on 21 cases at the default
 thresholds: the fine bake on the plane, the island and a planet; the erosion field's height scale and ridge weight
 alone; the shape curve alone and under a banded shape weight; everything on, on the plane, the island, a valley's side,
-the 3D relief's plane and 10 and 20 km out; a biome's erosion range; and a planet with every setting on, which
-ignores them. A CPU run without each case's settings shows they change its chunks. The fine bake's plane case has 133
+the 3D relief's plane and 10 and 20 km out; a biome's erosion range; a ridged world (since D235, `ridged_world`: the
+steep plane, its noise ridged, the erosion field on); and a planet with every setting on, which ignores them. A CPU run without each case's settings shows they change its chunks. The fine bake's plane case has 133
 voxels whose material alone differs (99.59 % among voxels of equal density at voxel size 75: G363, the material bands
 without biomes). Six cases, `off_demo_a` to `_f`, check the off path: VoxelDemo's terrain built in code with every
 setting off, at the six chunks whose density moved with the terms' code on that path. Their GPU CRC lines are the
@@ -369,8 +369,10 @@ crc at each: G382) on 16 cases: ten over ravines of
 `GPUvsCPUValleyParity`'s plane with set B's ravines at a density of 0.5 (a floor's middle, a wall, a head in its taper,
 an end, a piece across a tile's border, a ravine in a valley's side, the island, the 3D relief, relief per region, and
 a chunk far from the origin), each also generated on the CPU with the same valleys and no ravines to show the ravines
-change at least 50 of its voxels, and held to at most 32 voxels differing in density and none by more than 2 steps;
-and six, `off_demo_a` to `_f`, VoxelDemo's terrain with no ravines at `GPUvsCPUTerrainRegionsParity`'s six chunks
+change at least 50 of its voxels, and held to at most 32 voxels differing in density, ties left out
+(`TESTING_STRATEGY.md`), and none by more than 2 steps. A tie is judged on the CPU's value alone, so at a site whose
+floor lies on a byte's step a GPU offset of that floor under half a byte shows only as ties; the other ravine cases
+still count it. And six, `off_demo_a` to `_f`, VoxelDemo's terrain with no ravines at `GPUvsCPUTerrainRegionsParity`'s six chunks
 (the variant without ravines), whose lines equal that test's in the record. Its 48 lines joined the record
 (`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-13_t4b.txt`, 408 lines). T4c added a seventeenth case,
 `wall_layers`: a chunk across a ravine's wall with three biome layers (grass to 1 voxel, dirt to 4, stone under), chosen
@@ -405,8 +407,9 @@ overrides deepen" (a biome override shallower than the layer with the flag on) a
 floor 3.5 voxels over its bottom); `GPUvsCPUSphericalParity`'s "Planet overrides deepen"; and
 `GPUvsCPUCaveEntranceParity`'s "Entrances floor" (an arrival whose tube reaches under a floor set near it: no tube
 voxel at or under the floor on either generator). Each case's chunk is one its setting
-changes. With the 465 before them unchanged they make the record
-`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` (483 lines, 49 tests).
+changes. With the 465 before them unchanged they made the record
+`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` (483 lines, 49 tests); the gate's current
+record is the one `TESTING_STRATEGY.md` names.
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;

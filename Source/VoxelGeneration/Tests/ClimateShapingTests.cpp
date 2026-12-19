@@ -226,7 +226,9 @@ bool FVoxelNoiseRidgedTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Ridged differs from the standard fBm almost everywhere"), Differ > 2900);
 
 	// The turned gradient table (D235, G378): the split-origin form against the direct one and the direct one against
-	// its double reference, as on the classic table; and the classic table named has the bits of the default
+	// its double reference, as on the classic table; and the default table is the classic one (the sum with no table
+	// named against the sum with Classic named: one function and its default argument, so this fails only if the default
+	// changes; the plain sum's bits are held by the generation digests and the GPU parity record)
 	FRandomStream TurnedRandom(0x41D6);
 	float MaxTurnedRefDiff = 0.0f, MaxTurnedSplitDiff = 0.0f;
 	int32 ClassicSameRidged = 0, ClassicSameStandard = 0;

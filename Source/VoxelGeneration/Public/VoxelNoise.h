@@ -52,11 +52,12 @@ enum class EVoxelSimplexGradients : uint8
  *   boundary lies); it is now that weight less its value and slope at d^2 = 0.5 (the classic one is the tests' control,
  *   VoxelClassicNoiseControl).
  *
- * - Two gradient tables for the Simplex kernel (EVoxelSimplexGradients; D235, G378): the classic twelve, orthogonal to
- *   the simplex lattice's edges, so the ridged form, a crest where an octave crosses 0, ran in long straight creases on a
- *   flat sample plane; and those twelve turned by one fixed rotation (VOXELGEN_SIMPLEX_GRAD3_TURNED). Only a heightmap
- *   world's ridged sum reads the turned table (HeightmapGradients); every other field, the plain form and every planet
- *   read the classic one, with the bits they had.
+ * - Two gradient tables for the Simplex kernel (EVoxelSimplexGradients; D235, G378): the classic twelve, six of which
+ *   (the rows of mixed sign, as (1, -1, 0)) are each orthogonal to three of the simplex lattice's edge directions, so the
+ *   ridged form, a crest where an octave crosses 0, ran in long straight creases on a flat sample plane; and those twelve
+ *   turned by one fixed rotation (VOXELGEN_SIMPLEX_GRAD3_TURNED). Only a heightmap world's ridged sum reads the turned
+ *   table (HeightmapGradients); every other field, the plain form and every planet read the classic one, with the bits
+ *   they had.
  *
  * The octave loop (frequencies multiplied in float, amplitudes, normalisation) is FVoxelCPUNoiseGenerator::FBM3D's.
  *

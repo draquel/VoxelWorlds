@@ -79,6 +79,7 @@ namespace VoxelRidgedCreaseTest
 		TArray<double> Lengths;
 
 		/**
+		 * Counts the runs at least a length long.
 		 * @param Threshold A length in lattice units
 		 * @return The runs at least that long
 		 */
@@ -547,6 +548,12 @@ bool FVoxelRidgedNoiseFingerprintTest::RunTest(const FString& Parameters)
 	UVoxelWorldConfiguration* FlatErosionPlane = MakeConfig(EWorldMode::InfinitePlane, false, EVoxelNoiseType::Simplex, EMeshingMode::MarchingCubes);
 	UVoxelBiomeConfiguration* FlatErosionBiomes = MakeErosionBiomes(true);
 	FlatErosionPlane->BiomeConfiguration = FlatErosionBiomes;
+	// Biomes off with the erosion configuration set: generation still reads the erosion field (the factory gives the
+	// world mode the biome configuration whatever bEnableBiomes says, and the generators snapshot it ungated), so the
+	// term is owed
+	UVoxelWorldConfiguration* BiomesOffErosionPlane = MakeConfig(EWorldMode::InfinitePlane, false, EVoxelNoiseType::Simplex, EMeshingMode::MarchingCubes);
+	BiomesOffErosionPlane->bEnableBiomes = false;
+	BiomesOffErosionPlane->BiomeConfiguration = ErosionBiomes;
 	TestTrue(TEXT("The default ridge curve reaches the ridged form"), ErosionBiomes->ErosionReachesRidgedForm());
 	TestFalse(TEXT("A ridge curve constant 0 does not reach the ridged form"), FlatErosionBiomes->ErosionReachesRidgedForm());
 
@@ -556,6 +563,7 @@ bool FVoxelRidgedNoiseFingerprintTest::RunTest(const FString& Parameters)
 		{ TEXT("ridged island"), MakeConfig(EWorldMode::IslandBowl, true, EVoxelNoiseType::Simplex, EMeshingMode::MarchingCubes), true },
 		{ TEXT("ridged block plane"), MakeConfig(EWorldMode::InfinitePlane, true, EVoxelNoiseType::Simplex, EMeshingMode::Cubic), true },
 		{ TEXT("plain plane, erosion with the default ridge curve"), ErosionPlane, true },
+		{ TEXT("plain plane, biomes off, erosion with the default ridge curve"), BiomesOffErosionPlane, true },
 		{ TEXT("ridged planet"), MakeConfig(EWorldMode::SphericalPlanet, true, EVoxelNoiseType::Simplex, EMeshingMode::MarchingCubes), false },
 		{ TEXT("plain plane"), MakeConfig(EWorldMode::InfinitePlane, false, EVoxelNoiseType::Simplex, EMeshingMode::MarchingCubes), false },
 		{ TEXT("ridged Perlin plane"), MakeConfig(EWorldMode::InfinitePlane, true, EVoxelNoiseType::Perlin, EMeshingMode::MarchingCubes), false },

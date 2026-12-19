@@ -86,24 +86,24 @@ ranges with sharp ridges and wide valleys; the continentalness height-scale curv
   form, but on a Simplex world it reads the turned gradient table and the plain form the classic one, so the two forms
   are two different fields, not two shapes of one: where the ridge weight is between 0 and 1 the blend lays them over
   each other (`WORLD_MODES.md`, "Relief per region", "Known").
-- **Creases (G378, D235).** The cause: the heightmap samples the noise on the plane z = 0, and the classic twelve
-  gradients (the edge midpoints of a cube) are the normals of the simplex lattice's face planes (x - y = k, y - z = k,
-  x - z = k and their like). A corner whose gradient is its face's normal is 0 on the whole plane and changes sign
-  across it, so where every corner in the kernel's reach has such a gradient the noise is exactly 0 on a patch of the
-  plane. Any flat sample plane cuts those patches in straight segments, which also coincide between octaves, and the
-  ridged octave (1 - |n|)^2 turns each into a crease: a kink in the slope with no step in the height. Moving the sample
-  plane off the lattice (z = 0.25 was measured) only slides the lines a quarter of a lattice unit, and does not move the
-  family x - y = k at all, which contains the z axis.
-  - **The rule.** A heightmap world's ridged sum on Simplex reads a second table, `EVoxelSimplexGradients::Turned`:
-    the classic twelve, row by row, turned by one fixed rotation, the quaternion (w, x, y, z) = (-0.041592073,
-    0.848428654, 0.498931851, -0.171772894). The rows keep their length (the square root of 2), so the noise's spread
-    and the kernel's scale stay. `FVoxelNoise::HeightmapGradients` is the one rule (`Turned` where the parameters are
-    ridged, else `Classic`), read by `FInfinitePlaneWorldMode::SampleTerrainNoise2D` on the CPU and by the
-    `NoiseRidged` upload on the GPU (only the Simplex kernel reads it); the rows are defined once, `VOXELGEN_SIMPLEX_GRAD3_TURNED_ROWS` in
+- **Creases (G378, D235).** The cause: the heightmap samples the noise on the plane z = 0, and six of the classic twelve
+  gradients (the edge midpoints of a cube), the rows of mixed sign such as (1, -1, 0), are the normals of the simplex
+  lattice's face planes x - y = k, y - z = k and x - z = k, each orthogonal to three of the lattice's seven edge
+  directions; the other six are at least 13.6 degrees off every edge. A corner whose gradient is its face's normal is 0
+  on the whole plane and changes sign across it, so where every corner in the kernel's reach has such a gradient the
+  noise is exactly 0 on a patch of the plane. Any flat sample plane cuts those patches in straight segments, which also
+  coincide between octaves, and the ridged octave (1 - |n|)^2 turns each into a crease: a kink in the slope with no step
+  in the height. Moving the sample plane off the lattice (z = 0.25 was measured) only slides the lines a quarter of a
+  lattice unit, and does not move the family x - y = k at all, which contains the z axis.
+  - **The rule.** A heightmap world's ridged sum on Simplex reads a second table, `EVoxelSimplexGradients::Turned`: the
+    classic twelve, row by row, turned by one fixed rotation, the quaternion (w, x, y, z) = (-0.041592073, 0.848428654,
+    0.498931851, -0.171772894). The rows keep their length (the square root of 2), so the noise's spread and the
+    kernel's scale stay. `FVoxelNoise::HeightmapGradients` is the one rule (`Turned` where the parameters are ridged,
+    else `Classic`), read by `FInfinitePlaneWorldMode::SampleTerrainNoise2D` on the CPU and by the `NoiseRidged` upload
+    on the GPU (only the Simplex kernel reads it); the rows are defined once, `VOXELGEN_SIMPLEX_GRAD3_TURNED_ROWS` in
     `Shaders/Shared/VoxelGenerationShared.ush`, which C++ includes too. The shader's one Simplex reads a table of 24
-    rows (`NoiseGrad3`, the classic twelve then the turned) at a base of 0 or 12. Every other field, the plain form
-    and every planet read the classic table, with the bits they had; the other noise types read no table and do not
-    move.
+    rows (`NoiseGrad3`, the classic twelve then the turned) at a base of 0 or 12. Every other field, the plain form and
+    every planet read the classic table, with the bits they had; the other noise types read no table and do not move.
   - **The rotation.** Picked by a seeded search as the rotation whose gradients stay furthest from orthogonal to all
     seven edge directions of the simplex, with the six gradient axes' directions on a horizontal plane at least 20
     degrees apart: the least |cos| of a turned gradient to an edge is 0.1295 (7.4 degrees off orthogonal; the classic
@@ -111,11 +111,13 @@ ranges with sharp ridges and wide valleys; the continentalness height-scale curv
     by 16 lattice units, in every direction: straight runs of 0.75 units or more, 6 and 11 on the classic table (two
     seeds; longest 1.69 and 1.36 units), 0 and 0 on the turned (longest 0.55 and 0.58).
   - **What stays.** Short straight pieces of up to about 0.6 lattice units, in the six directions of the turned axes:
-    within about 0.16 units of a lattice point only that corner is in the kernel's reach, and one corner's zero set is
-    a plane. The plain form has the same. A table of 64 directions measured the same floor (longest 0.55 and 0.58), so
-    a larger table buys nothing. In the world these show as crests of tens of metres that end in bends (on the terrain
-    variety plan's T3 candidate about 140 m and 170 m at the longest). Ridged Perlin, Cellular and Voronoi heightmap
-    worlds and ridged planets keep the classic table and were not examined for creases (G446).
+    within about 0.16 units of a lattice point only that corner is in the kernel's reach (derived, not measured: the
+    nearest corners lie 0.866 units apart and a corner's weight reaches 0.707, the square root of 0.5, and 0.866 less
+    0.707 is about 0.16), and one corner's zero set is a plane. The plain form has the same. A table of 64 directions
+    measured the same floor (longest 0.55 and 0.58), so a larger table buys nothing. In the world these show as crests
+    of tens of metres that end in bends (on the terrain variety plan's T3 candidate about 140 m and 170 m at the
+    longest). Ridged Perlin, Cellular and Voronoi heightmap worlds and ridged planets keep the classic table and were
+    not examined for creases (G446).
   - **Saves.** A world that reaches the turned table has other voxels, so its fingerprint gains `RidgedNoise=2`
     (`WORLD_MODES.md`, "Saves"); `GenerationVersion` does not move.
   - **Tests.** `VoxelWorlds.Noise.RidgedCreases.Table` pins the cause (no turned gradient near orthogonal to a simplex
@@ -123,7 +125,8 @@ ranges with sharp ridges and wide valleys; the continentalness height-scale curv
     direction on both tables; `.Profile` crosses the T3 candidate's two crease lines with its noise at every octave,
     kinked on the classic table and smooth on the turned; `VoxelWorlds.Generation.RidgedNoise.Heightmap` checks which
     table each heightmap sum reads, bit for bit; `.Fingerprint` checks the term against `ReachesRidgedNoise` and that
-    the old string is refused; `VoxelWorlds.Noise.Ridged` checks that the classic table named gives the default's bits.
+    the old string is refused; `VoxelWorlds.Noise.Ridged` checks that the default table is the classic one. The plain
+    sum's bits are held by the generation digests and the GPU parity record.
     GPU and CPU agree on both tables in `GPUvsCPUClimateShapingParity` and `GPUvsCPUTerrainRegionsParity` (its
     `ridged_world` case).
 
