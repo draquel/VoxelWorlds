@@ -870,7 +870,9 @@ bool FVoxelCaveEntranceFloorWidthTest::RunTest(const FString& Parameters)
 //   that is solid in the chunk the CPU generator makes without the store, VoxelCaveEntranceCarve::CarvesToAir with the
 //   voxel's fade (FVoxelCPUNoiseGenerator::GetCaveFloorFade of its height over the floor, as the single-voxel reader forms
 //   it) says air exactly where the chunk with the store has air: no disagreement; without the fade passed, at least one.
-//   "[EntranceFade] ..." logs the voxels read, those in the fade and the disagreements with and without it.
+//   "[EntranceFade] ..." logs the voxels read, those in the fade and the disagreements with and without it. First, the
+//   public fade (FVoxelCaveEntrances::GetFloorFadeAt) equals the test's own at heights from under the floor to over the
+//   fade, and is 1 in a world without a floor and with no world mode.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveEntranceMeasureTestUtil
@@ -1050,6 +1052,23 @@ bool FVoxelCaveEntranceFloorFadeAgreesWithChunkTest::RunTest(const FString& Para
 	const double FloorZ = Mode.GetFloorZ();
 	const double R = S.R();
 	const float V = S.V();
+
+	// The public fade (FVoxelCaveEntrances::GetFloorFadeAt, what the surveys read) is this test's own at heights through
+	// the fade and over it, and 1 in a world without a floor and with no world mode
+	for (const double Above : { -0.5, 0.0, 0.3, 1.0, 2.5, 4.75, static_cast<double>(VOXELGEN_CAVE_FLOOR_FADE_VOXELS) - 0.1, 12.0, 400.0 })
+	{
+		const double Z = FloorZ + Above * V;
+		TestEqual(FString::Printf(TEXT("GetFloorFadeAt %.2f voxels over the floor is the fade there"), Above), FVoxelCaveEntrances::GetFloorFadeAt(&Mode, V, Z),
+			FadeAt(Mode, V, Z));
+	}
+	TestTrue(TEXT("GetFloorFadeAt reads the fade under its height (non-vacuous)"), FVoxelCaveEntrances::GetFloorFadeAt(&Mode, V, FloorZ + 1.0 * V) < 1.0f);
+	{
+		FHeldWorld Plain = MakeEntranceWorld();
+		const TSharedRef<IVoxelWorldMode> NoFloor = FVoxelWorldModeFactory::Create(*Plain.Config);
+		TestFalse(TEXT("the entrance world has no floor (non-vacuous)"), NoFloor->GetUndergroundDepth() > 0.0);
+		TestEqual(TEXT("GetFloorFadeAt in a world without a floor is 1"), FVoxelCaveEntrances::GetFloorFadeAt(&NoFloor.Get(), V, FloorZ + 1.0 * V), 1.0f);
+		TestEqual(TEXT("GetFloorFadeAt with no world mode is 1"), FVoxelCaveEntrances::GetFloorFadeAt(nullptr, V, FloorZ + 1.0 * V), 1.0f);
+	}
 
 	// The tunnel: heading 23 degrees, descending at 30 from 6.5 voxels over the floor, eight steps, to half a voxel over it
 	FVoxelCaveEntranceSite Site;

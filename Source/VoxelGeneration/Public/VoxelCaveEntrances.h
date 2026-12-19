@@ -692,6 +692,20 @@ public:
 	static int32 GetKeptRank(const FVoxelCaveEntranceCell& Cell, float& OutSteepestValidSlope);
 
 	/**
+	 * The world floor's fade on the tube's carve at a height (D228, G426), the one definition the walk, the floor checks
+	 * and the surveys read: where the world mode has an underground depth, FVoxelCPUNoiseGenerator::GetCaveFloorFade of
+	 * the height over its floor in voxels (single precision, as the single-voxel reader forms it) under
+	 * VOXELGEN_CAVE_FLOOR_FADE_VOXELS; 1 above that, and in a world without a floor. Pass it to
+	 * VoxelCaveEntranceCarve::CarvesToAir for the voxel asked about.
+	 *
+	 * @param WorldMode The world mode, or null (no floor)
+	 * @param VoxelSize The voxel size
+	 * @param Z The voxel's world Z
+	 * @return The fade, 0 .. 1
+	 */
+	static float GetFloorFadeAt(const IVoxelWorldMode* WorldMode, float VoxelSize, double Z);
+
+	/**
 	 * A world's store, empty.
 	 *
 	 * @param Config The world's configuration

@@ -1758,6 +1758,11 @@ FVoxelCaveEntrances::FVoxelCaveEntrances(const FVoxelCaveEntranceSettings& InSet
 {
 }
 
+float FVoxelCaveEntrances::GetFloorFadeAt(const IVoxelWorldMode* WorldMode, float VoxelSize, double Z)
+{
+	return VoxelCaveEntrancesPrivate::FFloorFade(WorldMode).At(Z, VoxelSize);
+}
+
 TSharedPtr<FVoxelCaveEntrances> FVoxelCaveEntrances::Create(const UVoxelWorldConfiguration& Config)
 {
 	if (!AppliesToWorld(Config) || !Config.CaveConfiguration->Entrances.bEnableEntrances)
