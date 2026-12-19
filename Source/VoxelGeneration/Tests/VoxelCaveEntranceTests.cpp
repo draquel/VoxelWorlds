@@ -37,7 +37,8 @@
 // - Generation.CaveEntrances.Off: a store whose cells in reach hold no site changes no byte of a chunk.
 // - Generation.CaveEntrances.Timing: a measure, no time asserted. "[EntranceTiming] <case> ..." lines: the CPU generator's
 //   milliseconds a chunk without and with the store on 64 chunks tunnels cross and on 64 surface chunks no tunnel reaches
-//   (five passes, the median pass), ComputeCell's milliseconds over 100 cells, and the single-voxel reader's
+//   (five passes, the median pass), ComputeCell's milliseconds over 100 cells (and over the same cells without the pocket
+//   refusal and with it, alternated in pairs, the first discarded and eight kept: pockets=0|1, D247), and the single-voxel reader's
 //   microseconds a call without and with the store near tunnels and far from them. It asserts that the crossed chunks
 //   generated with the store differ from those without (the measure is not of a store that carves nothing).
 // - Generation.CaveEntrances.ChunkHash: on the timing fixture's 64 crossed chunks and 8 chunks no tunnel reaches, one
@@ -1043,6 +1044,88 @@ bool FVoxelCaveEntranceTimingTest::RunTest(const FString& Parameters)
 		CellMs.Sort();
 		AddInfo(FString::Printf(TEXT("[EntranceTiming] compute_cell cells=100 sites=%d candidates=%d median_ms=%.3f p90_ms=%.3f max_ms=%.3f headings=%d"),
 			WithSite, Timed.Settings.Candidates, CellMs[50], CellMs[90], CellMs.Last(), Headings));
+	}
+
+	// The pocket refusal's cost (D247): the same 100 cells without it (pockets=0) and with it (pockets=1), alternated in
+	// pairs in this process with the flag set on every run, the order flipped each pair; the first pair discarded, eight kept
+	{
+		constexpr int32 Pairs = 9;
+		const auto TimeCells = [&S](bool bRefuse, TArray<double>& OutMs)
+		{
+			FVoxelCaveEntranceContext Timed = S.Context;
+			Timed.bRefusePockets = bRefuse;
+			OutMs.Reset();
+			int32 WithSite = 0;
+			for (int32 Index = 0; Index < 100; ++Index)
+			{
+				const FIntPoint Cell(-5 + Index % 10, -5 + Index / 10);
+				const double Start = FPlatformTime::Seconds();
+				const TSharedRef<const FVoxelCaveEntranceCell> Result = FVoxelCaveEntrances::ComputeCell(Timed, Cell);
+				OutMs.Add(1000.0 * (FPlatformTime::Seconds() - Start));
+				WithSite += Result->bHasSite ? 1 : 0;
+			}
+			return WithSite;
+		};
+		TArray<double> AllMs[2];
+		TArray<double> PairMedians[2];
+		int32 SitesBy[2] = {};
+		for (int32 Pair = 0; Pair < Pairs; ++Pair)
+		{
+			double Medians[2] = {};
+			for (int32 Run = 0; Run < 2; ++Run)
+			{
+				const int32 Arm = (Pair % 2 == 0) ? Run : 1 - Run;
+				TArray<double> Ms;
+				SitesBy[Arm] = TimeCells(Arm == 1, Ms);
+				Medians[Arm] = Median(Ms);
+				if (Pair > 0)
+				{
+					AllMs[Arm].Append(Ms);
+				}
+			}
+			if (Pair > 0)
+			{
+				PairMedians[0].Add(Medians[0]);
+				PairMedians[1].Add(Medians[1]);
+				AddInfo(FString::Printf(TEXT("[EntranceTiming] compute_cell_pair pair=%d first=pockets=%d median_ms_pockets0=%.3f median_ms_pockets1=%.3f"), Pair,
+					Pair % 2 == 0 ? 0 : 1, Medians[0], Medians[1]));
+			}
+		}
+		// The cells whose site's candidate needed more than one pocket check: its deepest arrival is a pocket
+		FVoxelCaveEntranceContext On = S.Context;
+		On.bRefusePockets = true;
+		int32 MultiCheck = 0;
+		for (int32 Index = 0; Index < 100; ++Index)
+		{
+			const FIntPoint Cell(-5 + Index % 10, -5 + Index / 10);
+			const TSharedRef<const FVoxelCaveEntranceCell> Result = FVoxelCaveEntrances::ComputeCell(On, Cell);
+			if (!Result->bHasSite)
+			{
+				continue;
+			}
+			bool bAny = false;
+			FVoxelCaveEntranceSite Deepest;
+			for (int32 Heading = 0; Heading < FMath::Max(On.Settings.Headings, 1); ++Heading)
+			{
+				FVoxelCaveEntranceSite Tried;
+				if (FVoxelCaveEntrances::WalkCandidate(On, Cell, Result->Site.Candidate, Heading, Tried) == EVoxelCaveEntranceReject::None
+					&& (!bAny || Tried.ArrivalDepth > Deepest.ArrivalDepth))
+				{
+					Deepest = Tried;
+					bAny = true;
+				}
+			}
+			MultiCheck += bAny && FVoxelCaveEntrances::IsPocket(On, Deepest) == EVoxelCaveEntrancePocket::Pocket ? 1 : 0;
+		}
+		for (int32 Arm = 0; Arm < 2; ++Arm)
+		{
+			AllMs[Arm].Sort();
+			AddInfo(FString::Printf(TEXT("[EntranceTiming] compute_cell cells=100 sites=%d candidates=%d pockets=%d pairs=%d median_ms=%.3f p90_ms=%.3f max_ms=%.3f pooled_median_ms=%.3f headings=%d"),
+				SitesBy[Arm], S.Context.Settings.Candidates, Arm, PairMedians[Arm].Num(), Median(PairMedians[Arm]), AllMs[Arm][(AllMs[Arm].Num() * 9) / 10], AllMs[Arm].Last(),
+				Median(AllMs[Arm]), S.Context.Settings.Headings));
+		}
+		const double Base = Median(PairMedians[0]);
+		AddInfo(FString::Printf(TEXT("[EntranceTiming] compute_cell_pockets ratio=%.3f multi_check_sites=%d"), Base > 0.0 ? Median(PairMedians[1]) / Base : 0.0, MultiCheck));
 	}
 
 	// 64 chunks a tunnel's axis passes through and 64 surface chunks no tunnel reaches (MakeTimingChunks)

@@ -924,15 +924,18 @@ TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const 
 
 	// The valid ones walked from the steepest down, ties by the lower k: the first with a heading that arrives is the site.
 	// Each is walked on every heading in index order, and the arrival deepest under the generated height kept, the lower
-	// heading on a tie (D246)
+	// heading on a tie (D246). With the pocket refusal the arrivals are taken in that order and the first that is not a
+	// pocket is kept: one pocket check where the deepest is not one (D247, G418)
 	Valid.Sort([](const FCellRun::FCandidate& A, const FCellRun::FCandidate& B)
 	{
 		return A.Slope > B.Slope || (A.Slope == B.Slope && A.K < B.K);
 	});
 	const int32 Headings = FMath::Max(S.Headings, 1);
+	TArray<FVoxelCaveEntranceSite, TInlineAllocator<8>> Arrived;
+	TArray<int32, TInlineAllocator<8>> Order;
 	for (const FCellRun::FCandidate& Candidate : Valid)
 	{
-		bool bArrived = false;
+		Arrived.Reset();
 		bool bFloorRefused = false;
 		EVoxelCaveEntranceReject FirstReject = EVoxelCaveEntranceReject::None;
 		for (int32 Heading = 0; Heading < Headings; ++Heading)
@@ -941,11 +944,9 @@ TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const 
 			const EVoxelCaveEntranceReject Walked = Run.Walk(Candidate, Heading, Tried);
 			if (Walked == EVoxelCaveEntranceReject::None)
 			{
-				if (!bArrived || Tried.ArrivalDepth > Out->Site.ArrivalDepth)
-				{
-					Out->Site = MoveTemp(Tried);
-					bArrived = true;
-				}
+				// Complete as IsPocket reads it (its cell too), in heading order
+				Tried.Cell = Cell;
+				Arrived.Add(MoveTemp(Tried));
 				continue;
 			}
 			bFloorRefused |= Walked == EVoxelCaveEntranceReject::NoFloor;
@@ -954,13 +955,36 @@ TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const 
 				FirstReject = Walked;
 			}
 		}
-		// A candidate none of whose headings arrived: the floor's reject where it refused any, else the first heading's
-		Out->CandidateRejects[Candidate.K] = bArrived ? EVoxelCaveEntranceReject::None
+
+		// The arrivals from the deepest down, ties by the lower heading (Arrived is in heading order)
+		Order.Reset();
+		for (int32 Index = 0; Index < Arrived.Num(); ++Index)
+		{
+			Order.Add(Index);
+		}
+		Order.Sort([&Arrived](int32 A, int32 B)
+		{
+			return Arrived[A].ArrivalDepth > Arrived[B].ArrivalDepth || (Arrived[A].ArrivalDepth == Arrived[B].ArrivalDepth && A < B);
+		});
+		int32 Kept = INDEX_NONE;
+		for (const int32 Index : Order)
+		{
+			if (!Context.bRefusePockets || IsPocket(Context, Arrived[Index]) != EVoxelCaveEntrancePocket::Pocket)
+			{
+				Kept = Index;
+				break;
+			}
+		}
+
+		// A candidate with no kept arrival: Pocket where headings arrived (every one a pocket), else the floor's reject where
+		// it refused any, else the first heading's
+		Out->CandidateRejects[Candidate.K] = Kept != INDEX_NONE ? EVoxelCaveEntranceReject::None
+			: Arrived.Num() > 0 ? EVoxelCaveEntranceReject::Pocket
 			: (bFloorRefused ? EVoxelCaveEntranceReject::NoFloor : FirstReject);
-		if (bArrived)
+		if (Kept != INDEX_NONE)
 		{
 			Out->bHasSite = true;
-			Out->Site.Cell = Cell;
+			Out->Site = MoveTemp(Arrived[Kept]);
 			break;
 		}
 	}
@@ -1194,10 +1218,12 @@ int32 FVoxelCaveEntrances::GetKeptRank(const FVoxelCaveEntranceCell& Cell, float
 	int32 Rank = 0;
 	for (int32 K = 0; K < Cell.CandidateRejects.Num() && K < Cell.CandidateSlopes.Num(); ++K)
 	{
-		// Valid: the walk read it (the site, a candidate after it, or one whose walk was rejected), not a column, probability or slope reject
+		// Valid: the walk read it (the site, a candidate after it, or one whose walk was rejected, a pocket's included: it was
+		// walked and arrived), not a column, probability or slope reject
 		const EVoxelCaveEntranceReject Reject = Cell.CandidateRejects[K];
 		const bool bValid = Reject == EVoxelCaveEntranceReject::None || Reject == EVoxelCaveEntranceReject::Surfaced || Reject == EVoxelCaveEntranceReject::TooLong
-			|| Reject == EVoxelCaveEntranceReject::Floor || Reject == EVoxelCaveEntranceReject::ShallowStep || Reject == EVoxelCaveEntranceReject::NoFloor;
+			|| Reject == EVoxelCaveEntranceReject::Floor || Reject == EVoxelCaveEntranceReject::ShallowStep || Reject == EVoxelCaveEntranceReject::NoFloor
+			|| Reject == EVoxelCaveEntranceReject::Pocket;
 		if (!bValid)
 		{
 			continue;

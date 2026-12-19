@@ -46,6 +46,11 @@ namespace VoxelCaveEntranceRules
 	/** Whether the tube's floor is probed at half the radius to either side of the centre line as well */
 	inline constexpr bool bProbeTubeSides = true;
 	/**
+	 * Whether the rule refuses a heading whose arrival is a pocket (FVoxelCaveEntrances::IsPocket's Pocket), taking the
+	 * candidate's next deepest arrival instead (D247, G418)
+	 */
+	inline constexpr bool bRefusePockets = true;
+	/**
 	 * The most voxels a pocket fill may hold, whatever the tube and the voxel (G430): it changes no cap on a 75 uu voxel
 	 * for a width to 1600, and bounds the fill at a small voxel (the formula gives about 1.4 million at 1600 on 10 uu)
 	 */
@@ -141,8 +146,9 @@ enum class EVoxelCaveEntranceFloorRefusal : uint8
 };
 
 /**
- * What FVoxelCaveEntrances::IsPocket's fill of cave air from a site's arrival found: a diagnostic for tests and surveys,
- * not part of the rule. R is the tunnel's radius, V the voxel size.
+ * What FVoxelCaveEntrances::IsPocket's fill of cave air from a site's arrival found: the rule refuses an arrival that is a
+ * Pocket (with the context's bRefusePockets, D247) and keeps the other three; tests and surveys read it too. R is the
+ * tunnel's radius, V the voxel size.
  */
 enum class EVoxelCaveEntrancePocket : uint8
 {
@@ -205,6 +211,11 @@ enum class EVoxelCaveEntranceReject : uint8
 	 * the settings' (a cave's or the open's), or a cave reached with no floor within the drop of the tube's floor
 	 */
 	NoFloor,
+	/**
+	 * Every heading of the candidate that arrived ended in a pocket (FVoxelCaveEntrances::IsPocket's Pocket), with the
+	 * context's bRefusePockets (D247, G418), whatever the other headings' rejects were
+	 */
+	Pocket,
 };
 
 /** A cell's site: the mouth its tunnel opens at, the tunnel's walk and where it reached a cave. */
@@ -291,6 +302,8 @@ struct FVoxelCaveEntranceContext
 	double FloorZ = -1.0e9;
 	/** Whether the walk probes the tube's floor to either side (VoxelCaveEntranceRules::bProbeTubeSides; a survey may set it) */
 	bool bProbeTubeSides = VoxelCaveEntranceRules::bProbeTubeSides;
+	/** Whether the rule refuses a heading that arrives in a pocket (VoxelCaveEntranceRules::bRefusePockets; a test or a survey may clear it) */
+	bool bRefusePockets = VoxelCaveEntranceRules::bRefusePockets;
 };
 
 /**
@@ -424,8 +437,8 @@ class VOXELGENERATION_API FVoxelCaveEntrances : public TSharedFromThis<FVoxelCav
 public:
 	/**
 	 * The version of the fingerprint's term: moves when what the settings mean changes. 2: the arrival at a floor and the
-	 * headings (D245, D246). 3: a middle arrival's drop measured from the end cap's bottom (G425) and the walk's test of a
-	 * tube voxel at the world floor's fade (G426)
+	 * headings (D245, D246). 3: a middle arrival's drop measured from the end cap's bottom (G425), the walk's test of a
+	 * tube voxel at the world floor's fade (G426), and a heading that arrives in a pocket refused (D247, G418)
 	 */
 	static constexpr int32 Version = 3;
 
@@ -476,8 +489,10 @@ public:
 	 * water, clear of water bodies and conditioning, inside the slope range), and the valid ones walked from the steepest
 	 * down; the first with a heading whose tunnel reaches a cave is the cell's site. A candidate is walked on each of the
 	 * settings' headings (D246), and of those that arrive the one whose arrival lies deepest under the generated height is
-	 * kept, the lower heading on a tie. A walk descends at the settings' angle in steps, heading up the slope on steep
-	 * ground, and is dropped where it comes into the open, goes under the floor, runs past the longest tunnel, or has a
+	 * kept, the lower heading on a tie; with the context's bRefusePockets the arrivals are taken from the deepest down (ties
+	 * by the lower heading) and the first whose IsPocket is not Pocket is kept, and a candidate whose every arrival is a
+	 * pocket carries Pocket and gives way to the next (D247, G418). A walk descends at the settings' angle in steps, heading
+	 * up the slope on steep ground, and is dropped where it comes into the open, goes under the floor, runs past the longest tunnel, or has a
 	 * shallow step whose column fails a column rule. It arrives where a step stands in a cave with the cave's floor within
 	 * the settings' drop of the tube's floor, under it or over it, or where the tube's floor, probed every half step under
 	 * the centre line and (with the context's bProbeTubeSides) half the radius to either side, opens onto a cave whose
@@ -532,7 +547,8 @@ public:
 
 	/**
 	 * A check for tests and surveys: one heading of one candidate walked, as ComputeCell walks it. The candidate's column
-	 * rules and slope are tested first, as ComputeCell tests them.
+	 * rules and slope are tested first, as ComputeCell tests them. The heading's arrival is not asked whether it is a
+	 * pocket: the walk does not refuse pockets (ComputeCell does, over a candidate's arrived headings; IsPocket asks).
 	 *
 	 * @param Context What the cell's computation reads
 	 * @param Cell The cell
@@ -629,14 +645,16 @@ public:
 		const TFunction<bool(const FIntVector&)>& IsSolidWithoutCaves = TFunction<bool(const FIntVector&)>());
 
 	/**
-	 * A check for tests and surveys, not part of the rule: whether a site opens into a pocket, whichever way it arrived
-	 * (through its floor or at its centre). A 6-connected fill of cave air (air with the caves over rock without them, read
+	 * Whether a site opens into a pocket, whichever way it arrived (through its floor or at its centre): the one pocket
+	 * definition (G419), which ComputeCell asks of a candidate's arrived headings with the context's bRefusePockets (D247),
+	 * and tests and surveys ask of a site. A 6-connected fill of cave air (air with the caves over rock without them, read
 	 * by the single-voxel reader without the tunnels; the reader sets no underground flag) on the voxel grid
 	 * (VoxelCaveEntranceLattice) from the arrival's nearest voxel, which must itself be cave air, until it reaches a voxel
 	 * farther than R + 2V from the tube's axis, runs out of cave air, or holds VoxelCaveEntranceRules::PocketFillCap
 	 * voxels (FillPocket over that test). The drop's bound keeps a cave straight under an opening inside the tube's
 	 * footprint, so only a cave that spreads sideways reaches past that line; a centre arrival can likewise end in a cave
-	 * no wider than the tube. The rule asks for a floor, not for a cave that goes on.
+	 * no wider than the tube. The floor rule asks for a floor, not for a cave that goes on; the pocket refusal asks that the
+	 * cave reach past the tube.
 	 *
 	 * @param Context The context the site's cell was computed from
 	 * @param Site A site of either kind
@@ -663,8 +681,9 @@ public:
 		TFunctionRef<bool(const FIntVector&)> IsCaveAir, int32 Cap, int32& OutVisited);
 
 	/**
-	 * A cell's site's rank among its valid candidates (those the walk read: no column, probability or slope reject),
-	 * steepest first, ties by the lower k (0: the steepest), as ComputeCell walks them. A diagnostic for surveys.
+	 * A cell's site's rank among its valid candidates (those the walk read: no column, probability or slope reject; a
+	 * candidate refused as Pocket was walked and arrived, so it is valid), steepest first, ties by the lower k (0: the
+	 * steepest), as ComputeCell walks them. A diagnostic for surveys.
 	 *
 	 * @param Cell A computed cell
 	 * @param OutSteepestValidSlope The steepest valid candidate's slope, degrees (-1 for a cell with no site)

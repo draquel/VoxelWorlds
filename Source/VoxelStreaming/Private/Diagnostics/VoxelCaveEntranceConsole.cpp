@@ -32,9 +32,9 @@ namespace VoxelCaveEntranceConsole
 
 	/** The rejects' names in the JSON, in the enum's order */
 	const TCHAR* const RejectKeys[] = { TEXT("none"), TEXT("probability"), TEXT("under_water"), TEXT("water_body"), TEXT("conditioning"),
-		TEXT("slope"), TEXT("surfaced"), TEXT("too_long"), TEXT("floor"), TEXT("shallow_step"), TEXT("no_floor") };
+		TEXT("slope"), TEXT("surfaced"), TEXT("too_long"), TEXT("floor"), TEXT("shallow_step"), TEXT("no_floor"), TEXT("pocket") };
 	constexpr int32 NumRejects = UE_ARRAY_COUNT(RejectKeys);
-	static_assert(NumRejects == static_cast<int32>(EVoxelCaveEntranceReject::NoFloor) + 1,
+	static_assert(NumRejects == static_cast<int32>(EVoxelCaveEntranceReject::Pocket) + 1,
 		"RejectKeys names every EVoxelCaveEntranceReject in order: a new reject needs its key here");
 
 	/**
@@ -636,7 +636,7 @@ namespace VoxelCaveEntranceConsole
 			{
 				const EReject Reject = Cell.CandidateRejects[K];
 				const bool bWalked = (Cell.bHasSite && K == Cell.Site.Candidate) || Reject == EReject::Surfaced || Reject == EReject::TooLong
-					|| Reject == EReject::Floor || Reject == EReject::ShallowStep || Reject == EReject::NoFloor;
+					|| Reject == EReject::Floor || Reject == EReject::ShallowStep || Reject == EReject::NoFloor || Reject == EReject::Pocket;
 				if (!bWalked)
 				{
 					continue;
@@ -699,7 +699,8 @@ namespace VoxelCaveEntranceConsole
 				for (int32 K = 0; K < Cell.CandidateRejects.Num(); ++K)
 				{
 					const EReject Reject = Cell.CandidateRejects[K];
-					if (Reject == EReject::Surfaced || Reject == EReject::TooLong || Reject == EReject::Floor || Reject == EReject::ShallowStep || Reject == EReject::NoFloor)
+					if (Reject == EReject::Surfaced || Reject == EReject::TooLong || Reject == EReject::Floor || Reject == EReject::ShallowStep || Reject == EReject::NoFloor
+						|| Reject == EReject::Pocket)
 					{
 						Steepest = FMath::Max(Steepest, Cell.CandidateSlopes[K]);
 					}
