@@ -27,6 +27,18 @@ namespace VoxelCaveRouteConsole
 		Unresolved = 2,
 	};
 
+	/**
+	 * What the open rule does with the game's water at a cell (the route's dry=0|1|2): Ignore reads none; Closed closes
+	 * every cell not shown dry (Wet or Unresolved); Open closes the cells shown wet and opens those not shown, counting
+	 * them (G435)
+	 */
+	enum class EWetRule : uint8
+	{
+		Ignore = 0,
+		Closed = 1,
+		Open = 2,
+	};
+
 	/** A column of the lattice: its generated ground and whether water stands over it */
 	struct FColumn
 	{
@@ -39,8 +51,9 @@ namespace VoxelCaveRouteConsole
 	/**
 	 * The world's open rule over the route's lattice, with every piece the single-voxel reader takes gathered once for
 	 * the search's box: a cell is open when the reader's voxel at its centre is not solid, the centre lies more than one
-	 * voxel under its column's generated ground, at or above the world's floor (a world with an underground depth), and,
-	 * with bDry, the game holds no water there (WetOf is Dry; Unresolved closes the cell). Cells are lattice indices from the
+	 * voxel under its column's generated ground, at or above the world's floor (a world with an underground depth), and
+	 * the game's water there passes WetRule (Closed: WetOf is Dry; Open: WetOf is not Wet, an Unresolved cell counted in
+	 * UnresolvedCells; Ignore: not read). Cells are lattice indices from the
 	 * world's origin, Grid apart; each cell's answer and each column are cached. Single-threaded: the caches are unguarded,
 	 * so one reader is asked from one thread at a time (the console runs it on the game thread).
 	 */
@@ -57,7 +70,10 @@ namespace VoxelCaveRouteConsole
 		FVector Origin = FVector::ZeroVector;
 		double Grid = 75.0;
 		double FloorZ = -TNumericLimits<double>::Max();
-		bool bDry = true;
+		/** What IsOpen does with the game's water at a cell */
+		EWetRule WetRule = EWetRule::Closed;
+		/** The cells IsOpen asked whose water was not shown (WetOf Unresolved), each once: closed under Closed, open under Open */
+		TSet<FIntVector> UnresolvedCells;
 		TMap<FIntPoint, FColumn> Columns;
 		TMap<FIntVector, bool> Open;
 
@@ -366,10 +382,16 @@ namespace VoxelCaveRouteConsole
 				bOpen = !FVoxelSurfaceQuery::GenerateVoxelAt(WorldMode, At, VoxelSize, Noise, ConditioningOrNull(), Caves, Water, bEnableBiomes, -1,
 					nullptr, 0.0f, Entrances.Get()).IsSolid();
 			}
-			// Dry: a cell whose water is not shown absent (Wet or Unresolved) is closed
-			if (bOpen && bDry)
+			// Closed: a cell whose water is not shown absent (Wet or Unresolved) is closed. Open: only a cell shown wet is
+			// closed, and a cell not shown is kept open and counted (G435)
+			if (bOpen && WetRule != EWetRule::Ignore)
 			{
-				bOpen = WetOf(At) == EWet::Dry;
+				const EWet Wet = WetOf(At);
+				if (Wet == EWet::Unresolved)
+				{
+					UnresolvedCells.Add(Cell);
+				}
+				bOpen = Wet == EWet::Dry || (Wet == EWet::Unresolved && WetRule == EWetRule::Open);
 			}
 			Open.Add(Cell, bOpen);
 			return bOpen;

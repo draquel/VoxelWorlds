@@ -39,6 +39,11 @@
 // - Streaming.CaveRoute.WetRuleStreamed: the small plane's sea over caves streamed and settled (the game's pulls run): every
 //   air voxel of every loaded chunk, the reader's answer from fresh chunks of the loaded set against the resident water
 //   flag: none differs, none is not shown, and more than 1,000 of them are voxels the pull flooded.
+// - Streaming.CaveRoute.WetRule.UnresolvedOpen: the three wet rules (the route's dry=0|1|2) on WetRule's cave cell under
+//   the raised sea. With the flood's chunk cap at 1 its water is not shown: closed under Closed, open under Open and
+//   under Ignore; asked twice, counted once in UnresolvedCells under Closed and Open, never under Ignore. With every chunk
+//   it reads all water the cell is shown wet: closed under Closed and Open, open under Ignore (its air is the reader's),
+//   and counted under none.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRouteOpenRuleTests
@@ -61,7 +66,7 @@ namespace VoxelCaveRouteOpenRuleTests
 		Reader.Origin = Config.WorldOrigin;
 		Reader.Grid = Config.VoxelSize;
 		Reader.FloorZ = FloorZ;
-		Reader.bDry = true;
+		Reader.WetRule = VoxelCaveRouteConsole::EWetRule::Closed;
 		return Reader;
 	}
 
@@ -353,7 +358,7 @@ bool FVoxelCaveRouteWetRuleTest::RunTest(const FString& Parameters)
 		VoxelCaveRouteConsole::FReader Wet = MakeReader(*WorldMode, Config, NoFloor);
 		SetWorldChunks(Wet, Config, Generator);
 		Wet.WetMaxChunks = 8;
-		Wet.bDry = false;
+		Wet.WetRule = VoxelCaveRouteConsole::EWetRule::Ignore;
 		TestTrue(TEXT("and open with dry=0"), Wet.IsOpen(Cave));
 	}
 
@@ -523,6 +528,104 @@ bool FVoxelCaveRouteWetRuleStreamedTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("no voxel dry in the game reads wet"), DryGameWetReader, static_cast<int64>(0));
 	TestEqual(TEXT("every voxel's water is shown (the caps are past the loaded chunks)"), Unresolved, static_cast<int64>(0));
 	W.Stop();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteUnresolvedOpenTest, "VoxelWorlds.Streaming.CaveRoute.WetRule.UnresolvedOpen",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteUnresolvedOpenTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteOpenRuleTests;
+	using namespace VoxelGenerationTestRequests;
+	using VoxelCaveRouteConsole::EWet;
+	using VoxelCaveRouteConsole::EWetRule;
+	FHeldWorld Held = MakeEntranceWorld();
+	UVoxelWorldConfiguration& Config = *Held.Config;
+	const TSharedRef<IVoxelWorldMode> WorldMode = FVoxelWorldModeFactory::Create(Config);
+	const double Voxel = Config.VoxelSize;
+	const double NoFloor = -TNumericLimits<double>::Max();
+
+	// WetRule's cave cell: 40 m to 150 m under a dry column of the world as it is, scanned along +X
+	bool bCave = false;
+	FIntVector Cave;
+	{
+		VoxelCaveRouteConsole::FReader Scan = MakeReader(*WorldMode, Config, NoFloor);
+		for (int32 Step = 0; Step < 200 && !bCave; ++Step)
+		{
+			const FIntVector Column = Scan.CellOf(Config.WorldOrigin + FVector(Step * 600.0, 0.0, 0.0));
+			if (Scan.ColumnOf(Column).bWet)
+			{
+				continue;
+			}
+			const double Ground = Scan.ColumnOf(Column).Ground;
+			const FVector Top = Scan.PositionOf(Column);
+			for (double Depth = 4000.0; Depth <= 15000.0 && !bCave; Depth += Voxel)
+			{
+				const FIntVector Cell = Scan.CellOf(FVector(Top.X, Top.Y, Ground - Depth));
+				if (Scan.IsOpen(Cell))
+				{
+					Cave = Cell;
+					bCave = true;
+				}
+			}
+		}
+	}
+	if (!TestTrue(TEXT("a cave cell 40 m or more under a dry column (the deep draft's caves)"), bCave))
+	{
+		return false;
+	}
+
+	// The sea raised 5 m over that column's ground: the cave cell lies under the water, so its flood runs
+	{
+		VoxelCaveRouteConsole::FReader Probe = MakeReader(*WorldMode, Config, NoFloor);
+		Config.bEnableWaterLevel = true;
+		Config.WaterLevel = Probe.ColumnOf(Cave).Ground + 500.0;
+	}
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	ON_SCOPE_EXIT { Generator.Shutdown(); };
+	auto Make = [&](EWetRule Rule)
+	{
+		VoxelCaveRouteConsole::FReader Reader = MakeReader(*WorldMode, Config, NoFloor);
+		SetWorldChunks(Reader, Config, Generator);
+		Reader.WetMaxChunks = 1;
+		Reader.WetRule = Rule;
+		return Reader;
+	};
+	const TCHAR* const Names[] = { TEXT("ignore"), TEXT("closed"), TEXT("open") };
+
+	// The flood capped at one chunk: the cell's water is not shown
+	for (const EWetRule Rule : { EWetRule::Ignore, EWetRule::Closed, EWetRule::Open })
+	{
+		VoxelCaveRouteConsole::FReader Reader = Make(Rule);
+		const TCHAR* Name = Names[static_cast<int32>(Rule)];
+		const bool bOpen = Reader.IsOpen(Cave);
+		const bool bAgain = Reader.IsOpen(Cave);
+		TestEqual(FString::Printf(TEXT("%s: the capped cell's water is not shown (non-vacuous)"), Name), static_cast<int32>(Reader.WetOf(Reader.PositionOf(Cave))),
+			static_cast<int32>(EWet::Unresolved));
+		TestEqual(FString::Printf(TEXT("%s: the capped cell is open but under the closed rule"), Name), bOpen, Rule != EWetRule::Closed);
+		TestEqual(FString::Printf(TEXT("%s: asked again, the same answer"), Name), bAgain, bOpen);
+		TestEqual(FString::Printf(TEXT("%s: the capped cell counted once where the rule reads the water"), Name), Reader.UnresolvedCells.Num(),
+			Rule == EWetRule::Ignore ? 0 : 1);
+		TestTrue(FString::Printf(TEXT("%s: the counted cell is the cave cell"), Name), Rule == EWetRule::Ignore || Reader.UnresolvedCells.Contains(Cave));
+	}
+
+	// Every chunk all water: the cell is shown wet
+	for (const EWetRule Rule : { EWetRule::Ignore, EWetRule::Closed, EWetRule::Open })
+	{
+		VoxelCaveRouteConsole::FReader Reader = Make(Rule);
+		Reader.GenerateChunk = [Size = Reader.ChunkSize](const FIntVector& Chunk, TArray<FVoxelData>& OutVoxels)
+		{
+			OutVoxels.Init(FVoxelData::Water(), Size * Size * Size);
+			return true;
+		};
+		const TCHAR* Name = Names[static_cast<int32>(Rule)];
+		TestEqual(FString::Printf(TEXT("%s: the cell is shown wet (non-vacuous)"), Name), static_cast<int32>(Reader.WetOf(Reader.PositionOf(Cave))),
+			static_cast<int32>(EWet::Wet));
+		TestEqual(FString::Printf(TEXT("%s: the wet cell is closed but where the water is not read"), Name), Reader.IsOpen(Cave), Rule == EWetRule::Ignore);
+		TestEqual(FString::Printf(TEXT("%s: a wet cell is not counted"), Name), Reader.UnresolvedCells.Num(), 0);
+	}
 	return true;
 }
 
