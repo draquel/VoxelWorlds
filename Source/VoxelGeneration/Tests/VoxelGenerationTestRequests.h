@@ -6,6 +6,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "HAL/IConsoleManager.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelColumnHeights.h"
 #include "VoxelBiomeSnapshot.h"
@@ -882,6 +883,38 @@ namespace VoxelGenerationTestRequests
 	{
 		World.Network = MakeShared<FVoxelValleyNetwork>(MakeRavineParitySettings(), World.Ground);
 	}
+
+	/**
+	 * The ravine readers' check (voxel.World.Valleys.RavineReaderCheck, G380) set for the networks made while it lives
+	 * (read when a network is made), then put back.
+	 */
+	struct FScopedRavineReaderCheck
+	{
+		IConsoleVariable* Var = nullptr;
+		int32 Previous = 1;
+
+		/** @param Value The cvar's value while the scope lives */
+		explicit FScopedRavineReaderCheck(int32 Value)
+		{
+			Var = IConsoleManager::Get().FindConsoleVariable(TEXT("voxel.World.Valleys.RavineReaderCheck"));
+			if (Var)
+			{
+				Previous = Var->GetInt();
+				Var->Set(Value, ECVF_SetByConsole);
+			}
+		}
+
+		~FScopedRavineReaderCheck()
+		{
+			if (Var)
+			{
+				Var->Set(Previous, ECVF_SetByConsole);
+			}
+		}
+
+		FScopedRavineReaderCheck(const FScopedRavineReaderCheck&) = delete;
+		FScopedRavineReaderCheck& operator=(const FScopedRavineReaderCheck&) = delete;
+	};
 
 	/**
 	 * The ravine world's floor site: the first ravine piece of the ravine tiles at and after the plane origin's (two by

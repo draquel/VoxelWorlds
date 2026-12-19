@@ -472,6 +472,9 @@ public:
 	 * The depth, in voxels, a ravine's wall adds at a heightmap surface to the depth its material layer is chosen by
 	 * (D240): FVoxelValleyNetwork::GetRavineMaterialShiftAt from the natural height it carves (its ground's) and the
 	 * surface's height, over the voxel size, as a chunk's columns add it (FVoxelColumnHeights::RavineMaterialShift).
+	 * Where the network checks the reach (FVoxelValleyNetwork::ChecksRavineReach) it asks first whether a ravine piece
+	 * reaches the column (RavineReachesAt) and returns 0 where none does, before the natural height and the valleys'
+	 * carve are evaluated: the same value either way (G380).
 	 *
 	 * @param Ravines The network (GetRavineNetwork)
 	 * @param WorldX World X of the column

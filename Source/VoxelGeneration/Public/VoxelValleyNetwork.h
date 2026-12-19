@@ -509,13 +509,28 @@ public:
 	/**
 	 * The depth, uu, a ravine adds at a world (X, Y) of a heightmap world to the depth the surface's material layer is
 	 * chosen by (D240): VoxelValleyCarve::RavineMaterialShift from ApplyToHeight's valleys' height, ravines' cut and the
-	 * deepest piece's weight, the point form of FVoxelColumnHeights::RavineMaterialShift. Any thread.
+	 * deepest piece's weight, the point form of FVoxelColumnHeights::RavineMaterialShift. Where the network checks the
+	 * reach (ChecksRavineReach) a bucket with no piece of weight over 0 at the point returns 0 before the valleys' carve
+	 * is evaluated: the same value (G380). Any thread.
 	 * @param X, Y The place
 	 * @param Natural The natural height there (what ApplyToHeight takes: after the island's falloff)
 	 * @param FinalHeight The generated height there (after the ravines, the lines and the zones)
 	 * @return The depth to add, uu; 0 off a ravine, on its floor, under the sea, on a planet and on a world without ravines
 	 */
 	float GetRavineMaterialShiftAt(double X, double Y, double Natural, double FinalHeight) const;
+
+	/**
+	 * Whether a ravine piece reaches a heightmap world's point: a piece listed in the point's bucket whose weight there is
+	 * over 0, read as the ravines' fold reads it (GreatestRavineWeight). Where it is false no ravine cuts there and a wall's
+	 * material shift is 0 (G380).
+	 * @param X The point's world X
+	 * @param Y The point's world Y
+	 * @return False without ravines, on a planet, and where no piece reaches
+	 */
+	bool RavineReachesAt(double X, double Y) const;
+
+	/** @return Whether the point readers ask RavineReachesAt before they evaluate a wall's shift (voxel.World.Valleys.RavineReaderCheck when the network was made) */
+	bool ChecksRavineReach() const { return bRavineReaderCheck; }
 
 	/**
 	 * The deepest standing water a ravine adds where there was none: two depression fills from the border of a grid over
@@ -753,4 +768,10 @@ private:
 
 	/** Whether FindReach keeps the last reach per thread (voxel.World.Valleys.ReachPerThread when the network was made) */
 	bool bReachPerThread = true;
+
+	/**
+	 * Whether the wall's shift asks RavineReachesAt before it evaluates the valleys' carve and the readers' natural height
+	 * (voxel.World.Valleys.RavineReaderCheck when the network was made; G380)
+	 */
+	bool bRavineReaderCheck = true;
 };
