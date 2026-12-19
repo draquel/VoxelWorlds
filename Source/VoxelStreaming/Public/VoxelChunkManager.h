@@ -808,7 +808,8 @@ public:
 	bool HasChunkVoxelData(const FIntVector& ChunkCoord) const;
 
 	/**
-	 * The LOD level a tracked chunk streams at (its state's LODLevel), for diagnostics (voxel.World.VoxelAt).
+	 * The LOD level a tracked chunk streams at (its state's LODLevel), for diagnostics (voxel.World.VoxelAt). Game thread
+	 * only.
 	 *
 	 * @param ChunkCoord Chunk coordinate
 	 * @return The chunk's LOD level, or INDEX_NONE when the chunk is not tracked

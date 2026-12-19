@@ -39,6 +39,47 @@ namespace VoxelCaveRouteConsole
 		Open = 2,
 	};
 
+	/**
+	 * The route's dry= value read: only the exact texts 0, 1 and 2 (no fraction, sign, space or leading zero).
+	 * @param Value The key's value
+	 * @param OutRule The rule, set when the call returns true
+	 * @return False for any other text
+	 */
+	inline bool ParseWetRule(const FString& Value, EWetRule& OutRule)
+	{
+		if (Value.Len() != 1 || Value[0] < TEXT('0') || Value[0] > TEXT('2'))
+		{
+			return false;
+		}
+		OutRule = static_cast<EWetRule>(Value[0] - TEXT('0'));
+		return true;
+	}
+
+	/** The most cells the route's file lists in unresolved_cells */
+	constexpr int32 MaxListedUnresolvedCells = 4000;
+
+	/**
+	 * A set of lattice cells in a fixed order, X then Y then Z ascending, cut to a cap.
+	 * @param Cells The cells
+	 * @param Cap The most kept
+	 * @param bOutTruncated Whether cells were cut
+	 * @return The first Cap cells in that order
+	 */
+	inline TArray<FIntVector> SortedCells(const TSet<FIntVector>& Cells, int32 Cap, bool& bOutTruncated)
+	{
+		TArray<FIntVector> Sorted = Cells.Array();
+		Sorted.Sort([](const FIntVector& A, const FIntVector& B)
+		{
+			return A.X != B.X ? A.X < B.X : (A.Y != B.Y ? A.Y < B.Y : A.Z < B.Z);
+		});
+		bOutTruncated = Sorted.Num() > FMath::Max(Cap, 0);
+		if (bOutTruncated)
+		{
+			Sorted.SetNum(FMath::Max(Cap, 0));
+		}
+		return Sorted;
+	}
+
 	/** A column of the lattice: its generated ground and whether water stands over it */
 	struct FColumn
 	{
