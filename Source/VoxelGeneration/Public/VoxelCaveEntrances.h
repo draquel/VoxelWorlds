@@ -422,8 +422,12 @@ struct FVoxelCaveEntranceShallowProbe
 class VOXELGENERATION_API FVoxelCaveEntrances : public TSharedFromThis<FVoxelCaveEntrances>
 {
 public:
-	/** The version of the fingerprint's term: moves when what the settings mean changes (2: the arrival at a floor and the headings, D245, D246) */
-	static constexpr int32 Version = 2;
+	/**
+	 * The version of the fingerprint's term: moves when what the settings mean changes. 2: the arrival at a floor and the
+	 * headings (D245, D246). 3: a middle arrival's drop measured from the end cap's bottom (G425) and the walk's test of a
+	 * tube voxel at the world floor's fade (G426)
+	 */
+	static constexpr int32 Version = 3;
 
 	/**
 	 * The worlds cave entrances apply to: an infinite plane or an island with smooth meshing, caves on in the world and in

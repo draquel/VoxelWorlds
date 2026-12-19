@@ -214,13 +214,16 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("... and the string a world without caves has"), Off.Shape, Bare);
 	TestTrue(TEXT("... and the term is empty"), FVoxelCaveEntrances::GetFingerprintTerm(*Config).IsEmpty());
 	TestEqual(TEXT("... and there is no warning"), CountWarnings(TEXT("")), 0);
+	// The string this world had at version 2: no version of the rule moves a world without entrances
+	TestEqual(TEXT("... and the string it had before version 3"), Off.Shape, FString(TEXT("VoxelSize=100.0;ChunkSize=32;WorldOrigin=(0.0,0.0,0.0);MeshingMode=DualContouring;NoiseSeed=0")));
 
-	// On: the off string plus one term, after every other
+	// On: the off string plus one term, after every other (version 3: G425, G426)
+	TestEqual(TEXT("the term's version"), FVoxelCaveEntrances::Version, 3);
 	Caves->Entrances.bEnableEntrances = true;
 	TestTrue(TEXT("a plane with caves applies"), FVoxelCaveEntrances::AppliesToWorld(*Config));
 	const FVoxelWorldFingerprint On = FVoxelWorldModeFactory::MakeFingerprint(*Config);
-	TestTrue(TEXT("the shape is the off shape plus the term"), On.Shape.StartsWith(Off.Shape + TEXT(";CaveEntrances=2:")));
-	const FString Digits = On.Shape.Mid(Off.Shape.Len() + FString(TEXT(";CaveEntrances=2:")).Len());
+	TestTrue(TEXT("the shape is the off shape plus the term"), On.Shape.StartsWith(Off.Shape + TEXT(";CaveEntrances=3:")));
+	const FString Digits = On.Shape.Mid(Off.Shape.Len() + FString(TEXT(";CaveEntrances=3:")).Len());
 	TestEqual(TEXT("... and eight hex digits end it"), Digits.Len(), 8);
 	bool bHex = true;
 	for (const TCHAR Char : Digits)
@@ -228,7 +231,7 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 		bHex &= FChar::IsHexDigit(Char) && !FChar::IsLower(Char);
 	}
 	TestTrue(TEXT("... upper-case hex"), bHex);
-	TestEqual(TEXT("the term is the one the world's own accessor gives"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestEqual(TEXT("the term is the one the world's own accessor gives"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
 	TestFalse(TEXT("a save made without entrances is refused"), On.Matches(Off));
 	TestEqual(TEXT("the generation version does not move"), On.GenerationVersion, Off.GenerationVersion);
 	TestEqual(TEXT("an applicable world has no warning"), CountWarnings(TEXT("")), 0);
@@ -236,15 +239,15 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	// A setting moves the digits; two settings that sanitise alike do not
 	Caves->Entrances.Width = 800.0f;
 	const FString Wider = FVoxelCaveEntrances::GetFingerprintTerm(*Config);
-	TestNotEqual(TEXT("changing Width changes the digits"), Wider, FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestNotEqual(TEXT("changing Width changes the digits"), Wider, FString(TEXT("CaveEntrances=3:")) + Digits);
 	Caves->Entrances.Width = FVoxelCaveEntranceSettings().Width;
 	Caves->Entrances.ArrivalDrop = 200.0f;
-	TestNotEqual(TEXT("changing ArrivalDrop changes the digits"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestNotEqual(TEXT("changing ArrivalDrop changes the digits"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
 	Caves->Entrances.ArrivalDrop = FVoxelCaveEntranceSettings().ArrivalDrop;
 	Caves->Entrances.Headings = 3;
-	TestNotEqual(TEXT("changing Headings changes the digits"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestNotEqual(TEXT("changing Headings changes the digits"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
 	Caves->Entrances.Headings = FVoxelCaveEntranceSettings().Headings;
-	TestEqual(TEXT("... and restored, the term is back"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestEqual(TEXT("... and restored, the term is back"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
 	Caves->Entrances.Candidates = 99;
 	const FString Many = FVoxelCaveEntrances::GetFingerprintTerm(*Config);
 	Caves->Entrances.Candidates = 32;
@@ -269,7 +272,7 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	Config->WorldMode = EWorldMode::IslandBowl;
 	Config->MeshingMode = EMeshingMode::DualContouring;
 	TestTrue(TEXT("an island applies"), FVoxelCaveEntrances::AppliesToWorld(*Config));
-	TestTrue(TEXT("... and has the term"), FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances=2:")));
+	TestTrue(TEXT("... and has the term"), FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances=3:")));
 	Config->WorldMode = EWorldMode::InfinitePlane;
 
 	// No enabled layer, caves off in the world, caves off in the asset: no term, the second warning

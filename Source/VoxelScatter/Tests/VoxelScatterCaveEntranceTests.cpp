@@ -559,7 +559,7 @@ bool FVoxelScatterCaveEntranceClearRadiusSettingTest::RunTest(const FString& Par
 	UVoxelCaveConfiguration* Caves = Held.Config->CaveConfiguration;
 	const FString Term = FVoxelCaveEntrances::GetFingerprintTerm(*Held.Config);
 	const FString Shape = FVoxelWorldModeFactory::MakeFingerprint(*Held.Config).Shape;
-	TestTrue(TEXT("the entrance world has the term"), Term.StartsWith(TEXT("CaveEntrances=2:")));
+	TestTrue(TEXT("the entrance world has the term"), Term.StartsWith(TEXT("CaveEntrances=3:")));
 	for (const float Other : { 0.0f, 1500.0f, 3000.0f })
 	{
 		Caves->Entrances.ClearRadius = Other;
