@@ -19,6 +19,7 @@
 #include "VoxelValleyNetwork.h"
 #include "VoxelValleyConfiguration.h"
 #include "InfinitePlaneWorldMode.h"
+#include "IslandBowlWorldMode.h"
 #include "VoxelChunkWaterColumns.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelWaterLevels.h"
@@ -3757,6 +3758,105 @@ namespace VoxelRavineParity
 		}
 		return Count;
 	}
+
+	/**
+	 * How far from a byte's step a voxel's density may lie before rounding for a one-step GPU/CPU difference to count as a
+	 * tie, in density units. A floor column's height is the cancellation Carved + (Floor - Carved), which rounds to a float
+	 * step of the cut's magnitude: about 2.4e-4 uu at a cut of 7,000 uu, about 4e-4 of a byte at the density's 1.7 bytes per
+	 * uu (V = 75). On the regions case's floor the differing voxels lay within 0.00044 of the step (D235, G378).
+	 */
+	static constexpr float TieDistance = 0.001f;
+
+	/**
+	 * The CPU generator's density before rounding at every voxel of a heightmap chunk, rebuilt from the column heights
+	 * the generator reads (FVoxelColumnHeights::Build) with the operations of its voxel loop and of
+	 * FInfinitePlaneWorldMode::SignedDistanceToDensity, without the truncation. Trusted only where it reproduces the
+	 * generator: the rebuilt bytes must equal the CPU's bytes at every voxel, so a chunk the rebuild cannot follow (the
+	 * 3D relief's band, a cave, a tube, a post-pass) is not rebuilt.
+	 * @param Request The chunk's request (a heightmap world mode)
+	 * @param CPU The CPU generator's voxels for the request, at the LOD compared
+	 * @param OutValues The value before rounding per voxel (valid when true is returned)
+	 * @param OutReproduced How many voxels' rebuilt byte equals the CPU's
+	 * @return Whether the rebuild reproduces the CPU's bytes at every voxel
+	 */
+	static bool RebuildDensityBeforeRounding(const FVoxelNoiseGenerationRequest& Request, const TArray<FVoxelData>& CPU,
+		TArray<float>& OutValues, int32& OutReproduced)
+	{
+		OutReproduced = 0;
+		const int32 N = Request.ChunkSize;
+		if (CPU.Num() != N * N * N || (Request.WorldMode != EWorldMode::InfinitePlane && Request.WorldMode != EWorldMode::IslandBowl))
+		{
+			return false;
+		}
+		const FWorldModeTerrainParams TerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight);
+		const FVoxelBiomeSnapshot BiomeSnapshot = FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration);
+		FVoxelColumnHeights Columns;
+		if (Request.WorldMode == EWorldMode::InfinitePlane)
+		{
+			FVoxelColumnHeights::Build(Request, FInfinitePlaneWorldMode(TerrainParams), BiomeSnapshot, Columns);
+		}
+		else
+		{
+			FVoxelColumnHeights::Build(Request, FIslandBowlWorldMode(TerrainParams, Request.IslandParams), BiomeSnapshot, Columns);
+		}
+		if (Columns.Heights.Num() != N * N)
+		{
+			return false;
+		}
+		const bool bSlopeDivisors = Columns.SlopeDivisors.Num() == N * N;
+		const float VoxelSize = Request.VoxelSize;
+		const FVector Corner = Request.GetChunkWorldPosition();
+		OutValues.SetNumUninitialized(N * N * N);
+		for (int32 Z = 0; Z < N; ++Z)
+		{
+			for (int32 Y = 0; Y < N; ++Y)
+			{
+				for (int32 X = 0; X < N; ++X)
+				{
+					const int32 Column = X + Y * N;
+					const int32 Index = Column + Z * N * N;
+					// As the voxel loop forms the position and the signed distance
+					const FVector WorldPos = Corner + FVector(X * VoxelSize, Y * VoxelSize, Z * VoxelSize);
+					float SignedDistance = FInfinitePlaneWorldMode::CalculateSignedDistance(WorldPos.Z, Columns.Heights[Column]);
+					if (bSlopeDivisors)
+					{
+						SignedDistance = SignedDistance / Columns.SlopeDivisors[Column];
+					}
+					// SignedDistanceToDensity before its truncation
+					const float Value = (FMath::Clamp(SignedDistance / VoxelSize, -1.0f, 1.0f) + 1.0f) * 127.5f;
+					OutValues[Index] = Value;
+					OutReproduced += static_cast<uint8>(FMath::Clamp(Value, 0.0f, 255.0f)) == CPU[Index].Density ? 1 : 0;
+				}
+			}
+		}
+		return OutReproduced == N * N * N;
+	}
+
+	/**
+	 * The voxels of a chunk whose GPU and CPU densities are a tie on a byte's step: they differ by exactly one step, the
+	 * CPU's density before rounding (RebuildDensityBeforeRounding) lies within TieDistance of the value at which the
+	 * truncation changes between the two bytes, and the two sides agree on the material, the biome and the metadata.
+	 * @param Values The CPU's values before rounding
+	 * @param CPU, GPU The two sides' voxels
+	 * @return How many voxels are ties
+	 */
+	static int32 CountTies(const TArray<float>& Values, const TArray<FVoxelData>& CPU, const TArray<FVoxelData>& GPU)
+	{
+		int32 Ties = 0;
+		for (int32 Index = 0; Index < CPU.Num() && Index < GPU.Num() && Index < Values.Num(); ++Index)
+		{
+			const FVoxelData& C = CPU[Index];
+			const FVoxelData& G = GPU[Index];
+			if (FMath::Abs(static_cast<int32>(C.Density) - static_cast<int32>(G.Density)) != 1
+				|| C.MaterialID != G.MaterialID || C.BiomeID != G.BiomeID || C.Metadata != G.Metadata)
+			{
+				continue;
+			}
+			const float Step = static_cast<float>(FMath::Max(C.Density, G.Density));
+			Ties += FMath::Abs(Values[Index] - Step) <= TieDistance ? 1 : 0;
+		}
+		return Ties;
+	}
 }
 
 // The ravines on the GPU (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.5; D237): a chunk's ravine pieces
@@ -3778,7 +3878,13 @@ namespace VoxelRavineParity
 // GPUvsCPUTerrainRegionsParity's six chunks of VoxelDemo's terrain (VoxelGenerationTestRequests::MakeDemoTerrainWorld,
 // no ravines): the variant without ravines, whose lines are that test's recorded lines for the same chunks. The eleven
 // ravine chunks are held tighter than the thresholds: at each LOD no voxel's density differs by more than 2 steps and at
-// most 32 voxels' density differs at all.
+// most 32 voxels' density differs at all, ties left out. A tie is a voxel whose two densities differ by one step, whose
+// CPU density before rounding (rebuilt from the generator's column heights, and only where the rebuild reproduces the
+// CPU's bytes at every voxel of the chunk) lies within VoxelRavineParity::TieDistance of that step, and whose material,
+// biome and metadata agree. A ravine floor is flat to the bit; where it lies a float step from a byte's step, the two
+// generators' natural heights, which differ in the last bits, round its height to either side and the truncation gives
+// either byte across the whole floor (the regions case: D235, G378). The line per LOD gives every differing voxel and,
+// where there are ties, how many.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPURavineParityTest, "VoxelWorlds.Generation.GPUvsCPURavineParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -4228,14 +4334,33 @@ bool FVoxelGPUvsCPURavineParityTest::RunTest(const FString& Parameters)
 			SiteThresholds.WatchMaterialID = EVoxelMaterial::Grass;
 			SiteThresholds.WatchMaterialMatch = 99.0f;
 		}
-		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Site.Request, *Site.Name, SiteThresholds, { 0, 1, 2 }, nullptr, &Differ);
+		// The ties per LOD, in the LODs' order, from the CPU's density before rounding where the rebuild reproduces the CPU's
+		// bytes; a LOD it does not reproduce has no tie
+		TArray<int32> Ties;
+		FString Rebuilt;
+		const auto CountSiteTies = [&Site, &Ties, &Rebuilt](int32 LOD, const TArray<FVoxelData>& CPU, const TArray<FVoxelData>& GPU)
+		{
+			TArray<float> Values;
+			int32 Reproduced = 0;
+			const bool bRebuilt = RebuildDensityBeforeRounding(Site.Request, CPU, Values, Reproduced);
+			Ties.Add(bRebuilt ? CountTies(Values, CPU, GPU) : 0);
+			Rebuilt += FString::Printf(TEXT("%sLOD%d %s (%d of %d bytes)"), Rebuilt.IsEmpty() ? TEXT("") : TEXT(", "), LOD,
+				bRebuilt ? TEXT("rebuilt") : TEXT("not rebuilt"), Reproduced, CPU.Num());
+			return true;
+		};
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Site.Request, *Site.Name, SiteThresholds, { 0, 1, 2 }, nullptr, &Differ,
+			CountSiteTies);
+		AddInfo(FString::Printf(TEXT("%s: the density before rounding: %s"), *Site.Name, *Rebuilt));
 		for (int32 LOD = 0; LOD < Differ.Num(); ++LOD)
 		{
-			AddInfo(FString::Printf(TEXT("%s LOD%d: %d voxels' density differs, by at most %d"), *Site.Name, LOD, Differ[LOD].X, Differ[LOD].Y));
-			if (Differ[LOD].Y > 2 || Differ[LOD].X > 32)
+			const int32 NumTies = Ties.IsValidIndex(LOD) ? Ties[LOD] : 0;
+			const int32 Counted = Differ[LOD].X - NumTies;
+			AddInfo(FString::Printf(TEXT("%s LOD%d: %d voxels' density differs, by at most %d%s"), *Site.Name, LOD, Differ[LOD].X, Differ[LOD].Y,
+				NumTies > 0 ? *FString::Printf(TEXT(", %d of them ties on a byte's step"), NumTies) : TEXT("")));
+			if (Differ[LOD].Y > 2 || Counted > 32)
 			{
-				AddError(FString::Printf(TEXT("%s LOD%d: %d voxels' density differs (32 allowed), by at most %d (2 allowed)"), *Site.Name, LOD,
-					Differ[LOD].X, Differ[LOD].Y));
+				AddError(FString::Printf(TEXT("%s LOD%d: %d voxels' density differs, %d of them ties on a byte's step, %d counted (32 allowed), by at most %d (2 allowed)"),
+					*Site.Name, LOD, Differ[LOD].X, NumTies, Counted, Differ[LOD].Y));
 				bAllPass = false;
 			}
 		}
