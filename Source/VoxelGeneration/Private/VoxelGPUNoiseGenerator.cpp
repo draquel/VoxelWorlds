@@ -655,7 +655,12 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	Parameters->NoiseFrequency = Request.NoiseParams.Frequency;
 	Parameters->NoiseLacunarity = Request.NoiseParams.Lacunarity;
 	Parameters->NoisePersistence = Request.NoiseParams.Persistence;
-	Parameters->NoiseRidged = Request.NoiseParams.bRidged ? 1 : 0;
+	// The terrain sum's ridged mode: off, ridged on the classic gradient table for a planet, ridged on the turned table for
+	// a heightmap world (FVoxelNoise::HeightmapGradients, the CPU's rule; D235, G378)
+	Parameters->NoiseRidged = !Request.NoiseParams.bRidged ? VOXELGEN_RIDGED_OFF
+		: (Request.WorldMode == EWorldMode::SphericalPlanet
+			|| FVoxelNoise::HeightmapGradients(Request.NoiseParams) == EVoxelSimplexGradients::Classic)
+			? VOXELGEN_RIDGED_CLASSIC : VOXELGEN_RIDGED_TURNED;
 	Parameters->WorldMode = static_cast<int32>(Request.WorldMode);
 	Parameters->SeaLevel = Request.SeaLevel;
 	Parameters->HeightScale = Request.HeightScale;

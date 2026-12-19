@@ -298,6 +298,23 @@ void UVoxelBiomeConfiguration::RebuildBakedCurves()
 	}
 }
 
+bool UVoxelBiomeConfiguration::ErosionReachesRidgedForm() const
+{
+	if (!bEnableErosion)
+	{
+		return false;
+	}
+	// The lookup interpolates between samples, so the weight is over 0 somewhere exactly where a sample is
+	for (const float Sample : BakedErosionRidge)
+	{
+		if (Sample > 0.0f)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 FString UVoxelBiomeConfiguration::DescribeTerrainRegions(bool bHeightmapWorld) const
 {
 	TArray<FString> Parts;

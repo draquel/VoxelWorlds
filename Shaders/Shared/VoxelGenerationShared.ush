@@ -2,7 +2,7 @@
 //
 // What CPU and GPU generation share by value, defined once for both languages (code review CR2, CORE-22, on the engine's
 // Shaders/Shared pattern): the enum integers, the voxel flag bits, the surface threshold, the GPU upload strides, the
-// biome blend dither's seed offset and distribution table, and the Simplex kernel's gradient table and constants.
+// biome blend dither's seed offset and distribution table, and the Simplex kernel's gradient tables and constants.
 // C++ includes it as "VoxelGenerationShared.ush" (VoxelCore's public include path; the shader compiler accepts only .usf
 // and .ush on a plugin's virtual path, so the shared file carries the shader extension and C++ includes that); HLSL as
 // "/Plugin/VoxelWorlds/Shared/VoxelGenerationShared.ush". Only #defines and macro lists live here, so a value is written
@@ -169,12 +169,35 @@
 
 // ==================== The Simplex kernel (FVoxelNoise, VoxelNoise.ush) ====================
 
-// The twelve gradient vectors; V(x, y, z) is each side's vector constructor.
-#define VOXELGEN_SIMPLEX_GRAD3(V) { \
+// The twelve gradient vectors; V(x, y, z) is each side's vector constructor. The _ROWS lists are the rows alone, so the
+// shader can lay the two tables end to end in one array; the braced lists are each table on its own.
+#define VOXELGEN_SIMPLEX_GRAD3_ROWS(V) \
 	V(1,1,0), V(-1,1,0), V(1,-1,0), V(-1,-1,0), \
 	V(1,0,1), V(-1,0,1), V(1,0,-1), V(-1,0,-1), \
-	V(0,1,1), V(0,-1,1), V(0,1,-1), V(0,-1,-1) \
-}
+	V(0,1,1), V(0,-1,1), V(0,1,-1), V(0,-1,-1)
+#define VOXELGEN_SIMPLEX_GRAD3(V) { VOXELGEN_SIMPLEX_GRAD3_ROWS(V) }
+
+// The turned gradient table, read by a heightmap world's ridged sum (D235, G378). Six of the classic twelve (the rows of
+// mixed sign, as (1, -1, 0)) are each orthogonal to three of the simplex lattice's edge directions, so neighbouring
+// corners that draw the same gradient axis are zero on one shared plane, and the plane z = 0 cuts those planes in long
+// straight lines: the ridged form's crests. These are the classic twelve, row
+// i the rotation of classic row i under the quaternion (w, x, y, z) = (-0.041592073, 0.848428654, 0.498931851,
+// -0.171772894), none of them within 7.4 degrees of orthogonal to an edge; each keeps the length sqrt(2), so the
+// noise's spread and VOXELGEN_SIMPLEX_SCALE_CONTINUOUS stay.
+#define VOXELGEN_SIMPLEX_GRAD3_TURNED_ROWS(V) \
+	V( 1.27544951f,   0.362230718f, -0.491952628f), V( 0.389205217f, -1.35957921f,   0.0079891216f), \
+	V(-0.389205217f,  1.35957921f,  -0.0079891216f), V(-1.27544951f,  -0.362230718f,  0.491952628f), \
+	V( 0.110144854f,  0.760074794f, -1.18749917f), V(-0.776099443f, -0.96173507f,  -0.687557459f), \
+	V( 0.776099443f,  0.96173507f,   0.687557459f), V(-0.110144854f, -0.760074794f,  1.18749917f), \
+	V( 0.499350071f, -0.599504352f, -1.17951012f), V(-1.16530466f,   0.397844106f, -0.695546567f), \
+	V( 1.16530466f,  -0.397844106f,  0.695546567f), V(-0.499350071f,  0.599504352f,  1.17951012f)
+#define VOXELGEN_SIMPLEX_GRAD3_TURNED(V) { VOXELGEN_SIMPLEX_GRAD3_TURNED_ROWS(V) }
+
+// The terrain sum's ridged mode (the density shader's NoiseRidged, NoiseFBM3DRidged's Ridged): off, ridged on the classic
+// table (a ridged planet), ridged on the turned table (a heightmap world's ridged sum; D235).
+#define VOXELGEN_RIDGED_OFF 0
+#define VOXELGEN_RIDGED_CLASSIC 1
+#define VOXELGEN_RIDGED_TURNED 2
 
 // The skew and unskew factors of the 3D simplex lattice.
 #define VOXELGEN_SIMPLEX_SKEW_F3 (1.0f / 3.0f)

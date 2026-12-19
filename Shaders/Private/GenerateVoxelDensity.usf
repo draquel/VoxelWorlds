@@ -36,7 +36,8 @@ int NoiseOctaves;
 float NoiseFrequency;
 float NoiseLacunarity;
 float NoisePersistence;
-int NoiseRidged;    // FVoxelNoiseParams::bRidged (the terrain's fBm only)
+int NoiseRidged;    // FVoxelNoiseParams::bRidged as a VOXELGEN_RIDGED_* mode (the terrain's fBm only): 0 off, 1 ridged on
+                    // the classic gradient table (a planet), 2 ridged on the turned table (a heightmap world; D235)
 
 // World mode parameters
 int WorldMode;      // 0 = InfinitePlane, 1 = SphericalPlanet, 2 = IslandBowl
@@ -641,7 +642,9 @@ float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float 
     // The terrain noise at the chunk's terrain origin + the column's offset in the plane: the form the world configures
     // (N0, form 0) where the ridge weight is under 1, the ridged form (N1, form 1) where it is over 0; only the forms
     // needed are evaluated, in one loop, so the noise has one inlined copy here (FXC inlines every call). With the field
-    // off the loop runs form 0 alone: the one call the height has always made.
+    // off the loop runs form 0 alone: the one call the height has always made. Form 0 reads the table its uploaded mode
+    // names (the classic one for a plain world, the turned one for a ridged world); the ridged form reads the turned one,
+    // as the CPU's ridged copy of the parameters does (D235).
     const int FirstForm = (Ridge >= 1.0f) ? 1 : 0;
     const int LastForm = (Ridge > 0.0f) ? 1 : 0;
     float PlainNoise = 0.0f;
@@ -650,7 +653,7 @@ float GpuHeightmapHeightAt(int2 Column, out float OutContinentalness, out float 
     for (int Form = FirstForm; Form <= LastForm; ++Form)
     {
         const float FormNoise = NoiseFBM3DRidged(TerrainNoiseOrigin, Offset2D,
-            NoiseType, NoiseSeed, NoiseOctaves, NoiseFrequency, NoiseLacunarity, NoisePersistence, (Form == 0) ? NoiseRidged : 1);
+            NoiseType, NoiseSeed, NoiseOctaves, NoiseFrequency, NoiseLacunarity, NoisePersistence, (Form == 0) ? NoiseRidged : VOXELGEN_RIDGED_TURNED);
         if (Form == 0)
         {
             PlainNoise = FormNoise;

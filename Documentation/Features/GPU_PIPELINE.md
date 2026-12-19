@@ -96,7 +96,8 @@ the CPU). Per voxel, in the CPU generator's order:
    chunk's erosion origin plus the column's offset, equalised with `ErosionEqualize`) and the erosion's three tables
    there (`GpuCurveTableEval`, `FVoxelCurveBake::Eval`'s arithmetic), the terrain noise in the forms the ridge weight
    needs (the world's form and the ridged one, in one `[loop]` with one call site of the noise, so FXC inlines one
-   copy; with the field off the loop runs the world's form alone), the blend, then with `NoiseShapeEnabled` the shape
+   copy; with the field off the loop runs the world's form alone; form 0 passes the uploaded `NoiseRidged`, form 1
+   `VOXELGEN_RIDGED_TURNED`), the blend, then with `NoiseShapeEnabled` the shape
    curve weighted by the erosion's shape weight (1 without the field), and the height with the erosion's scale
    multiplier. It returns the erosion with the continentalness (`OutErosion`), which the biome blend's erosion gate
    reads.
@@ -115,6 +116,15 @@ the CPU). Per voxel, in the CPU generator's order:
      `ContinentalnessCurveSamples` is 32 for the 32-sample bake (the shader reads the two 32-float arrays, as before) and
      256 with the fine bake (`GpuContinentalnessCurves` reads the first two tables behind one `[branch]`; its index and
      lerps unchanged).
+   - **The ridged mode** (D235, G378). The terrain's `NoiseRidged` is a mode of three values, the
+     `VOXELGEN_RIDGED_*` constants (`VoxelGenerationShared.ush`): 0 the plain sum, 1 the ridged sum on the classic
+     gradient table (a ridged planet), 2 the ridged sum on the turned table (a ridged heightmap world; the upload in
+     `VoxelGPUNoiseGenerator.cpp` reads `FVoxelNoise::HeightmapGradients`, the CPU's rule). `NoiseFBM3DRidged`
+     (`VoxelNoise.ush`) passes a table base down the one Simplex: the noise shader's table `NoiseGrad3` has 24 rows,
+     the classic twelve (`VOXELGEN_SIMPLEX_GRAD3_ROWS`) then the turned twelve (`VOXELGEN_SIMPLEX_GRAD3_TURNED_ROWS`),
+     and mode 2 reads from row 12, modes 0 and 1 from row 0, so the classic path keeps its bits. No noise origin moved
+     and no origin slot was added; the planet branch and the plain variant pass the uploaded mode as before
+     (`NOISE_LIBRARY.md`, "Creases").
    - **The origin slot.** The erosion field's origin is added to `NoiseOrigins` last, and only with the field on
      (`BuildNoiseOrigins`), so every other field's slot is where it is without it.
    - **The variant.** The region terms are a permutation of the density shader, `FGenerateVoxelDensityCS::FTerrainRegions`
@@ -344,11 +354,11 @@ a shaped field; each is also generated on the CPU without the relief to show it 
 DirectX 11 every case passes at the default thresholds (at most 85 voxels of the zone and line case's 32,768 differ in
 density, none by more than 2 steps), and its 27 lines joined the record
 (`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-10_t2a.txt`).
-`GPUvsCPUTerrainRegionsParity` holds relief per region to the CPU's at LOD 0, 1 and 2 on 20 cases at the default
+`GPUvsCPUTerrainRegionsParity` holds relief per region to the CPU's at LOD 0, 1 and 2 on 21 cases at the default
 thresholds: the fine bake on the plane, the island and a planet; the erosion field's height scale and ridge weight
 alone; the shape curve alone and under a banded shape weight; everything on, on the plane, the island, a valley's side,
-the 3D relief's plane and 10 and 20 km out; a biome's erosion range; and a planet with every setting on, which
-ignores them. A CPU run without each case's settings shows they change its chunks. The fine bake's plane case has 133
+the 3D relief's plane and 10 and 20 km out; a biome's erosion range; a ridged world (since D235, `ridged_world`: the
+steep plane, its noise ridged, the erosion field on); and a planet with every setting on, which ignores them. A CPU run without each case's settings shows they change its chunks. The fine bake's plane case has 133
 voxels whose material alone differs (99.59 % among voxels of equal density at voxel size 75: G363, the material bands
 without biomes). Six cases, `off_demo_a` to `_f`, check the off path: VoxelDemo's terrain built in code with every
 setting off, at the six chunks whose density moved with the terms' code on that path. Their GPU CRC lines are the
@@ -359,8 +369,10 @@ crc at each: G382) on 16 cases: ten over ravines of
 `GPUvsCPUValleyParity`'s plane with set B's ravines at a density of 0.5 (a floor's middle, a wall, a head in its taper,
 an end, a piece across a tile's border, a ravine in a valley's side, the island, the 3D relief, relief per region, and
 a chunk far from the origin), each also generated on the CPU with the same valleys and no ravines to show the ravines
-change at least 50 of its voxels, and held to at most 32 voxels differing in density and none by more than 2 steps;
-and six, `off_demo_a` to `_f`, VoxelDemo's terrain with no ravines at `GPUvsCPUTerrainRegionsParity`'s six chunks
+change at least 50 of its voxels, and held to at most 32 voxels differing in density, ties left out
+(`TESTING_STRATEGY.md`), and none by more than 2 steps. A tie is judged on the CPU's value alone, so at a site whose
+floor lies on a byte's step a GPU offset of that floor under half a byte shows only as ties; the other ravine cases
+still count it. And six, `off_demo_a` to `_f`, VoxelDemo's terrain with no ravines at `GPUvsCPUTerrainRegionsParity`'s six chunks
 (the variant without ravines), whose lines equal that test's in the record. Its 48 lines joined the record
 (`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-13_t4b.txt`, 408 lines). T4c added a seventeenth case,
 `wall_layers`: a chunk across a ravine's wall with three biome layers (grass to 1 voxel, dirt to 4, stone under), chosen
@@ -395,8 +407,9 @@ overrides deepen" (a biome override shallower than the layer with the flag on) a
 floor 3.5 voxels over its bottom); `GPUvsCPUSphericalParity`'s "Planet overrides deepen"; and
 `GPUvsCPUCaveEntranceParity`'s "Entrances floor" (an arrival whose tube reaches under a floor set near it: no tube
 voxel at or under the floor on either generator). Each case's chunk is one its setting
-changes. With the 465 before them unchanged they make the record
-`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` (483 lines, 49 tests).
+changes. With the 465 before them unchanged they made the record
+`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` (483 lines, 49 tests); the gate's current
+record is the one `TESTING_STRATEGY.md` names.
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;

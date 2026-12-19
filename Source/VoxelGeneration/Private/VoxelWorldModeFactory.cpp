@@ -162,6 +162,20 @@ namespace VoxelWorldModeFactoryPrivate
 	}
 }
 
+bool FVoxelWorldModeFactory::ReachesRidgedNoise(const UVoxelWorldConfiguration& Config)
+{
+	if (Config.WorldMode == EWorldMode::SphericalPlanet)
+	{
+		return false;
+	}
+	const FVoxelNoiseParams Noise = Config.GetNoiseParams();
+	if (Noise.NoiseType != EVoxelNoiseType::Simplex)
+	{
+		return false;
+	}
+	return Noise.bRidged || (Config.BiomeConfiguration && Config.BiomeConfiguration->ErosionReachesRidgedForm());
+}
+
 FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorldConfiguration& Config)
 {
 	using namespace VoxelWorldModeFactoryPrivate;
@@ -237,6 +251,13 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 		{
 			Params.Add(FString::Printf(TEXT("TerrainRegions=1:%08X"), FCrc::StrCrc32(*Regions)));
 		}
+	}
+	// The ridged sum's gradients (the terrain variety plan's D235, G378): a heightmap world whose Simplex terrain noise is
+	// ridged, or whose erosion field blends it toward the ridged form, reads the turned gradient table and has other
+	// voxels, so a save made on the classic table is refused. Any other world, a planet among them, has no term.
+	if (ReachesRidgedNoise(Config))
+	{
+		Params.Add(FString::Printf(TEXT("RidgedNoise=%d"), RidgedNoiseVersion));
 	}
 	// Cave entrances (the terrain variety plan's D227, D241): a world whose caves have tunnels from the surface has other
 	// voxels, so a save made without them, or with other settings, is refused. A world with them off, a planet and a block
