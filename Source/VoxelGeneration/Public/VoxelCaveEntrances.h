@@ -547,7 +547,7 @@ public:
 	/**
 	 * A check for tests and surveys, not part of the rule: the tube's floor of a site read again on the voxel grid
 	 * (VoxelCaveEntranceLattice) by the single-voxel reader (with the caves, without the tunnels) and the tube's own carve
-	 * (VoxelCaveEntranceCarve::CarvesToAir over the site's axis), sharing none of the walk's code, as a chunk generated with
+	 * (VoxelCaveEntranceCarve::CarvesToAir over the site's axis, at each voxel's floor fade), sharing none of the walk's code, as a chunk generated with
 	 * the site's tunnel holds it. At the middle of each segment of the axis and at each point after the lifted mouth, under
 	 * the centre line and half the radius to either side whatever the context's bProbeTubeSides, the voxel nearest the
 	 * point half a voxel under the tube's floor and the voxels down its column are read: the first that the tube does not
@@ -603,7 +603,8 @@ public:
 	 * of its own; its last point, half a step back, is read. Every station lies a whole number of half steps back from the
 	 * arrival, and a cut is at the join where its station is under JoinDistance back (the boundary a quarter step under it).
 	 *
-	 * Reads only the context's grid origin, voxel size, width, drop, descent and bProbeTubeSides.
+	 * Reads only the context's grid origin, voxel size, width, drop, descent and bProbeTubeSides, and its world mode's floor
+	 * where it has a world mode (the tube's carve at each voxel's floor fade, G426; none without a world mode).
 	 *
 	 * @param Context The context the site's cell was computed from
 	 * @param Site A site of either kind
@@ -808,27 +809,30 @@ namespace VoxelCaveEntranceCarve
 
 	/**
 	 * Whether one tunnel's tube carves a solid voxel to air: the voxel's least SegmentDistance over the segments of the
-	 * axis, in single precision relative to the axis's first point, then Apply to a full density with no floor's fade. A
-	 * check for tests and surveys of a tunnel's own carve, not the carve itself (the generators' rows are relative to a
-	 * chunk's origin, so a voxel within a rounding of the wall may differ).
+	 * axis, in single precision relative to the axis's first point, then Apply to a full density at the floor's fade given
+	 * (LeavesAir; G426). A check for tests and surveys of a tunnel's own carve, not the carve itself (the generators' rows
+	 * are relative to a chunk's origin, so a voxel within a rounding of the wall may differ).
 	 *
 	 * @param Points The tube's axis (FVoxelCaveEntranceSite::Points)
 	 * @param Radius The tube's radius
 	 * @param VoxelSize The voxel size the density is converted with
 	 * @param Position The voxel's world position
+	 * @param FloorFade The world floor's fade at the voxel (FVoxelCPUNoiseGenerator::GetCaveFloorFade); 1 without a floor
 	 * @return True where the carve leaves the voxel under the surface threshold; false for an axis of fewer than two points
 	 */
-	VOXELGENERATION_API bool CarvesToAir(const TArray<FVector>& Points, float Radius, float VoxelSize, const FVector& Position);
+	VOXELGENERATION_API bool CarvesToAir(const TArray<FVector>& Points, float Radius, float VoxelSize, const FVector& Position, float FloorFade = 1.0f);
 
 	/**
-	 * Whether the carve leaves a solid voxel air at a distance from a tube's wall: Apply to a full density with no floor's
-	 * fade, under the surface threshold. The walk's test of a voxel inside the tube and CarvesToAir both read it.
+	 * Whether the carve leaves a solid voxel air at a distance from a tube's wall: Apply to a full density at the floor's
+	 * fade given, under the surface threshold, what a chunk keeps there (G426). The walk's test of a voxel inside the tube
+	 * and CarvesToAir both read it, with the fade of the voxel they ask about.
 	 *
 	 * @param Distance The voxel's distance from the tube's wall (SegmentDistance: negative inside)
 	 * @param VoxelSize The voxel size the density is converted with
+	 * @param FloorFade The world floor's fade at the voxel (FVoxelCPUNoiseGenerator::GetCaveFloorFade); 1 without a floor
 	 * @return True where the carve leaves the voxel under the surface threshold
 	 */
-	VOXELGENERATION_API bool LeavesAir(float Distance, float VoxelSize);
+	VOXELGENERATION_API bool LeavesAir(float Distance, float VoxelSize, float FloorFade = 1.0f);
 }
 
 /**
