@@ -225,6 +225,39 @@ bool FVoxelNoiseRidgedTest::RunTest(const FString& Parameters)
 		MaxSplitDiff <= 1e-4f);
 	TestTrue(TEXT("Ridged differs from the standard fBm almost everywhere"), Differ > 2900);
 
+	// The turned gradient table (D235, G378): the split-origin form against the direct one and the direct one against
+	// its double reference, as on the classic table; and the classic table named has the bits of the default
+	FRandomStream TurnedRandom(0x41D6);
+	float MaxTurnedRefDiff = 0.0f, MaxTurnedSplitDiff = 0.0f;
+	int32 ClassicSameRidged = 0, ClassicSameStandard = 0;
+	auto SameBits = [](float A, float B)
+	{
+		uint32 BitsA, BitsB;
+		FMemory::Memcpy(&BitsA, &A, sizeof(float));
+		FMemory::Memcpy(&BitsB, &B, sizeof(float));
+		return BitsA == BitsB;
+	};
+	for (int32 i = 0; i < 3000; ++i)
+	{
+		const FVector P(TurnedRandom.FRandRange(-2.0e6, 2.0e6), TurnedRandom.FRandRange(-2.0e6, 2.0e6), 0.0);
+		const float V = FVoxelNoise::FBM3D(P, Ridged, EVoxelSimplexGradients::Turned);
+		MaxTurnedRefDiff = FMath::Max(MaxTurnedRefDiff,
+			static_cast<float>(FMath::Abs(V - FVoxelNoise::ReferenceFBM3D(P, Ridged, EVoxelSimplexGradients::Turned))));
+		const FVector Origin(FMath::RoundToDouble(P.X / 4096.0) * 4096.0, FMath::RoundToDouble(P.Y / 4096.0) * 4096.0, 0.0);
+		MaxTurnedSplitDiff = FMath::Max(MaxTurnedSplitDiff,
+			FMath::Abs(V - FVoxelNoise::FBM3D(Origin, FVector3f(P - Origin), Ridged, EVoxelSimplexGradients::Turned)));
+		ClassicSameRidged += SameBits(FVoxelNoise::FBM3D(P, Ridged, EVoxelSimplexGradients::Classic), FVoxelNoise::FBM3D(P, Ridged)) ? 1 : 0;
+		ClassicSameStandard += SameBits(FVoxelNoise::FBM3D(P, Standard, EVoxelSimplexGradients::Classic), FVoxelNoise::FBM3D(P, Standard)) ? 1 : 0;
+	}
+	AddInfo(FString::Printf(TEXT("Turned: max |direct - reference| %.2e, max |direct - split origin| %.2e; classic named = default at %d (ridged) and %d (standard) of 3000"),
+		MaxTurnedRefDiff, MaxTurnedSplitDiff, ClassicSameRidged, ClassicSameStandard));
+	TestTrue(FString::Printf(TEXT("Turned: ridged fBm matches its double reference within 1e-4 (max %.2e)"), MaxTurnedRefDiff),
+		MaxTurnedRefDiff <= 1e-4f);
+	TestTrue(FString::Printf(TEXT("Turned: ridged fBm at a split origin matches the direct form within 1e-4 (max %.2e)"), MaxTurnedSplitDiff),
+		MaxTurnedSplitDiff <= 1e-4f);
+	TestEqual(TEXT("The classic table named has the bits of the default, ridged"), ClassicSameRidged, 3000);
+	TestEqual(TEXT("The classic table named has the bits of the default, standard"), ClassicSameStandard, 3000);
+
 	// Off by default: every field's parameters are unchanged.
 	TestFalse(TEXT("bRidged defaults off"), FVoxelNoiseParams().bRidged);
 	TestFalse(TEXT("Climate fields are not ridged"), FVoxelNoise::MakeFieldParams(1, 0.001f).bRidged);

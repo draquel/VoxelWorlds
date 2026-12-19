@@ -60,6 +60,26 @@ struct VOXELGENERATION_API FVoxelWorldModeFactory
 	static constexpr int32 PlanetGenerationVersion = 6;
 
 	/**
+	 * Version of the ridged sum's gradients, in the fingerprint shape of a world that reaches the ridged form
+	 * ("RidgedNoise=N", ReachesRidgedNoise). 2: the ridged sum of a heightmap world reads the turned gradient table
+	 * (FVoxelNoise::HeightmapGradients; D235, G378), so its crests no longer run in straight lines; the first form, on the
+	 * classic table, was never in a fingerprint. Fingerprints of such a world from before have no term and are refused;
+	 * every other world has no term and keeps its fingerprint.
+	 */
+	static constexpr int32 RidgedNoiseVersion = 2;
+
+	/**
+	 * Whether a world's terrain reaches the ridged sum on the turned gradient table: not a planet (a planet keeps the
+	 * classic table), the noise type Simplex (only Simplex reads a table), and the noise ridged or the biome
+	 * configuration's erosion field blending toward the ridged form somewhere (UVoxelBiomeConfiguration::
+	 * ErosionReachesRidgedForm; the configuration read as the TerrainRegions term reads it, whatever bEnableBiomes).
+	 *
+	 * @param Config World configuration
+	 * @return True when the fingerprint carries the RidgedNoise term
+	 */
+	static bool ReachesRidgedNoise(const UVoxelWorldConfiguration& Config);
+
+	/**
 	 * Terrain params for the heightmap modes (InfinitePlane, IslandBowl).
 	 *
 	 * @param Config World configuration

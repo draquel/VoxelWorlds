@@ -149,10 +149,10 @@ float FInfinitePlaneWorldMode::SampleTerrainNoise2D(
 	float Y,
 	const FVoxelNoiseParams& NoiseParams)
 {
-	// Use FBM3D but with Z=0 for 2D heightmap sampling
-	// This ensures consistency with the existing noise implementation
-	FVector Position2D(X, Y, 0.0f);
-	return FVoxelCPUNoiseGenerator::FBM3D(Position2D, NoiseParams);
+	// The fBm on the plane z = 0, on the gradient table the heightmap's rule names: the turned one for a ridged sum, whose
+	// crests on the classic table run in straight lines (D235, G378), else the classic one. The world's ridged flag and the
+	// erosion's ridged form both come through here.
+	return FVoxelNoise::FBM3D(FVector(X, Y, 0.0), NoiseParams, FVoxelNoise::HeightmapGradients(NoiseParams));
 }
 
 float FInfinitePlaneWorldMode::NoiseToTerrainHeight(

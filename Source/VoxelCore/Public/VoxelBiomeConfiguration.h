@@ -295,6 +295,14 @@ public:
 	/** ErosionShapeWeightCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], each in [0, 1] */
 	TArray<float> BakedErosionShapeWeight;
 
+	/**
+	 * Whether the erosion field blends the hill noise toward its ridged form anywhere: the field on and a sample of the
+	 * baked ridge weight over 0 (the save fingerprint's RidgedNoise term reads it, FVoxelWorldModeFactory::ReachesRidgedNoise;
+	 * D235). Reads the baked table, so call it after RebuildBakedCurves.
+	 * @return True when some erosion value gives a ridge weight over 0
+	 */
+	bool ErosionReachesRidgedForm() const;
+
 	// ==================== Terrain noise shape ====================
 
 	/**

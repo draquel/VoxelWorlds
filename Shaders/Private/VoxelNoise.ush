@@ -18,25 +18,30 @@
 #include "/Plugin/VoxelWorlds/Shared/VoxelHash.ush"
 #include "/Plugin/VoxelWorlds/Shared/VoxelGenerationShared.ush"
 
-static const int3 NoiseGrad3[12] = VOXELGEN_SIMPLEX_GRAD3(int3);
+// The Simplex kernel's two gradient tables in one (FVoxelNoise's Grad3): rows 0 to 11 the classic twelve, rows 12 to 23
+// the turned twelve a heightmap world's ridged sum reads (D235, G378). The classic rows' 0 and +-1 are exact as floats,
+// so a corner on the classic table multiplies as the integer rows did.
+static const float3 NoiseGrad3[24] = { VOXELGEN_SIMPLEX_GRAD3_ROWS(float3), VOXELGEN_SIMPLEX_GRAD3_TURNED_ROWS(float3) };
 
 // A simplex corner's contribution (FVoxelNoise's SimplexCorner). G43: the continuous kernel, (0.6 - d^2)^4 less its
 // value and slope at d^2 = 0.5, v^2 (v^2 + 0.4 v + 0.06) with v = 0.5 - d^2, reaches zero where the next simplex begins
-// (the only kernel since G97 removed the classic leg).
-float NoiseSimplexCorner(uint Hash, float3 X)
+// (the only kernel since G97 removed the classic leg). The gradient is the hash's row of the table at GradBase (0 the
+// classic, 12 the turned).
+float NoiseSimplexCorner(uint Hash, float3 X, uint GradBase)
 {
-    const int3 G = NoiseGrad3[Hash % 12u];
+    const float3 G = NoiseGrad3[GradBase + Hash % 12u];
     const float V = VOXELGEN_SIMPLEX_CONTINUOUS_RADIUS2 - X.x * X.x - X.y * X.y - X.z * X.z;
     if (V <= 0.0f)
     {
         return 0.0f;
     }
     const float W = V * V * ((V + VOXELGEN_SIMPLEX_CONTINUOUS_B) * V + VOXELGEN_SIMPLEX_CONTINUOUS_C);
-    return W * ((float)G.x * X.x + (float)G.y * X.y + (float)G.z * X.z);
+    return W * (G.x * X.x + G.y * X.y + G.z * X.z);
 }
 
-// FVoxelNoise::Simplex: Simplex noise at the split origin (Cell, Frac in the skewed lattice) + Offset (noise units).
-float NoiseSimplex(uint3 Cell, float3 Frac, float3 Offset, int Seed)
+// FVoxelNoise::Simplex: Simplex noise at the split origin (Cell, Frac in the skewed lattice) + Offset (noise units), its
+// corners on the gradient table at GradBase.
+float NoiseSimplex(uint3 Cell, float3 Frac, float3 Offset, int Seed, uint GradBase)
 {
     const float F3P = VOXELGEN_SIMPLEX_SKEW_F3;
     const float G3P = VOXELGEN_SIMPLEX_UNSKEW_G3;
@@ -68,10 +73,10 @@ float NoiseSimplex(uint3 Cell, float3 Frac, float3 Offset, int Seed)
     const float3 X3 = X0 - 1.0f + 3.0f * G3P;
 
     const uint3 B = Cell + asuint(C);
-    const float N0 = NoiseSimplexCorner(VoxelLatticeHash(B, Seed), X0);
-    const float N1 = NoiseSimplexCorner(VoxelLatticeHash(B + asuint(I1), Seed), X1);
-    const float N2 = NoiseSimplexCorner(VoxelLatticeHash(B + asuint(I2), Seed), X2);
-    const float N3 = NoiseSimplexCorner(VoxelLatticeHash(B + uint3(1u, 1u, 1u), Seed), X3);
+    const float N0 = NoiseSimplexCorner(VoxelLatticeHash(B, Seed), X0, GradBase);
+    const float N1 = NoiseSimplexCorner(VoxelLatticeHash(B + asuint(I1), Seed), X1, GradBase);
+    const float N2 = NoiseSimplexCorner(VoxelLatticeHash(B + asuint(I2), Seed), X2, GradBase);
+    const float N3 = NoiseSimplexCorner(VoxelLatticeHash(B + uint3(1u, 1u, 1u), Seed), X3, GradBase);
     // The sum's scale: 33.25 gives the continuous kernel the classic one's spread (32).
     return VOXELGEN_SIMPLEX_SCALE_CONTINUOUS * (N0 + N1 + N2 + N3);
 }
@@ -154,8 +159,9 @@ float2 NoiseCellular(uint3 Cell, float3 Frac, float3 Offset, int Seed)
     return float2(sqrt(F1), sqrt(F2));
 }
 
-// FVoxelNoise::Sample: one octave of the noise type (Cellular: F1 mapped to [-1, 1]; Voronoi: F2 - F1).
-float NoiseSample(uint3 Cell, float3 Frac, float3 Offset, int NoiseType, int Seed)
+// FVoxelNoise::Sample: one octave of the noise type (Cellular: F1 mapped to [-1, 1]; Voronoi: F2 - F1); Simplex reads the
+// gradient table at GradBase, the other types ignore it.
+float NoiseSample(uint3 Cell, float3 Frac, float3 Offset, int NoiseType, int Seed, uint GradBase)
 {
     if (NoiseType == VOXELGEN_NOISE_TYPE_PERLIN)
     {
@@ -167,7 +173,7 @@ float NoiseSample(uint3 Cell, float3 Frac, float3 Offset, int NoiseType, int See
         const float2 Cel = NoiseCellular(Cell, Frac, Offset, Seed);
         return (NoiseType == VOXELGEN_NOISE_TYPE_CELLULAR) ? (Cel.x * 2.0f - 1.0f) : ((Cel.y - Cel.x) * 2.0f - 1.0f);
     }
-    return NoiseSimplex(Cell, Frac, Offset, Seed);
+    return NoiseSimplex(Cell, Frac, Offset, Seed, GradBase);
 }
 
 /**
@@ -184,9 +190,11 @@ float NoiseRidgedOctave(float Value)
 }
 
 /**
- * NoiseFBM3D with FVoxelNoiseParams::bRidged: Ridged != 0 sums ridged octaves and maps the normalised [0, 1] back to
- * [-1, 1] (FVoxelNoise::FinishFBM). Only the terrain's fBm passes a Ridged from its parameters; every other field calls
- * NoiseFBM3D, which is this with Ridged 0.
+ * NoiseFBM3D with FVoxelNoiseParams::bRidged: Ridged is a VOXELGEN_RIDGED_* mode. Off sums the octaves as they are;
+ * VOXELGEN_RIDGED_CLASSIC and VOXELGEN_RIDGED_TURNED both sum ridged octaves and map the normalised [0, 1] back to [-1, 1]
+ * (FVoxelNoise::FinishFBM), on the classic gradient table (a planet) or the turned one (a heightmap world's ridged sum,
+ * FVoxelNoise::HeightmapGradients; D235, G378). Only the terrain's fBm passes a Ridged from its parameters; every other
+ * field calls NoiseFBM3D, which is this with Ridged off, on the classic table.
  */
 float NoiseFBM3DRidged(int OriginBase, float3 OffsetUU, int NoiseType, int Seed, int Octaves, float Frequency, float Lacunarity,
     float Persistence, int Ridged)
@@ -195,13 +203,14 @@ float NoiseFBM3DRidged(int OriginBase, float3 OffsetUU, int NoiseType, int Seed,
     float CurrentFrequency = Frequency;
     float CurrentAmplitude = 1.0f;
     float MaxValue = 0.0f;
+    const uint GradBase = (Ridged == VOXELGEN_RIDGED_TURNED) ? 12u : 0u;
     const int Count = clamp(Octaves, 1, 16);
     for (int i = 0; i < Count; ++i)
     {
         const int Index = (OriginBase + i) * 2;
         const uint3 Cell = asuint(NoiseOrigins[Index].xyz);
         const float3 Frac = NoiseOrigins[Index + 1].xyz;
-        const float Value = NoiseSample(Cell, Frac, OffsetUU * CurrentFrequency, NoiseType, Seed);
+        const float Value = NoiseSample(Cell, Frac, OffsetUU * CurrentFrequency, NoiseType, Seed, GradBase);
         Total += (Ridged != 0 ? NoiseRidgedOctave(Value) : Value) * CurrentAmplitude;
         MaxValue += CurrentAmplitude;
         CurrentAmplitude *= Persistence;
@@ -219,5 +228,5 @@ float NoiseFBM3DRidged(int OriginBase, float3 OffsetUU, int NoiseType, int Seed,
 float NoiseFBM3D(int OriginBase, float3 OffsetUU, int NoiseType, int Seed, int Octaves, float Frequency, float Lacunarity,
     float Persistence)
 {
-    return NoiseFBM3DRidged(OriginBase, OffsetUU, NoiseType, Seed, Octaves, Frequency, Lacunarity, Persistence, 0);
+    return NoiseFBM3DRidged(OriginBase, OffsetUU, NoiseType, Seed, Octaves, Frequency, Lacunarity, Persistence, VOXELGEN_RIDGED_OFF);
 }

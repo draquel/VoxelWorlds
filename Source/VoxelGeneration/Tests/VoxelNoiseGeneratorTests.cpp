@@ -5517,7 +5517,9 @@ namespace VoxelTerrainRegionsParity
 // (fine_island's request), valleys (the valley side chunk), relief (the relief plane: the neighbours'
 // heights) and far (all, 10 km and 20 km out); the plane cases at a chunk where the settings move the height.
 // A biome's range of the erosion field: biome_range (three biomes, one to a part of the field, each with its own surface
-// material: the blend's erosion gate; its chunk holds at least two of them) and planet_ignores (fine_planet's planet
+// material: the blend's erosion gate; its chunk holds at least two of them), ridged_world (the steep plane with its own
+// noise ridged and the erosion field on: both forms on the turned gradient table, D235; a CPU run with the noise plain
+// shows the ridged noise changes at least 100 voxels) and planet_ignores (fine_planet's planet
 // with the erosion field, the noise shape and erosion ranges no planet column is in: the planet ignores all three, the
 // CPU's voxels equal those without the field and the shape).
 // The off path: off_demo_a to _f (VoxelDemo's terrain built in code, VoxelGenerationTestRequests::MakeDemoTerrainWorld,
@@ -5678,6 +5680,18 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 			Cases.Last().MinBiomes = 2;
 		}
 	}
+	// ridged_world: the steep plane with its own noise ridged (D235: both forms on the turned table, form 0 by the uploaded
+	// mode) and the erosion field on
+	int32 RidgedWorldIndex = INDEX_NONE;
+	{
+		FVoxelNoiseGenerationRequest Base = SteepPlaneWith(RegionsBiomes());
+		Base.NoiseParams.bRidged = true;
+		AddPlaneCase(*this, TEXT("ridged_world"), Base, Erosion, Cases);
+		if (Cases.Num() > 0 && FCString::Strcmp(Cases.Last().Label, TEXT("ridged_world")) == 0)
+		{
+			RidgedWorldIndex = Cases.Num() - 1;
+		}
+	}
 	// planet_ignores: fine_planet's planet with the erosion field and the noise shape on in its biome configuration and
 	// every biome's erosion range (0.5, 1), which the erosion at a planet's columns (none, so 0) is outside of: a planet
 	// ignores both, on the CPU and on the GPU. The fine bake is on as well, so the case's settings change voxels; the
@@ -5790,6 +5804,36 @@ bool FVoxelGPUvsCPUTerrainRegionsParityTest::RunTest(const FString& Parameters)
 			}
 		}
 		TestEqual(TEXT("planet_ignores: CPU voxels the erosion field and the noise shape change on the planet"), Differing, 0);
+	}
+
+	// ridged_world: the ridged noise moves the CPU's voxels against the same request with the noise plain, at LOD 0, 1 and 2
+	if (RidgedWorldIndex != INDEX_NONE)
+	{
+		const FCase& Case = Cases[RidgedWorldIndex];
+		int32 Differing = 0;
+		for (const int32 LOD : { 0, 1, 2 })
+		{
+			FVoxelNoiseGenerationRequest Request = Case.Request;
+			Request.LODLevel = LOD;
+			FVoxelNoiseGenerationRequest PlainRequest = Request;
+			PlainRequest.NoiseParams.bRidged = false;
+			TArray<FVoxelData> Ridged, Plain;
+			CPUGenerator.GenerateChunkCPU(Request, Ridged);
+			CPUGenerator.GenerateChunkCPU(PlainRequest, Plain);
+			if (Ridged.Num() != Plain.Num() || Ridged.Num() == 0)
+			{
+				AddError(TEXT("ridged_world: a chunk could not be generated"));
+				continue;
+			}
+			for (int32 Index = 0; Index < Ridged.Num(); ++Index)
+			{
+				const FVoxelData& A = Ridged[Index];
+				const FVoxelData& B = Plain[Index];
+				Differing += (A.Density != B.Density || A.MaterialID != B.MaterialID || A.BiomeID != B.BiomeID || A.Metadata != B.Metadata) ? 1 : 0;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("ridged_world: the ridged noise changes %d voxels over LOD 0/1/2 against the plain"), Differing));
+		TestTrue(TEXT("ridged_world: the ridged noise changes at least 100 voxels"), Differing >= 100);
 	}
 	CPUGenerator.Shutdown();
 

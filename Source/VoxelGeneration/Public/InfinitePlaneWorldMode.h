@@ -230,8 +230,9 @@ public:
 	// ==================== Static Helpers ====================
 
 	/**
-	 * Sample 2D noise for terrain height.
-	 * Uses only X,Y coordinates for heightmap generation.
+	 * Sample 2D noise for terrain height: the fBm at (X, Y, 0), the one CPU entry of a heightmap world's terrain noise (the
+	 * world's own form and the erosion's ridged form alike). A ridged Simplex sum reads the turned gradient table, every
+	 * other sum the classic one (FVoxelNoise::HeightmapGradients; D235, G378), as the GPU's upload does.
 	 *
 	 * @param X World X coordinate
 	 * @param Y World Y coordinate
