@@ -1,0 +1,127 @@
+// Copyright Daniel Raquel. All Rights Reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Templates/Function.h"
+#include "VoxelCaveRoute.h"
+
+/** What the cliff and overhang survey looks for; lengths in uu */
+struct VOXELGENERATION_API FVoxelOverhangParams
+{
+	/** The cliff pass's lattice: the distance between two columns whose tops are read */
+	double ColumnStep = 300.0;
+	/** A column is a cliff's when its top lies this far or more over another column's top within CliffRun */
+	double CliffHeight = 3000.0;
+	/** The horizontal distance within which the lower column is looked for */
+	double CliffRun = 2000.0;
+	/** The walk's lattice: the side of a cell of the walk on foot */
+	double Grid = 25.0;
+	/** A column is under a roof when it holds rock within this far over the capsule's top */
+	double RoofMax = 1500.0;
+	/** Every column within this horizontal distance of the walk's goal is under a roof */
+	double UnderMin = 200.0;
+	/** The pawn's capsule: its radius */
+	double CapsuleRadius = 34.0;
+	/** The pawn's capsule: its half height, the caps included */
+	double CapsuleHalfHeight = 88.0;
+};
+
+/** A cliff: the joined lattice columns (8 neighbours) each with a top CliffHeight or more over a column within CliffRun */
+struct VOXELGENERATION_API FVoxelCliff
+{
+	/** The lowest corner of the columns' box, lattice cells, inclusive */
+	FIntPoint Min = FIntPoint::ZeroValue;
+	/** The highest corner of the columns' box, lattice cells, inclusive */
+	FIntPoint Max = FIntPoint::ZeroValue;
+	/** How many columns the cliff joins */
+	int32 Columns = 0;
+	/** The pair of the greatest drop: the top column */
+	FIntPoint High = FIntPoint::ZeroValue;
+	/** The pair of the greatest drop: the foot column */
+	FIntPoint Low = FIntPoint::ZeroValue;
+	/** The top column's top, world Z */
+	float HighZ = 0.0f;
+	/** The foot column's top, world Z */
+	float LowZ = 0.0f;
+
+	/** @return The greatest drop, the top's Z less the foot's */
+	float Drop() const { return HighZ - LowZ; }
+};
+
+/**
+ * The cliff and overhang survey's core (voxel.World.Relief.Overhangs): cliffs found on a lattice of column tops, and a
+ * walk on foot from a cliff's foot to a place under its rock. Pure: it reads the world only through the functions it is
+ * handed, so it runs on a field written by hand in a headless test.
+ */
+class VOXELGENERATION_API FVoxelOverhangSurvey
+{
+public:
+	/**
+	 * The cliffs of a lattice of Size cells, greatest drop first (ties by Low.X, then Low.Y). A column is a cliff's when
+	 * its top lies CliffHeight or more over the top of a foot column (IsFoot true) within CliffRun of it; such columns
+	 * joined by their 8 neighbours make one cliff, whose High and Low are the pair of its greatest drop.
+	 *
+	 * @param Params The lattice's step, the height and the run
+	 * @param Size The lattice's cells along X and Y; a cell is (0,0) to (Size.X - 1, Size.Y - 1)
+	 * @param TopAt A column's top, world Z
+	 * @param IsFoot Whether a column may be a cliff's foot; false keeps it from being one (water stands over it)
+	 * @return The cliffs
+	 */
+	static TArray<FVoxelCliff> FindCliffs(const FVoxelOverhangParams& Params, FIntPoint Size,
+		TFunctionRef<float(const FIntPoint&)> TopAt, TFunctionRef<bool(const FIntPoint&)> IsFoot);
+
+	/**
+	 * Whether the capsule standing on Cell is wholly under rock: every walk-lattice column within UnderMin of the cell
+	 * has a closed cell between the capsule's top and RoofMax over it.
+	 *
+	 * @param Params The walk's grid, the roof's reach, the distance and the capsule
+	 * @param Cell The capsule's feet cell (the capsule stands on its bottom face)
+	 * @param IsOpen Whether a cell is open space
+	 * @return True when every such column holds a closed cell there
+	 */
+	static bool IsUnderRoof(const FVoxelOverhangParams& Params, const FIntVector& Cell, TFunctionRef<bool(const FIntVector&)> IsOpen);
+
+	/**
+	 * Whether a cell's column is open from the capsule's top to SkyCells over it.
+	 *
+	 * @param Params The walk's grid and the capsule
+	 * @param Cell The capsule's feet cell
+	 * @param SkyCells How many cells over the capsule's top must be open
+	 * @param IsOpen Whether a cell is open space
+	 * @return True when every one of those cells is open
+	 */
+	static bool IsUnderSky(const FVoxelOverhangParams& Params, const FIntVector& Cell, int32 SkyCells, TFunctionRef<bool(const FIntVector&)> IsOpen);
+
+	/**
+	 * A walk on foot from a start under the sky to the first grounded cell under a roof: FVoxelCaveRoute::Search with the
+	 * capsule's stencil, the support rule, falls of 1 m at most since the last grounded cell, gaps of 1.5 m, and
+	 * IsUnderRoof on a grounded cell as the goal. Cells are relative to the start, (0,0,0), as the route search's are.
+	 * bGoalReached false: none in the box, or the search was capped (bCapped). bStartFound false also when no passable
+	 * start under the sky (IsUnderSky with SkyCells) lies within the snap.
+	 *
+	 * The start is the passable cell under the sky within the route's snap (4 cells each way) nearest the start cell, the
+	 * first in Z, Y, X order on a tie. IsOpen is asked at most once a cell; the roof and the sky are read through it
+	 * whether or not their cells lie in the box, the search's steps only inside it.
+	 *
+	 * @param Params The walk's grid, the roof, the distance and the capsule
+	 * @param BoxMin The search box's lowest corner, cells relative to the start, inclusive
+	 * @param BoxMax The search box's highest corner, inclusive
+	 * @param SkyCells How many cells over the start's capsule must be open
+	 * @param MaxNodes States popped before the search gives up
+	 * @param IsOpen Whether a cell (relative to the start cell) is open space
+	 * @return The search's result: the start taken, the goal (Deepest) and the path, in the start cell's frame
+	 */
+	static FVoxelCaveRouteResult FindWalkUnder(const FVoxelOverhangParams& Params, const FIntVector& BoxMin, const FIntVector& BoxMax,
+		int32 SkyCells, int32 MaxNodes, TFunctionRef<bool(const FIntVector&)> IsOpen);
+
+	/**
+	 * The route parameters FindWalkUnder searches with, in cells of Params.Grid: the capsule's stencil (CapsuleCells),
+	 * the support 1.5 m, the fall since the last grounded cell 1 m, the gap 1.5 m and the snap of 4 cells, the reference
+	 * line's values (voxel.World.Caves.Route's defaults with fall=1).
+	 *
+	 * @param Params The walk's grid and the capsule
+	 * @return The parameters; the box and the node cap are the caller's
+	 */
+	static FVoxelCaveRouteParams MakeWalkParams(const FVoxelOverhangParams& Params);
+};
