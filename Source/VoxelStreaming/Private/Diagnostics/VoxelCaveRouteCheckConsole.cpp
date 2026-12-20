@@ -43,7 +43,13 @@ namespace VoxelCaveRouteCheckConsole
 	constexpr double FootTolerance = 0.1;
 
 	/** The keys the line takes */
-	const TCHAR* const LineKeys[] = { TEXT("hold"), TEXT("stand"), TEXT("margin"), TEXT("support"), TEXT("gap"), TEXT("fall"), TEXT("tag") };
+	const TCHAR* const LineKeys[] = { TEXT("hold"), TEXT("stand"), TEXT("margin"), TEXT("support"), TEXT("gap"), TEXT("fall"), TEXT("tag"), TEXT("from") };
+
+	/** The most closed stencil offsets a break's detail lists */
+	constexpr int32 MaxClosedListed = 16;
+
+	/** How far under a cell's stencil a break's detail looks for the floor, cells */
+	constexpr int32 FloorLookCells = 80;
 
 	/** @return A break's name as the line and the file write it */
 	const TCHAR* BreakName(EVoxelCaveRouteBreak Why)
@@ -254,6 +260,10 @@ namespace VoxelCaveRouteCheckConsole
 		}
 		for (const TPair<FString, FString>& Key : Keys)
 		{
+			if (Key.Key == TEXT("from"))
+			{
+				continue;
+			}
 			if (!VoxelCaveRouteConsole::ApplyKey(Key.Key, Key.Value, Options))
 			{
 				Refuse(FString::Printf(TEXT("%s=%s is not a value it takes"), *Key.Key, *Key.Value));
@@ -326,6 +336,25 @@ namespace VoxelCaveRouteCheckConsole
 		const int32 ReachCells = Rules.StencilReach + Rules.GroundDepth + FMath::Max3(Rules.Params.SupportCells, Rules.StandUsedCells, Rules.EdgeReachCells) + 2;
 		const FBox Box = PathBox.ExpandBy(Grid * ReachCells + 2.0 * Config.VoxelSize);
 		const FVoxelNoiseParams Noise = Config.GetNoiseParams();
+		// from=: the path replayed from that cell on, the break's index the whole path's
+		int32 From = 0;
+		for (const TPair<FString, FString>& Key : Keys)
+		{
+			if (Key.Key == TEXT("from"))
+			{
+				if (!Key.Value.IsNumeric() || Key.Value.Contains(TEXT(".")) || Key.Value.Contains(TEXT("-")))
+				{
+					Refuse(FString::Printf(TEXT("from=%s is not a path index"), *Key.Value));
+					return;
+				}
+				From = FCString::Atoi(*Key.Value);
+			}
+		}
+		if (From >= Positions.Num())
+		{
+			Refuse(FString::Printf(TEXT("from=%d is outside the path's %d cells"), From, Positions.Num()));
+			return;
+		}
 		VoxelCaveRouteConsole::FCheckChunks WetGenerator(Manager, Config);
 		VoxelCaveRouteConsole::FReader Reader(*WorldMode);
 		FVoxelConditioning Conditioning;
@@ -389,16 +418,99 @@ namespace VoxelCaveRouteCheckConsole
 			const uint8 Bits = Field->IsOpen(Cell) ? (Field->IsWet(Cell) ? 3 : 1) : 0;
 			return WalkCache.Add(Cell, Bits);
 		};
-		if (bWalk)
+		// Open, and not a floor (open, or a wet cell of a walk), as the check reads them
+		auto IsOpenCell = [bWalk, &WalkBits, &Reader](const FIntVector& Cell) { return bWalk ? WalkBits(Cell) == 1 : Reader.IsOpen(Cell); };
+		auto IsNotFloor = [bWalk, &WalkBits, &Reader](const FIntVector& Cell) { return bWalk ? WalkBits(Cell) != 0 : Reader.IsOpen(Cell); };
+		// The check of a part of the path: as the search would label a start at its first cell
+		auto CheckCells = [bWalk, &WalkBits, &IsOpenCell](const FVoxelCaveRouteParams& Params, TConstArrayView<FIntVector> Cells)
 		{
-			Result = FVoxelCaveRoute::CheckPath(Rules.Params, Path, [&WalkBits](const FIntVector& Cell) { return WalkBits(Cell) == 1; },
-				[&WalkBits](const FIntVector& Cell) { return WalkBits(Cell) == 3; });
-		}
-		else
+			if (bWalk)
+			{
+				return FVoxelCaveRoute::CheckPath(Params, Cells, IsOpenCell, [&WalkBits](const FIntVector& Cell) { return WalkBits(Cell) == 3; });
+			}
+			return FVoxelCaveRoute::CheckPath(Params, Cells, IsOpenCell);
+		};
+		Result = CheckCells(Rules.Params, TConstArrayView<FIntVector>(Path.GetData() + From, Path.Num() - From));
+		if (Result.Index != INDEX_NONE)
 		{
-			Result = FVoxelCaveRoute::CheckPath(Rules.Params, Path, [&Reader](const FIntVector& Cell) { return Reader.IsOpen(Cell); });
+			Result.Index += From;
 		}
 		const bool bBreak = Result.Index != INDEX_NONE;
+
+		// Why the break's cell is refused: for not_passable the stencil's closed cells; else whether a floor lies within the
+		// stand under its centre, whether it is stood on alone with and without the edge rule (CheckPath on the one cell),
+		// its wet state, and how far under the stencil the first floor lies
+		FString DetailLine, DetailJson;
+		if (bBreak)
+		{
+			const FIntVector Cell = Path[Result.Index];
+			if (Result.Why == EVoxelCaveRouteBreak::NotPassable)
+			{
+				TArray<FIntVector> Offsets = Rules.Params.ClearanceCells;
+				if (Offsets.Num() == 0)
+				{
+					const int32 K = FMath::Max(0, Rules.Params.Clearance);
+					for (int32 DZ = -K; DZ <= K; ++DZ)
+					{
+						for (int32 DY = -K; DY <= K; ++DY)
+						{
+							for (int32 DX = -K; DX <= K; ++DX)
+							{
+								Offsets.Add(FIntVector(DX, DY, DZ));
+							}
+						}
+					}
+				}
+				int32 Closed = 0;
+				FString ListLine, ListJson;
+				for (const FIntVector& Offset : Offsets)
+				{
+					if (!IsOpenCell(Cell + Offset))
+					{
+						if (Closed < MaxClosedListed)
+						{
+							ListLine += FString::Printf(TEXT(" (%d,%d,%d)"), Offset.X, Offset.Y, Offset.Z);
+							ListJson += FString::Printf(TEXT("%s[%d, %d, %d]"), ListJson.IsEmpty() ? TEXT("") : TEXT(", "), Offset.X, Offset.Y, Offset.Z);
+						}
+						++Closed;
+					}
+				}
+				DetailLine = FString::Printf(TEXT(" closed_count=%d closed=%s"), Closed, ListLine.IsEmpty() ? TEXT(" none") : *ListLine);
+				DetailJson = FString::Printf(TEXT(", \"closed_count\": %d, \"closed\": [%s]"), Closed, *ListJson);
+			}
+			else
+			{
+				const bool bCentreFloor = FVoxelCaveRoute::IsGrounded(Cell, Rules.GroundDepth, Rules.StandUsedCells, IsNotFloor);
+				const bool bSupportFloor = FVoxelCaveRoute::IsGrounded(Cell, Rules.GroundDepth, Rules.Params.SupportCells, IsNotFloor);
+				const TConstArrayView<FIntVector> One(&Cell, 1);
+				const bool bStood = CheckCells(Rules.Params, One).Index == INDEX_NONE;
+				FVoxelCaveRouteParams NoEdge = Rules.Params;
+				NoEdge.EdgeColumns.Reset();
+				NoEdge.EdgeDepthCells = 0;
+				const bool bStoodNoEdge = CheckCells(NoEdge, One).Index == INDEX_NONE;
+				const bool bEdgeHeld = Rules.Params.EdgeColumns.Num() == 0 || bStood || !bStoodNoEdge;
+				const TCHAR* WetText = TEXT("dry");
+				if (bWalk)
+				{
+					WetText = WalkBits(Cell) == 3 ? TEXT("wet") : TEXT("dry");
+				}
+				else
+				{
+					const VoxelCaveRouteConsole::EWet Wet = Reader.WetOf(Reader.PositionOf(Cell));
+					WetText = Wet == VoxelCaveRouteConsole::EWet::Wet ? TEXT("wet") : Wet == VoxelCaveRouteConsole::EWet::Unresolved ? TEXT("unresolved") : TEXT("dry");
+				}
+				int32 FloorUnder = INDEX_NONE;
+				for (int32 Below = 1; Below <= FloorLookCells && FloorUnder == INDEX_NONE; ++Below)
+				{
+					FloorUnder = IsNotFloor(Cell - FIntVector(0, 0, Rules.GroundDepth + Below)) ? INDEX_NONE : Below;
+				}
+				const FString FloorText = FloorUnder != INDEX_NONE ? FString::FromInt(FloorUnder) : FString(TEXT("none"));
+				DetailLine = FString::Printf(TEXT(" centre_floor=%d support_floor=%d cell_stood=%d cell_stood_no_edge=%d edge_held=%d wet=%s floor_under_cells=%s"),
+					bCentreFloor ? 1 : 0, bSupportFloor ? 1 : 0, bStood ? 1 : 0, bStoodNoEdge ? 1 : 0, bEdgeHeld ? 1 : 0, WetText, *FloorText);
+				DetailJson = FString::Printf(TEXT(", \"centre_floor\": %d, \"support_floor\": %d, \"cell_stood\": %d, \"cell_stood_no_edge\": %d, \"edge_held\": %d, \"wet\": \"%s\", \"floor_under_cells\": %s"),
+					bCentreFloor ? 1 : 0, bSupportFloor ? 1 : 0, bStood ? 1 : 0, bStoodNoEdge ? 1 : 0, bEdgeHeld ? 1 : 0, WetText, FloorUnder != INDEX_NONE ? *FloorText : TEXT("null"));
+			}
+		}
 		// The cell the line names: the break's, else the path's last
 		const int32 AtIndex = bBreak ? Result.Index : Path.Num() - 1;
 		const FVector At = bWalk ? Field->PositionOf(Path[AtIndex]) : Reader.PositionOf(Path[AtIndex]);
@@ -412,26 +524,26 @@ namespace VoxelCaveRouteCheckConsole
 			TEXT("{\n \"file\": \"%s\", \"kind\": \"%s\", \"world\": \"%s\", \"tag\": \"%s\", \"hold\": %d,\n")
 			TEXT(" \"params\": {\"grid\": %.3f, \"stencil\": \"%s\",%s \"support_m\": %.2f, \"support_cells\": %d, \"stand_m\": %.2f, \"stand_cells\": %d, \"gap_m\": %.2f, \"gap_cells\": %d, ")
 			TEXT("\"fall_m\": %.2f, \"fall_cells\": %d, \"margin_m\": %s, \"edge_columns\": %d, \"edge_depth_cells\": %d, \"dry\": %s},\n")
-			TEXT(" \"break\": %s, \"why\": \"%s\", \"at\": %s, \"at_index\": %d, \"depth_m\": %.2f, \"stood\": %d, \"exposed\": %d, \"cells\": %d\n}\n"),
+			TEXT(" \"break\": %s, \"why\": \"%s\", \"at\": %s, \"at_index\": %d, \"depth_m\": %.2f, \"stood\": %d, \"exposed\": %d, \"cells\": %d, \"from\": %d%s\n}\n"),
 			*FPaths::GetCleanFilename(FileName), bWalk ? TEXT("walk") : TEXT("route"), *WorldName, *Options.Tag, Options.bHold ? 1 : 0,
 			Options.GridM, *Rules.StencilText, *StencilCellsJson, Options.SupportM, Rules.Params.SupportCells, StandUsedM, Rules.StandUsedCells, Options.GapM, Rules.Params.MaxGapCells,
 			Options.FallM, Rules.Params.MaxFallCells, *MarginText, Rules.Params.EdgeColumns.Num(), Rules.Params.EdgeDepthCells,
 			bWalk ? TEXT("null") : *FString::FromInt(static_cast<int32>(Options.WetRule)),
-			bBreak ? *BreakText : TEXT("null"), BreakName(Result.Why), *VoxelCaveRouteConsole::JsonVector(At), AtIndex, DepthM, Result.Stood, Result.Exposed, Path.Num());
+			bBreak ? *BreakText : TEXT("null"), BreakName(Result.Why), *VoxelCaveRouteConsole::JsonVector(At), AtIndex, DepthM, Result.Stood, Result.Exposed, Path.Num(), From, *DetailJson);
 		if (!FFileHelper::SaveStringToFile(Json, *OutPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
 		{
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("%s [%s]: could not write %s"), Command, *WorldName, *OutPath);
 		}
-		UE_LOG(LogVoxelStreaming, Log, TEXT("[RouteCheck] file=%s hold=%d break=%s why=%s at=(%.1f, %.1f, %.1f) depth_m=%.2f stood=%d exposed=%d cells=%d%s"),
+		UE_LOG(LogVoxelStreaming, Log, TEXT("[RouteCheck] file=%s hold=%d break=%s why=%s at=(%.1f, %.1f, %.1f) depth_m=%.2f stood=%d exposed=%d cells=%d%s from=%d%s"),
 			*FPaths::GetCleanFilename(FileName), Options.bHold ? 1 : 0, *BreakText, BreakName(Result.Why), At.X, At.Y, At.Z, DepthM, Result.Stood, Result.Exposed, Path.Num(),
-			bTouched ? TEXT(" stencil_cells=touched") : TEXT(""));
+			bTouched ? TEXT(" stencil_cells=touched") : TEXT(""), From, *DetailLine);
 	}
 }
 
-// Console: voxel.World.Caves.RouteCheck <file> [hold=0|1] [stand=<m>] [margin=<m>] [support=<m>] [gap=<m>] [fall=<m>] [tag=<name>]
+// Console: voxel.World.Caves.RouteCheck <file> [hold=0|1] [stand=<m>] [margin=<m>] [support=<m>] [gap=<m>] [fall=<m>] [tag=<name>] [from=<index>]
 static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCheckCmd(
 	TEXT("voxel.World.Caves.RouteCheck"),
-	TEXT("A stored path replayed under a rule set (D254): voxel.World.Caves.RouteCheck <file> [hold=0|1] [stand=<m>] [margin=<m>] [support=<m>] [gap=<m>] [fall=<m>] [tag=<name>]. ")
+	TEXT("A stored path replayed under a rule set (D254): voxel.World.Caves.RouteCheck <file> [hold=0|1] [stand=<m>] [margin=<m>] [support=<m>] [gap=<m>] [fall=<m>] [tag=<name>] [from=<index>]. ")
 	TEXT("The file is a name or a relative path in Saved/Caves: a walk file of voxel.World.Relief.Overhangs (it has a cliff key) or else a route file of ")
 	TEXT("voxel.World.Caves.Route, of the world playing (its configuration's name). The rules: the file's grid, stencil (the capsule's radius and height, ")
 	TEXT("or the cube), support, stand, gap, fall, margin and hold, and a route file's dry; the stencil's cells follow the hold checked under: with hold on every cell the ")
@@ -443,9 +555,14 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCheckCmd(
 	TEXT("the terrain's field with no caves and no entrances, a cell under a water surface neither open nor a floor. Each path cell's position (x, y, z) ")
 	TEXT("is turned back into its cell: a route file's on the lattice of its grid from the world's origin, a walk file's from its foot's top read again ")
 	TEXT("(half a cell over it); a position off a cell's centre, a file whose path does not hold its cells count, a foot off the relief's top or ")
-	TEXT("another world's file is refused by name (a Warning ending \"nothing run\"). FVoxelCaveRoute::CheckPath replays the path, the first cell the ")
+	TEXT("another world's file is refused by name (a Warning ending \"nothing run\"). FVoxelCaveRoute::CheckPath replays the path (from=<index>, default 0: from that ")
+	TEXT("path cell on, labelled as the search labels a start there; the break's index is the whole path's; a from outside the path is refused), the first cell the ")
 	TEXT("rules refuse named: logs [RouteCheck] file=<name> hold=<0|1> break=<index|none> why=<none|not_a_step|not_passable|climb|gap|fall|rise|end_not_stood> ")
-	TEXT("at=(x, y, z) depth_m=<m> stood=<cells> exposed=<cells> cells=<n> [stencil_cells=touched] (at: the break's cell, else the path's last; depth_m under its column's ground) ")
+	TEXT("at=(x, y, z) depth_m=<m> stood=<cells> exposed=<cells> cells=<n> [stencil_cells=touched] from=<index> [detail] (the detail, for a break: not_passable gives ")
+	TEXT("closed_count=<n> closed= (dx,dy,dz)... (the stencil's closed cells, at most 16 listed); any other gives centre_floor=0|1 (a floor within the stand under the ")
+	TEXT("cell's centre column) support_floor=0|1 (within the support) cell_stood=0|1 and cell_stood_no_edge=0|1 (the cell alone stood on, with and without the edge rule) ")
+	TEXT("edge_held=0|1 (the edge rule does not refuse it) wet=dry|wet|unresolved floor_under_cells=<n|none> (the first floor under the stencil, within 80 cells); ")
+	TEXT("at: the break's cell, else the path's last; depth_m under its column's ground) ")
 	TEXT("and writes Saved/Caves/<file's name>_check_<tag>.json with the same values and the rules used; tag defaults to hold0 or hold1."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
@@ -471,7 +588,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCheckCmd(
 				}
 				if (!bKnown)
 				{
-					UE_LOG(LogVoxelStreaming, Warning, TEXT("%s: the key %s=%s is not known (hold=0|1, stand, margin, support, gap, fall, tag); nothing run"), Command, *Key, *Value);
+					UE_LOG(LogVoxelStreaming, Warning, TEXT("%s: the key %s=%s is not known (hold=0|1, stand, margin, support, gap, fall, tag, from); nothing run"), Command, *Key, *Value);
 					return;
 				}
 				Keys.Add(TPair<FString, FString>(Key, Value));
