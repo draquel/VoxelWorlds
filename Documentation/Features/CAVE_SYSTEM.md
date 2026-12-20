@@ -538,9 +538,9 @@ and logs the pockets and fails only at 5 % of a window's sites by `IsPocket`'s c
 the kept rank (`KeptRank`) and since version 3 the refusal (`Pockets.Refused`: both windows computed with it off and
 on, no site a pocket with it, every other site the same). `VoxelCaveEntranceFloorTests.cpp`: the floor and the arrival
 read in chunks the CPU generator makes (`FloorInChunks`), the floor across its full width (`FloorWidth`), a middle
-arrival's drop from the cap's bottom with a walk again at the bound (`Floor.MiddleArrival`, which rests on one site of
+arrival's drop from the cap's bottom with a walk again at the bound (`FloorMiddleArrival`, which rests on one site of
 the window, cell (3, 9)) and the walk's test of a tube voxel against the chunk in the floor's fade
-(`Floor.FadeAgreesWithChunk`). The helpers they share are in
+(`FloorFadeAgreesWithChunk`). The helpers they share are in
 `VoxelCaveEntranceTestHelpers.h`, with the fixture's main window computed once for the tests that read it, each
 checking the window's `Describe` and seed against its own context. And `VoxelWorlds.Streaming.CaveEntrances.*`
 (`VoxelCaveEntranceStreamingTests.cpp`: the context, the hold, two orders of chunks, the synchronous request, the
@@ -681,7 +681,7 @@ the starts on a tube's floor at four grids (`.TubeStart`); its header lists them
 ground's skin, rock, a cave, the floor (`.OpenRule`); the wet rule per cell on a raised sea and the pull's rule on
 hand-written chunks (`.WetRule`); the wet rule against the streamed game's water, 1,038,146 air voxels all agreeing,
 234,155 of them flooded (`.WetRuleStreamed`); since T5f part 2 the open rule on a cell the flood cannot settle, closed,
-opened and ignored, counted once (`.WetRule.UnresolvedOpen`), and the unresolved list's order, cap and the strict
+opened and ignored, counted once (`.WetRuleUnresolvedOpen`), and the unresolved list's order, cap and the strict
 `dry=` parse (`.UnresolvedList`)); `VoxelWorlds.Streaming.VoxelAt.Line` (`VoxelAtLineTests.cpp`: the line `voxel.World.VoxelAt`
 prints, each flag alone and a chunk with no data); and the game module's `VoxelEngine.Debug.RouteWalk.*`
 (`Source/VoxelEngine/Private/Testing/RouteWalkTest.cpp`: the route file's stencil read, the waypoints, a waypoint's lift by stencil, `vox.TP` under

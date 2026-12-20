@@ -250,8 +250,8 @@ material, a chunk's border, the single-voxel reader and a store with no site (`.
 `.WallMaterial`, `.Border`, `.Reader`, `.Off`); since the plan's T5f part 2 (the rule's version 3) the pocket refusal
 (`.Pockets.Refused`: the main and relief windows with the refusal off and on, no site a pocket with it and every other
 site the same; `.Timing` alternates the two over 100 cells and logs their ratio), a middle arrival's drop from the end
-cap's bottom (`.Floor.MiddleArrival`, which rests on the one middle arrival left in the window, cell (3, 9)) and the
-walk's tube test against the chunk in a world floor's fade (`.Floor.FadeAgreesWithChunk`), with `.Fingerprint`
+cap's bottom (`.FloorMiddleArrival`, which rests on the one middle arrival left in the window, cell (3, 9)) and the
+walk's tube test against the chunk in a world floor's fade (`.FloorFadeAgreesWithChunk`), with `.Fingerprint`
 asserting the term `CaveEntrances=3:` and an entrances-off world's fingerprint unchanged; and in the chunk manager the context (`.Context`, `.ContextRelief`),
 the hold (`.Wait`: with the cell jobs held, `SetCaveEntranceJobsHeldForTest`, no request is built), two orders of
 chunks (`.Order`), the synchronous request (`.SyncRequest`), the readers (`.Readers`), the listing (`.List`), a world
@@ -285,7 +285,7 @@ rock, a climb limit, the node cap, a goal, the box, the sky) and the support rul
 bridge over a cavern, a pit, stairs, a fall, the rule off, the deepest grounded cell, the gap, the path's steps
 against the rule); `VoxelWorlds.Streaming.CaveRoute.OpenRule` (`VoxelCaveRouteOpenRuleTests.cpp`) the console's open
 rule on the entrance tests' plane at a depth of 200 m, and since the plan's T5f part 2 its wet rules on a cell the
-flood cannot settle (`.WetRule.UnresolvedOpen`) and the unresolved list with the `dry=` parse (`.UnresolvedList`);
+flood cannot settle (`.WetRuleUnresolvedOpen`) and the unresolved list with the `dry=` parse (`.UnresolvedList`);
 `VoxelWorlds.Streaming.VoxelAt.Line` (`VoxelAtLineTests.cpp`) the line `voxel.World.VoxelAt` prints. Not covered
 headless: the survey's `pockets=0` and the moment the route snapshots `unresolved_asked` (both need a play world; read
 live in the plan's T5f part 2); `VoxelWorlds.Streaming.GenTimes` (`VoxelGenTimesTests.cpp`) the

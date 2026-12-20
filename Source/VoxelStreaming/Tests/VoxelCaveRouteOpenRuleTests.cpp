@@ -39,7 +39,7 @@
 // - Streaming.CaveRoute.WetRuleStreamed: the small plane's sea over caves streamed and settled (the game's pulls run): every
 //   air voxel of every loaded chunk, the reader's answer from fresh chunks of the loaded set against the resident water
 //   flag: none differs, none is not shown, and more than 1,000 of them are voxels the pull flooded.
-// - Streaming.CaveRoute.WetRule.UnresolvedOpen: the three wet rules (the route's dry=0|1|2) on WetRule's cave cell under
+// - Streaming.CaveRoute.WetRuleUnresolvedOpen: the three wet rules (the route's dry=0|1|2) on WetRule's cave cell under
 //   the raised sea. With the flood's chunk cap at 1 its water is not shown: closed under Closed, open under Open and
 //   under Ignore; asked twice, and a third time with the answers' cache cleared (so the rule runs again), counted once in
 //   UnresolvedCells under Closed and Open, never under Ignore. With every chunk it reads all water the cell is shown wet:
@@ -535,7 +535,7 @@ bool FVoxelCaveRouteWetRuleStreamedTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteUnresolvedOpenTest, "VoxelWorlds.Streaming.CaveRoute.WetRule.UnresolvedOpen",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteUnresolvedOpenTest, "VoxelWorlds.Streaming.CaveRoute.WetRuleUnresolvedOpen",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FVoxelCaveRouteUnresolvedOpenTest::RunTest(const FString& Parameters)

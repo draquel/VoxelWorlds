@@ -854,7 +854,7 @@ bool FVoxelCaveEntranceFloorWidthTest::RunTest(const FString& Parameters)
 // ---------------------------------------------------------------------------
 // Cave entrances: the walk's two measures (G425, G426).
 //
-// - Generation.CaveEntrances.Floor.MiddleArrival: at an arrival through the floor half a step past the last point (the
+// - Generation.CaveEntrances.FloorMiddleArrival: at an arrival through the floor half a step past the last point (the
 //   walk's probe at the middle of the segment it would have walked next), the drop is measured from the lowest point the
 //   end cap's carve removes in the opening's column (the last two segments, a capsule of the radius: the truth by a march
 //   up the column every quarter unit), not from the axis less the radius there. Over the main window every such arrival's
@@ -864,7 +864,7 @@ bool FVoxelCaveEntranceFloorWidthTest::RunTest(const FString& Parameters)
 //   voxel under the lowered ArrivalDrop - 30), the heading is walked again with the floor ArrivalDrop + 30 under the cap's bottom (the drop set
 //   30 under the measured one): refused through the floor (NoFloor, the refusal CaveDrop: an opening onto a cave over a
 //   greater drop); and with it ArrivalDrop - 10 under (the drop set 10 over): it arrives at the same voxel.
-// - Generation.CaveEntrances.Floor.FadeAgreesWithChunk: a tunnel placed by hand in a world with a floor (MakeFloorWorld,
+// - Generation.CaveEntrances.FloorFadeAgreesWithChunk: a tunnel placed by hand in a world with a floor (MakeFloorWorld,
 //   20 m), its axis descending through the floor's fade (VOXELGEN_CAVE_FLOOR_FADE_VOXELS over the floor), stored with an
 //   empty cell for every other cell in its chunks' reach. Over every voxel within the radius and two voxels of the axis
 //   that is solid in the chunk the CPU generator makes without the store, VoxelCaveEntranceCarve::CarvesToAir with the
@@ -925,7 +925,7 @@ namespace VoxelCaveEntranceMeasureTestUtil
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceFloorMiddleArrivalTest,
-	"VoxelWorlds.Generation.CaveEntrances.Floor.MiddleArrival",
+	"VoxelWorlds.Generation.CaveEntrances.FloorMiddleArrival",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FVoxelCaveEntranceFloorMiddleArrivalTest::RunTest(const FString& Parameters)
@@ -1031,7 +1031,7 @@ bool FVoxelCaveEntranceFloorMiddleArrivalTest::RunTest(const FString& Parameters
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceFloorFadeAgreesWithChunkTest,
-	"VoxelWorlds.Generation.CaveEntrances.Floor.FadeAgreesWithChunk",
+	"VoxelWorlds.Generation.CaveEntrances.FloorFadeAgreesWithChunk",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FVoxelCaveEntranceFloorFadeAgreesWithChunkTest::RunTest(const FString& Parameters)
