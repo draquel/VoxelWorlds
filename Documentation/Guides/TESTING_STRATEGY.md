@@ -59,6 +59,13 @@ root proposed); new tests follow the module's existing folder. A test file is na
 (`VoxelSeamRegistryTests.cpp`, `VoxelEditRemeshTests.cpp`), and a test's name says the rule it pins, with the review ID
 in the file's comment (`VoxelWorlds.Streaming.EditRemesh.Plane`, G56/G57).
 
+A test's name must not be another test's name plus a dotted suffix: with tests `A` and `A.B`, the automation tree
+makes `A` a group, and the shorter test then runs neither in the whole suite nor under a filter, with nothing failing to
+show it (G452: `CaveEntrances.Floor` and `CaveRoute.WetRule` stopped running that way, and `Relief3D.ColumnAmplitudes`
+had not run since 2026-12-10). Name the longer one without the dot (`CaveEntrances.FloorMiddleArrival`).
+`python Scripts/qa/check_test_names.py` checks every test and spec name under `Source` and `Plugins` for such a
+prefix or a duplicate and exits 1 on one; it is part of the headless gate (`Scripts/qa/README.md`).
+
 The game module's `Source/VoxelEngine/Private/Testing/` holds the world collector (below) and the one test that spans
 the framework plugins, `VoxelEngine.Replication.Framework` (below): the plugins may not depend on each other that way,
 and CommonGameFramework, under all three, cannot depend on them.
