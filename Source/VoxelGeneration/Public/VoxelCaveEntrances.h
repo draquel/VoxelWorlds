@@ -854,10 +854,11 @@ namespace VoxelCaveEntranceCarve
 	 * @param Radius The tube's radius
 	 * @param VoxelSize The voxel size the density is converted with
 	 * @param Position The voxel's world position
-	 * @param FloorFade The world floor's fade at the voxel (FVoxelCPUNoiseGenerator::GetCaveFloorFade); 1 without a floor
+	 * @param FloorFade The world floor's fade at the voxel (FVoxelCPUNoiseGenerator::GetCaveFloorFade); 1 without a floor.
+	 *        No default: every caller passes the fade of the voxel it asks about
 	 * @return True where the carve leaves the voxel under the surface threshold; false for an axis of fewer than two points
 	 */
-	VOXELGENERATION_API bool CarvesToAir(const TArray<FVector>& Points, float Radius, float VoxelSize, const FVector& Position, float FloorFade = 1.0f);
+	VOXELGENERATION_API bool CarvesToAir(const TArray<FVector>& Points, float Radius, float VoxelSize, const FVector& Position, float FloorFade);
 
 	/**
 	 * Whether the carve leaves a solid voxel air at a distance from a tube's wall: Apply to a full density at the floor's
@@ -866,10 +867,11 @@ namespace VoxelCaveEntranceCarve
 	 *
 	 * @param Distance The voxel's distance from the tube's wall (SegmentDistance: negative inside)
 	 * @param VoxelSize The voxel size the density is converted with
-	 * @param FloorFade The world floor's fade at the voxel (FVoxelCPUNoiseGenerator::GetCaveFloorFade); 1 without a floor
+	 * @param FloorFade The world floor's fade at the voxel (FVoxelCPUNoiseGenerator::GetCaveFloorFade); 1 without a floor.
+	 *        No default: every caller passes the fade of the voxel it asks about
 	 * @return True where the carve leaves the voxel under the surface threshold
 	 */
-	VOXELGENERATION_API bool LeavesAir(float Distance, float VoxelSize, float FloorFade = 1.0f);
+	VOXELGENERATION_API bool LeavesAir(float Distance, float VoxelSize, float FloorFade);
 }
 
 /**

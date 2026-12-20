@@ -119,7 +119,7 @@ namespace VoxelCaveEntranceFloorTestUtil
 							const FVector Floor = Column == 0 ? FVector(Axis.X, Axis.Y, Axis.Z - R) : Axis + Left * (Side * 0.5 * R) - FVector(0.0, 0.0, SideDepth);
 							++Out.Probes;
 							FIntVector Under = Grid.Nearest(Floor - FVector(0.0, 0.0, 0.5 * V));
-							for (int32 Skipped = 0; Skipped < ColumnVoxels && VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Under) * V); ++Skipped)
+							for (int32 Skipped = 0; Skipped < ColumnVoxels && VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Under) * V, 1.0f); ++Skipped)
 							{
 								--Under.Z;
 							}
@@ -184,7 +184,7 @@ namespace VoxelCaveEntranceFloorTestUtil
 					bool bReached = false;
 					for (FIntVector Up = Arrival; Up.Z <= Arrival.Z + ColumnVoxels; ++Up.Z)
 					{
-						if (VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Up) * V))
+						if (VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Up) * V, 1.0f))
 						{
 							bReached = true;
 							break;
@@ -330,7 +330,7 @@ namespace VoxelCaveEntranceFloorWidthTestUtil
 			}
 			FIntVector Under = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, Context.VoxelSize, Tube.From - FVector(0.0, 0.0, R + 0.5 * Context.VoxelSize));
 			for (int32 Skipped = 0; Skipped < 10 && VoxelCaveEntranceCarve::CarvesToAir(Tube.Site.Points, static_cast<float>(R), Context.VoxelSize,
-				VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Under)); ++Skipped)
+				VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Under), 1.0f); ++Skipped)
 			{
 				--Under.Z;
 			}
@@ -1157,7 +1157,7 @@ bool FVoxelCaveEntranceFloorFadeAgreesWithChunkTest::RunTest(const FString& Para
 							First = FString::Printf(TEXT("%s (fade %.3f, chunk %s)"), *P.ToString(), Fade, bChunkAir ? TEXT("air") : TEXT("solid"));
 						}
 					}
-					DisagreeWithoutFade += VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), V, P) != bChunkAir ? 1 : 0;
+					DisagreeWithoutFade += VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), V, P, 1.0f) != bChunkAir ? 1 : 0;
 				}
 			}
 		}
