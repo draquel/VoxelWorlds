@@ -13,14 +13,20 @@
 // grid 25 uu, a roof within 1500 uu over the capsule's top, every column within 200 uu of the goal under it).
 //
 // - Overhangs.Cliffs: a step of 3100 uu is one cliff, its drop 3100, its foot on the low side, its columns those of the
-//   high side within 2000 uu of the low; a step of 2900 none; 3100 falling evenly over 2500 uu none; two steps 6000 uu
+//   high side within 2000 uu of the low, its pair the lowest index's (the top at X 10, Y 0) and its nearest foot (X 9);
+//   equal drops ordered by the foot's X, then its Y; a step of 2900 none; 3100 falling evenly over 2500 uu none; two steps 6000 uu
 //   apart two cliffs, the greater drop first; the step with no foot on its low side none.
 // - Overhangs.WalkUnder: a flat floor and a wall with a ledge whose underside is 300 uu over the floor, 600 uu deep: a walk
 //   from open ground ends 200 uu or more in under the ledge, its first cell under the sky, its falls 4 cells or fewer.
 //   Not found: the underside at 150 uu (the capsule does not fit), the ledge 100 uu deep, a hollow sealed in rock, the
-//   floor under the ledge 300 uu under the start with no ramp. MaxNodes 10: capped.
+//   floor under the ledge 300 uu under the start with no ramp, a band of water (the console's open rule: a cell under a
+//   water surface is closed) between the start and the ledge. No start: every cell within the snap under the ledge.
+//   MaxNodes 10: capped.
 // - Overhangs.Heightfield: an open rule made from a height function with a 3100 uu wall (no open cell under a closed
 //   one): one cliff on its lattice, and no walk under from its foot.
+// - Overhangs.Starts: a cliff along Y over 20700 uu is one cliff with a start in each 6000 uu tile it crosses (4), each
+//   start's top and foot inside its tile and its top the tile's greatest drop, the starts by drop, then the foot's X and
+//   Y; the same starts in the world from a lattice begun 2100 uu lower in Y; a start tile of 0: one start, the cliff's.
 // ---------------------------------------------------------------------------
 
 namespace VoxelOverhangSurveyTests
@@ -88,6 +94,43 @@ bool FVoxelOverhangCliffsTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("its columns to X 15 (2000 uu from X 9)"), Cliff.Max.X, 15);
 			TestEqual(TEXT("its columns over the whole lattice in Y"), Cliff.Min.Y == 0 && Cliff.Max.Y == 11, true);
 			TestEqual(TEXT("6 x 12 columns"), Cliff.Columns, 72);
+			TestEqual(TEXT("equal drops: the top of the lowest index"), Cliff.High, FIntPoint(10, 0));
+			TestEqual(TEXT("equal drops: the nearest foot"), Cliff.Low, FIntPoint(9, 0));
+		}
+	}
+
+	// Two cliffs of equal drop, apart in Y: the one met second (its step at X 10, rows 10 to 14, its foot the column under its
+	// top in Y, X 10) has the lesser foot X than the first's (its step at X 20, its foot X 19)
+	{
+		auto Top = [](const FIntPoint& C)
+		{
+			const bool bFirst = C.Y <= 4 && C.X >= 20;
+			const bool bSecond = C.Y >= 10 && C.Y <= 14 && C.X >= 10;
+			return bFirst || bSecond ? 3100.0f : 0.0f;
+		};
+		const TArray<FVoxelCliff> Cliffs = FVoxelOverhangSurvey::FindCliffs(Params, FIntPoint(30, 15), Top, AnyFoot);
+		if (TestEqual(TEXT("equal drops apart: two cliffs"), Cliffs.Num(), 2))
+		{
+			TestEqual(TEXT("equal drops: the lesser foot X first"), Cliffs[0].Low, FIntPoint(10, 9));
+			TestEqual(TEXT("equal drops: the greater foot X second"), Cliffs[1].Low, FIntPoint(19, 0));
+		}
+	}
+
+	// Two cliffs of equal drop and equal foot X (rows 5 to 9 at 1000 uu, no foot for the second's top): the lesser foot Y first
+	{
+		auto Top = [](const FIntPoint& C)
+		{
+			if (C.Y >= 5 && C.Y <= 9)
+			{
+				return 1000.0f;
+			}
+			return C.Y <= 14 && C.X >= 10 ? 3100.0f : 0.0f;
+		};
+		const TArray<FVoxelCliff> Cliffs = FVoxelOverhangSurvey::FindCliffs(Params, FIntPoint(20, 15), Top, AnyFoot);
+		if (TestEqual(TEXT("equal drops, equal foot X: two cliffs"), Cliffs.Num(), 2))
+		{
+			TestEqual(TEXT("equal foot X: the lesser foot Y first"), Cliffs[0].Low, FIntPoint(9, 0));
+			TestEqual(TEXT("equal foot X: the greater foot Y second"), Cliffs[1].Low, FIntPoint(9, 10));
 		}
 	}
 
@@ -201,6 +244,30 @@ bool FVoxelOverhangWalkUnderTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("the floor 300 uu down: not capped"), Result.bCapped);
 	}
 
+	// A band of water across the box between the start and the ledge (X 4 to 12), its surface at Z 20: the console's open
+	// rule closes a cell whose centre lies under a water surface, so the band is a wall of 21 cells
+	{
+		const FLedge Ledge;
+		auto IsOpen = [&Ledge](const FIntVector& C)
+		{
+			const bool bWet = C.X >= 4 && C.X <= 12 && C.Z < 20;
+			return Ledge.IsOpen(C) && !bWet;
+		};
+		const FVoxelCaveRouteResult Result = FVoxelOverhangSurvey::FindWalkUnder(Params, BoxMin, BoxMax, SkyCells, MaxNodes, IsOpen);
+		TestTrue(TEXT("the wet band: a start"), Result.bStartFound);
+		TestFalse(TEXT("the wet band: not found"), Result.bGoalReached);
+		TestFalse(TEXT("the wet band: not capped"), Result.bCapped);
+	}
+
+	// The start under the ledge (its edge at X -10): no cell within the snap (4 cells) is under the sky
+	{
+		FLedge Ledge;
+		Ledge.Depth = 50;
+		const FVoxelCaveRouteResult Result = WalkUnder(Ledge);
+		TestFalse(TEXT("the start under the ledge: no start"), Result.bStartFound);
+		TestFalse(TEXT("the start under the ledge: not found"), Result.bGoalReached);
+	}
+
 	// The node cap
 	{
 		const FLedge Ledge;
@@ -237,6 +304,98 @@ bool FVoxelOverhangHeightfieldTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the heightfield: a start at the foot"), Result.bStartFound);
 	TestFalse(TEXT("the heightfield: no walk under"), Result.bGoalReached);
 	TestFalse(TEXT("the heightfield: not capped"), Result.bCapped);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelOverhangStartsTest, "VoxelWorlds.Generation.Overhangs.Starts",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FVoxelOverhangStartsTest::RunTest(const FString& Parameters)
+{
+	FVoxelOverhangParams Params;
+	auto AnyFoot = [](const FIntPoint&) { return true; };
+	// The cliff along Y in world units: a step at X 3000, its top rising 10 uu a lattice row (100 uu in 3000 uu of Y), so
+	// each tile's greatest drop is its last row; nothing under world Y 0
+	auto WorldTop = [](double X, double Y) { return Y >= 0.0 && X >= 3000.0 ? static_cast<float>(3100.0 + Y / 30.0) : 0.0f; };
+	auto TileY = [&Params](const FIntPoint& C) { return FMath::FloorToInt32((Params.LatticeOrigin.Y + C.Y * Params.ColumnStep) / Params.StartTile + 1.0e-9); };
+	auto TileX = [&Params](const FIntPoint& C) { return FMath::FloorToInt32((Params.LatticeOrigin.X + C.X * Params.ColumnStep) / Params.StartTile + 1.0e-9); };
+
+	// The lattice from the world origin: 20 x 70 columns, Y 0 to 20700 uu, tiles 0 to 3 in Y
+	TArray<FVector2D> FromOrigin;
+	{
+		auto Top = [&WorldTop, &Params](const FIntPoint& C) { return WorldTop(C.X * Params.ColumnStep, C.Y * Params.ColumnStep); };
+		const TArray<FVoxelCliff> Cliffs = FVoxelOverhangSurvey::FindCliffs(Params, FIntPoint(20, 70), Top, AnyFoot);
+		if (!TestEqual(TEXT("the long cliff: one cliff"), Cliffs.Num(), 1))
+		{
+			return true;
+		}
+		const FVoxelCliff& Cliff = Cliffs[0];
+		if (!TestEqual(TEXT("the long cliff: a start in each of the 4 tiles it crosses"), Cliff.Starts.Num(), 4))
+		{
+			return true;
+		}
+		const int32 LastRows[4] = { 69, 59, 39, 19 };
+		for (int32 S = 0; S < Cliff.Starts.Num(); ++S)
+		{
+			const FVoxelCliffStart& Start = Cliff.Starts[S];
+			TestTrue(FString::Printf(TEXT("start %d: its top and foot in one tile"), S),
+				TileY(Start.High) == TileY(Start.Low) && TileX(Start.High) == TileX(Start.Low));
+			TestEqual(FString::Printf(TEXT("start %d: its tile's greatest drop, the tile's last row"), S), Start.High.Y, LastRows[S]);
+			TestEqual(FString::Printf(TEXT("start %d: the nearest foot"), S), Start.Low, FIntPoint(9, LastRows[S]));
+			if (S > 0)
+			{
+				TestTrue(FString::Printf(TEXT("start %d: after a greater drop"), S), Cliff.Starts[S - 1].Drop() > Start.Drop());
+			}
+			FromOrigin.Add(FVector2D(Start.Low.X * Params.ColumnStep, Start.Low.Y * Params.ColumnStep));
+		}
+		TestEqual(TEXT("the cliff's pair is its first start's"), Cliff.High, Cliff.Starts[0].High);
+	}
+
+	// The same world from a lattice begun 2100 uu lower in Y (7 rows more, flat): the same starts in the world
+	{
+		Params.LatticeOrigin = FVector2D(0.0, -2100.0);
+		auto Top = [&WorldTop, &Params](const FIntPoint& C)
+		{
+			return WorldTop(Params.LatticeOrigin.X + C.X * Params.ColumnStep, Params.LatticeOrigin.Y + C.Y * Params.ColumnStep);
+		};
+		const TArray<FVoxelCliff> Cliffs = FVoxelOverhangSurvey::FindCliffs(Params, FIntPoint(20, 77), Top, AnyFoot);
+		if (TestEqual(TEXT("from Y -2100: one cliff"), Cliffs.Num(), 1) && TestEqual(TEXT("from Y -2100: 4 starts"), Cliffs[0].Starts.Num(), 4))
+		{
+			for (int32 S = 0; S < 4; ++S)
+			{
+				const FIntPoint Low = Cliffs[0].Starts[S].Low;
+				const FVector2D World(Params.LatticeOrigin.X + Low.X * Params.ColumnStep, Params.LatticeOrigin.Y + Low.Y * Params.ColumnStep);
+				TestEqual(FString::Printf(TEXT("from Y -2100: start %d at the same place"), S), World, FromOrigin[S]);
+			}
+		}
+		Params.LatticeOrigin = FVector2D::ZeroVector;
+	}
+
+	// Equal drops in every tile: the starts by the foot's Y
+	{
+		auto Top = [](const FIntPoint& C) { return C.X >= 10 ? 3100.0f : 0.0f; };
+		const TArray<FVoxelCliff> Cliffs = FVoxelOverhangSurvey::FindCliffs(Params, FIntPoint(20, 70), Top, AnyFoot);
+		if (TestEqual(TEXT("equal drops: one cliff"), Cliffs.Num(), 1) && TestEqual(TEXT("equal drops: 4 starts"), Cliffs[0].Starts.Num(), 4))
+		{
+			const int32 FirstRows[4] = { 0, 20, 40, 60 };
+			for (int32 S = 0; S < 4; ++S)
+			{
+				TestEqual(FString::Printf(TEXT("equal drops: start %d the tile's lowest index, by the foot's Y"), S),
+					Cliffs[0].Starts[S].High, FIntPoint(10, FirstRows[S]));
+			}
+		}
+	}
+
+	// A start tile of 0: one start, the cliff's own pair
+	{
+		Params.StartTile = 0.0;
+		auto Top = [](const FIntPoint& C) { return C.X >= 10 ? 3100.0f : 0.0f; };
+		const TArray<FVoxelCliff> Cliffs = FVoxelOverhangSurvey::FindCliffs(Params, FIntPoint(20, 70), Top, AnyFoot);
+		if (TestEqual(TEXT("no tiles: one cliff"), Cliffs.Num(), 1) && TestEqual(TEXT("no tiles: one start"), Cliffs[0].Starts.Num(), 1))
+		{
+			TestEqual(TEXT("no tiles: the cliff's top"), Cliffs[0].Starts[0].High, Cliffs[0].High);
+			TestEqual(TEXT("no tiles: the cliff's foot"), Cliffs[0].Starts[0].Low, Cliffs[0].Low);
+		}
+	}
 	return true;
 }
 

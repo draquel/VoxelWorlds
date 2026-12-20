@@ -31,6 +31,22 @@ namespace VoxelOverhangSurveyCore
 	}
 
 	/**
+	 * @return The start tile a lattice column lies in: its world X and Y over StartTile, rounded down; tile (0,0) for all
+	 *         when StartTile is not positive
+	 */
+	FIntPoint TileOf(const FVoxelOverhangParams& Params, const FIntPoint& Column)
+	{
+		if (!(Params.StartTile > 0.0))
+		{
+			return FIntPoint::ZeroValue;
+		}
+		// A small allowance so a column on a tile's edge falls in the tile it begins, whatever the rounding of its position
+		const double X = (Params.LatticeOrigin.X + Column.X * Params.ColumnStep) / Params.StartTile + 1.0e-9;
+		const double Y = (Params.LatticeOrigin.Y + Column.Y * Params.ColumnStep) / Params.StartTile + 1.0e-9;
+		return FIntPoint(FMath::FloorToInt32(X), FMath::FloorToInt32(Y));
+	}
+
+	/**
 	 * The roof test with an optional memo of the columns' answers: a column (X, Y) holds a closed cell from Z = Lo to Hi.
 	 * @param Memo Where the columns' answers are kept by (X, Y, Lo); null: none kept
 	 */
@@ -105,7 +121,7 @@ TArray<FVoxelCliff> FVoxelOverhangSurvey::FindCliffs(const FVoxelOverhangParams&
 		}
 	}
 
-	// The offsets within CliffRun, in a fixed order (Y, then X)
+	// The offsets within CliffRun, nearest first (then Y, then X): a foot of equal drop is taken nearest the column
 	const double Run = Params.CliffRun / Params.ColumnStep;
 	const int32 Side = FMath::FloorToInt32(Run + 1.0e-6);
 	const double Run2 = Run * Run + 1.0e-6;
@@ -120,8 +136,9 @@ TArray<FVoxelCliff> FVoxelOverhangSurvey::FindCliffs(const FVoxelOverhangParams&
 			}
 		}
 	}
+	Offsets.StableSort([](const FIntPoint& A, const FIntPoint& B) { return A.X * A.X + A.Y * A.Y < B.X * B.X + B.Y * B.Y; });
 
-	// Each column's greatest drop to a foot within the run (the first foot in the offsets' order on a tie)
+	// Each column's greatest drop to a foot within the run (the first foot in the offsets' order, the nearest, on a tie)
 	TArray<int32> FootOf;
 	FootOf.Init(INDEX_NONE, Count);
 	TArray<float> DropOf;
@@ -164,6 +181,7 @@ TArray<FVoxelCliff> FVoxelOverhangSurvey::FindCliffs(const FVoxelOverhangParams&
 		Cliff.Min = FIntPoint(MAX_int32, MAX_int32);
 		Cliff.Max = FIntPoint(MIN_int32, MIN_int32);
 		int32 Best = INDEX_NONE;
+		TArray<int32> Members;
 		Seen[First] = 1;
 		Stack.Reset();
 		Stack.Add(First);
@@ -173,6 +191,7 @@ TArray<FVoxelCliff> FVoxelOverhangSurvey::FindCliffs(const FVoxelOverhangParams&
 			const int32 X = Index % Size.X;
 			const int32 Y = Index / Size.X;
 			++Cliff.Columns;
+			Members.Add(Index);
 			Cliff.Min = FIntPoint(FMath::Min(Cliff.Min.X, X), FMath::Min(Cliff.Min.Y, Y));
 			Cliff.Max = FIntPoint(FMath::Max(Cliff.Max.X, X), FMath::Max(Cliff.Max.Y, Y));
 			// The greatest drop, the lowest index on a tie, so the pair does not depend on the flood's order
@@ -203,7 +222,44 @@ TArray<FVoxelCliff> FVoxelOverhangSurvey::FindCliffs(const FVoxelOverhangParams&
 		Cliff.Low = FIntPoint(FootOf[Best] % Size.X, FootOf[Best] / Size.X);
 		Cliff.HighZ = Tops[Best];
 		Cliff.LowZ = Tops[FootOf[Best]];
-		Cliffs.Add(Cliff);
+
+		// The starts: the best column of each start tile, the members read in index order so the flood's order counts for nothing
+		Members.Sort();
+		TMap<FIntPoint, int32> BestOfTile;
+		TArray<FIntPoint> TileOrder;
+		for (const int32 Index : Members)
+		{
+			const FIntPoint Tile = VoxelOverhangSurveyCore::TileOf(Params, FIntPoint(Index % Size.X, Index / Size.X));
+			int32* Held = BestOfTile.Find(Tile);
+			if (!Held)
+			{
+				BestOfTile.Add(Tile, Index);
+				TileOrder.Add(Tile);
+			}
+			else if (DropOf[Index] > DropOf[*Held])
+			{
+				*Held = Index;
+			}
+		}
+		for (const FIntPoint& Tile : TileOrder)
+		{
+			const int32 Index = BestOfTile[Tile];
+			FVoxelCliffStart Start;
+			Start.High = FIntPoint(Index % Size.X, Index / Size.X);
+			Start.Low = FIntPoint(FootOf[Index] % Size.X, FootOf[Index] / Size.X);
+			Start.HighZ = Tops[Index];
+			Start.LowZ = Tops[FootOf[Index]];
+			Cliff.Starts.Add(Start);
+		}
+		Cliff.Starts.StableSort([](const FVoxelCliffStart& A, const FVoxelCliffStart& B)
+		{
+			if (A.Drop() != B.Drop())
+			{
+				return A.Drop() > B.Drop();
+			}
+			return A.Low.X != B.Low.X ? A.Low.X < B.Low.X : A.Low.Y < B.Low.Y;
+		});
+		Cliffs.Add(MoveTemp(Cliff));
 	}
 	Cliffs.StableSort([](const FVoxelCliff& A, const FVoxelCliff& B)
 	{

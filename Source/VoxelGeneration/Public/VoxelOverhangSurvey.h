@@ -25,6 +25,26 @@ struct VOXELGENERATION_API FVoxelOverhangParams
 	double CapsuleRadius = 34.0;
 	/** The pawn's capsule: its half height, the caps included */
 	double CapsuleHalfHeight = 88.0;
+	/** The side of the tiles a cliff's walk starts are picked on (one start a tile), on multiples of it from the world's origin */
+	double StartTile = 6000.0;
+	/** World X and Y of the cliff pass's lattice cell (0,0): where the start tiles fall on the lattice */
+	FVector2D LatticeOrigin = FVector2D::ZeroVector;
+};
+
+/** One start of a cliff's walks: the cliff's column pair of greatest drop within one start tile */
+struct VOXELGENERATION_API FVoxelCliffStart
+{
+	/** The top column, lattice cells */
+	FIntPoint High = FIntPoint::ZeroValue;
+	/** The foot column, lattice cells */
+	FIntPoint Low = FIntPoint::ZeroValue;
+	/** The top column's top, world Z */
+	float HighZ = 0.0f;
+	/** The foot column's top, world Z */
+	float LowZ = 0.0f;
+
+	/** @return The drop, the top's Z less the foot's */
+	float Drop() const { return HighZ - LowZ; }
 };
 
 /** A cliff: the joined lattice columns (8 neighbours) each with a top CliffHeight or more over a column within CliffRun */
@@ -44,6 +64,12 @@ struct VOXELGENERATION_API FVoxelCliff
 	float HighZ = 0.0f;
 	/** The foot column's top, world Z */
 	float LowZ = 0.0f;
+	/**
+	 * The walks' starts: in each start tile (StartTile, on multiples of it from the world's origin) holding columns of the
+	 * cliff, the pair of greatest drop among those columns (the lowest lattice index on a tie), ordered by drop descending,
+	 * then Low.X, then Low.Y
+	 */
+	TArray<FVoxelCliffStart> Starts;
 
 	/** @return The greatest drop, the top's Z less the foot's */
 	float Drop() const { return HighZ - LowZ; }
@@ -60,9 +86,11 @@ public:
 	/**
 	 * The cliffs of a lattice of Size cells, greatest drop first (ties by Low.X, then Low.Y). A column is a cliff's when
 	 * its top lies CliffHeight or more over the top of a foot column (IsFoot true) within CliffRun of it; such columns
-	 * joined by their 8 neighbours make one cliff, whose High and Low are the pair of its greatest drop.
+	 * joined by their 8 neighbours make one cliff, whose High and Low are the pair of its greatest drop (the lowest lattice
+	 * index on a tie). A column's foot is the one of its greatest drop, the nearest on a tie (then the lesser Y offset,
+	 * then the lesser X offset). Each cliff also lists its walk starts, one a start tile (FVoxelCliff::Starts).
 	 *
-	 * @param Params The lattice's step, the height and the run
+	 * @param Params The lattice's step, the height, the run, the start tile and the lattice's origin
 	 * @param Size The lattice's cells along X and Y; a cell is (0,0) to (Size.X - 1, Size.Y - 1)
 	 * @param TopAt A column's top, world Z
 	 * @param IsFoot Whether a column may be a cliff's foot; false keeps it from being one (water stands over it)
@@ -114,6 +142,7 @@ public:
 	 */
 	static FVoxelCaveRouteResult FindWalkUnder(const FVoxelOverhangParams& Params, const FIntVector& BoxMin, const FIntVector& BoxMax,
 		int32 SkyCells, int32 MaxNodes, TFunctionRef<bool(const FIntVector&)> IsOpen);
+
 
 	/**
 	 * The route parameters FindWalkUnder searches with, in cells of Params.Grid: the capsule's stencil (CapsuleCells),
