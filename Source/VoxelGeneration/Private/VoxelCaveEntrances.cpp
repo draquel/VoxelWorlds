@@ -452,7 +452,10 @@ namespace VoxelCaveEntrancesPrivate
 		 * @param bDropFromCap Where set (the arrival half a step past a tunnel's end, its tube MakeTubeEnd's), each opening's
 		 *        drop is measured from the lowest point the tube's carve removes in the opening's grid column, the end cap's
 		 *        bottom (FTubeNear::LowestIn; G425), not from the floor point, which lies under it (by about 50 on the
-		 *        centre line at the default descent, more in a grid column off the line). The floor point still picks the opening's voxel. Elsewhere the drop is measured from the floor point
+		 *        centre line at the default descent, more in a grid column off the line). The floor point still picks the opening's voxel. Where the tube's lowest point misses the opening's grid column
+		 *        (LowestIn false), the drop falls back to the floor point's height, the older reference: lenient (the floor
+		 *        point lies under the cap's bottom), and not reached at the default width. Elsewhere the drop is measured
+		 *        from the floor point
 		 * @return Arrive, Refuse or Pass
 		 */
 		EFloorVerdict ProbeTubeFloor(const FVector& Axis, const FVector& Along, const FTubeNear& Tube, FVector& OutArrival, double& OutArrivalHeight,

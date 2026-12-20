@@ -659,7 +659,8 @@ relief).
 Under `dry=2` (T5f part 2) a candidate's 212 searches (106 mouths within 2 km, `fall=1` and `fall=0`) took about 67
 minutes on plain land and 62 on relief.
 
-**The classes of a gate read** (the plan's section 6.6.1, D248, D250; read from the route files, not by the console):
+**The classes of a gate read** (the plan's section 6.6.1, D248, D250; read from the route files, not by the console, and
+computed by `classify_route` in `Scripts/qa/cave_qa.py`):
 a mouth takes the first class that holds. No leave: no start, or no path cell 2 m or more from the path's first cell.
 Reach: the route's deepest cell at the arrival's depth less 2.6 m or deeper. Drop: not reach, and the deepest cell
 within 2 m horizontally of a cut by the round measure deeper than 1 m that the survey's full-width read lists for the site (the understood drop;

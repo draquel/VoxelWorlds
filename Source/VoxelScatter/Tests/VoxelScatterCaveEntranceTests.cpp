@@ -541,7 +541,8 @@ bool FVoxelScatterCaveEntranceClearRadiusSettingTest::RunTest(const FString& Par
 	Short.ClearRadius = 600.0f;
 	TestEqual(TEXT("ClearRadius 600 with MaxLength 1000 is held to 200"), Short.Sanitized(75.0f).ClearRadius, 200.0f);
 	Short.ClearRadius = 2000.0f;
-	TestEqual(TEXT("ClearRadius 2000 with MaxLength 1000 is held to 200"), Short.Sanitized(75.0f).ClearRadius, 200.0f);
+	TestEqual(TEXT("ClearRadius 2000 with MaxLength 1000 is held to MaxLength - ScatterEntranceClearLength (the 800 of VoxelCaveConfiguration.cpp is the constant)"),
+		Short.Sanitized(75.0f).ClearRadius, Short.MaxLength - ScatterEntranceClearLength);
 	Short.ClearRadius = 150.0f;
 	TestEqual(TEXT("ClearRadius 150 with MaxLength 1000 stays 150"), Short.Sanitized(75.0f).ClearRadius, 150.0f);
 	Short.MaxLength = 100.0f;
