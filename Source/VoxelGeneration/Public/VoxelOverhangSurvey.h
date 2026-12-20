@@ -67,7 +67,7 @@ struct VOXELGENERATION_API FVoxelCliff
 	/**
 	 * The walks' starts: in each start tile (StartTile, on multiples of it from the world's origin) holding columns of the
 	 * cliff, the pair of greatest drop among those columns (the lowest lattice index on a tie), ordered by drop descending,
-	 * then Low.X, then Low.Y
+	 * then Low.X, then Low.Y; of starts sharing a foot only the first in that order is kept
 	 */
 	TArray<FVoxelCliffStart> Starts;
 
@@ -143,6 +143,26 @@ public:
 	static FVoxelCaveRouteResult FindWalkUnder(const FVoxelOverhangParams& Params, const FIntVector& BoxMin, const FIntVector& BoxMax,
 		int32 SkyCells, int32 MaxNodes, TFunctionRef<bool(const FIntVector&)> IsOpen);
 
+	/**
+	 * FindWalkUnder with water: a wet cell is neither open nor a floor nor a roof. The walk does not enter it (the search's
+	 * open rule is IsOpen and not IsWet), does not stand on it (the support rule's floor is a cell neither open nor wet:
+	 * FVoxelCaveRoute::Search's IsNoFloor), and the roof and the sky read IsOpen alone (the rock's field), so water over a
+	 * place is no roof. A found walk therefore has no path cell in water and none standing on water by construction (the
+	 * console's walk file counts both as wet_cells and on_water_cells, 0 for every found walk, as a check).
+	 *
+	 * @param Params The walk's grid, the roof, the distance and the capsule
+	 * @param BoxMin The search box's lowest corner, cells relative to the start, inclusive
+	 * @param BoxMax The search box's highest corner, inclusive
+	 * @param SkyCells How many cells over the start's capsule must be open
+	 * @param MaxNodes States popped before the search gives up
+	 * @param IsOpen Whether a cell (relative to the start cell) is open space by the rock's field, the water not read
+	 * @param IsWet Whether a cell (relative to the start cell) lies under a water surface
+	 * @param OutWetRefused When not null: the cells the walk asked that IsOpen left open and IsWet refused, each once
+	 * @return The search's result: the start taken, the goal (Deepest) and the path, in the start cell's frame
+	 */
+	static FVoxelCaveRouteResult FindWalkUnder(const FVoxelOverhangParams& Params, const FIntVector& BoxMin, const FIntVector& BoxMax,
+		int32 SkyCells, int32 MaxNodes, TFunctionRef<bool(const FIntVector&)> IsOpen, TFunctionRef<bool(const FIntVector&)> IsWet,
+		int32* OutWetRefused);
 
 	/**
 	 * The route parameters FindWalkUnder searches with, in cells of Params.Grid: the capsule's stencil (CapsuleCells),

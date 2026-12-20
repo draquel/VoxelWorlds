@@ -22,11 +22,14 @@
 //   floor under the ledge 300 uu under the start with no ramp, a band of water (the console's open rule: a cell under a
 //   water surface is closed) between the start and the ledge. No start: every cell within the snap under the ledge.
 //   MaxNodes 10: capped.
+//   With water given as water (FindWalkUnder's IsWet: neither open nor a floor): a pit at floor level full of water
+//   between the start and the ledge, 11 cells wide: no walk, wet cells refused; the same with no water: found.
 // - Overhangs.Heightfield: an open rule made from a height function with a 3100 uu wall (no open cell under a closed
 //   one): one cliff on its lattice, and no walk under from its foot.
 // - Overhangs.Starts: a cliff along Y over 20700 uu is one cliff with a start in each 6000 uu tile it crosses (4), each
 //   start's top and foot inside its tile and its top the tile's greatest drop, the starts by drop, then the foot's X and
-//   Y; the same starts in the world from a lattice begun 2100 uu lower in Y; a start tile of 0: one start, the cliff's.
+//   Y; the same starts in the world from a lattice begun 2100 uu lower in Y; two tiles whose tops share one foot: one
+//   start; a start tile of 0: one start, the cliff's.
 // ---------------------------------------------------------------------------
 
 namespace VoxelOverhangSurveyTests
@@ -259,6 +262,30 @@ bool FVoxelOverhangWalkUnderTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("the wet band: not capped"), Result.bCapped);
 	}
 
+	// A pit at floor level between the start and the ledge (X 4 to 14, its floor at Z -9) full of water to the floor's
+	// level (Z -8 to -1 wet), given to the search as the console gives it: neither open nor a floor. The water's surface
+	// is 11 cells wide, over the gap of 6, so the only way to the roof is on the water: no walk
+	{
+		const FLedge Ledge;
+		auto InPit = [](const FIntVector& C) { return C.X >= 4 && C.X <= 14; };
+		auto IsOpen = [&Ledge, &InPit](const FIntVector& C)
+		{
+			return InPit(C) ? C.Z >= -8 && Ledge.IsOpen(FIntVector(C.X, C.Y, FMath::Max(C.Z, 0))) : Ledge.IsOpen(C);
+		};
+		auto IsWet = [&InPit](const FIntVector& C) { return InPit(C) && C.Z >= -8 && C.Z <= -1; };
+		int32 WetRefused = 0;
+		const FVoxelCaveRouteResult Result = FVoxelOverhangSurvey::FindWalkUnder(Params, BoxMin, BoxMax, SkyCells, MaxNodes, IsOpen, IsWet, &WetRefused);
+		TestTrue(TEXT("the water at floor level: a start"), Result.bStartFound);
+		TestFalse(TEXT("the water at floor level: no walk on the water"), Result.bGoalReached);
+		TestFalse(TEXT("the water at floor level: not capped"), Result.bCapped);
+		TestTrue(FString::Printf(TEXT("the water at floor level: wet cells refused (%d)"), WetRefused), WetRefused > 0);
+		// The same ledge with no pit and no water: found, so the water alone stops the walk above
+		auto IsOpenFilled = [&Ledge](const FIntVector& C) { return Ledge.IsOpen(C); };
+		auto NoWater = [](const FIntVector&) { return false; };
+		const FVoxelCaveRouteResult Dry = FVoxelOverhangSurvey::FindWalkUnder(Params, BoxMin, BoxMax, SkyCells, MaxNodes, IsOpenFilled, NoWater, nullptr);
+		TestTrue(TEXT("no water and the floor whole: found"), Dry.bGoalReached);
+	}
+
 	// The start under the ledge (its edge at X -10): no cell within the snap (4 cells) is under the sky
 	{
 		FLedge Ledge;
@@ -382,6 +409,19 @@ bool FVoxelOverhangStartsTest::RunTest(const FString& Parameters)
 				TestEqual(FString::Printf(TEXT("equal drops: start %d the tile's lowest index, by the foot's Y"), S),
 					Cliffs[0].Starts[S].High, FIntPoint(10, FirstRows[S]));
 			}
+		}
+	}
+
+	// One foot for two tiles: the only foot column (9, 19) under tops in rows 13 to 25, across the tile edge at row 20.
+	// Each tile's best top has that foot: one start is kept, the one of greater drop (equal here: the first in order)
+	{
+		auto Top = [](const FIntPoint& C) { return C.X >= 10 ? 3100.0f : 0.0f; };
+		auto OneFoot = [](const FIntPoint& C) { return C.X >= 10 || C == FIntPoint(9, 19); };
+		const TArray<FVoxelCliff> Cliffs = FVoxelOverhangSurvey::FindCliffs(Params, FIntPoint(20, 40), Top, OneFoot);
+		if (TestEqual(TEXT("one foot: one cliff"), Cliffs.Num(), 1))
+		{
+			TestEqual(TEXT("one foot for two tiles: one start"), Cliffs[0].Starts.Num(), 1);
+			TestEqual(TEXT("one foot for two tiles: that foot"), Cliffs[0].Starts[0].Low, FIntPoint(9, 19));
 		}
 	}
 

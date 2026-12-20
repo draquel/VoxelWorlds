@@ -120,11 +120,13 @@ public:
 	 * @param Params The clearance, the box, the node cap, the rise, fall, support and gap rules and the start's snap
 	 * @param IsOpen Whether a cell (relative to the start cell) is open space
 	 * @param IsGoal Optional: whether a reached passable cell ends the search; null: the search runs to the deepest cell
+	 * @param IsNoFloor Optional, read only with the support rule: whether a closed cell is no floor (water, say: closed to
+	 *        the walk and not stood on), asked of cells IsOpen closed; null: every closed cell is a floor, as before
 	 * @return The start taken, the counts, the deepest or goal cell and the path; bStartFound false with an empty path when
 	 *         neither the start cell nor a cell within StartSnapCells of it is passable
 	 */
 	static FVoxelCaveRouteResult Search(const FVoxelCaveRouteParams& Params, TFunctionRef<bool(const FIntVector&)> IsOpen,
-		TFunction<bool(const FIntVector&)> IsGoal = nullptr);
+		TFunction<bool(const FIntVector&)> IsGoal = nullptr, TFunction<bool(const FIntVector&)> IsNoFloor = nullptr);
 
 	/**
 	 * Search from each start in turn until one leaves its start by LeaveCells or more, or reaches the goal. Each start is

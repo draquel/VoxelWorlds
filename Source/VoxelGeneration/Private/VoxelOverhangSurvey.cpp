@@ -2,6 +2,7 @@
 
 #include "VoxelOverhangSurvey.h"
 #include "Containers/Map.h"
+#include "Containers/Set.h"
 #include "Math/UnrealMathUtility.h"
 
 namespace VoxelOverhangSurveyCore
@@ -259,6 +260,15 @@ TArray<FVoxelCliff> FVoxelOverhangSurvey::FindCliffs(const FVoxelOverhangParams&
 			}
 			return A.Low.X != B.Low.X ? A.Low.X < B.Low.X : A.Low.Y < B.Low.Y;
 		});
+		// One start a foot: of starts sharing a foot (tops in two tiles, the same foot nearest each) the first in that order,
+		// the greater drop, is kept, so no walk is searched twice
+		TSet<FIntPoint> FeetTaken;
+		Cliff.Starts.RemoveAll([&FeetTaken](const FVoxelCliffStart& Start)
+		{
+			bool bTaken = false;
+			FeetTaken.Add(Start.Low, &bTaken);
+			return bTaken;
+		});
 		Cliffs.Add(MoveTemp(Cliff));
 	}
 	Cliffs.StableSort([](const FVoxelCliff& A, const FVoxelCliff& B)
@@ -308,28 +318,73 @@ FVoxelCaveRouteParams FVoxelOverhangSurvey::MakeWalkParams(const FVoxelOverhangP
 	return Route;
 }
 
+namespace VoxelOverhangSurveyCore
+{
+	/**
+	 * The walk under a roof (FVoxelOverhangSurvey::FindWalkUnder), with water when IsWet is given: the search's open rule
+	 * is IsOpen and not IsWet, a wet cell is no floor, the roof and the sky read IsOpen alone.
+	 * @param IsWet Null: no water
+	 * @param OutWetRefused When not null: the cells asked that IsOpen left open and IsWet refused, each once
+	 */
+	FVoxelCaveRouteResult WalkUnder(const FVoxelOverhangParams& Params, const FIntVector& BoxMin, const FIntVector& BoxMax,
+		int32 SkyCells, int32 MaxNodes, TFunctionRef<bool(const FIntVector&)> IsOpen, const TFunctionRef<bool(const FIntVector&)>* IsWet,
+		int32* OutWetRefused);
+}
+
 FVoxelCaveRouteResult FVoxelOverhangSurvey::FindWalkUnder(const FVoxelOverhangParams& Params, const FIntVector& BoxMin, const FIntVector& BoxMax,
 	int32 SkyCells, int32 MaxNodes, TFunctionRef<bool(const FIntVector&)> IsOpen)
 {
+	return VoxelOverhangSurveyCore::WalkUnder(Params, BoxMin, BoxMax, SkyCells, MaxNodes, IsOpen, nullptr, nullptr);
+}
+
+FVoxelCaveRouteResult FVoxelOverhangSurvey::FindWalkUnder(const FVoxelOverhangParams& Params, const FIntVector& BoxMin, const FIntVector& BoxMax,
+	int32 SkyCells, int32 MaxNodes, TFunctionRef<bool(const FIntVector&)> IsOpen, TFunctionRef<bool(const FIntVector&)> IsWet,
+	int32* OutWetRefused)
+{
+	return VoxelOverhangSurveyCore::WalkUnder(Params, BoxMin, BoxMax, SkyCells, MaxNodes, IsOpen, &IsWet, OutWetRefused);
+}
+
+FVoxelCaveRouteResult VoxelOverhangSurveyCore::WalkUnder(const FVoxelOverhangParams& Params, const FIntVector& BoxMin, const FIntVector& BoxMax,
+	int32 SkyCells, int32 MaxNodes, TFunctionRef<bool(const FIntVector&)> IsOpen, const TFunctionRef<bool(const FIntVector&)>* IsWet,
+	int32* OutWetRefused)
+{
 	FVoxelCaveRouteResult Result;
+	if (OutWetRefused)
+	{
+		*OutWetRefused = 0;
+	}
 	if (!(Params.Grid > 0.0))
 	{
 		return Result;
 	}
-	FVoxelCaveRouteParams Route = MakeWalkParams(Params);
+	FVoxelCaveRouteParams Route = FVoxelOverhangSurvey::MakeWalkParams(Params);
 
-	// Every cell asked once, by the start's choice, the search, the roof and the sky alike
-	TMap<FIntVector, bool> Cache;
-	auto Open = [&Cache, &IsOpen](const FIntVector& Cell)
+	// Every cell asked once, by the start's choice, the search, the roof and the sky alike: the rock's answer (Open) and,
+	// with water, the walk's (Walkable: open and not wet; Wet). A cell is wet only where the rock leaves it open
+	TMap<FIntVector, uint8> Cache;
+	constexpr uint8 OpenBit = 1;
+	constexpr uint8 WetBit = 2;
+	auto Ask = [&Cache, &IsOpen, IsWet, OutWetRefused](const FIntVector& Cell)
 	{
-		if (const bool* Known = Cache.Find(Cell))
+		if (const uint8* Known = Cache.Find(Cell))
 		{
 			return *Known;
 		}
-		const bool bOpen = IsOpen(Cell);
-		Cache.Add(Cell, bOpen);
-		return bOpen;
+		uint8 Bits = IsOpen(Cell) ? OpenBit : 0;
+		if (Bits && IsWet && (*IsWet)(Cell))
+		{
+			Bits |= WetBit;
+			if (OutWetRefused)
+			{
+				++*OutWetRefused;
+			}
+		}
+		Cache.Add(Cell, Bits);
+		return Bits;
 	};
+	auto Open = [&Ask](const FIntVector& Cell) { return (Ask(Cell) & OpenBit) != 0; };
+	auto Walkable = [&Ask](const FIntVector& Cell) { return Ask(Cell) == OpenBit; };
+	auto Wet = [&Ask](const FIntVector& Cell) { return (Ask(Cell) & WetBit) != 0; };
 	auto InBox = [&BoxMin, &BoxMax](const FIntVector& C)
 	{
 		return C.X >= BoxMin.X && C.Y >= BoxMin.Y && C.Z >= BoxMin.Z && C.X <= BoxMax.X && C.Y <= BoxMax.Y && C.Z <= BoxMax.Z;
@@ -339,14 +394,14 @@ FVoxelCaveRouteResult FVoxelOverhangSurvey::FindWalkUnder(const FVoxelOverhangPa
 	{
 		for (const FIntVector& Offset : Route.ClearanceCells)
 		{
-			if (!InBox(C + Offset) || !Open(C + Offset))
+			if (!InBox(C + Offset) || !Walkable(C + Offset))
 			{
 				return false;
 			}
 		}
 		return true;
 	};
-	auto Sky = [&](const FIntVector& C) { return IsUnderSky(Params, C, SkyCells, Open); };
+	auto Sky = [&](const FIntVector& C) { return FVoxelOverhangSurvey::IsUnderSky(Params, C, SkyCells, Open); };
 
 	// The start: the passable cell under the sky nearest the start cell within the snap, the first in Z, Y, X order on a tie
 	FIntVector Start = FIntVector::ZeroValue;
@@ -383,11 +438,16 @@ FVoxelCaveRouteResult FVoxelOverhangSurvey::FindWalkUnder(const FVoxelOverhangPa
 	Route.BoxMin = BoxMin - Start;
 	Route.BoxMax = BoxMax - Start;
 	Route.MaxNodes = MaxNodes;
-	Result = FVoxelCaveRoute::Search(Route, [&Open, Start](const FIntVector& Cell) { return Open(Cell + Start); },
+	TFunction<bool(const FIntVector&)> NoFloor;
+	if (IsWet)
+	{
+		NoFloor = [&Wet, Start](const FIntVector& Cell) { return Wet(Cell + Start); };
+	}
+	Result = FVoxelCaveRoute::Search(Route, [&Walkable, Start](const FIntVector& Cell) { return Walkable(Cell + Start); },
 		[&Params, &Open, &RoofMemo, Start](const FIntVector& Cell)
 		{
 			return VoxelOverhangSurveyCore::IsUnderRoof(Params, Cell + Start, Open, &RoofMemo);
-		});
+		}, MoveTemp(NoFloor));
 	// Back to the start cell's frame
 	Result.Start += Start;
 	Result.Deepest += Start;

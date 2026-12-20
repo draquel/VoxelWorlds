@@ -154,6 +154,8 @@ namespace VoxelOverhangConsole
 		bool bStartFound = false;
 		/** The goal was reached but its path was too large to find: found, with no path and no file */
 		bool bPathTooLarge = false;
+		/** Cells the walk asked that the rock left open and the water refused, each once */
+		int32 WetRefused = 0;
 		FVector Goal = FVector::ZeroVector;
 		double LengthM = 0.0;
 		int32 Cells = 0;
@@ -173,9 +175,10 @@ namespace VoxelOverhangConsole
 	};
 
 	/**
-	 * The terrain's field over one walk's lattice: a cell whose centre lies under a water surface is closed (no walk runs
-	 * through water); else a cell is open where its centre lies over its column's relief top (air by the top's definition),
-	 * else where FVoxelSurfaceQuery::GenerateVoxelAt with no caves and no cave entrances is not solid. Cells are offsets of Grid from Origin, the start cell's centre. Single-threaded.
+	 * The terrain's field over one walk's lattice: a cell is open where its centre lies over its column's relief top (air
+	 * by the top's definition), else where FVoxelSurfaceQuery::GenerateVoxelAt with no caves and no cave entrances is not
+	 * solid. The water is read apart (IsWet): the walk takes a wet cell as neither open nor a floor nor a roof
+	 * (FVoxelOverhangSurvey::FindWalkUnder with IsWet). Cells are offsets of Grid from Origin, the start cell's centre. Single-threaded.
 	 */
 	struct FField
 	{
@@ -219,13 +222,9 @@ namespace VoxelOverhangConsole
 			return Water.Sample(At, Sample) && Sample.bWater && Sample.SurfaceLevel > At.Z;
 		}
 
-		/** @return Whether a cell is open by the rule (the walk's search caches the answers) */
+		/** @return Whether a cell is open by the rock's field, the water not read (the walk's search caches the answers) */
 		bool IsOpen(const FIntVector& Cell)
 		{
-			if (IsWet(Cell))
-			{
-				return false;
-			}
 			const FVector At = PositionOf(Cell);
 			if (At.Z > TopOf(Cell))
 			{
@@ -339,6 +338,7 @@ namespace VoxelOverhangConsole
 		});
 		int32 Tried = 0;
 		int32 Found = 0;
+		int32 WetRefusedTotal = 0;
 		for (int32 Rank = 0; Rank < Order.Num() && Rank < Options.MaxWalks; ++Rank)
 		{
 			const int32 Index = Order[Rank].Cliff;
@@ -365,7 +365,9 @@ namespace VoxelOverhangConsole
 			// The sky over the start: open to the roof's reach over that top
 			const int32 SkyCells = FMath::Max(1, FMath::CeilToInt32((TopZ + Params.RoofMax - Field.Origin.Z) / Params.Grid));
 			const FVoxelCaveRouteResult Result = FVoxelOverhangSurvey::FindWalkUnder(Params, BoxMin, BoxMax, SkyCells, MaxNodes,
-				[&Field](const FIntVector& Cell) { return Field.IsOpen(Cell); });
+				[&Field](const FIntVector& Cell) { return Field.IsOpen(Cell); }, [&Field](const FIntVector& Cell) { return Field.IsWet(Cell); },
+				&Walk.WetRefused);
+			WetRefusedTotal += Walk.WetRefused;
 			Walk.bStartFound = Result.bStartFound;
 			Walk.Nodes = Result.NodesPopped;
 			Walk.Reached = Result.Reached;
@@ -383,7 +385,9 @@ namespace VoxelOverhangConsole
 				Walk.LengthM = (Result.Path.Num() - 1) * GridM;
 				Walk.LongestFallCells = Result.LongestFallCells;
 				// The walk file, in the route's shape (vox.WalkRoute): each path cell is the pawn's feet cell. wet_cells: path
-				// cells under a water surface; on_water_cells: path cells over a cell under a water surface (standing on water)
+				// cells under a water surface; on_water_cells: path cells over a cell under a water surface (standing on water);
+				// both 0 by construction (a wet cell is neither open nor a floor to the walk), kept as a check.
+				// wet_refused: the cells the walk asked that the water refused
 				FString PathJson;
 				PathJson.Reserve(Result.Path.Num() * 80);
 				int32 WetCells = 0;
@@ -402,12 +406,12 @@ namespace VoxelOverhangConsole
 					TEXT(" \"params\": {\"grid\": %.3f, \"clear\": 0, \"support_cells\": %d, \"fall_cells\": %d, \"gap_cells\": %d},\n")
 					TEXT(" \"stencil\": \"%s\", \"fall_since_grounded\": 1,\n")
 					TEXT(" \"start\": %s, \"goal\": %s, \"foot\": %s, \"top\": %s, \"drop_m\": %.2f,\n")
-					TEXT(" \"path_m\": %.2f, \"cells\": %d, \"longest_fall_m\": %.2f, \"nodes\": %d, \"reached\": %d, \"wet_cells\": %d, \"on_water_cells\": %d,\n")
+					TEXT(" \"path_m\": %.2f, \"cells\": %d, \"longest_fall_m\": %.2f, \"nodes\": %d, \"reached\": %d, \"wet_cells\": %d, \"on_water_cells\": %d, \"wet_refused\": %d,\n")
 					TEXT(" \"path\": [\n%s\n ]\n}\n"),
 					*WorldName, *Options.Tag, Index, StartIndex, GridM, Route.SupportCells, Route.MaxFallCells, Route.MaxGapCells, *Stencil,
 					*JsonVector(Field.PositionOf(Result.Start)), *JsonVector(Walk.Goal), *JsonVector(FVector(FootXY, Start.LowZ)),
 					*JsonVector(FVector(ColumnXY(Start.High), Start.HighZ)), Start.Drop() / 100.0,
-					Walk.LengthM, Walk.Cells, Result.LongestFallCells * GridM, Result.NodesPopped, Result.Reached, WetCells, OnWaterCells, *PathJson);
+					Walk.LengthM, Walk.Cells, Result.LongestFallCells * GridM, Result.NodesPopped, Result.Reached, WetCells, OnWaterCells, Walk.WetRefused, *PathJson);
 				Walk.File = CavesFolder / FString::Printf(TEXT("%s_%s_overhang%d_%d.json"), *Config.GetName(), *Options.Tag, Index, StartIndex);
 				if (!FFileHelper::SaveStringToFile(WalkJson, *Walk.File, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
 				{
@@ -466,10 +470,10 @@ namespace VoxelOverhangConsole
 					}
 				}
 				StartsJson += FString::Printf(
-					TEXT("%s    {\"s\": %d, \"foot\": %s, \"top\": %s, \"drop\": %.1f, \"walk\": \"%s\", \"start_found\": %s, %s, \"nodes\": %d, \"reached\": %d, \"seconds\": %.2f, \"file\": %s}"),
+					TEXT("%s    {\"s\": %d, \"foot\": %s, \"top\": %s, \"drop\": %.1f, \"walk\": \"%s\", \"start_found\": %s, %s, \"nodes\": %d, \"reached\": %d, \"wet_refused\": %d, \"seconds\": %.2f, \"file\": %s}"),
 					S ? TEXT(",\n") : TEXT(""), S, *JsonVector(FVector(ColumnXY(Start.Low), Start.LowZ)), *JsonVector(FVector(ColumnXY(Start.High), Start.HighZ)),
 					Start.Drop(), *Walk.Walk, bTried ? (Walk.bStartFound ? TEXT("true") : TEXT("false")) : TEXT("null"), *WalkFields(Walk),
-					Walk.Nodes, Walk.Reached, Walk.Seconds, *Quoted(Walk.File));
+					Walk.Nodes, Walk.Reached, Walk.WetRefused, Walk.Seconds, *Quoted(Walk.File));
 			}
 			const TCHAR* CliffWalk = bAnyFound ? TEXT("found") : bAnyCapped ? TEXT("capped") : bAnyTried ? TEXT("none") : TEXT("not_tried");
 			if (Best != INDEX_NONE)
@@ -511,14 +515,14 @@ namespace VoxelOverhangConsole
 			TEXT("\"capsule_radius\": %.1f, \"capsule_half_height\": %.1f, \"start_tile\": %.1f, \"max_walks\": %d, \"max_nodes\": %d, \"support_cells\": %d, \"fall_cells\": %d, \"gap_cells\": %d, ")
 			TEXT("\"box_depth\": %.1f, \"box_half_max\": %.1f},\n")
 			TEXT(" \"lattice\": {\"first\": [%.1f, %.1f], \"size\": [%d, %d]}, \"columns\": %d, \"wet_columns\": %d,\n")
-			TEXT(" \"cliffs_found\": %d, \"starts_found\": %d, \"walks_tried\": %d, \"walks_found\": %d, \"tallest_with_walk\": %s, \"tallest_walk_drop\": %s,\n")
+			TEXT(" \"cliffs_found\": %d, \"starts_found\": %d, \"walks_tried\": %d, \"walks_found\": %d, \"wet_refused\": %d, \"tallest_with_walk\": %s, \"tallest_walk_drop\": %s,\n")
 			TEXT(" \"seconds\": {\"gather\": %.2f, \"tops\": %.2f, \"cliffs\": %.2f, \"walks\": %.2f, \"total\": %.2f},\n")
 			TEXT(" \"cliffs\": [\n%s\n ]\n}\n"),
 			*WorldName, *Options.Tag, Config.WorldMode == EWorldMode::IslandBowl ? TEXT("island") : TEXT("plane"), Centre.X, Centre.Y, Options.HalfUU,
 			Pawn.IsSet() ? *JsonVector(Pawn.GetValue()) : TEXT("null"),
 			Params.ColumnStep, Params.CliffHeight, Params.CliffRun, Params.Grid, Params.RoofMax, Params.UnderMin, Params.CapsuleRadius, Params.CapsuleHalfHeight,
 			Params.StartTile, Options.MaxWalks, MaxNodes, Route.SupportCells, Route.MaxFallCells, Route.MaxGapCells, BoxDepth, BoxHalfMax,
-			First.X, First.Y, Size.X, Size.Y, Size.X * Size.Y, WetColumns, Cliffs.Num(), StartsFound, Tried, Found,
+			First.X, First.Y, Size.X, Size.Y, Size.X * Size.Y, WetColumns, Cliffs.Num(), StartsFound, Tried, Found, WetRefusedTotal,
 			Tallest != INDEX_NONE ? *FString::Printf(TEXT("%d"), Tallest) : TEXT("null"),
 			TallestWalkCliff != INDEX_NONE ? *FString::Printf(TEXT("%.1f"), TallestWalkDrop) : TEXT("null"),
 			GatherSeconds, TopsSeconds, CliffSeconds, WalkSeconds, TotalSeconds, *CliffJson);
@@ -537,9 +541,9 @@ namespace VoxelOverhangConsole
 				Walk.bPathTooLarge ? TEXT("its path too large to keep") : *FString::Printf(TEXT("walk %.1f m"), Walk.LengthM), Tallest, Cliffs[Tallest].Drop() / 100.0);
 		}
 		const FString Line = FString::Printf(
-			TEXT("voxel.World.Relief.Overhangs [%s] %s: (%.0f, %.0f) +- %.0f uu, %d x %d columns (%d wet); %d cliffs (%.0f m within %.0f m), %d starts, %d walks tried, %d found ")
+			TEXT("voxel.World.Relief.Overhangs [%s] %s: (%.0f, %.0f) +- %.0f uu, %d x %d columns (%d wet); %d cliffs (%.0f m within %.0f m), %d starts, %d walks tried, %d found, %d wet cells refused ")
 			TEXT("(roof %.0f m, under %.1f m); %s; %.2f s (gather %.2f s, tops %.2f s, cliffs %.2f s, walks %.2f s)"),
-			*Config.GetName(), *Options.Tag, Centre.X, Centre.Y, Options.HalfUU, Size.X, Size.Y, WetColumns, Cliffs.Num(), Options.CliffM, Options.RunM, StartsFound, Tried, Found,
+			*Config.GetName(), *Options.Tag, Centre.X, Centre.Y, Options.HalfUU, Size.X, Size.Y, WetColumns, Cliffs.Num(), Options.CliffM, Options.RunM, StartsFound, Tried, Found, WetRefusedTotal,
 			Options.RoofM, Options.UnderM, *TallestText, TotalSeconds, GatherSeconds, TopsSeconds, CliffSeconds, WalkSeconds);
 		if (bWritten)
 		{
@@ -565,8 +569,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelReliefOverhangsCmd(
 	TEXT("(radius 0.34 m, height 1.76 m) on a lattice of 0.25 m, the route's support (1.5 m), falls of 1 m since the last grounded cell and gaps of 1.5 m, in a box ")
 	TEXT("of the cliff's columns grown by run each way (at most 30 m about the foot) from 10 m under the foot to the greater of the cliff's top and the start's, ")
 	TEXT("at most 8000000 states (capped when reached). The goal: every column within under metres of the cell has rock within roof metres over the capsule's top. ")
-	TEXT("The open rule: a cell under a water surface is closed; else the terrain's field alone (no caves, no cave entrances): a cell is open over its column's ")
-	TEXT("relief top, else where the single-voxel reader finds no solid. Logs one line; writes Saved/Relief/<configuration>_<tag>_overhangs.json (the parameters, ")
+	TEXT("The open rule: the terrain's field alone (no caves, no cave entrances): a cell is open over its column's ")
+	TEXT("relief top, else where the single-voxel reader finds no solid; a cell under a water surface is neither open nor a floor nor a roof to the walk. Logs one line; writes Saved/Relief/<configuration>_<tag>_overhangs.json (the parameters, ")
 	TEXT("every cliff with its box, columns, drop, top and foot in uu, its walk found, none, capped or not_tried, the start of its found walk of greatest drop, ")
 	TEXT("and its starts with their walks) and each walk found as Saved/Caves/<configuration>_<tag>_overhang<i>_<s>.json, i the cliff's index and s the start's, ")
 	TEXT("in the shape vox.WalkRoute reads. A value out of its range is refused by name. Blocks the game thread for its run."),

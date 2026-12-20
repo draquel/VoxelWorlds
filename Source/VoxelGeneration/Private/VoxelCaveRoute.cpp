@@ -121,6 +121,8 @@ namespace VoxelCaveRouteSearch
 	{
 		const FVoxelCaveRouteParams& Params;
 		TFunctionRef<bool(const FIntVector&)> IsOpen;
+		/** Whether a closed cell is no floor (Search's IsNoFloor); unset: every closed cell is one */
+		const TFunction<bool(const FIntVector&)>* IsNoFloor = nullptr;
 		TMap<FIntVector, bool> Open;
 		TMap<FIntVector, bool> Passable;
 		TMap<FIntVector, bool> Grounded;
@@ -221,8 +223,9 @@ namespace VoxelCaveRouteSearch
 			{
 				return *Known;
 			}
+			// A cell is no floor when open, outside the box, or closed but refused as a floor (IsNoFloor)
 			const bool bGrounded = FVoxelCaveRoute::IsGrounded(C, GroundDepth, Params.SupportCells,
-				[this](const FIntVector& Under) { return !InBox(Under) || IsOpenCell(Under); });
+				[this](const FIntVector& Under) { return !InBox(Under) || IsOpenCell(Under) || (IsNoFloor && *IsNoFloor && (*IsNoFloor)(Under)); });
 			Grounded.Add(C, bGrounded);
 			return bGrounded;
 		}
@@ -432,7 +435,7 @@ namespace VoxelCaveRouteSearch
 }
 
 FVoxelCaveRouteResult FVoxelCaveRoute::Search(const FVoxelCaveRouteParams& InParams, TFunctionRef<bool(const FIntVector&)> IsOpen,
-	TFunction<bool(const FIntVector&)> IsGoal)
+	TFunction<bool(const FIntVector&)> IsGoal, TFunction<bool(const FIntVector&)> IsNoFloor)
 {
 	using namespace VoxelCaveRouteSearch;
 	// The rise and fall limits no longer than the box is tall
@@ -446,6 +449,7 @@ FVoxelCaveRouteResult FVoxelCaveRoute::Search(const FVoxelCaveRouteParams& InPar
 
 	FVoxelCaveRouteResult Result;
 	FCells Cells(Params, IsOpen);
+	Cells.IsNoFloor = &IsNoFloor;
 	const bool bSinceGrounded = Cells.FallSinceGrounded();
 	FIntVector Start;
 	if (!FindStart(Cells, FMath::Max(0, Params.StartSnapCells), Start))
