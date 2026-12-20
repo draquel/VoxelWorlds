@@ -1147,6 +1147,32 @@ writes them from a control file's `terrain_shape.relief3d`.
   with the slope weight at 0.5 (the default) +0.5 % and +12.1 %; at 0.25 +1.4 % and +7.0 %; the mask alone +0.0 % and
   +18.7 %. With the caves the relief's noise is paid back by the caves it pushes deeper; without them the default is
   within the plan's 15 % budget. The relief everywhere (no mask) costs +75.6 % without caves (G367).
+- **The overhang survey** (the plan's T6a, for D229's target of a cliff of 30 m or more with an overhang a player can
+  walk under). `voxel.World.Relief.Overhangs` finds the cliffs of a window and a walk on foot from each one's foot to a
+  place under its rock (`Documentation/EDITOR_CONSOLE_GUIDE.md`); the core is `FVoxelOverhangSurvey` in VoxelGeneration,
+  the console feeds it the world's own readers. Its definitions, working ones of D229's words, the user judging the
+  place on its shot and its walk:
+  - A **cliff**: on a lattice of the columns' relief tops (`FVoxelSurfaceQuery::GetReliefTop`, 300 uu apart), the
+    columns joined by their 8 neighbours each with a top 30 m or more over a foot within 20 m horizontally; a column
+    whose water stands over its top is no foot, so a drop into the sea is no cliff. Each cliff keeps a start in each
+    tile of 60 m it covers: the pair of top and foot of greatest drop there.
+  - **Under its rock**: a cell where every column within 2 m has rock within 15 m over the capsule's top.
+  - **Walked under**: a route of the pawn's capsule (radius 34 uu, half height 88 uu) on a lattice of 25 uu by
+    `FVoxelCaveRoute::Search` with the route's support, fall and gap rules, from the start's foot under the open sky to
+    such a cell, in a box about the cliff. The open rule reads the terrain's field alone, with no caves and no cave
+    entrances, so the overhang is the relief's and a closed hollow or a tunnel is none
+    (`VoxelWorlds.Generation.Overhangs.WalkUnder`, `.Heightfield`); a 29 m drop and a 31 m drop over 25 m are no
+    cliff (`.Cliffs`); a start in each tile, the tiles on multiples of 60 m from the world's origin, is `.Starts`.
+  - A cell under a water surface is neither open, nor a floor, nor a roof. A walk can still stand over water shallower
+    than the support (1.5 m) and over the few cells the gap rule lets stand on no floor; its file counts those cells
+    (`on_water_cells`). The walk file is in the route's shape, so `vox.WalkRoute` walks the pawn along it and back.
+  - The survey reads the terrain's field, not the played world: a cave or a tunnel can cut a walk it finds, and the
+    walk's support rule can accept a line the pawn does not keep (G455). A walk found is proven only by the pawn's walk
+    in the play. Two runs on one window write the same cliffs and walks.
+
+  On VoxelDemo's two candidates (the plan's section 9, T6a): the relief candidate has 4 cliffs of 30 m within 2 km and
+  no walk at the default definition, one at `under=1`; the candidate with relief per region has a walk under cliff 5,
+  443 m from the spawn; today's VoxelDemo has no cliff of 30 m.
 
 ---
 
