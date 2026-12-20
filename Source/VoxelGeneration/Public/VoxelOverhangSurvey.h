@@ -32,7 +32,8 @@ struct VOXELGENERATION_API FVoxelOverhangParams
 	/**
 	 * Whether the walk searches with the hold rule set, which models the pawn (D254): support 1.25 m, stand 0.5 m, gap
 	 * 0.5 m, the edge columns within the capsule's radius plus HoldMargin, the edge depth the stand's cells plus the
-	 * fall's. False: the reference line's rules (MakeWalkParams)
+	 * fall's, the stencil every cell the capsule touches (FVoxelCaveRoute::CapsuleCellsTouched, G456). False: the
+	 * reference line's rules, the cells whose centres the capsule holds (MakeWalkParams)
 	 */
 	bool bHold = false;
 	/** With bHold, how far past the capsule's radius the edge rule keeps a cell stood on clear of a drop, uu */

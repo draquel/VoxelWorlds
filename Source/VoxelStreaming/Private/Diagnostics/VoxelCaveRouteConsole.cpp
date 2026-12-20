@@ -145,7 +145,9 @@ namespace VoxelCaveRouteConsole
 		OutRules.GroundDepth = Options.Clear;
 		if (bCapsule)
 		{
-			Stencil = FVoxelCaveRoute::CapsuleCells(100.0 * Options.RadiusM, 50.0 * Options.HeightM, Grid);
+			// The hold rule set takes every cell the capsule touches; the reference line the cells whose centres it holds (G456)
+			Stencil = Options.bHold ? FVoxelCaveRoute::CapsuleCellsTouched(100.0 * Options.RadiusM, 50.0 * Options.HeightM, Grid)
+				: FVoxelCaveRoute::CapsuleCells(100.0 * Options.RadiusM, 50.0 * Options.HeightM, Grid);
 			OutRules.StencilReach = 0;
 			int32 LowestZ = 0;
 			for (const FIntVector& Offset : Stencil)
@@ -157,6 +159,7 @@ namespace VoxelCaveRouteConsole
 		}
 		OutRules.StencilText = bCapsule ? FString::Printf(TEXT("capsule r=%.2f h=%.2f"), Options.RadiusM, Options.HeightM)
 			: FString::Printf(TEXT("cube %d"), Options.Clear);
+		OutRules.StencilCellsText = bCapsule && Options.bHold ? TEXT("touched") : TEXT("centres");
 
 		// One support cell allows no climb at all (a step up stays in its column, whose cell under the source's cube is
 		// open): with the rule on the support is at least 2 cells, and support_m in the file is the value used
@@ -326,6 +329,8 @@ namespace VoxelCaveRouteConsole
 		const int32 StencilReach = Rules.StencilReach;
 		const int32 GroundDepth = Rules.GroundDepth;
 		const FString& StencilText = Rules.StencilText;
+		// Written only for the touched stencil (the hold rule set), so a reference file is as before: a file without the key holds the centres
+		const FString StencilCellsJson = Rules.StencilCellsText == TEXT("touched") ? FString(TEXT(" \"stencil_cells\": \"touched\",")) : FString();
 		const int32 SupportCells = Rules.Params.SupportCells;
 
 		// The starts to try, in order: the point, or the site's tube points from the mouth on (with the capsule each on the
@@ -592,7 +597,7 @@ namespace VoxelCaveRouteConsole
 			TEXT(" \"support_m\": %.2f, \"support_cells\": %d, \"fall_m\": %.2f, \"fall_cells\": %d, \"gap_m\": %.2f, \"gap_cells\": %d,\n")
 			TEXT(" \"hold\": %d, \"stand_m\": %.2f, \"stand_cells\": %d, \"margin_m\": %s, \"edge_columns\": %d, \"edge_depth_cells\": %d, \"exposed_path_cells\": %d,\n")
 			TEXT(" \"asked\": %s,\n%s")
-			TEXT(" \"stencil\": \"%s\", \"fall_since_grounded\": %d, \"wet_rule\": \"cell\", \"wet_chunks\": %d,\n")
+			TEXT(" \"stencil\": \"%s\",%s \"fall_since_grounded\": %d, \"wet_rule\": \"cell\", \"wet_chunks\": %d,\n")
 			TEXT(" \"wet_unresolved_path_cells\": %d, \"wet_unresolved_cells_asked\": %d, \"wet_unresolved_floods\": %d, \"wet_ungenerated_asks\": %d,\n")
 			TEXT(" \"unresolved_open\": %d, \"unresolved_asked\": %d, \"unresolved_cells_truncated\": %s, \"unresolved_cells\": [%s],\n")
 			TEXT(" \"start_index\": %d, \"nodes_all\": %d, \"starts\": [%s],\n")
@@ -606,7 +611,7 @@ namespace VoxelCaveRouteConsole
 			Options.TargetM, Options.Check, Options.RadiusM, Options.HeightM, Options.SupportM, SupportCells, Options.FallM, FallCells, Options.GapM, GapCells,
 			Options.bHold ? 1 : 0, StandUsedM, Rules.StandUsedCells, *MarginText, Rules.Params.EdgeColumns.Num(), Rules.Params.EdgeDepthCells, Result.ExposedPathCells,
 			*JsonVector(Options.bMouth ? FVector(Options.MouthPoint, 0.0) : Point), *SiteJson,
-			*StencilText, Params.bFallSinceGrounded ? 1 : 0, Reader.WetChunks.Num(),
+			*StencilText, *StencilCellsJson, Params.bFallSinceGrounded ? 1 : 0, Reader.WetChunks.Num(),
 			UnresolvedPathCells, Reader.WetUnresolvedVoxels.Num(), Reader.WetUnresolvedFloods, Reader.WetUngeneratedAsks,
 			UnresolvedOpen, UnresolvedAsked, bUnresolvedTruncated ? TEXT("true") : TEXT("false"), *UnresolvedJson,
 			StartIndex, NodesAll, *StartsJson,
@@ -701,7 +706,9 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("0 under dry=0, which reads none). The file lists those cells in unresolved_cells (each cell's centre, [x, y, z] uu, sorted by the lattice's X, then Y, ")
 	TEXT("then Z; at most 4000, unresolved_cells_truncated true when cut; empty under dry=0), and each path cell's unresolved is 1 where it is one of them. ")
 	TEXT("dry= takes exactly 0, 1 or 2. ")
-	TEXT("hold=1 is the hold rule set, which models the pawn (D254): support=1.25, stand=0.5, gap=0.5 and margin=0.34 where the line gives none. ")
+	TEXT("hold=1 is the hold rule set, which models the pawn (D254): support=1.25, stand=0.5, gap=0.5 and margin=0.34 where the line gives none, and the ")
+	TEXT("capsule's stencil every cell the capsule touches (FVoxelCaveRoute::CapsuleCellsTouched, G456: the file then has stencil_cells \"touched\", ")
+	TEXT("its stencil text as before); without it the cells whose centres the capsule holds, and no stencil_cells key. ")
 	TEXT("stand=<m> (default 0: the support): a cell is stood on when a floor lies within that far under it, and a level step, the gap's and the fall's ")
 	TEXT("counts and the route's end take a cell stood on where they took a grounded one; a step up still needs a floor within the support. stand over ")
 	TEXT("support is refused and nothing runs. margin=<m> turns on the edge rule: a cell is stood on only when every column within the capsule's radius ")

@@ -131,6 +131,12 @@ namespace VoxelCaveRouteConsole
 		int32 GroundDepth = 0;
 		/** "capsule r=<m> h=<m>" or "cube <k>" */
 		FString StencilText;
+		/**
+		 * Which of the capsule's cells the stencil holds: "touched" (every cell the capsule touches, CapsuleCellsTouched: the
+		 * hold rule set, G456) or "centres" (the cells whose centres it holds, CapsuleCells; and the cube's). Written beside
+		 * the stencil as stencil_cells; the stencil's own text is as before, which the walker reads
+		 */
+		FString StencilCellsText;
 		/** The cells under a cell a floor must lie within for it to be stood on: StandCells, else SupportCells */
 		int32 StandUsedCells = 0;
 		/** The edge columns' reach past a cell (the larger of their side and their depth), cells; 0 without the edge rule */

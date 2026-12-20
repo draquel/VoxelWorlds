@@ -213,6 +213,22 @@ public:
 	static TArray<FIntVector> CapsuleCells(double RadiusUU, double HalfHeightUU, double GridUU);
 
 	/**
+	 * The cells whose cubes (side GridUU, centred on the cell) hold a point inside the same capsule as CapsuleCells' (vertical,
+	 * standing on the cell's bottom face, centred on its axis): every cell the capsule touches, where CapsuleCells keeps only
+	 * those whose centres it holds. A cube that meets the capsule only on its surface is left out, so the lowest layer is
+	 * CapsuleCells' own (Z 0) and the floor under a cell is read as before. For radius 34, half height 88 at grid 25: the 3 x 3
+	 * columns from Z 0 to 6 and the centre cell at Z 7, 64 cells (CapsuleCells: the 5 columns of a cross from Z 0 to 6, 35).
+	 * The hold rule set's stencil (D254, G456: a wall between the cross's columns closes the capsule's way).
+	 *
+	 * @param RadiusUU The capsule's radius
+	 * @param HalfHeightUU Its half height, the caps included (taken as at least the radius)
+	 * @param GridUU The cell's size
+	 * @return The offsets, (0,0,0) included and first, then the rest by Z, then Y, then X ascending; (0,0,0) alone when GridUU
+	 *         is not over 0
+	 */
+	static TArray<FIntVector> CapsuleCellsTouched(double RadiusUU, double HalfHeightUU, double GridUU);
+
+	/**
 	 * The columns whose centres lie within a radius of a cell's axis, for the edge rule (FVoxelCaveRouteParams::EdgeColumns).
 	 *
 	 * @param RadiusUU The radius (the pawn's capsule radius and a margin, say)

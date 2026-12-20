@@ -270,6 +270,22 @@ namespace VoxelCaveRouteCheckConsole
 		{
 			return;
 		}
+		// The stencil follows the hold the check runs under (touched with hold on, G456); a file written under another (a hold
+		// file from before the touched stencil, which has no stencil_cells key) is named, and checked with the hold's
+		FString FileStencilCells;
+		Root->TryGetStringField(TEXT("stencil_cells"), FileStencilCells);
+		if (FileStencilCells.IsEmpty())
+		{
+			FileStencilCells = TEXT("centres");
+		}
+		if (FileStencilCells != Rules.StencilCellsText)
+		{
+			UE_LOG(LogVoxelStreaming, Log, TEXT("%s [%s]: the file's path was searched with the stencil's %s cells; checked with its %s cells (hold=%d)"),
+				Command, *WorldName, *FileStencilCells, *Rules.StencilCellsText, Options.bHold ? 1 : 0);
+		}
+		// Written only for the touched stencil, so a check under the reference line is as before
+		const bool bTouched = Rules.StencilCellsText == TEXT("touched");
+		const FString StencilCellsJson = bTouched ? FString(TEXT(" \"stencil_cells\": \"touched\",")) : FString();
 		const double Grid = 100.0 * Options.GridM;
 
 		// The path: every cell's position, each a cell's centre. The file must hold every path cell
@@ -394,11 +410,11 @@ namespace VoxelCaveRouteCheckConsole
 		const FString OutPath = Folder / FString::Printf(TEXT("%s_check_%s.json"), *FPaths::GetBaseFilename(FileName), *Options.Tag);
 		const FString Json = FString::Printf(
 			TEXT("{\n \"file\": \"%s\", \"kind\": \"%s\", \"world\": \"%s\", \"tag\": \"%s\", \"hold\": %d,\n")
-			TEXT(" \"params\": {\"grid\": %.3f, \"stencil\": \"%s\", \"support_m\": %.2f, \"support_cells\": %d, \"stand_m\": %.2f, \"stand_cells\": %d, \"gap_m\": %.2f, \"gap_cells\": %d, ")
+			TEXT(" \"params\": {\"grid\": %.3f, \"stencil\": \"%s\",%s \"support_m\": %.2f, \"support_cells\": %d, \"stand_m\": %.2f, \"stand_cells\": %d, \"gap_m\": %.2f, \"gap_cells\": %d, ")
 			TEXT("\"fall_m\": %.2f, \"fall_cells\": %d, \"margin_m\": %s, \"edge_columns\": %d, \"edge_depth_cells\": %d, \"dry\": %s},\n")
 			TEXT(" \"break\": %s, \"why\": \"%s\", \"at\": %s, \"at_index\": %d, \"depth_m\": %.2f, \"stood\": %d, \"exposed\": %d, \"cells\": %d\n}\n"),
 			*FPaths::GetCleanFilename(FileName), bWalk ? TEXT("walk") : TEXT("route"), *WorldName, *Options.Tag, Options.bHold ? 1 : 0,
-			Options.GridM, *Rules.StencilText, Options.SupportM, Rules.Params.SupportCells, StandUsedM, Rules.StandUsedCells, Options.GapM, Rules.Params.MaxGapCells,
+			Options.GridM, *Rules.StencilText, *StencilCellsJson, Options.SupportM, Rules.Params.SupportCells, StandUsedM, Rules.StandUsedCells, Options.GapM, Rules.Params.MaxGapCells,
 			Options.FallM, Rules.Params.MaxFallCells, *MarginText, Rules.Params.EdgeColumns.Num(), Rules.Params.EdgeDepthCells,
 			bWalk ? TEXT("null") : *FString::FromInt(static_cast<int32>(Options.WetRule)),
 			bBreak ? *BreakText : TEXT("null"), BreakName(Result.Why), *VoxelCaveRouteConsole::JsonVector(At), AtIndex, DepthM, Result.Stood, Result.Exposed, Path.Num());
@@ -406,8 +422,9 @@ namespace VoxelCaveRouteCheckConsole
 		{
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("%s [%s]: could not write %s"), Command, *WorldName, *OutPath);
 		}
-		UE_LOG(LogVoxelStreaming, Log, TEXT("[RouteCheck] file=%s hold=%d break=%s why=%s at=(%.1f, %.1f, %.1f) depth_m=%.2f stood=%d exposed=%d cells=%d"),
-			*FPaths::GetCleanFilename(FileName), Options.bHold ? 1 : 0, *BreakText, BreakName(Result.Why), At.X, At.Y, At.Z, DepthM, Result.Stood, Result.Exposed, Path.Num());
+		UE_LOG(LogVoxelStreaming, Log, TEXT("[RouteCheck] file=%s hold=%d break=%s why=%s at=(%.1f, %.1f, %.1f) depth_m=%.2f stood=%d exposed=%d cells=%d%s"),
+			*FPaths::GetCleanFilename(FileName), Options.bHold ? 1 : 0, *BreakText, BreakName(Result.Why), At.X, At.Y, At.Z, DepthM, Result.Stood, Result.Exposed, Path.Num(),
+			bTouched ? TEXT(" stencil_cells=touched") : TEXT(""));
 	}
 }
 
@@ -417,7 +434,9 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCheckCmd(
 	TEXT("A stored path replayed under a rule set (D254): voxel.World.Caves.RouteCheck <file> [hold=0|1] [stand=<m>] [margin=<m>] [support=<m>] [gap=<m>] [fall=<m>] [tag=<name>]. ")
 	TEXT("The file is a name or a relative path in Saved/Caves: a walk file of voxel.World.Relief.Overhangs (it has a cliff key) or else a route file of ")
 	TEXT("voxel.World.Caves.Route, of the world playing (its configuration's name). The rules: the file's grid, stencil (the capsule's radius and height, ")
-	TEXT("or the cube), support, stand, gap, fall, margin and hold, and a route file's dry; hold= given takes support, stand, gap and margin to that hold's ")
+	TEXT("or the cube), support, stand, gap, fall, margin and hold, and a route file's dry; the stencil's cells follow the hold checked under: with hold on every cell the ")
+	TEXT("capsule touches (FVoxelCaveRoute::CapsuleCellsTouched, G456), else the cells whose centres it holds, whatever the file was searched with (its ")
+	TEXT("stencil_cells key, touched or absent; a difference is logged); hold= given takes support, stand, gap and margin to that hold's ")
 	TEXT("(hold=1 the hold rule set's 1.25, 0.5, 0.5 and 0.34; hold=0 the route's defaults 1.5, the support, 1.5 and no edge rule), and each key given ")
 	TEXT("takes its own value, as voxel.World.Caves.Route takes them (stand over support refused, no edge rule at fall=0). The world is read as the ")
 	TEXT("command that wrote the file read it: a route file by the route's open rule with the file's dry (every closed cell a floor), a walk file by ")
@@ -426,7 +445,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCheckCmd(
 	TEXT("(half a cell over it); a position off a cell's centre, a file whose path does not hold its cells count, a foot off the relief's top or ")
 	TEXT("another world's file is refused by name (a Warning ending \"nothing run\"). FVoxelCaveRoute::CheckPath replays the path, the first cell the ")
 	TEXT("rules refuse named: logs [RouteCheck] file=<name> hold=<0|1> break=<index|none> why=<none|not_a_step|not_passable|climb|gap|fall|rise|end_not_stood> ")
-	TEXT("at=(x, y, z) depth_m=<m> stood=<cells> exposed=<cells> cells=<n> (at: the break's cell, else the path's last; depth_m under its column's ground) ")
+	TEXT("at=(x, y, z) depth_m=<m> stood=<cells> exposed=<cells> cells=<n> [stencil_cells=touched] (at: the break's cell, else the path's last; depth_m under its column's ground) ")
 	TEXT("and writes Saved/Caves/<file's name>_check_<tag>.json with the same values and the rules used; tag defaults to hold0 or hold1."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{

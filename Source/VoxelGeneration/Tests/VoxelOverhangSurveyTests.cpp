@@ -32,7 +32,8 @@
 //   start; a start tile of 0: one start, the cliff's.
 // - Overhangs.Ledge: the ledge's roof behind a chasm 20 cells deep (X 8 to 30) crossed only by a ledge along X: 3 cells
 //   wide, the reference rules find the walk and the hold rule set (bHold, D254) none, the edge rule keeping every ledge
-//   cell from being stood on; 7 cells wide, the hold rule set finds it, its path checked clean (CheckPath).
+//   cell from being stood on; 7 cells wide, the hold rule set finds it, its path checked clean (CheckPath). The hold rule
+//   set's stencil is CapsuleCellsTouched, the reference rules' CapsuleCells (G456).
 // ---------------------------------------------------------------------------
 
 namespace VoxelOverhangSurveyTests
@@ -520,6 +521,16 @@ bool FVoxelOverhangLedgeTest::RunTest(const FString& Parameters)
 				[&Chasm](const FIntVector& C) { return Chasm.IsOpen(C); });
 			TestEqual(TEXT("a ledge 7 cells wide: its path checks clean under the hold rule set"), Check.Index, static_cast<int32>(INDEX_NONE));
 		}
+	}
+
+	// The stencils: the hold rule set's every cell the capsule touches, the reference rules' the cells whose centres it holds
+	{
+		FVoxelOverhangParams Params;
+		TestTrue(TEXT("the reference rules' stencil is CapsuleCells"), FVoxelOverhangSurvey::MakeWalkParams(Params).ClearanceCells
+			== FVoxelCaveRoute::CapsuleCells(Params.CapsuleRadius, Params.CapsuleHalfHeight, Params.Grid));
+		Params.bHold = true;
+		TestTrue(TEXT("the hold rule set's stencil is CapsuleCellsTouched"), FVoxelOverhangSurvey::MakeWalkParams(Params).ClearanceCells
+			== FVoxelCaveRoute::CapsuleCellsTouched(Params.CapsuleRadius, Params.CapsuleHalfHeight, Params.Grid));
 	}
 	return true;
 }

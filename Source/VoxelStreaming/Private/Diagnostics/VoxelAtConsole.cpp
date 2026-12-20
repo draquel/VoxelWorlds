@@ -286,7 +286,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelWorldCollisionAtCmd(
 	TEXT("voxel under an open one, from the top, at the threshold's crossing; the chunk the one holding it); a line [CollisionAt.Detail] (the generated ")
 	TEXT("chunk's floor, the route's floor at 0.25 m with dry=2, the hit's chunk); with a pawn, a line [CollisionAt.Sweep] (its capsule swept down the span: ")
 	TEXT("where its feet come to rest, the impact and how far from the point it lies); a line [CollisionAt.Route] (the route's cells, top down); and each voxel ")
-	TEXT("of the column as voxel.World.VoxelAt lists it with gen_density=, the voxel generated again. Changes nothing."),
+	TEXT("of the column as voxel.World.VoxelAt lists it with gen_density=, the voxel generated again. The resident and generated columns are the nearest ")
+	TEXT("column of the voxel lattice (75 uu), up to 37 uu off the point in X and Y, so diff_uu on a slope holds the slope over that offset. Changes nothing."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);

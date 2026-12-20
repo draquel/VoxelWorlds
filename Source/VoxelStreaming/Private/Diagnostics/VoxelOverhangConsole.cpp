@@ -370,12 +370,12 @@ namespace VoxelOverhangConsole
 				const FString WalkJson = FString::Printf(
 					TEXT("{\n \"world\": \"%s\", \"tag\": \"%s\", \"cliff\": %d, \"start_index\": %d, \"start_found\": true, \"goal_reached\": true,\n")
 					TEXT(" \"params\": {\"grid\": %.3f, \"clear\": 0, \"support_cells\": %d, \"fall_cells\": %d, \"gap_cells\": %d, \"hold\": %d, \"stand_cells\": %d, \"margin_m\": %s, \"edge_depth_cells\": %d},\n")
-					TEXT(" \"stencil\": \"%s\", \"fall_since_grounded\": 1,\n")
+					TEXT(" \"stencil\": \"%s\",%s \"fall_since_grounded\": 1,\n")
 					TEXT(" \"start\": %s, \"goal\": %s, \"foot\": %s, \"top\": %s, \"drop_m\": %.2f,\n")
 					TEXT(" \"path_m\": %.2f, \"cells\": %d, \"longest_fall_m\": %.2f, \"nodes\": %d, \"reached\": %d, \"wet_cells\": %d, \"on_water_cells\": %d, \"wet_refused\": %d, \"exposed_path_cells\": %d,\n")
 					TEXT(" \"path\": [\n%s\n ]\n}\n"),
 					*WorldName, *Options.Tag, Index, StartIndex, GridM, Route.SupportCells, Route.MaxFallCells, Route.MaxGapCells, Params.bHold ? 1 : 0, StandCells, *MarginText,
-						Route.EdgeDepthCells, *Stencil,
+						Route.EdgeDepthCells, *Stencil, Params.bHold ? TEXT(" \"stencil_cells\": \"touched\",") : TEXT(""),
 					*JsonVector(Field.PositionOf(Result.Start)), *JsonVector(Walk.Goal), *JsonVector(FVector(FootXY, Start.LowZ)),
 					*JsonVector(FVector(ColumnXY(Start.High), Start.HighZ)), Start.Drop() / 100.0,
 					Walk.LengthM, Walk.Cells, Result.LongestFallCells * GridM, Result.NodesPopped, Result.Reached, WetCells, OnWaterCells, Walk.WetRefused,
@@ -549,7 +549,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelReliefOverhangsCmd(
 	TEXT("every cliff with its box, columns, drop, top and foot in uu, its walk: found, else capped when a start capped, else untried when a start was not tried, else none; the start of its found walk of greatest drop, ")
 	TEXT("and its starts with their walks) and each walk found as Saved/Caves/<configuration>_<tag>_overhang<i>_<s>.json, i the cliff's index and s the start's, ")
 	TEXT("in the shape vox.WalkRoute reads; the survey file and each walk file carry hold, stand_cells, margin_m (null without the edge rule) and edge_depth_cells, ")
-	TEXT("each walk file exposed_path_cells. A value out of its range is refused by name. Blocks the game thread for its run."),
+	TEXT("each walk file exposed_path_cells (and with hold=1 stencil_cells \"touched\": the walk searched with every cell the capsule touches, G456). A value out of its range is refused by name. Blocks the game thread for its run."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);

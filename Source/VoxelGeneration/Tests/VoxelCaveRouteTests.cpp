@@ -84,6 +84,11 @@
 //   Gap at its third cell over the trench; old's path on the narrow ledge breaks with Gap under the edge rule and counts
 //   cells exposed; a path with a jump breaks with NotAStep; an empty path breaks nowhere.
 // - Caves.Route.Hold.Columns: MakeEdgeColumns gives 21 columns for 68 uu at grid 25, (0,0) first, and 5 for 34 uu.
+// - Caves.Route.Hold.Stencil: CapsuleCellsTouched (the hold rule set's stencil, G456) at grid 25 holds every cell of
+//   CapsuleCells and the four diagonal columns, the same lowest layer, and exactly the cubes the capsule's inside reaches
+//   (sampled); a shaft whose centre and axis columns are open and one diagonal column rock is gone down with CapsuleCells
+//   and not with CapsuleCellsTouched (with every column open, with both); a passage 7 cells high (175 uu, under the
+//   capsule's 176) passes with CapsuleCells and not with CapsuleCellsTouched, one 8 cells high (200 uu) with both.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRouteTests
@@ -1644,6 +1649,189 @@ bool FVoxelCaveRouteHoldColumnsTest::RunTest(const FString& Parameters)
 	}
 	TestTrue(TEXT("68 uu at grid 25: by distance, ties by Y then X"), bOrdered);
 	TestEqual(TEXT("34 uu at grid 25: 5 columns"), FVoxelCaveRoute::MakeEdgeColumns(34.0, 25.0).Num(), 5);
+	return true;
+}
+
+namespace VoxelCaveRouteTests
+{
+	/**
+	 * Whether a point (an offset from cell (0,0,0)'s centre, uu) lies strictly inside the vertical capsule standing on that
+	 * cell's bottom face and centred on its axis: nearer than the radius to the segment between the caps' centres.
+	 */
+	bool PointInCapsule(const FVector3d& Point, double Radius, double HalfHeight, double Grid)
+	{
+		const double Bottom = -0.5 * Grid;
+		const double LowZ = Bottom + Radius;
+		const double HighZ = Bottom + 2.0 * HalfHeight - Radius;
+		const FVector3d Nearest(0.0, 0.0, FMath::Clamp(Point.Z, LowZ, HighZ));
+		return FVector3d::DistSquared(Point, Nearest) < Radius * Radius;
+	}
+
+	/** Whether any point of a lattice of 21 per axis over a cell's cube (its faces included) lies inside the capsule */
+	bool CubeTouchesCapsule(const FIntVector& Offset, double Radius, double HalfHeight, double Grid)
+	{
+		constexpr int32 Steps = 20;
+		for (int32 K = 0; K <= Steps; ++K)
+		{
+			for (int32 J = 0; J <= Steps; ++J)
+			{
+				for (int32 I = 0; I <= Steps; ++I)
+				{
+					const FVector3d Point = FVector3d(Offset) * Grid + FVector3d(I, J, K) * (Grid / Steps) - FVector3d(0.5 * Grid);
+					if (PointInCapsule(Point, Radius, HalfHeight, Grid))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	/** @return The lowest Z of a stencil */
+	int32 LowestZ(const TArray<FIntVector>& Cells)
+	{
+		int32 Lowest = MAX_int32;
+		for (const FIntVector& Cell : Cells)
+		{
+			Lowest = FMath::Min(Lowest, Cell.Z);
+		}
+		return Lowest;
+	}
+
+	/** @return The highest Z of a stencil */
+	int32 HighestZ(const TArray<FIntVector>& Cells)
+	{
+		int32 Highest = MIN_int32;
+		for (const FIntVector& Cell : Cells)
+		{
+			Highest = FMath::Max(Highest, Cell.Z);
+		}
+		return Highest;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldStencilTest, "VoxelWorlds.Generation.Caves.Route.Hold.Stencil",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldStencilTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	constexpr double Grid = 25.0;
+	const TArray<FIntVector> Centres = FVoxelCaveRoute::CapsuleCells(PawnRadius, PawnHalfHeight, Grid);
+	const TArray<FIntVector> Touched = FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, Grid);
+	const TSet<FIntVector> TouchedSet(Touched);
+
+	// (a) The cells: every cell of CapsuleCells, the four diagonal columns it lacks, the same lowest layer, and exactly the
+	// cubes the capsule's inside reaches (sampled over each cube of a box wider than the capsule)
+	TestTrue(TEXT("(0,0,0) first"), Touched.Num() > 0 && Touched[0] == FIntVector::ZeroValue);
+	TestEqual(TEXT("no cell twice"), TouchedSet.Num(), Touched.Num());
+	int32 Missing = 0;
+	for (const FIntVector& Cell : Centres)
+	{
+		Missing += TouchedSet.Contains(Cell) ? 0 : 1;
+	}
+	TestEqual(TEXT("every cell of CapsuleCells is touched"), Missing, 0);
+	for (const FIntPoint& Diagonal : { FIntPoint(1, 1), FIntPoint(-1, 1), FIntPoint(1, -1), FIntPoint(-1, -1) })
+	{
+		bool bColumn = true;
+		for (int32 Z = 0; Z <= HighestZ(Centres); ++Z)
+		{
+			bColumn = bColumn && TouchedSet.Contains(FIntVector(Diagonal.X, Diagonal.Y, Z)) && !Centres.Contains(FIntVector(Diagonal.X, Diagonal.Y, Z));
+		}
+		TestTrue(*FString::Printf(TEXT("the diagonal column (%d, %d) from Z 0 to %d, which CapsuleCells lacks"), Diagonal.X, Diagonal.Y, HighestZ(Centres)), bColumn);
+	}
+	TestEqual(TEXT("the same lowest layer as CapsuleCells"), LowestZ(Touched), LowestZ(Centres));
+	int32 Wrong = 0;
+	for (int32 Z = -2; Z <= 10; ++Z)
+	{
+		for (int32 Y = -3; Y <= 3; ++Y)
+		{
+			for (int32 X = -3; X <= 3; ++X)
+			{
+				const FIntVector Offset(X, Y, Z);
+				if (TouchedSet.Contains(Offset) != CubeTouchesCapsule(Offset, PawnRadius, PawnHalfHeight, Grid))
+				{
+					++Wrong;
+					AddError(FString::Printf(TEXT("(%d, %d, %d) %s"), X, Y, Z,
+						TouchedSet.Contains(Offset) ? TEXT("returned, its cube not reaching the capsule's inside") : TEXT("left out, its cube reaching the capsule's inside")));
+				}
+			}
+		}
+	}
+	TestEqual(TEXT("the cells are those whose cubes the capsule's inside reaches"), Wrong, 0);
+	bool bOrdered = true;
+	for (int32 Index = 2; Index < Touched.Num(); ++Index)
+	{
+		const FIntVector& A = Touched[Index - 1];
+		const FIntVector& B = Touched[Index];
+		bOrdered = bOrdered && (A.Z < B.Z || (A.Z == B.Z && (A.Y < B.Y || (A.Y == B.Y && A.X < B.X))));
+	}
+	TestTrue(TEXT("after (0,0,0), by Z, then Y, then X"), bOrdered);
+
+	auto Params = [](const TArray<FIntVector>& Stencil)
+	{
+		FVoxelCaveRouteParams Out = SmallParams(0);
+		Out.ClearanceCells = Stencil;
+		Out.SupportCells = 6;
+		return Out;
+	};
+
+	// (b) The way down measured at relief mouth 53 (G456): a room over a shaft three cells across whose centre column and
+	// four axis columns are open and one diagonal column is rock, a room under it; the goal the lower room's floor
+	auto Shaft = [](bool bDiagonalRock)
+	{
+		FRouteField Field;
+		Field.AddBox(FIntVector(-6, -6, 0), FIntVector(6, 6, 9));
+		Field.AddBox(FIntVector(-1, -1, -20), FIntVector(1, 1, -1));
+		Field.AddBox(FIntVector(-6, -6, -30), FIntVector(6, 6, -21));
+		if (bDiagonalRock)
+		{
+			Field.RemoveBox(FIntVector(-1, -1, -20), FIntVector(-1, -1, -1));
+		}
+		return Field;
+	};
+	auto GoesDown = [&Params](const FRouteField& Field, const TArray<FIntVector>& Stencil, TArray<FIntVector>* OutPath = nullptr)
+	{
+		const FVoxelCaveRouteResult Result = FVoxelCaveRoute::Search(Params(Stencil), [&Field](const FIntVector& C) { return Field.Open.Contains(C); },
+			[](const FIntVector& C) { return C.Z <= -28; });
+		if (OutPath)
+		{
+			*OutPath = Result.Path;
+		}
+		return Result.bGoalReached;
+	};
+	const FRouteField Narrow = Shaft(true);
+	TArray<FIntVector> CentresPath;
+	TestTrue(TEXT("a diagonal column of rock: CapsuleCells goes down the shaft"), GoesDown(Narrow, Centres, &CentresPath));
+	bool bThroughRock = false;
+	for (const FIntVector& Cell : CentresPath)
+	{
+		for (const FIntVector& Offset : Touched)
+		{
+			bThroughRock = bThroughRock || !Narrow.Open.Contains(Cell + Offset);
+		}
+	}
+	TestTrue(TEXT("a diagonal column of rock: CapsuleCells' path holds a cell whose touched cells meet the rock"), bThroughRock);
+	TestFalse(TEXT("a diagonal column of rock: CapsuleCellsTouched does not go down"), GoesDown(Narrow, Touched));
+	TestTrue(TEXT("every column open: CapsuleCellsTouched goes down"), GoesDown(Shaft(false), Touched));
+
+	// (c) A level passage three cells wide over a rock floor: the headroom each stencil needs is its highest layer plus one
+	// cell over the floor (the cell's bottom face): CapsuleCells 7 cells (175 uu), under the capsule's 176; CapsuleCellsTouched
+	// 8 cells (200 uu)
+	TestEqual(TEXT("CapsuleCells needs 7 cells of headroom"), HighestZ(Centres) + 1, 7);
+	TestEqual(TEXT("CapsuleCellsTouched needs 8 cells of headroom"), HighestZ(Touched) + 1, 8);
+	auto Passes = [&Params](int32 Height, const TArray<FIntVector>& Stencil)
+	{
+		FRouteField Field;
+		Field.AddBox(FIntVector(-2, -1, 0), FIntVector(30, 1, Height - 1));
+		return FVoxelCaveRoute::Search(Params(Stencil), [&Field](const FIntVector& C) { return Field.Open.Contains(C); },
+			[](const FIntVector& C) { return C.X >= 28; }).bGoalReached;
+	};
+	TestTrue(TEXT("7 cells high (175 uu): CapsuleCells passes"), Passes(7, Centres));
+	TestFalse(TEXT("7 cells high (175 uu): CapsuleCellsTouched does not"), Passes(7, Touched));
+	TestTrue(TEXT("8 cells high (200 uu): CapsuleCells passes"), Passes(8, Centres));
+	TestTrue(TEXT("8 cells high (200 uu): CapsuleCellsTouched passes"), Passes(8, Touched));
 	return true;
 }
 

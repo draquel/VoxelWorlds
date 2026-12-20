@@ -771,6 +771,46 @@ TArray<FIntVector> FVoxelCaveRoute::CapsuleCells(double RadiusUU, double HalfHei
 	return Cells;
 }
 
+TArray<FIntVector> FVoxelCaveRoute::CapsuleCellsTouched(double RadiusUU, double HalfHeightUU, double GridUU)
+{
+	TArray<FIntVector> Cells;
+	Cells.Add(FIntVector::ZeroValue);
+	if (!(GridUU > 0.0))
+	{
+		return Cells;
+	}
+	const double Radius = FMath::Max(0.0, RadiusUU);
+	const double HalfHeight = FMath::Max(Radius, HalfHeightUU);
+	// The same capsule as CapsuleCells': standing on the cell's bottom face, its caps' centres a radius in from either end
+	const double Bottom = -0.5 * GridUU;
+	const double LowZ = Bottom + Radius;
+	const double HighZ = Bottom + 2.0 * HalfHeight - Radius;
+	const double Half = 0.5 * GridUU;
+	// A cube reaches the capsule's inside when its distance to the axis' segment is under the radius: the segment is vertical
+	// on the axis, so that distance splits into the cube's distance from the axis in X and Y and its gap to the segment in Z
+	auto Gap = [](double Lo, double Hi, double Min, double Max) { return FMath::Max3(0.0, Lo - Max, Min - Hi); };
+	const int32 Side = FMath::CeilToInt((Radius + Half) / GridUU);
+	const int32 Lowest = FMath::FloorToInt((Bottom - Half) / GridUU);
+	const int32 Highest = FMath::CeilToInt((Bottom + 2.0 * HalfHeight + Half) / GridUU);
+	for (int32 Z = Lowest; Z <= Highest; ++Z)
+	{
+		const double DZ = Gap(Z * GridUU - Half, Z * GridUU + Half, LowZ, HighZ);
+		for (int32 Y = -Side; Y <= Side; ++Y)
+		{
+			const double DY = FMath::Max(0.0, FMath::Abs(Y) * GridUU - Half);
+			for (int32 X = -Side; X <= Side; ++X)
+			{
+				const double DX = FMath::Max(0.0, FMath::Abs(X) * GridUU - Half);
+				if ((X != 0 || Y != 0 || Z != 0) && DX * DX + DY * DY + DZ * DZ < Radius * Radius)
+				{
+					Cells.Add(FIntVector(X, Y, Z));
+				}
+			}
+		}
+	}
+	return Cells;
+}
+
 TArray<FIntPoint> FVoxelCaveRoute::MakeEdgeColumns(double RadiusUU, double GridUU)
 {
 	TArray<FIntPoint> Columns;
