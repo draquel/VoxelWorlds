@@ -27,6 +27,59 @@ namespace VoxelCaveRouteConsole
 		Unresolved = 2,
 	};
 
+	/**
+	 * What the open rule does with the game's water at a cell (the route's dry=0|1|2): Ignore reads none; Closed closes
+	 * every cell not shown dry (Wet or Unresolved); Open closes the cells shown wet and opens those not shown, counting
+	 * them (G435)
+	 */
+	enum class EWetRule : uint8
+	{
+		Ignore = 0,
+		Closed = 1,
+		Open = 2,
+	};
+
+	/**
+	 * The route's dry= value read: only the exact texts 0, 1 and 2 (no fraction, sign, space or leading zero).
+	 * @param Value The key's value
+	 * @param OutRule The rule, set when the call returns true
+	 * @return False for any other text
+	 */
+	inline bool ParseWetRule(const FString& Value, EWetRule& OutRule)
+	{
+		if (Value.Len() != 1 || Value[0] < TEXT('0') || Value[0] > TEXT('2'))
+		{
+			return false;
+		}
+		OutRule = static_cast<EWetRule>(Value[0] - TEXT('0'));
+		return true;
+	}
+
+	/** The most cells the route's file lists in unresolved_cells */
+	constexpr int32 MaxListedUnresolvedCells = 4000;
+
+	/**
+	 * A set of lattice cells in a fixed order, X then Y then Z ascending, cut to a cap.
+	 * @param Cells The cells
+	 * @param Cap The most kept
+	 * @param bOutTruncated Whether cells were cut
+	 * @return The first Cap cells in that order
+	 */
+	inline TArray<FIntVector> SortedCells(const TSet<FIntVector>& Cells, int32 Cap, bool& bOutTruncated)
+	{
+		TArray<FIntVector> Sorted = Cells.Array();
+		Sorted.Sort([](const FIntVector& A, const FIntVector& B)
+		{
+			return A.X != B.X ? A.X < B.X : (A.Y != B.Y ? A.Y < B.Y : A.Z < B.Z);
+		});
+		bOutTruncated = Sorted.Num() > FMath::Max(Cap, 0);
+		if (bOutTruncated)
+		{
+			Sorted.SetNum(FMath::Max(Cap, 0));
+		}
+		return Sorted;
+	}
+
 	/** A column of the lattice: its generated ground and whether water stands over it */
 	struct FColumn
 	{
@@ -39,8 +92,9 @@ namespace VoxelCaveRouteConsole
 	/**
 	 * The world's open rule over the route's lattice, with every piece the single-voxel reader takes gathered once for
 	 * the search's box: a cell is open when the reader's voxel at its centre is not solid, the centre lies more than one
-	 * voxel under its column's generated ground, at or above the world's floor (a world with an underground depth), and,
-	 * with bDry, the game holds no water there (WetOf is Dry; Unresolved closes the cell). Cells are lattice indices from the
+	 * voxel under its column's generated ground, at or above the world's floor (a world with an underground depth), and
+	 * the game's water there passes WetRule (Closed: WetOf is Dry; Open: WetOf is not Wet, an Unresolved cell counted in
+	 * UnresolvedCells; Ignore: not read). Cells are lattice indices from the
 	 * world's origin, Grid apart; each cell's answer and each column are cached. Single-threaded: the caches are unguarded,
 	 * so one reader is asked from one thread at a time (the console runs it on the game thread).
 	 */
@@ -57,7 +111,10 @@ namespace VoxelCaveRouteConsole
 		FVector Origin = FVector::ZeroVector;
 		double Grid = 75.0;
 		double FloorZ = -TNumericLimits<double>::Max();
-		bool bDry = true;
+		/** What IsOpen does with the game's water at a cell */
+		EWetRule WetRule = EWetRule::Closed;
+		/** The cells IsOpen asked whose water was not shown (WetOf Unresolved), each once: closed under Closed, open under Open */
+		TSet<FIntVector> UnresolvedCells;
 		TMap<FIntPoint, FColumn> Columns;
 		TMap<FIntVector, bool> Open;
 
@@ -366,10 +423,16 @@ namespace VoxelCaveRouteConsole
 				bOpen = !FVoxelSurfaceQuery::GenerateVoxelAt(WorldMode, At, VoxelSize, Noise, ConditioningOrNull(), Caves, Water, bEnableBiomes, -1,
 					nullptr, 0.0f, Entrances.Get()).IsSolid();
 			}
-			// Dry: a cell whose water is not shown absent (Wet or Unresolved) is closed
-			if (bOpen && bDry)
+			// Closed: a cell whose water is not shown absent (Wet or Unresolved) is closed. Open: only a cell shown wet is
+			// closed, and a cell not shown is kept open and counted (G435)
+			if (bOpen && WetRule != EWetRule::Ignore)
 			{
-				bOpen = WetOf(At) == EWet::Dry;
+				const EWet Wet = WetOf(At);
+				if (Wet == EWet::Unresolved)
+				{
+					UnresolvedCells.Add(Cell);
+				}
+				bOpen = Wet == EWet::Dry || (Wet == EWet::Unresolved && WetRule == EWetRule::Open);
 			}
 			Open.Add(Cell, bOpen);
 			return bOpen;

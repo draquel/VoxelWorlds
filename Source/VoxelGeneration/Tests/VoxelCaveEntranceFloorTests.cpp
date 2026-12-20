@@ -119,7 +119,7 @@ namespace VoxelCaveEntranceFloorTestUtil
 							const FVector Floor = Column == 0 ? FVector(Axis.X, Axis.Y, Axis.Z - R) : Axis + Left * (Side * 0.5 * R) - FVector(0.0, 0.0, SideDepth);
 							++Out.Probes;
 							FIntVector Under = Grid.Nearest(Floor - FVector(0.0, 0.0, 0.5 * V));
-							for (int32 Skipped = 0; Skipped < ColumnVoxels && VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Under) * V); ++Skipped)
+							for (int32 Skipped = 0; Skipped < ColumnVoxels && VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Under) * V, 1.0f); ++Skipped)
 							{
 								--Under.Z;
 							}
@@ -184,7 +184,7 @@ namespace VoxelCaveEntranceFloorTestUtil
 					bool bReached = false;
 					for (FIntVector Up = Arrival; Up.Z <= Arrival.Z + ColumnVoxels; ++Up.Z)
 					{
-						if (VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Up) * V))
+						if (VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), static_cast<float>(V), Grid.Origin + FVector(Up) * V, 1.0f))
 						{
 							bReached = true;
 							break;
@@ -330,7 +330,7 @@ namespace VoxelCaveEntranceFloorWidthTestUtil
 			}
 			FIntVector Under = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, Context.VoxelSize, Tube.From - FVector(0.0, 0.0, R + 0.5 * Context.VoxelSize));
 			for (int32 Skipped = 0; Skipped < 10 && VoxelCaveEntranceCarve::CarvesToAir(Tube.Site.Points, static_cast<float>(R), Context.VoxelSize,
-				VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Under)); ++Skipped)
+				VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Under), 1.0f); ++Skipped)
 			{
 				--Under.Z;
 			}
@@ -848,6 +848,325 @@ bool FVoxelCaveEntranceFloorWidthTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("chunks: no site cut on the three lines in the full read"), FullOnLines, 0);
 		TestEqual(TEXT("chunks: the sites the reader and the chunks read differently (cut columns, deepest drop)"), Disagree, 0);
 	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Cave entrances: the walk's two measures (G425, G426).
+//
+// - Generation.CaveEntrances.FloorMiddleArrival: at an arrival through the floor half a step past the last point (the
+//   walk's probe at the middle of the segment it would have walked next), the drop is measured from the lowest point the
+//   end cap's carve removes in the opening's column (the last two segments, a capsule of the radius: the truth by a march
+//   up the column every quarter unit), not from the axis less the radius there. Over the main window every such arrival's
+//   drop from the cap's bottom to the top face of the first solid voxel under its opening is within the settings' drop.
+//   On the first such arrivals with that drop at the bound (within 10 of the drop: the walk replays as it did at the
+//   default) and the rest of their tube's floor well within it (no opening ProbeFloor reads, or its deepest drop and a
+//   voxel under the lowered ArrivalDrop - 30), the heading is walked again with the floor ArrivalDrop + 30 under the cap's bottom (the drop set
+//   30 under the measured one): refused through the floor (NoFloor, the refusal CaveDrop: an opening onto a cave over a
+//   greater drop); and with it ArrivalDrop - 10 under (the drop set 10 over): it arrives at the same voxel.
+// - Generation.CaveEntrances.FloorFadeAgreesWithChunk: a tunnel placed by hand in a world with a floor (MakeFloorWorld,
+//   20 m), its axis descending through the floor's fade (VOXELGEN_CAVE_FLOOR_FADE_VOXELS over the floor), stored with an
+//   empty cell for every other cell in its chunks' reach. Over every voxel within the radius and two voxels of the axis
+//   that is solid in the chunk the CPU generator makes without the store, VoxelCaveEntranceCarve::CarvesToAir with the
+//   voxel's fade (FVoxelCPUNoiseGenerator::GetCaveFloorFade of its height over the floor, as the single-voxel reader forms
+//   it) says air exactly where the chunk with the store has air: no disagreement; without the fade passed, at least one.
+//   "[EntranceFade] ..." logs the voxels read, those in the fade and the disagreements with and without it. First, the
+//   public fade (FVoxelCaveEntrances::GetFloorFadeAt) equals the test's own at heights from under the floor to over the
+//   fade, and is 1 in a world without a floor and with no world mode.
+// ---------------------------------------------------------------------------
+
+namespace VoxelCaveEntranceMeasureTestUtil
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+
+	/**
+	 * The lowest point of a vertical column that the end cap's carve removes: the column marched up every quarter unit
+	 * from under the tube, against the radius about each of the axis's last two segments
+	 * @param Points The axis, of two points or more
+	 * @param Column The column's X and Y
+	 * @param R The tube's radius
+	 * @param OutZ The lowest point
+	 * @return Whether the column meets the end's tube
+	 */
+	bool CapBottom(const TArray<FVector>& Points, const FVector2D& Column, double R, double& OutZ)
+	{
+		bool bFound = false;
+		OutZ = TNumericLimits<double>::Max();
+		for (int32 Index = Points.Num() - 1, Segments = 0; Index >= 1 && Segments < 2; --Index, ++Segments)
+		{
+			const FVector& A = Points[Index - 1];
+			const FVector& B = Points[Index];
+			for (double Z = FMath::Min(A.Z, B.Z) - R - 1.0; Z <= FMath::Max(A.Z, B.Z) + R; Z += 0.25)
+			{
+				if (FMath::PointDistToSegment(FVector(Column.X, Column.Y, Z), A, B) <= R)
+				{
+					OutZ = FMath::Min(OutZ, Z);
+					bFound = true;
+					break;
+				}
+			}
+		}
+		return bFound;
+	}
+
+	/**
+	 * The floor's fade at a height, as the single-voxel reader forms it: the height over the world mode's floor in voxels,
+	 * in single precision, its fade under VOXELGEN_CAVE_FLOOR_FADE_VOXELS, 1 above and in a world without a floor
+	 */
+	float FadeAt(const IVoxelWorldMode& Mode, float VoxelSize, double Z)
+	{
+		if (!(Mode.GetUndergroundDepth() > 0.0))
+		{
+			return 1.0f;
+		}
+		const float VoxelsAboveFloor = static_cast<float>((Z - Mode.GetFloorZ()) / VoxelSize);
+		return VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS ? FVoxelCPUNoiseGenerator::GetCaveFloorFade(VoxelsAboveFloor) : 1.0f;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceFloorMiddleArrivalTest,
+	"VoxelWorlds.Generation.CaveEntrances.FloorMiddleArrival",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceFloorMiddleArrivalTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceMeasureTestUtil;
+	constexpr int32 MostCases = 4;
+	FFailures Failures(*this);
+	FHeldWorld World = MakeEntranceWorld();
+	const FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+	const TArray<FCellRef> Cells = MainWindowCells(*this, Context);
+	const double R = 0.5 * Context.Settings.Width;
+	const double V = Context.VoxelSize;
+	const double Drop = Context.Settings.ArrivalDrop;
+	const auto Solid = [&Context](const FIntVector& Index)
+	{
+		return IsSolidAt(Context, VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, Context.VoxelSize, Index), true);
+	};
+
+	int32 Middles = 0;
+	int32 OverDrop = 0;
+	int32 Cases = 0;
+	double Deepest = 0.0;
+	FString DeepestAt;
+	for (const FCellRef& Cell : Cells)
+	{
+		if (!Cell->bHasSite || !Cell->Site.bThroughFloor || Cell->Site.Points.Num() < 2)
+		{
+			continue;
+		}
+		const FVoxelCaveEntranceSite& Site = Cell->Site;
+		const FVoxelCaveEntranceFloorWidth Width = FVoxelCaveEntrances::ProbeFloorWidth(Context, Site, Solid, 0.0f, true);
+		if (!Width.bArrivalAtMiddle || Width.bArrivalAmbiguous || Width.bArrivalUnmatched)
+		{
+			continue;
+		}
+		++Middles;
+		const FString Name = FString::Printf(TEXT("cell (%d, %d) candidate %d heading %d"), Site.Cell.X, Site.Cell.Y, Site.Candidate, Site.Heading);
+
+		// The drop from the cap's bottom in the opening's column to the top face of the first solid voxel under the opening
+		const FIntVector Opening = VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Site.Arrival);
+		const FVector OpeningPoint = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, Opening);
+		double Bottom = 0.0;
+		if (!CapBottom(Site.Points, FVector2D(OpeningPoint.X, OpeningPoint.Y), R, Bottom))
+		{
+			Failures.Add(FString::Printf(TEXT("%s: the opening's column misses the end's tube"), *Name));
+			continue;
+		}
+		double Top = 0.0;
+		bool bFound = false;
+		for (FIntVector Below = Opening - FIntVector(0, 0, 1); Below.Z > Opening.Z - 40; --Below.Z)
+		{
+			if (Solid(Below))
+			{
+				Top = VoxelCaveEntranceLattice::PositionOf(Context.GridOrigin, V, Below).Z + 0.5 * V;
+				bFound = true;
+				break;
+			}
+		}
+		if (!bFound)
+		{
+			Failures.Add(FString::Printf(TEXT("%s: no solid voxel within 40 under the opening %s"), *Name, *Opening.ToString()));
+			continue;
+		}
+		const double Measured = Bottom - Top;
+		if (Measured > Deepest)
+		{
+			Deepest = Measured;
+			DeepestAt = Name;
+		}
+		if (Measured > Drop)
+		{
+			++OverDrop;
+			Failures.Add(FString::Printf(TEXT("%s: the cave's floor lies %.1f under the cap's bottom, over the drop %.0f"), *Name, Measured, Drop));
+		}
+
+		// The cases: a drop at the bound, the rest of the tube's floor well within the lowered drop
+		const float RestDeepest = FVoxelCaveEntrances::ProbeFloor(Context, Site, 0.0f).DeepestDrop;
+		if (Cases >= MostCases || Measured < Drop - 10.0 || Measured > Drop || (RestDeepest > 0.0f && RestDeepest + V >= Measured - 30.0))
+		{
+			continue;
+		}
+		++Cases;
+		FVoxelCaveEntranceContext Lowered = Context;
+		Lowered.Settings.ArrivalDrop = static_cast<float>(Measured - 30.0);
+		FVoxelCaveEntranceSite Walked;
+		EVoxelCaveEntranceFloorRefusal Refusal = EVoxelCaveEntranceFloorRefusal::None;
+		const EReject Deep = FVoxelCaveEntrances::WalkCandidate(Lowered, Site.Cell, Site.Candidate, Site.Heading, Walked, &Refusal);
+		Failures.Expect(Deep == EReject::NoFloor && Refusal == EVoxelCaveEntranceFloorRefusal::CaveDrop,
+			FString::Printf(TEXT("%s: the floor %.1f under the cap's bottom with the drop %.1f: %s, refusal %d (refused, CaveDrop, wanted)"), *Name, Measured,
+				Lowered.Settings.ArrivalDrop, RejectName(Deep), static_cast<int32>(Refusal)));
+		FVoxelCaveEntranceContext Raised = Context;
+		Raised.Settings.ArrivalDrop = static_cast<float>(Measured + 10.0);
+		const EReject Within = FVoxelCaveEntrances::WalkCandidate(Raised, Site.Cell, Site.Candidate, Site.Heading, Walked);
+		Failures.Expect(Within == EReject::None && Walked.Arrival.Equals(Site.Arrival, 0.01),
+			FString::Printf(TEXT("%s: the floor %.1f under the cap's bottom with the drop %.1f: %s at %s (arrives at %s wanted)"), *Name, Measured,
+				Raised.Settings.ArrivalDrop, RejectName(Within), *Walked.Arrival.ToString(), *Site.Arrival.ToString()));
+	}
+	AddInfo(FString::Printf(TEXT("[EntranceMiddleArrival] middle_arrivals=%d over_drop=%d deepest=%.1f (%s) cases=%d"), Middles, OverDrop, Deepest, *DeepestAt, Cases));
+	TestTrue(TEXT("the window has arrivals at the middle"), Middles > 0);
+	TestTrue(TEXT("a middle arrival at the bound is walked again"), Cases > 0);
+	TestEqual(TEXT("failures of a middle arrival's drop"), Failures.Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceFloorFadeAgreesWithChunkTest,
+	"VoxelWorlds.Generation.CaveEntrances.FloorFadeAgreesWithChunk",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceFloorFadeAgreesWithChunkTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceMeasureTestUtil;
+	FStoreWorld S(MakeFloorWorld(20.0f, MakeEntranceCaves()));
+	if (!S.Store.IsValid())
+	{
+		AddError(TEXT("the floor world makes no store"));
+		return false;
+	}
+	const IVoxelWorldMode& Mode = *S.Context.WorldMode;
+	if (!(Mode.GetUndergroundDepth() > 0.0))
+	{
+		AddError(TEXT("the floor world has no floor"));
+		return false;
+	}
+	const double FloorZ = Mode.GetFloorZ();
+	const double R = S.R();
+	const float V = S.V();
+
+	// The public fade (FVoxelCaveEntrances::GetFloorFadeAt, what the surveys read) is this test's own at heights through
+	// the fade and over it, and 1 in a world without a floor and with no world mode
+	for (const double Above : { -0.5, 0.0, 0.3, 1.0, 2.5, 4.75, static_cast<double>(VOXELGEN_CAVE_FLOOR_FADE_VOXELS) - 0.1, 12.0, 400.0 })
+	{
+		const double Z = FloorZ + Above * V;
+		TestEqual(FString::Printf(TEXT("GetFloorFadeAt %.2f voxels over the floor is the fade there"), Above), FVoxelCaveEntrances::GetFloorFadeAt(&Mode, V, Z),
+			FadeAt(Mode, V, Z));
+	}
+	TestTrue(TEXT("GetFloorFadeAt reads the fade under its height (non-vacuous)"), FVoxelCaveEntrances::GetFloorFadeAt(&Mode, V, FloorZ + 1.0 * V) < 1.0f);
+	{
+		FHeldWorld Plain = MakeEntranceWorld();
+		const TSharedRef<IVoxelWorldMode> NoFloor = FVoxelWorldModeFactory::Create(*Plain.Config);
+		TestFalse(TEXT("the entrance world has no floor (non-vacuous)"), NoFloor->GetUndergroundDepth() > 0.0);
+		TestEqual(TEXT("GetFloorFadeAt in a world without a floor is 1"), FVoxelCaveEntrances::GetFloorFadeAt(&NoFloor.Get(), V, FloorZ + 1.0 * V), 1.0f);
+		TestEqual(TEXT("GetFloorFadeAt with no world mode is 1"), FVoxelCaveEntrances::GetFloorFadeAt(nullptr, V, FloorZ + 1.0 * V), 1.0f);
+	}
+
+	// The tunnel: heading 23 degrees, descending at 30 from 6.5 voxels over the floor, eight steps, to half a voxel over it
+	FVoxelCaveEntranceSite Site;
+	{
+		const double Heading = FMath::DegreesToRadians(23.0);
+		const double Descent = FMath::DegreesToRadians(30.0);
+		const FVector Direction(FMath::Cos(Descent) * FMath::Cos(Heading), FMath::Cos(Descent) * FMath::Sin(Heading), -FMath::Sin(Descent));
+		const FVector Start(1013.7, -2029.1, FloorZ + 6.5 * V);
+		for (int32 Index = 0; Index <= 8; ++Index)
+		{
+			Site.Points.Add(Start + Direction * (VoxelCaveEntranceRules::StepLength * Index));
+		}
+	}
+	const double CellSize = S.Store->GetSettings().CellSize;
+	Site.Cell = FIntPoint(FMath::FloorToInt32(Site.Points[0].X / CellSize), FMath::FloorToInt32(Site.Points[0].Y / CellSize));
+	Site.Mouth = Site.Points[0];
+	Site.Arrival = Site.Points.Last();
+	Site.Length = static_cast<float>(VoxelCaveEntranceRules::StepLength * 8.0);
+	Site.Bounds = FBox(Site.Points).ExpandBy(R);
+	{
+		TSharedRef<FVoxelCaveEntranceCell> Cell = MakeShared<FVoxelCaveEntranceCell>();
+		Cell->Cell = Site.Cell;
+		Cell->bHasSite = true;
+		Cell->Site = Site;
+		S.Store->StoreCell(Cell);
+	}
+
+	// Its chunks, every other cell in their reach stored empty
+	const FGrid Grid(S.Config());
+	TSet<FIntVector> Along;
+	AddChunksAlong(Site, Grid, R + 3.0 * V, Along);
+	for (const FIntVector& Chunk : Along)
+	{
+		TArray<FIntPoint> InReach;
+		S.Store->GetCellsInReach(Grid.ChunkBox(Chunk), InReach);
+		for (const FIntPoint& Other : InReach)
+		{
+			TSharedRef<FVoxelCaveEntranceCell> Empty = MakeShared<FVoxelCaveEntranceCell>();
+			Empty->Cell = Other;
+			S.Store->StoreCell(Empty);
+		}
+	}
+	FChunks With;
+	FChunks Without;
+	GeneratePairs(S, S.Store, S.Context, Along.Array(), With, Without);
+
+	int32 Read = 0;
+	int32 InFade = 0;
+	int32 Disagree = 0;
+	int32 DisagreeWithoutFade = 0;
+	FString First;
+	for (const TPair<FIntVector, TArray<FVoxelData>>& Pair : With)
+	{
+		const TArray<FVoxelData>* Plain = Without.Find(Pair.Key);
+		if (!Plain)
+		{
+			AddError(FString::Printf(TEXT("the chunk %s without the store was not generated"), *Pair.Key.ToString()));
+			continue;
+		}
+		for (int32 Z = 0; Z < Grid.ChunkSize; ++Z)
+		{
+			for (int32 Y = 0; Y < Grid.ChunkSize; ++Y)
+			{
+				for (int32 X = 0; X < Grid.ChunkSize; ++X)
+				{
+					const FIntVector Local(X, Y, Z);
+					const FVector P = Grid.Position(Pair.Key, Local);
+					double Axis = TNumericLimits<double>::Max();
+					for (int32 Index = 0; Index + 1 < Site.Points.Num(); ++Index)
+					{
+						Axis = FMath::Min(Axis, SegmentDistance3D(P, Site.Points[Index], Site.Points[Index + 1]));
+					}
+					const int32 Index = Grid.Index(Local);
+					if (Axis > R + 2.0 * V || !(*Plain)[Index].IsSolid())
+					{
+						continue;
+					}
+					++Read;
+					const float Fade = FadeAt(Mode, V, P.Z);
+					InFade += Fade < 1.0f ? 1 : 0;
+					const bool bChunkAir = !Pair.Value[Index].IsSolid();
+					if (VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), V, P, Fade) != bChunkAir)
+					{
+						if (Disagree++ == 0)
+						{
+							First = FString::Printf(TEXT("%s (fade %.3f, chunk %s)"), *P.ToString(), Fade, bChunkAir ? TEXT("air") : TEXT("solid"));
+						}
+					}
+					DisagreeWithoutFade += VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(R), V, P, 1.0f) != bChunkAir ? 1 : 0;
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("[EntranceFade] floor=%.0f chunks=%d voxels=%d in_fade=%d disagree=%d disagree_without_fade=%d%s%s"), FloorZ, With.Num(), Read, InFade,
+		Disagree, DisagreeWithoutFade, Disagree > 0 ? TEXT(" first ") : TEXT(""), *First));
+	TestTrue(TEXT("voxels in the fade are read"), InFade > 0);
+	TestEqual(TEXT("voxels where CarvesToAir with the voxel's fade and the chunk disagree"), Disagree, 0);
+	TestTrue(TEXT("without the fade CarvesToAir disagrees with the chunk somewhere (the test reads the fade)"), DisagreeWithoutFade > 0);
 	return true;
 }
 

@@ -208,7 +208,9 @@ Cave entrances (the terrain variety plan's T5b, D227 and D241; `Documentation/TE
 seeded tunnels from the surface, each ending in a cave of the layers: at most one a cell of a lattice, placed on the
 steepest ground the cell offers. Since the plan's T5e (D245, D246; section 6.6.1) a tunnel arrives only where the cave's
 floor lies within a short drop of the tube's floor, so a walker can step down into the cave and back up, and each
-candidate is walked on several headings, the deepest arrival kept. The tunnel is a carve of its own beside the caves: the cave math above is not
+candidate is walked on several headings, the deepest arrival kept. Since T5f part 2 (the rule's version 3; D247, D250,
+D251) an arrival that ends in a pocket is refused, and a cave that cuts a tunnel's floor off the rule's floor lines is
+part of the cave, accepted. The tunnel is a carve of its own beside the caves: the cave math above is not
 changed, and inside the tube the layers' minimum depth and the 3D relief's cave depth shift do not apply, so a mouth
 opens at the surface on plain and on relief ground. `FVoxelCaveEntrances` (`VoxelGeneration`) holds the rule, a world's
 store of cells and a chunk's rows. Off by default: a world that has not turned them on generates the voxels, digests
@@ -232,7 +234,7 @@ through `Sanitized`, which holds it in range (the last column) and swaps a slope
 | `IntoSlopeMinAngle` | 10 | 0 to 90 | from this slope a tunnel heads up the slope, into the rising ground |
 | `ArrivalDrop` | 100 | half a voxel to 400 | the most a cave's floor may lie under or over the tube's floor where the tunnel meets it, in uu (under a pawn's jump of about 113 uu) |
 | `Headings` | 8 | 1 to 8 | how many headings each candidate is walked on, the deepest arrival kept |
-| `ClearRadius` | 600 | 0 to 3000, and to `MaxLength` | the radius, in uu on the ground's plane, of the capsule along the tunnel's first 8 m inside which scatter places nothing on the ground (D249; 0: nothing cleared) |
+| `ClearRadius` | 600 | 0 to 3000, and to `MaxLength` less 800 uu (G441) | the radius, in uu on the ground's plane, of the capsule along the tunnel's first 8 m inside which scatter places nothing on the ground (D249; 0: nothing cleared) |
 
 How the cost scales away from the defaults (arithmetic from `GetCellsInReach`, not measured): a chunk waits for the
 cells within its reach, a span on each axis of the chunk's side and four voxels plus twice (`MaxLength` + R + two
@@ -247,19 +249,25 @@ a mouth on plain land and 487 on relief, 24.0 % and 72.1 % of them on ground of 
 27.8 % at one candidate). The floor rule refuses many headings, and at a 4 m tube, 5 headings and 16 candidates the
 cells fell to 453 and 450 and the steep shares to 15.7 % and 55.3 %; of the variants measured only 3 m and 3.5 m tubes
 at 8 headings and 32 candidates kept both within the plan's band (2 % of the cells, 2 points of the share). At the
-defaults: 487 cells and 24.6 % on plain land, 485 and 72.0 % on relief. `Candidates` and `Headings` sit at their
+defaults, under the rule's version 2: 487 cells and 24.6 % on plain land, 485 and 72.0 % on relief. Under version 3
+(T5f part 2): 484 cells and 22.7 % on plain land, 482 and 68.3 % on relief, relief's share 1.7 points under the band's
+range of 69.96 to 73.96 %; the user accepted version 3 as measured (D251). Most of the fall is the two corrected
+measures (G425, G426: relief 68.7 % with the pocket refusal off), the refusal itself moving the share by +0.05 points
+on plain land and -0.48 on relief. `Candidates` and `Headings` sit at their
 limits. A cell's rule then takes 4.07 ms at the median (13.76 at the 90th percentile) on plain land and 13.35 ms (41.86)
-on relief (the survey's measure), against 0.111 and 0.580 ms by the same measure before the floor rule; it runs once a
-cell, on a worker. The moved
+on relief (the survey's measure; version 2), against 0.111 and 0.580 ms by the same measure before the floor rule; it
+runs once a cell, on a worker. Version 3's cost is under "A cell's site", below. The moved
 defaults move the values of a cave configuration asset that never saved its own.
 
 They apply (`FVoxelCaveEntrances::AppliesToWorld`) to an infinite plane or an island meshed smooth whose caves are on
 (the world's `bEnableCaves`, a cave configuration whose own `bEnableCaves` is set, at least one enabled layer). A planet
 and a block world ignore them, and so does a world with no enabled cave layer: `CollectSettingsWarnings` gives one
 warning for each case, and the world has no store and no term. Where they apply and are on, the save fingerprint gets
-the term `CaveEntrances=2:<crc>` (`GetFingerprintTerm`: the version, 2 since the floor rule moved the sites, and a CRC
-of the sanitised settings' `Describe`, which holds the bound and the headings but not `ClearRadius`, since scatter's
-cleared area changes no voxel), so a save made without them, with other settings or under the rule before the floor, is refused. The cave layers are not in the fingerprint (no cave
+the term `CaveEntrances=3:<crc>` (`GetFingerprintTerm`: the version, 2 since the floor rule moved the sites and 3
+since T5f part 2's pocket refusal and its two corrected measures moved them again, and a CRC of the sanitised settings'
+`Describe`, which holds the bound and the headings but not `ClearRadius`, since scatter's cleared area changes no
+voxel), so a save made without them, with other settings or under an earlier version of the rule, is refused. A world
+with entrances off has no term, and its fingerprint is the one it had. The cave layers are not in the fingerprint (no cave
 setting is): a world that changes its layers moves its mouths, as it moves its caves, without the fingerprint moving.
 
 ### A cell's site
@@ -286,7 +294,8 @@ values are in `VoxelCaveEntranceRules`.
 - **The slope** is taken from central differences of the ground two voxels either way in X and Y; a candidate outside
   `SlopeMin` to `SlopeMax` is rejected (`Slope`).
 - **The order.** The candidates that pass are walked from the steepest down (ties by the lower k); the first with any
-  heading that arrives is the cell's site (D241 holds). A cell none of whose candidates arrives has no site.
+  heading that arrives, and since version 3 an arrival that is not a pocket, is the cell's site (D241 holds). A cell
+  none of whose candidates arrives has no site.
 - **The heading** is seeded (`360 x` a hashed number); where the slope is `IntoSlopeMinAngle` or more it is the uphill
   direction of the ground's gradient with a seeded jitter of 15 degrees either way, so the tunnel goes down into the
   rising ground. It is computed in single precision: the gradient is cast to float before the arctangent.
@@ -294,7 +303,11 @@ values are in `VoxelCaveEntranceRules`.
   by 40 degrees times ceil(i / 2), to one side for odd i and the other for even (`VoxelCaveEntranceRules::HeadingTurnDegrees`),
   each with a wander phase of its own (the candidate's phase plus 37 times the index). Of the headings that arrive, the
   one whose arrival lies deepest under the generated height at its column is the candidate's tunnel; ties go to the lower
-  index. At the defaults 237 of 487 cells on the plain candidate keep their steepest candidate (240 of 485 on relief),
+  index. Since version 3 (D247, G418) the arrivals are taken deepest first, ties by the lower index, and the first that
+  `FVoxelCaveEntrances::IsPocket` does not answer `Pocket` is kept; a candidate all of whose arrivals are pockets is
+  refused as `Pocket` and the cell goes on to its next candidate (`VoxelCaveEntranceRules::bRefusePockets`, on; the
+  context's `bRefusePockets` lets a test or the survey clear it). The check reads only the cell's own inputs, so a cell
+  gives the same site alone, twice or after its neighbours. At the defaults, under version 2, 237 of 487 cells on the plain candidate keep their steepest candidate (240 of 485 on relief),
   against 468 of 484 before the floor rule: the steep share holds because more candidates and headings are tried, not
   because the steepest arrives.
 - **The walk.** From the mouth, steps of 150 uu at `DescentAngle` under the horizontal, the heading wandering up to 20
@@ -321,7 +334,14 @@ values are in `VoxelCaveEntranceRules`.
   the tunnel ends with (no next segment carves) and must open up its column into it. The scan stops at the bound, so the
   bound is met in steps of a voxel (75 uu on the plan's candidates and on the test fixture). A going-on step is probed
   with the next segment as a ray, which can refuse a heading the end's tube would accept: it costs headings, not
-  correctness. A middle arrival's drop is measured from a floor about 48 uu under the end cap's real bottom (G425).
+  correctness. Since version 3 a middle arrival's drop (an opening met at the half step past the tube's last point) is
+  measured from the end cap's real bottom, the lowest point the end tube's carve removes in the opening's grid column,
+  found by bisection (G425; under version 2 from a floor 50 uu or more under it, so the real drop passed `ArrivalDrop`
+  by 4 to 87 uu at the fixture's 66 middle arrivals). That lowest point is found on the bare capsule, without the world
+  floor's fade, so near a world floor the drop it measures is lenient (G450). The walk's test of a tube voxel
+  (`VoxelCaveEntranceCarve::CarvesToAir`, `VoxelCaveEntranceCarve::LeavesAir`) takes the world floor's fade as the
+  chunk does (G426), and so do `FVoxelCaveEntrances::ProbeFloor`, the full-width read and the survey's read of the
+  chunks (through `FVoxelCaveEntrances::GetFloorFadeAt`); on a world with no floor nothing changes.
 - **A refused heading** has its kind (`EVoxelCaveEntranceFloorRefusal`) for the survey; a candidate none of whose headings
   arrives keeps `NoFloor` if the floor refused any of them, else the first heading's reject.
 - **The site** (`FVoxelCaveEntranceSite`): the mouth, its slope and heading, the heading's index, whether it arrived
@@ -330,12 +350,13 @@ values are in `VoxelCaveEntranceRules`.
   and `Points` end at the step over it). A cell's result (`FVoxelCaveEntranceCell`) also keeps each candidate's reject
   and slope for the survey.
 
-What a tunnel arrives in, at the defaults on the plan's candidates: 261 of 487 plain sites and 249 of 485 relief sites
-arrive through the floor; the arrivals lie 35.6 m deep at the median on plain land (39.7 m on relief), and 14 dry ones
+What a tunnel arrives in, at the defaults on the plan's candidates, under version 2: 261 of 487 plain sites and 249
+of 485 relief sites arrive through the floor (under version 3, 162 of 484 and 168 of 482: G425 refuses most middle
+arrivals); the arrivals lie 35.6 m deep at the median on plain land (39.7 m on relief), and 14 dry ones
 of 60 m or more in the window (20 on relief), against 51 (55) before the floor rule: a deep arrival usually stood in a
 tall cave, which the rule refuses. The tunnels are 69.0 m long at the median (75.0 m), and 25 (21) arrive under water.
-The rule asks for a floor, not for a cave that goes on: 9 plain tunnels and 19 relief ones end in a pocket of cave air
-that reaches no further than R + 2V from the axis (G418). Since the plan's T5f there is one pocket definition (G419):
+Under version 2 the rule asked for a floor, not for a cave that goes on: 9 plain tunnels and 19 relief ones ended in a
+pocket of cave air that reaches no further than R + 2V from the axis (G418). Since the plan's T5f there is one pocket definition (G419):
 `FVoxelCaveEntrances::FillPocket`, a 6-connected fill on the voxel grid from the arrival's nearest voxel over any
 cave-air test, answers `Open` (a cave voxel past R + 2V of the tube's axis), `Pocket` (the fill ran out of cave air
 first), `Capped` (it held its cap of voxels first) or `NotCaveAir` (the start is not cave air).
@@ -345,15 +366,27 @@ tube (`VoxelCaveEntranceRules::PocketFillCap`) and is held to a ceiling of 16384
 (`VoxelCaveEntranceRules::PocketFillCeiling`, G430), so a fill on a small voxel answers `Capped` where the formula's cap
 would have let it tell. The fill stops as soon as it holds the cap, so a verdict can change from `Open` to `Capped` only
 at the cap. On the fixtures (a cap of 575 voxels held) a fill looked at 58 voxels at the median and 179 at the most;
-how near the cap a fill came was not recorded. It is a
-check for the tests and the survey, not part of the rule: refusing a pocket is the plan's next part (D247).
+how near the cap a fill came was not recorded. Since version 3 the rule asks it (above): no site of either
+candidate's window ends in a pocket (15 plain and 19 relief candidates refused as `Pocket`; with the refusal off 18 and
+21 sites would), and none of the fixture's windows does (`Pockets.Refused`).
 
 What a pocket check costs, for a rule that would refuse pockets (the fixtures' 361 sites, one call a site on its kept
 arrival, headless, serial): 66 µs a call at the median and 262 µs at the greatest, against 0.879 ms for a median cell's
 rule at 8 headings. The bound from the fill's code is about 4.1 to 4.9 ms a call (at most five times the cap and two
 voxels looked at, two reads each) and about 1.06 to 1.27 s a cell (8 headings by 32 candidates, every arrival a thin
-fill at the cap, every one refused); nothing measured comes near it. Not measured: the voxels a fill holds, the
-arrivals a cell has, and the checks a cell would take under a refusing rule.
+fill at the cap, every one refused); nothing measured comes near it. Not measured: the voxels a fill holds and the
+arrivals a cell has.
+
+What the refusal costs, as built (`VoxelWorlds.Generation.CaveEntrances.Timing`: the same 100 cells, 32 candidates and 8
+headings, without and with the refusal alternated in one process, the flag set on every run, eight pairs kept): a
+cell's rule 0.963 ms at the median without it and 1.055 ms with it, a ratio of 1.095 against the plan's limit of 1.10,
+the refusal slower in every pair by 0.05 to 0.11 ms; none of the 100 cells needed a second check on its site's
+candidate. The true ratio is at that or a little over it: a candidate refused as a pocket before the site's also pays
+a check, which the count leaves out, and the arm without the refusal is the new code with its flag off, which still
+collects and sorts the arrivals. In the editor (one survey of each candidate's window, not alternated, so reported and
+not judged) a cell's median went from 3.93 to 4.58 ms on plain land and from 13.53 to 15.73 ms on relief against
+version 2 (+16.5 % and +16.2 %), of which the refusal is +4.0 % and +1.4 % (against the same play's survey with
+`pockets=0`).
 
 **The tube's floor across its full width** (G433; the survey's `check=`). `FVoxelCaveEntrances::ProbeFloorWidth` reads a
 checked site's floor in the generated chunks across the tube's whole width: a column at every voxel across at each
@@ -368,10 +401,16 @@ on the rule's three lines (`on_probed_lines`, 0 on every window read) or within 
 (`arrival_ambiguous`, `arrival_unmatched`). `at_join` is the designed opening's surroundings, not a count of defects,
 and the split at the join holds only for the sites that are not `arrival_unmatched`. It is a diagnostic and fails
 nothing. A whole window of the plan's candidates (715 cells, `check=1000`) takes 246 s on plain land and 277 s on
-relief; the counts are in the plan's section 9 (T5f part 1), and the fix is open (G433). The read, the rule's own
-probe and `FVoxelCaveEntrances::ProbeFloor` measure the floor as the axis less R, while in a vertical column the carve's
-floor lies R / cos(descent) under the axis (27 uu lower at the default 30 degrees): the rule errs strict, never loose
-(G434).
+relief; the counts are in the plan's section 9 (T5f parts 1 and 2: under version 3, 93 of 484 plain sites and 108 of
+482 relief sites have a cut by the round measure, all of them deeper than 1 m, 2.79 and 2.33 m at the median). Such a
+cut is accepted (D250; G433 closed): a cave that cuts a tunnel's floor off the rule's three floor lines is part of the
+cave, which is what an entrance is for. The rule adds no line, nothing fills the cut, and no smooth ramp in or out is
+promised; a mechanic that helps a stuck player, or leaves them to their fate, is later work. A route gate may end at
+an understood drop, a cut this read lists for the site. The read keeps only the deepest cut of each measure a site and
+no tube points, so a cut's place is rebuilt on the straight line from the mouth to the arrival (G451). The read, the
+rule's own probe and `FVoxelCaveEntrances::ProbeFloor` measure the floor as the axis less R, while in a vertical column
+the carve's floor lies R / cos(descent) under the axis (27 uu lower at the default 30 degrees): the rule errs strict,
+never loose (G434, open under D250 with G436).
 
 ### The store, and a chunk held for its cells
 
@@ -495,9 +534,13 @@ timing measure, the row boxes (`ChunkHash`, `RowBoxes`). `VoxelCaveEntranceRuleT
 and at its edges, the steepest candidate and candidate 0, the regions, the shallow steps, the headings (`Headings`), the
 floor read again by code that shares none of the walk's (`Floor`), a tunnel reaching a cave (`ReachesCave`, which counts
 and logs the pockets and fails only at 5 % of a window's sites by `IsPocket`'s count), the pocket check's four answers
-(`PocketStates`), the two pocket fills compared at every site (`PocketChunks`), the fill's ceiling (`PocketCeiling`) and
-the kept rank (`KeptRank`). `VoxelCaveEntranceFloorTests.cpp`: the floor and the arrival read in chunks the CPU
-generator makes (`FloorInChunks`) and the floor across its full width (`FloorWidth`). The helpers they share are in
+(`PocketStates`), the two pocket fills compared at every site (`PocketChunks`), the fill's ceiling (`PocketCeiling`),
+the kept rank (`KeptRank`) and since version 3 the refusal (`Pockets.Refused`: both windows computed with it off and
+on, no site a pocket with it, every other site the same). `VoxelCaveEntranceFloorTests.cpp`: the floor and the arrival
+read in chunks the CPU generator makes (`FloorInChunks`), the floor across its full width (`FloorWidth`), a middle
+arrival's drop from the cap's bottom with a walk again at the bound (`FloorMiddleArrival`, which rests on one site of
+the window, cell (3, 9)) and the walk's test of a tube voxel against the chunk in the floor's fade
+(`FloorFadeAgreesWithChunk`). The helpers they share are in
 `VoxelCaveEntranceTestHelpers.h`, with the fixture's main window computed once for the tests that read it, each
 checking the window's `Describe` and seed against its own context. And `VoxelWorlds.Streaming.CaveEntrances.*`
 (`VoxelCaveEntranceStreamingTests.cpp`: the context, the hold, two orders of chunks, the synchronous request, the
@@ -512,7 +555,10 @@ the pockets by state. Since T5f its `check=` also reads each checked site's floo
 candidate's slope class (`not_steepest`: under 15, 15 to 30, 30 to 45 and 45 degrees up, through
 `FVoxelCaveEntrances::GetKeptRank`) and those of them that fell under 15 degrees from 15 or more
 (`not_steepest_lost_15`, G431): at the defaults 176, 57, 5 and 12 and 27 lost on the plain candidate, 42, 52, 74 and 77
-and 40 lost on relief. The cleared area's tests are scatter's (`VoxelWorlds.Scatter.CaveEntrances.ClearRing`,
+and 40 lost on relief (version 2). Since T5f part 2 its `pockets=0|1` (1 by default) computes the window's cells
+without the pocket refusal, the world's store untouched, echoed as `pockets` in the line and in the file's settings;
+its floor read takes the world floor's fade. No headless test covers the key: it was read in a play of each candidate.
+`voxel.World.VoxelAt` prints a resident voxel's density, material, biome and flags at a point (below, "The route"). The cleared area's tests are scatter's (`VoxelWorlds.Scatter.CaveEntrances.ClearRing`,
 `.ClearCapsule`, `.ClearRadiusSetting`).
 
 ## The route
@@ -521,14 +567,15 @@ and 40 lost on relief. The cleared area's tests are scatter's (`VoxelWorlds.Scat
 generated caves, and how deep. It is a diagnostic (not in shipping builds), run in a play of a plane or an island
 meshed smooth with caves on, and it blocks the game thread for its run. Since the terrain variety plan's T5f (D248;
 G416, G420) it measures with the pawn's capsule at a grid of 0.25 m, counts a fall from the last grounded cell and reads
-each cell's water as the game would show it; the route gates of the plan's section 6.6.1 are to be read by it (not
-read yet: G435), and a walk decides only a site it cannot settle (its start not found, or the search capped).
+each cell's water as the game would show it; the route gates of the plan's section 6.6.1 are read by it (since T5f
+part 2, with `dry=2`: G435; the numbers in the plan's section 9), and a walk decides only a site it cannot settle (its
+start not found, or the search capped).
 
 - **The cells.** The box is cut into cubes of `grid=` metres (0.25 by default; 0.75 before T5f), on the lattice of
   cells from the world's origin. A cell is open where `FVoxelSurfaceQuery::GenerateVoxelAt`, with the world's
   conditioning, water and cave entrance store gathered once for the box, finds air at its centre more than one voxel
-  under its column's generated ground (the relief's top on a relief world), at or above the world's floor and, with
-  `dry=1` (the default), dry by the wet rule below.
+  under its column's generated ground (the relief's top on a relief world), at or above the world's floor and, under
+  `dry=1` (the default) or `dry=2`, not closed by the wet rule below.
 - **The clearance.** A cell is passable when every cell of its clearance is open. By default the clearance is the
   pawn's capsule, `radius=` 0.34 m and `height=` 1.76 m (its full height; the player's capsule is 34 uu by 88 uu half
   height): the cells whose centres lie in a vertical capsule standing on the cell's bottom face
@@ -563,17 +610,31 @@ read yet: G435), and a walk decides only a site it cannot settle (its start not 
   run of steps down, as before, and `support=0` turns the rule off. `rise=` limits a run of steps up (0: none). The
   metre keys are rounded down to cells, at least one when over 0. Without the rule a route runs level through the air
   over a void, which no player walks.
-- **The wet rule** (G416). With `dry=1` a cell is closed where the game would not show it dry. Each cell has one of
-  three answers, the file's `wet`: 0 dry, 1 wet, 2 not shown. A cell above every water level is dry; under one it takes
+- **The wet rule** (G416, G435). `dry=` takes exactly 0, 1 or 2; any other text is refused and nothing runs. `dry=0`
+  reads no water; `dry=1` closes a cell the game would not show dry; `dry=2`, the gates' rule since T5f part 2, closes
+  a cell shown wet and opens a cell whose water is not shown, counting it. Each cell has one of three answers, the
+  file's `wet`: 0 dry, 1 wet, 2 not shown. A cell above every water level is dry; under one it takes
   the water flag of the voxel nearest its centre in its chunk generated on the CPU from the streaming's request (the
   fill keeps caves dry), and for dry air under the water the water pull's rule over the chunks generated decides: air
   that meets water across a chunk's face fills, under any column, as the game's pull floods it. The flood behind that
   stops at 64 chunks, and one flood costs about 11.5 s; a cell it leaves unsettled is not shown (2), closed under
-  `dry=1`, and counted (`wet_unresolved_path_cells`, `wet_unresolved_cells_asked`, with the floods and the asks of
-  chunks not generated). A site whose search asked a cell not shown and whose route does not reach is "not shown", not
+  `dry=1`, opened under `dry=2`, and counted (`wet_unresolved_path_cells`, `wet_unresolved_cells_asked`, with the floods
+  and the asks of chunks not generated). Since T5f part 2 the cells the search asked whose water was not shown are
+  also kept as lattice cells, each counted once and read as the search ends, before the path's reporting asks more:
+  the line and the file give `unresolved_open` (the path's cells among them; 0 under `dry=0` and `dry=1`) and
+  `unresolved_asked` (all of them, closed under 1 and opened under 2; 0 under `dry=0`), the file lists their centres
+  in `unresolved_cells` (sorted by the lattice's X, then Y, then Z, at most 4000, `unresolved_cells_truncated` when
+  cut) and marks each path cell's `unresolved`, and the Warning under `dry=2` names how many were opened. A site whose search asked a cell not shown and whose route does not reach is "not shown", not
   a failure. Its limits: the water of the CPU's generation only, a sea only (no lake or brook body), no GPU fill. On the
-  plan's two candidates the flood's cap decides most of the route gates (G435); the numbers both ways, and what was
-  compared with the game, are in the plan's section 9 (T5f part 1).
+  plan's two candidates the flood's cap decided most of the route gates under `dry=1` (G435); the numbers both ways
+  are in the plan's section 9 (T5f part 1). Under `dry=2` a route rests on the cells it opened, and what the game holds
+  there is read with `voxel.World.VoxelAt <x> <y> <z>` (G440): the voxel nearest the point on the route's lattice
+  from the world's origin, as its resident chunk holds it with its edits (the game's point query at any LOD; the line's
+  `lod=` is informational), with `resident=0` and nothing more where the chunk holds no voxel data; it generates
+  nothing and refuses a number in exponent notation. T5f part 2 read it on both candidates: `water=1` at the sea and
+  over a wet mouth's arrival, and every cell opened as unresolved on the paths of every wet mouth's route dry (3039 on
+  plain land, 7535 on relief). The unresolved path cells of the mouths that are not wet, and the asked cells past a
+  file's 4000, were not read (G449).
 - **The check.** `check=<n>` compares n path cells, spread along the path, with the voxel nearest each in its chunk
   generated on the CPU from the streaming's own request, and counts the cells that chunk holds solid; at the voxel's
   grid and `clear=1` the count must be 0. A cell whose chunk was not generated is counted apart (`check_unchecked`). With
@@ -595,9 +656,23 @@ wet rule's floods; a search that asks no cell under the water ends in seconds, o
 of a minute, and two searches on each candidate ended at the cap of 4 million nodes (60 to 67 s each on plain, 74 to 78 s on
 relief).
 
+Under `dry=2` (T5f part 2) a candidate's 212 searches (106 mouths within 2 km, `fall=1` and `fall=0`) took about 67
+minutes on plain land and 62 on relief.
+
+**The classes of a gate read** (the plan's section 6.6.1, D248, D250; read from the route files, not by the console, and
+computed by `classify_route` in `Scripts/qa/cave_qa.py`):
+a mouth takes the first class that holds. No leave: no start, or no path cell 2 m or more from the path's first cell.
+Reach: the route's deepest cell at the arrival's depth less 2.6 m or deeper. Drop: not reach, and the deepest cell
+within 2 m horizontally of a cut by the round measure deeper than 1 m that the survey's full-width read lists for the site (the understood drop;
+the thresholds are the gate read's working definition, not the user's). Capped: the search ended at its node cap.
+Other: the rest. The gate counts reach and drop among the mouths that can leave.
+
 What the route does not say: whether a player can come back up. A route down may take drops a player cannot climb
 (the pawn's jump reaches about 1.1 m); the way back is a search of its own, from the deep end with one-cell climbs or
-from the mouth with one-cell drops (`rise=` or `fall=` at the grid), and a walk of it.
+from the mouth with one-cell drops (`rise=` or `fall=` at the grid), and a walk of it. Nor whether a walk holds its
+last metres: on plain land the route of the mouth in cell (-1, 0) ends in a staircase over air beside a shaft, which
+the support and gap rules accept; the pawn reached 41.31 m, drifted about 2.5 m off the line and fell 20 m into the
+shaft, and from the route's end it could not climb back (G448).
 
 Tests: `VoxelWorlds.Generation.Caves.Route.*` (`VoxelCaveRouteTests.cpp`, the search and the support rule on fields of
 cells written in the test, and since T5f the capsule's cells against the analytic capsule at three grids and a
@@ -606,7 +681,10 @@ the starts on a tube's floor at four grids (`.TubeStart`); its header lists them
 (`VoxelCaveRouteOpenRuleTests.cpp`: the open rule on the entrance tests' plane at a depth of 200 m, the sky, the
 ground's skin, rock, a cave, the floor (`.OpenRule`); the wet rule per cell on a raised sea and the pull's rule on
 hand-written chunks (`.WetRule`); the wet rule against the streamed game's water, 1,038,146 air voxels all agreeing,
-234,155 of them flooded (`.WetRuleStreamed`)); and the game module's `VoxelEngine.Debug.RouteWalk.*`
+234,155 of them flooded (`.WetRuleStreamed`); since T5f part 2 the open rule on a cell the flood cannot settle, closed,
+opened and ignored, counted once (`.WetRuleUnresolvedOpen`), and the unresolved list's order, cap and the strict
+`dry=` parse (`.UnresolvedList`)); `VoxelWorlds.Streaming.VoxelAt.Line` (`VoxelAtLineTests.cpp`: the line `voxel.World.VoxelAt`
+prints, each flag alone and a chunk with no data); and the game module's `VoxelEngine.Debug.RouteWalk.*`
 (`Source/VoxelEngine/Private/Testing/RouteWalkTest.cpp`: the route file's stencil read, the waypoints, a waypoint's lift by stencil, `vox.TP` under
 a held view), which the headless suite's default roots leave out (`run_suite.ps1 -Filter VoxelEngine.Debug.RouteWalk`).
 

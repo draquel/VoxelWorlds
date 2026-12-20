@@ -5,11 +5,13 @@
 #include "InfinitePlaneWorldMode.h"
 #include "Misc/Crc.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCPUNoiseGenerator.h"
 #include "VoxelGeneration.h"
 #include "VoxelNoiseTypes.h"
 #include "VoxelRelief3D.h"
 #include "VoxelSurfaceQuery.h"
 #include "VoxelWorldConfiguration.h"
+#include "VoxelGenerationShared.ush"
 
 namespace VoxelCaveEntrancesPrivate
 {
@@ -48,6 +50,44 @@ namespace VoxelCaveEntrancesPrivate
 		return FVector2D((Cell.X + 0.1 + 0.8 * U01(Mix(Hash ^ 0x3C6EF372u))) * CellSize, (Cell.Y + 0.1 + 0.8 * U01(Mix(Hash ^ 0xA54FF53Au))) * CellSize);
 	}
 
+	/**
+	 * A world's floor as the tube's carve fades over it (D228): the voxel's height over the world mode's floor in voxels,
+	 * in single precision, as the single-voxel reader forms it, where the mode's underground depth is over 0. The walk and
+	 * the floor checks read the tube at the fade of the voxel they ask about, as a chunk carves it (G426).
+	 */
+	struct FFloorFade
+	{
+		/** Whether the world has a floor */
+		bool bFloor = false;
+		/** The floor's Z (IVoxelWorldMode::GetFloorZ) */
+		double FloorZ = 0.0;
+
+		FFloorFade() = default;
+
+		/** @param Mode The world mode, or null (no floor) */
+		explicit FFloorFade(const IVoxelWorldMode* Mode)
+			: bFloor(Mode && Mode->GetUndergroundDepth() > 0.0)
+			, FloorZ(bFloor ? Mode->GetFloorZ() : 0.0)
+		{
+		}
+
+		/**
+		 * @param Z A voxel's world Z
+		 * @param VoxelSize The voxel size
+		 * @return The floor's fade there (FVoxelCPUNoiseGenerator::GetCaveFloorFade), 1 from VOXELGEN_CAVE_FLOOR_FADE_VOXELS
+		 *         over the floor up and in a world without a floor
+		 */
+		float At(double Z, float VoxelSize) const
+		{
+			if (!bFloor)
+			{
+				return 1.0f;
+			}
+			const float VoxelsAboveFloor = static_cast<float>((Z - FloorZ) / VoxelSize);
+			return VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS ? FVoxelCPUNoiseGenerator::GetCaveFloorFade(VoxelsAboveFloor) : 1.0f;
+		}
+	};
+
 	/** What one cell's computation holds while it runs: the context's parts read on every column */
 	struct FCellRun
 	{
@@ -57,6 +97,8 @@ namespace VoxelCaveEntrancesPrivate
 		const FVoxelRelief3DParams* Relief;
 		/** The tunnel's radius */
 		double Radius;
+		/** The world's floor, for the tube's fade over it */
+		FFloorFade Fade;
 
 		explicit FCellRun(const FVoxelCaveEntranceContext& InContext)
 			: Context(InContext)
@@ -64,6 +106,7 @@ namespace VoxelCaveEntrancesPrivate
 			, Conditioning(InContext.Conditioning.IsEmpty() ? nullptr : &InContext.Conditioning)
 			, Relief(InContext.WorldMode->GetRelief3D())
 			, Radius(0.5 * InContext.Settings.Width)
+			, Fade(InContext.WorldMode.Get())
 		{
 		}
 
@@ -262,7 +305,7 @@ namespace VoxelCaveEntrancesPrivate
 		 * The tube about the step the walk is on, for the first voxel under its floor: the segments of the axis that carve
 		 * there (the one to the step and the one before it) and the next, not yet walked, as a ray on from the step along
 		 * the step's direction, where the tunnel goes on past the step. A voxel is in the tube where the carve leaves it air
-		 * at its distance from the nearest of them (VoxelCaveEntranceCarve::LeavesAir). The next segment turns from the ray
+		 * at its distance from the nearest of them and the floor's fade at it (VoxelCaveEntranceCarve::LeavesAir; G426). The next segment turns from the ray
 		 * by the wander (about 1.5 degrees a step), so a voxel within a few world units of its wall can differ; a probe that
 		 * decides an arrival reads the tube the tunnel ends with, which has no ray (MakeTubeEnd).
 		 */
@@ -278,6 +321,8 @@ namespace VoxelCaveEntrancesPrivate
 			double Radius = 0.0;
 			/** The voxel size LeavesAir converts the distance from the tube's wall to a density with */
 			float VoxelSize = 1.0f;
+			/** The world's floor: a voxel's fade over it scales the carve */
+			FFloorFade Fade;
 
 			/** @return Whether the carve leaves a position air at its distance from the nearest segment or the ray */
 			bool Contains(const FVector& Position) const
@@ -293,7 +338,46 @@ namespace VoxelCaveEntrancesPrivate
 					const double Along = FMath::Max(FVector::DotProduct(Offset, RayDirection), 0.0);
 					Nearest = FMath::Min(Nearest, (Offset - RayDirection * Along).SizeSquared());
 				}
-				return VoxelCaveEntranceCarve::LeavesAir(static_cast<float>(FMath::Sqrt(Nearest) - Radius), VoxelSize);
+				return VoxelCaveEntranceCarve::LeavesAir(static_cast<float>(FMath::Sqrt(Nearest) - Radius), VoxelSize, Fade.At(Position.Z, VoxelSize));
+			}
+
+			/**
+			 * The lowest point of a vertical column that the carve about the segments removes (the ray not counted): the
+			 * column meets each segment's capsule of the radius in one interval of Z, found by bisection from the column's
+			 * nearest approach down; the lowest over the segments. Past a tunnel's end (MakeTubeEnd) it is the end cap's bottom.
+			 * @param X The column's world X
+			 * @param Y The column's world Y
+			 * @param OutZ Set to the lowest point where the column meets the tube
+			 * @return Whether the column meets the tube
+			 */
+			bool LowestIn(double X, double Y, double& OutZ) const
+			{
+				const FVector2D Column(X, Y);
+				bool bFound = false;
+				for (int32 Index = 0; Index < Segments; ++Index)
+				{
+					const FVector& A = SegmentA[Index];
+					const FVector& B = SegmentB[Index];
+					const FVector2D AB(B.X - A.X, B.Y - A.Y);
+					const double Length2 = AB.SizeSquared();
+					const double T = Length2 > 1.0e-6 ? FMath::Clamp(FVector2D::DotProduct(Column - FVector2D(A.X, A.Y), AB) / Length2, 0.0, 1.0) : 0.0;
+					const FVector Nearest = A + (B - A) * T;
+					if (FVector2D::Distance(Column, FVector2D(Nearest.X, Nearest.Y)) > Radius)
+					{
+						continue;
+					}
+					// Inside at the nearest approach's height, outside a radius under the segment's lower end
+					double Inside = Nearest.Z;
+					double Outside = FMath::Min(A.Z, B.Z) - Radius - 1.0;
+					for (int32 Step = 0; Step < 40; ++Step)
+					{
+						const double Mid = 0.5 * (Inside + Outside);
+						(FMath::PointDistToSegment(FVector(X, Y, Mid), A, B) <= Radius ? Inside : Outside) = Mid;
+					}
+					OutZ = bFound ? FMath::Min(OutZ, Inside) : Inside;
+					bFound = true;
+				}
+				return bFound;
 			}
 		};
 
@@ -318,6 +402,7 @@ namespace VoxelCaveEntrancesPrivate
 			Tube.RayDirection = Direction;
 			Tube.Radius = Radius;
 			Tube.VoxelSize = Context.VoxelSize;
+			Tube.Fade = Fade;
 			return Tube;
 		}
 
@@ -336,6 +421,7 @@ namespace VoxelCaveEntrancesPrivate
 			}
 			Tube.Radius = Radius;
 			Tube.VoxelSize = Context.VoxelSize;
+			Tube.Fade = Fade;
 			return Tube;
 		}
 
@@ -363,9 +449,17 @@ namespace VoxelCaveEntrancesPrivate
 		 * @param OutArrival Set to the opening's voxel, and OutArrivalHeight to its column's generated height, where the
 		 *        verdict is Arrive (the first opening onto a cave: the centre, then the side to the left, then the right)
 		 * @param OutRefusal Set to the refusal's kind where the verdict is Refuse
+		 * @param bDropFromCap Where set (the arrival half a step past a tunnel's end, its tube MakeTubeEnd's), each opening's
+		 *        drop is measured from the lowest point the tube's carve removes in the opening's grid column, the end cap's
+		 *        bottom (FTubeNear::LowestIn; G425), not from the floor point, which lies under it (by about 50 on the
+		 *        centre line at the default descent, more in a grid column off the line). The floor point still picks the opening's voxel. Where the tube's lowest point misses the opening's grid column
+		 *        (LowestIn false), the drop falls back to the floor point's height, the older reference: lenient (the floor
+		 *        point lies under the cap's bottom), and not reached at the default width. Elsewhere the drop is measured
+		 *        from the floor point
+		 * @return Arrive, Refuse or Pass
 		 */
 		EFloorVerdict ProbeTubeFloor(const FVector& Axis, const FVector& Along, const FTubeNear& Tube, FVector& OutArrival, double& OutArrivalHeight,
-			EVoxelCaveEntranceFloorRefusal& OutRefusal) const
+			EVoxelCaveEntranceFloorRefusal& OutRefusal, bool bDropFromCap = false) const
 		{
 			const FVector Across = FVector(-Along.Y, Along.X, 0.0).GetSafeNormal();
 			const int32 Columns = Context.bProbeTubeSides ? 3 : 1;
@@ -386,7 +480,13 @@ namespace VoxelCaveEntrancesPrivate
 				}
 				// An opening: its kind, then the drop from the floor to the first solid voxel under the opening's own
 				const bool bCave = IsSolid(UnderPoint, false, Surface);
-				if (!FloorWithinDrop(Floor.Z, Under - FIntVector(0, 0, 1), Surface))
+				double DropFrom = Floor.Z;
+				double CapBottom = 0.0;
+				if (bDropFromCap && Tube.LowestIn(UnderPoint.X, UnderPoint.Y, CapBottom))
+				{
+					DropFrom = CapBottom;
+				}
+				if (!FloorWithinDrop(DropFrom, Under - FIntVector(0, 0, 1), Surface))
 				{
 					OutRefusal = bCave ? EVoxelCaveEntranceFloorRefusal::CaveDrop : EVoxelCaveEntranceFloorRefusal::OpenDrop;
 					return EFloorVerdict::Refuse;
@@ -501,10 +601,12 @@ namespace VoxelCaveEntrancesPrivate
 		 * @param Along The axis's direction there
 		 * @param OutArrival Set to the opening's voxel where the verdict is Arrive, and OutArrivalHeight to its column's height
 		 * @param OutRefusal Set to the refusal's kind where the verdict is Refuse
+		 * @param bAtMiddle Whether the axis point is the middle half a step past the last point: there the tube is the end
+		 *        cap's, and the probe there measures each opening's drop from the cap's bottom in its column (G425)
 		 * @return Arrive, Refuse, or Pass where the tunnel does not arrive there
 		 */
 		EFloorVerdict ArriveAtEnd(const TArray<FVector>& Points, const FVector& Axis, const FVector& Along, FVector& OutArrival, double& OutArrivalHeight,
-			EVoxelCaveEntranceFloorRefusal& OutRefusal) const
+			EVoxelCaveEntranceFloorRefusal& OutRefusal, bool bAtMiddle) const
 		{
 			if (EndRefuses(Points, OutRefusal))
 			{
@@ -513,7 +615,7 @@ namespace VoxelCaveEntrancesPrivate
 			const FTubeNear Tube = MakeTubeEnd(Points);
 			FVector Opening;
 			double OpeningHeight = 0.0;
-			const EFloorVerdict Verdict = ProbeTubeFloor(Axis, Along, Tube, Opening, OpeningHeight, OutRefusal);
+			const EFloorVerdict Verdict = ProbeTubeFloor(Axis, Along, Tube, Opening, OpeningHeight, OutRefusal, bAtMiddle);
 			if (Verdict != EFloorVerdict::Arrive)
 			{
 				return Verdict;
@@ -655,7 +757,7 @@ namespace VoxelCaveEntrancesPrivate
 					if (Middle == EFloorVerdict::Arrive)
 					{
 						// The tunnel would end at the step before: the opening read again with the tube it ends with
-						const EFloorVerdict AtEnd = ArriveAtEnd(Points, (Previous + Position) * 0.5, Along, Opening, OpeningHeight, Refusal);
+						const EFloorVerdict AtEnd = ArriveAtEnd(Points, (Previous + Position) * 0.5, Along, Opening, OpeningHeight, Refusal, true);
 						if (AtEnd == EFloorVerdict::Refuse)
 						{
 							return Refuse();
@@ -728,7 +830,7 @@ namespace VoxelCaveEntrancesPrivate
 				if (AtStep == EFloorVerdict::Arrive)
 				{
 					// The tunnel would end at the step: the opening read again with the tube it ends with
-					const EFloorVerdict AtEnd = ArriveAtEnd(Points, Position, Along, Opening, OpeningHeight, Refusal);
+					const EFloorVerdict AtEnd = ArriveAtEnd(Points, Position, Along, Opening, OpeningHeight, Refusal, false);
 					if (AtEnd == EFloorVerdict::Refuse)
 					{
 						return Refuse();
@@ -825,15 +927,18 @@ TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const 
 
 	// The valid ones walked from the steepest down, ties by the lower k: the first with a heading that arrives is the site.
 	// Each is walked on every heading in index order, and the arrival deepest under the generated height kept, the lower
-	// heading on a tie (D246)
+	// heading on a tie (D246). With the pocket refusal the arrivals are taken in that order and the first that is not a
+	// pocket is kept: one pocket check where the deepest is not one (D247, G418)
 	Valid.Sort([](const FCellRun::FCandidate& A, const FCellRun::FCandidate& B)
 	{
 		return A.Slope > B.Slope || (A.Slope == B.Slope && A.K < B.K);
 	});
 	const int32 Headings = FMath::Max(S.Headings, 1);
+	TArray<FVoxelCaveEntranceSite, TInlineAllocator<8>> Arrived;
+	TArray<int32, TInlineAllocator<8>> Order;
 	for (const FCellRun::FCandidate& Candidate : Valid)
 	{
-		bool bArrived = false;
+		Arrived.Reset();
 		bool bFloorRefused = false;
 		EVoxelCaveEntranceReject FirstReject = EVoxelCaveEntranceReject::None;
 		for (int32 Heading = 0; Heading < Headings; ++Heading)
@@ -842,11 +947,9 @@ TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const 
 			const EVoxelCaveEntranceReject Walked = Run.Walk(Candidate, Heading, Tried);
 			if (Walked == EVoxelCaveEntranceReject::None)
 			{
-				if (!bArrived || Tried.ArrivalDepth > Out->Site.ArrivalDepth)
-				{
-					Out->Site = MoveTemp(Tried);
-					bArrived = true;
-				}
+				// Complete as IsPocket reads it (its cell too), in heading order
+				Tried.Cell = Cell;
+				Arrived.Add(MoveTemp(Tried));
 				continue;
 			}
 			bFloorRefused |= Walked == EVoxelCaveEntranceReject::NoFloor;
@@ -855,13 +958,36 @@ TSharedRef<const FVoxelCaveEntranceCell> FVoxelCaveEntrances::ComputeCell(const 
 				FirstReject = Walked;
 			}
 		}
-		// A candidate none of whose headings arrived: the floor's reject where it refused any, else the first heading's
-		Out->CandidateRejects[Candidate.K] = bArrived ? EVoxelCaveEntranceReject::None
+
+		// The arrivals from the deepest down, ties by the lower heading (Arrived is in heading order)
+		Order.Reset();
+		for (int32 Index = 0; Index < Arrived.Num(); ++Index)
+		{
+			Order.Add(Index);
+		}
+		Order.Sort([&Arrived](int32 A, int32 B)
+		{
+			return Arrived[A].ArrivalDepth > Arrived[B].ArrivalDepth || (Arrived[A].ArrivalDepth == Arrived[B].ArrivalDepth && A < B);
+		});
+		int32 Kept = INDEX_NONE;
+		for (const int32 Index : Order)
+		{
+			if (!Context.bRefusePockets || IsPocket(Context, Arrived[Index]) != EVoxelCaveEntrancePocket::Pocket)
+			{
+				Kept = Index;
+				break;
+			}
+		}
+
+		// A candidate with no kept arrival: Pocket where headings arrived (every one a pocket), else the floor's reject where
+		// it refused any, else the first heading's
+		Out->CandidateRejects[Candidate.K] = Kept != INDEX_NONE ? EVoxelCaveEntranceReject::None
+			: Arrived.Num() > 0 ? EVoxelCaveEntranceReject::Pocket
 			: (bFloorRefused ? EVoxelCaveEntranceReject::NoFloor : FirstReject);
-		if (bArrived)
+		if (Kept != INDEX_NONE)
 		{
 			Out->bHasSite = true;
-			Out->Site.Cell = Cell;
+			Out->Site = MoveTemp(Arrived[Kept]);
 			break;
 		}
 	}
@@ -1095,10 +1221,12 @@ int32 FVoxelCaveEntrances::GetKeptRank(const FVoxelCaveEntranceCell& Cell, float
 	int32 Rank = 0;
 	for (int32 K = 0; K < Cell.CandidateRejects.Num() && K < Cell.CandidateSlopes.Num(); ++K)
 	{
-		// Valid: the walk read it (the site, a candidate after it, or one whose walk was rejected), not a column, probability or slope reject
+		// Valid: the walk read it (the site, a candidate after it, or one whose walk was rejected, a pocket's included: it was
+		// walked and arrived), not a column, probability or slope reject
 		const EVoxelCaveEntranceReject Reject = Cell.CandidateRejects[K];
 		const bool bValid = Reject == EVoxelCaveEntranceReject::None || Reject == EVoxelCaveEntranceReject::Surfaced || Reject == EVoxelCaveEntranceReject::TooLong
-			|| Reject == EVoxelCaveEntranceReject::Floor || Reject == EVoxelCaveEntranceReject::ShallowStep || Reject == EVoxelCaveEntranceReject::NoFloor;
+			|| Reject == EVoxelCaveEntranceReject::Floor || Reject == EVoxelCaveEntranceReject::ShallowStep || Reject == EVoxelCaveEntranceReject::NoFloor
+			|| Reject == EVoxelCaveEntranceReject::Pocket;
 		if (!bValid)
 		{
 			continue;
@@ -1127,6 +1255,7 @@ FVoxelCaveEntranceFloorProbe FVoxelCaveEntrances::ProbeFloor(const FVoxelCaveEnt
 	const double Half = 0.5 * V;
 	const double Limit = static_cast<double>(Context.Settings.ArrivalDrop) + FMath::Max(Tolerance, 0.0f);
 	const TArray<FVector>& Points = Site.Points;
+	const VoxelCaveEntrancesPrivate::FFloorFade Fade(&Mode);
 	// Every read is of a grid voxel, by the single-voxel reader alone (its column's surface computed by the reader itself)
 	const auto GridPoint = [&](const FIntVector& Index)
 	{
@@ -1137,10 +1266,11 @@ FVoxelCaveEntranceFloorProbe FVoxelCaveEntrances::ProbeFloor(const FVoxelCaveEnt
 		return FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, Context.VoxelSize, Context.Noise, Conditioning, Context.Caves, Context.Water,
 			Context.bEnableBiomes).IsSolid();
 	};
-	// A voxel the site's own tube carves is air in a chunk generated with the tunnel, whatever the ground there
+	// A voxel the site's own tube carves is air in a chunk generated with the tunnel, whatever the ground there; over a
+	// world's floor at the voxel's fade (G426)
 	const auto Carved = [&](const FVector& P)
 	{
-		return VoxelCaveEntranceCarve::CarvesToAir(Points, static_cast<float>(Radius), Context.VoxelSize, P);
+		return VoxelCaveEntranceCarve::CarvesToAir(Points, static_cast<float>(Radius), Context.VoxelSize, P, Fade.At(P.Z, Context.VoxelSize));
 	};
 	// The first voxel under the floor at a point of it: the voxel nearest the point half a voxel under it, or the first
 	// voxel down that column the tube leaves
@@ -1250,10 +1380,13 @@ FVoxelCaveEntranceFloorWidth FVoxelCaveEntrances::ProbeFloorWidth(const FVoxelCa
 	{
 		return VoxelCaveEntranceLattice::Nearest(Context.GridOrigin, V, Position);
 	};
-	// Air in a chunk generated with the site's tunnel: air in the field, or a voxel the site's own tube carves
+	// Air in a chunk generated with the site's tunnel: air in the field, or a voxel the site's own tube carves (over a
+	// world's floor at the voxel's fade, G426; no floor without a world mode)
+	const VoxelCaveEntrancesPrivate::FFloorFade Fade(Context.WorldMode.Get());
 	const auto Carved = [&](const FIntVector& Index)
 	{
-		return VoxelCaveEntranceCarve::CarvesToAir(Points, static_cast<float>(Radius), Context.VoxelSize, GridPoint(Index));
+		const FVector P = GridPoint(Index);
+		return VoxelCaveEntranceCarve::CarvesToAir(Points, static_cast<float>(Radius), Context.VoxelSize, P, Fade.At(P.Z, Context.VoxelSize));
 	};
 	const int32 MostSkipped = FMath::CeilToInt32(2.0 * Radius / V) + 2;
 
@@ -1308,7 +1441,7 @@ FVoxelCaveEntranceFloorWidth FVoxelCaveEntrances::ProbeFloorWidth(const FVoxelCa
 			{
 				Nearest = FMath::Min(Nearest, FMath::PointDistToSegment(P, Points[Index2 - 1], Points[Index2]));
 			}
-			return VoxelCaveEntranceCarve::LeavesAir(static_cast<float>(Nearest - Radius), Context.VoxelSize);
+			return VoxelCaveEntranceCarve::LeavesAir(static_cast<float>(Nearest - Radius), Context.VoxelSize, Fade.At(P.Z, Context.VoxelSize));
 		};
 		// 0 no floor point matches the arrival's column, 1 one matches it, 2 one matches its voxel too
 		const auto Match = [&](const FVector& Axis, const FVector& AxisAlong)
@@ -1628,6 +1761,11 @@ FVoxelCaveEntrances::FVoxelCaveEntrances(const FVoxelCaveEntranceSettings& InSet
 {
 }
 
+float FVoxelCaveEntrances::GetFloorFadeAt(const IVoxelWorldMode* WorldMode, float VoxelSize, double Z)
+{
+	return VoxelCaveEntrancesPrivate::FFloorFade(WorldMode).At(Z, VoxelSize);
+}
+
 TSharedPtr<FVoxelCaveEntrances> FVoxelCaveEntrances::Create(const UVoxelWorldConfiguration& Config)
 {
 	if (!AppliesToWorld(Config) || !Config.CaveConfiguration->Entrances.bEnableEntrances)
@@ -1758,7 +1896,7 @@ bool VoxelCaveEntranceCarve::Apply(float Distance, float VoxelSize, uint8& InOut
 	return true;
 }
 
-bool VoxelCaveEntranceCarve::CarvesToAir(const TArray<FVector>& Points, float Radius, float VoxelSize, const FVector& Position)
+bool VoxelCaveEntranceCarve::CarvesToAir(const TArray<FVector>& Points, float Radius, float VoxelSize, const FVector& Position, float FloorFade)
 {
 	if (Points.Num() < 2)
 	{
@@ -1772,13 +1910,13 @@ bool VoxelCaveEntranceCarve::CarvesToAir(const TArray<FVector>& Points, float Ra
 	{
 		Distance = FMath::Min(Distance, SegmentDistance(P, FVector4f(FVector3f(Points[Index] - Origin), Radius), FVector4f(FVector3f(Points[Index + 1] - Origin), 0.0f)));
 	}
-	return LeavesAir(Distance, VoxelSize);
+	return LeavesAir(Distance, VoxelSize, FloorFade);
 }
 
-bool VoxelCaveEntranceCarve::LeavesAir(float Distance, float VoxelSize)
+bool VoxelCaveEntranceCarve::LeavesAir(float Distance, float VoxelSize, float FloorFade)
 {
 	uint8 Density = 255;
-	return Apply(Distance, VoxelSize, Density) && Density < VOXEL_SURFACE_THRESHOLD;
+	return Apply(Distance, VoxelSize, Density, FloorFade) && Density < VOXEL_SURFACE_THRESHOLD;
 }
 
 void FVoxelChunkEntranceSegments::Build(const FVoxelNoiseGenerationRequest& Request, FVoxelChunkEntranceSegments& Out)

@@ -38,7 +38,7 @@
 //   the parameters resolved from the settings; an amplitude past the reach limit is clamped, with a warning.
 // - Generation.Relief3D.Keep.*: the keep weight (what stands on the height takes the relief's amplitude to 0): its four
 //   terms, and per kind (a zone, a line, a valley, a water body) the chunk's table against the point form.
-// - Generation.Relief3D.ColumnAmplitudes.Product: a column's amplitude is the product of every weight and the keep.
+// - Generation.Relief3D.ColumnAmplitudesProduct: a column's amplitude is the product of every weight and the keep.
 // - Generation.Relief3D.Defaults: the settings' defaults have the slope weight on with its floor at 0.5 (D231) and the
 //   far field's rock share at 0 (D224); a world
 //   whose asset turns the relief on and names nothing else gets them, and on the steep plane where the region mask is 1
@@ -673,7 +673,7 @@ bool FVoxelRelief3DDefaultsTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DColumnAmplitudesProductTest,
-	"VoxelWorlds.Generation.Relief3D.ColumnAmplitudes.Product",
+	"VoxelWorlds.Generation.Relief3D.ColumnAmplitudesProduct",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FVoxelRelief3DColumnAmplitudesProductTest::RunTest(const FString& Parameters)

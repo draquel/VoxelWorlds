@@ -44,8 +44,9 @@
 //   kind; open; capped; and not_cave, those whose arrival's nearest voxel, where that fill starts, is not cave air (the
 //   test's own read of that voxel must agree).
 // - Generation.CaveEntrances.Headings: every cell of the window recomputed from FVoxelCaveEntrances::WalkCandidate on each
-//   heading: the site is the deepest arriving heading of the first candidate in the order with any, the lower heading on
-//   a tie, and the candidates before it carry NoFloor or their first heading's reject; the window computed again in the
+//   heading: the site is the deepest arriving heading that is not a pocket (FVoxelCaveEntrances::IsPocket, D247) of the
+//   first candidate in the order with one, the lower heading on a tie, and the candidates before it carry Pocket (headings
+//   arrived, every one a pocket), NoFloor or their first heading's reject; the window computed again in the
 //   reverse order gives the same cells; with one heading every site takes heading 0 (D246). Some site keeps a deeper
 //   heading than its candidate's first arriving one (deeper_than_first in the line), so keeping the first would fail.
 // - Generation.CaveEntrances.ReachesCave: in the main window and the relief world's, every site's arrival (through the
@@ -53,16 +54,16 @@
 //   from the arrival through the tube's air reaches cave air beyond the tube. Through the floor the arrival must also be
 //   rock without the caves and air with them by the reader. A site of either kind whose chunk fill (through the tunnel's
 //   air) finds no cave air beyond R + 2V of the axis is counted and logged ([EntrancePockets] pockets=, a check that the tube
-//   joins air), with FVoxelCaveEntrances::IsPocket's pockets of each kind and its other states beside it; a pocket is not
-//   failed: the drop's bound keeps a cave straight under an opening inside the tube's footprint, a centre arrival can end
-//   in a cave no wider than the tube, and the design asks for a floor, not for a cave that goes on. IsPocket's definition
-//   is the one kept (G419): its pockets of both kinds stay under 5 % of each window's sites.
-// - Generation.CaveEntrances.PocketStates: FVoxelCaveEntrances::IsPocket's four answers. The main window's open sites
+//   joins air), with FVoxelCaveEntrances::IsPocket's pockets of each kind and its other states beside it. IsPocket's
+//   definition is the one kept (G419) and the rule refuses its pockets (D247): no site of either window is one.
+// - Generation.CaveEntrances.PocketStates: FVoxelCaveEntrances::IsPocket's four answers, on the main window computed
+//   without the pocket refusal (so that it holds pockets to look at). The main window's open sites
 //   asked again at a width of 1200 mostly stay open and none holds the cap (it grows with the tube); each pocket, filled
 //   again by the test with no cap, reaches no cave air past R + 2V; an arrival in the open air over a mouth and one in
 //   rock are not cave air; and an open site's arrival given a raster of lines filling a cube about it as its axis
 //   reports capped.
-// - Generation.CaveEntrances.PocketChunks: on ReachesCave's two windows, FVoxelCaveEntrances::FillPocket over the CPU
+// - Generation.CaveEntrances.PocketChunks: on ReachesCave's two windows computed without the pocket refusal (so that the
+//   definitions are compared on pockets too), FVoxelCaveEntrances::FillPocket over the CPU
 //   chunks (cave air: air in the chunk with the caves and no store, rock in the chunk without the caves) and IsPocket
 //   agree site by site ([EntrancePocketDefs], naming each disagreement); FillPocket over the reader agrees with IsPocket;
 //   "[EntrancePocketCost]" logs the voxels each site's fill looked at, the reader calls, and IsPocket's time a site.
@@ -70,7 +71,11 @@
 //   cave-air fill at a width of 1600 on a 10 uu voxel answers Capped after the ceiling's voxels) and is today's formula
 //   below it (575 at the defaults; the formula at 1600 on 75 uu is under the ceiling).
 // - Generation.CaveEntrances.KeptRank: FVoxelCaveEntrances::GetKeptRank on hand-made cells: the site's rank among the
-//   cell's valid candidates, steepest first, and the steepest valid candidate's slope.
+//   cell's valid candidates, steepest first (a candidate refused as a pocket is valid), and the steepest valid candidate's slope.
+// - Generation.CaveEntrances.Pockets.Refused: the main window and the relief world's with the pocket refusal and without it
+//   (D247, G418): no site is a pocket with it; a site that was a pocket without it moved to another heading or candidate or
+//   went, and where it went a candidate carries Pocket; every other site stayed; ten cells computed twice and after their
+//   neighbours give the same cells. "[EntrancePocketRefusal] ..." counts them.
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceRulesTest,
@@ -795,11 +800,9 @@ bool FVoxelCaveEntranceHeadingsTest::RunTest(const FString& Parameters)
 		});
 		for (const int32 K : Order)
 		{
-			bool bArrived = false;
 			bool bFloor = false;
 			EReject First = EReject::None;
-			FVoxelCaveEntranceSite Best;
-			int32 BestHeading = -1;
+			TArray<FVoxelCaveEntranceSite> Arrivals;
 			int32 FirstArriving = -1;
 			for (int32 H = 0; H < Headings; ++H)
 			{
@@ -813,18 +816,32 @@ bool FVoxelCaveEntranceHeadingsTest::RunTest(const FString& Parameters)
 						Out.Add(FString::Printf(TEXT("candidate %d heading %d: the walk's site carries heading %d"), K, H, Site.Heading));
 					}
 					FirstArriving = FirstArriving < 0 ? H : FirstArriving;
-					if (!bArrived || Site.ArrivalDepth > Best.ArrivalDepth)
-					{
-						Best = Site;
-						BestHeading = H;
-						bArrived = true;
-					}
+					Arrivals.Add(Site);
 					continue;
 				}
 				bFloor |= Reject == EReject::NoFloor;
 				First = H == 0 ? Reject : First;
 			}
-			const EReject Expected = bArrived ? EReject::None : (bFloor ? EReject::NoFloor : First);
+			// The arrivals from the deepest down, ties by the lower heading; the first that is not a pocket where the context
+			// refuses pockets (D247), else the deepest
+			Arrivals.Sort([](const FVoxelCaveEntranceSite& A, const FVoxelCaveEntranceSite& B)
+			{
+				return A.ArrivalDepth > B.ArrivalDepth || (A.ArrivalDepth == B.ArrivalDepth && A.Heading < B.Heading);
+			});
+			bool bArrived = false;
+			FVoxelCaveEntranceSite Best;
+			int32 BestHeading = -1;
+			for (const FVoxelCaveEntranceSite& Site : Arrivals)
+			{
+				if (!Context.bRefusePockets || FVoxelCaveEntrances::IsPocket(Context, Site) != EVoxelCaveEntrancePocket::Pocket)
+				{
+					Best = Site;
+					BestHeading = Site.Heading;
+					bArrived = true;
+					break;
+				}
+			}
+			const EReject Expected = bArrived ? EReject::None : !Arrivals.IsEmpty() ? EReject::Pocket : (bFloor ? EReject::NoFloor : First);
 			if (Cell.CandidateRejects[K] != Expected)
 			{
 				Out.Add(FString::Printf(TEXT("candidate %d: the cell's reject %s, its headings' %s"), K, RejectName(Cell.CandidateRejects[K]), RejectName(Expected)));
@@ -923,8 +940,8 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveEntranceCarveTestUtil;
 	FFailures Failures(*this);
-	// One window of a world: every site's arrival is cave air, and its tube joins cave air beyond R + 2V of its axis or is
-	// a pocket, counted and logged whichever way it arrived; the pockets stay under 5 % of the window's sites
+	// One window of a world: every site's arrival is cave air, and its tube joins cave air beyond R + 2V of its axis; a
+	// pocket by the chunk fill is counted and logged whichever way it arrived, and no site is a pocket by IsPocket (D247)
 	auto RunWindow = [this, &Failures](FStoreWorld& S, const TCHAR* Window, const FIntPoint& Min, int32 NX, int32 NY) -> bool
 	{
 		if (!S.Store.IsValid())
@@ -1131,7 +1148,7 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 					}
 					if (Beyond == 0)
 					{
-						// A pocket, whichever way the tunnel arrived: counted, not failed (the header comment says why)
+						// A pocket by the chunk fill, whichever way the tunnel arrived: counted (IsPocket's count is the one failed)
 						(Site.bThroughFloor ? PocketsThrough : PocketsCentre) += 1;
 						Pockets.Add(FString::Printf(TEXT("cell (%d, %d) mouth (%.0f, %.0f, %.0f) %s heading %d (fill %d voxels, %d of cave air beyond R + V)"),
 							Site.Cell.X, Site.Cell.Y, Site.Mouth.X, Site.Mouth.Y, Site.Mouth.Z, Site.bThroughFloor ? TEXT("through the floor") : TEXT("at its centre"),
@@ -1232,8 +1249,7 @@ bool FVoxelCaveEntranceReachesCaveTest::RunTest(const FString& Parameters)
 			Pockets.IsEmpty() ? TEXT("") : TEXT(": "), *FString::Join(Pockets, TEXT("; "))));
 		// The pockets are FVoxelCaveEntrances::IsPocket's (the one definition, G419); the chunk fill's count above is logged beside them
 		const int32 IsPocketAll = IsPocketThrough + IsPocketCentre;
-		TestTrue(FString::Printf(TEXT("%s: pockets of either kind by IsPocket (%d) are under 5 %% of the window's %d sites"), Window, IsPocketAll, Sites.Num()),
-			IsPocketAll * 20 < Sites.Num());
+		TestEqual(FString::Printf(TEXT("%s: sites of either kind that are pockets by IsPocket (of %d), the rule refusing them"), Window, Sites.Num()), IsPocketAll, 0);
 		return true;
 	};
 	FStoreWorld Main(MakeEntranceWorld());
@@ -1327,7 +1343,9 @@ bool FVoxelCaveEntrancePocketStatesTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveEntrancePocketTestUtil;
 	FHeldWorld World = MakeEntranceWorld();
-	const FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+	// Without the pocket refusal, so that the window holds pockets to look at (D247)
+	FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+	Context.bRefusePockets = false;
 	const double V = Context.VoxelSize;
 	const TArray<FCellRef> Cells = MainWindowCells(*this, Context);
 	const FSiteList Sites = FirstSites(Cells, Cells.Num());
@@ -1474,6 +1492,8 @@ bool FVoxelCaveEntrancePocketChunksTest::RunTest(const FString& Parameters)
 			AddError(FString::Printf(TEXT("%s: the entrance world makes no store"), Window));
 			return false;
 		}
+		// Without the pocket refusal, so that the two definitions are compared on pockets too (D247)
+		S.Context.bRefusePockets = false;
 		const bool bMainWindow = Min == WindowMin && NX == WindowCells && NY == WindowCells;
 		const TArray<FCellRef> Cells = bMainWindow ? MainWindowCells(*this, S.Context) : ComputeWindow(S.Context, Min, NX, NY);
 		const FSiteList Sites = FirstSites(Cells, Cells.Num());
@@ -1704,11 +1724,169 @@ bool FVoxelCaveEntranceKeptRankTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("a site tied with a lower k ranks after it"), FVoxelCaveEntrances::GetKeptRank(Cell, Steepest), 1);
 		TestEqual(TEXT("the steepest valid slope on a tie"), Steepest, 20.0f);
 	}
+	// A steeper candidate refused as a pocket: it was walked and arrived, so it is valid
+	{
+		const FVoxelCaveEntranceCell Cell = MakeCell({ EReject::Pocket, EReject::None }, { 50.0f, 25.0f }, 1);
+		TestEqual(TEXT("a site under a candidate refused as a pocket ranks 1"), FVoxelCaveEntrances::GetKeptRank(Cell, Steepest), 1);
+		TestEqual(TEXT("the steepest valid slope is the pocket's"), Steepest, 50.0f);
+	}
 	// No site
 	{
 		const FVoxelCaveEntranceCell Cell = MakeCell({ EReject::Surfaced, EReject::TooLong }, { 30.0f, 20.0f }, INDEX_NONE);
 		TestEqual(TEXT("a cell with no site has no rank"), FVoxelCaveEntrances::GetKeptRank(Cell, Steepest), static_cast<int32>(INDEX_NONE));
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntrancePocketsRefusedTest,
+	"VoxelWorlds.Generation.CaveEntrances.Pockets.Refused",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntrancePocketsRefusedTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceTestUtil;
+	FFailures Failures(*this);
+	// One window with the pocket refusal and without it: no site is a pocket with it; a site that was a pocket without it
+	// moved or went (where it went, a candidate carries Pocket); every other site stayed where it was
+	auto RunWindow = [this, &Failures](const FVoxelCaveEntranceContext& On, const TCHAR* Window, const TArray<FCellRef>& OnCells, const TArray<FCellRef>& OffCells)
+	{
+		FVoxelCaveEntranceContext Off = On;
+		Off.bRefusePockets = false;
+		if (OnCells.Num() != OffCells.Num() || CountSites(OffCells) < MinSites)
+		{
+			AddError(FString::Printf(TEXT("%s: vacuous: %d and %d cells, %d sites without the refusal"), Window, OnCells.Num(), OffCells.Num(), CountSites(OffCells)));
+			return;
+		}
+		TArray<EVoxelCaveEntrancePocket> OnStates;
+		TArray<EVoxelCaveEntrancePocket> OffStates;
+		OnStates.Init(EVoxelCaveEntrancePocket::Open, OnCells.Num());
+		OffStates.Init(EVoxelCaveEntrancePocket::Open, OnCells.Num());
+		ParallelFor(OnCells.Num(), [&](int32 Index)
+		{
+			if (OnCells[Index]->bHasSite)
+			{
+				OnStates[Index] = FVoxelCaveEntrances::IsPocket(On, OnCells[Index]->Site);
+			}
+			if (OffCells[Index]->bHasSite)
+			{
+				OffStates[Index] = FVoxelCaveEntrances::IsPocket(Off, OffCells[Index]->Site);
+			}
+		}, EParallelForFlags::Unbalanced);
+		int32 OnPockets = 0, OffPockets = 0, Lost = 0, MovedHeading = 0, MovedCandidate = 0, Kept = 0, PocketRejects = 0;
+		for (int32 Index = 0; Index < OnCells.Num(); ++Index)
+		{
+			const FVoxelCaveEntranceCell& A = *OnCells[Index];
+			const FVoxelCaveEntranceCell& B = *OffCells[Index];
+			const FString Label = FString::Printf(TEXT("%s cell (%d, %d)"), Window, A.Cell.X, A.Cell.Y);
+			PocketRejects += A.CandidateRejects.FilterByPredicate([](EReject Reject) { return Reject == EReject::Pocket; }).Num();
+			Failures.Expect(!B.CandidateRejects.Contains(EReject::Pocket), FString::Printf(TEXT("%s: a candidate carries Pocket without the refusal"), *Label));
+			if (A.bHasSite && OnStates[Index] == EVoxelCaveEntrancePocket::Pocket)
+			{
+				++OnPockets;
+				Failures.Add(FString::Printf(TEXT("%s: the site (candidate %d heading %d) is a pocket with the refusal"), *Label, A.Site.Candidate, A.Site.Heading));
+			}
+			if (!B.bHasSite)
+			{
+				Failures.Expect(!A.bHasSite, FString::Printf(TEXT("%s: a site with the refusal and none without it"), *Label));
+				continue;
+			}
+			const bool bSame = A.bHasSite && A.Site.Candidate == B.Site.Candidate && A.Site.Mouth == B.Site.Mouth && A.Site.Heading == B.Site.Heading
+				&& A.Site.Arrival == B.Site.Arrival;
+			if (OffStates[Index] != EVoxelCaveEntrancePocket::Pocket)
+			{
+				++Kept;
+				Failures.Expect(bSame, FString::Printf(TEXT("%s: the site (candidate %d heading %d) was no pocket without the refusal and moved with it (has site %d, candidate %d heading %d)"),
+					*Label, B.Site.Candidate, B.Site.Heading, A.bHasSite, A.Site.Candidate, A.Site.Heading));
+				continue;
+			}
+			++OffPockets;
+			if (bSame)
+			{
+				Failures.Add(FString::Printf(TEXT("%s: the pocket site (candidate %d heading %d) stayed with the refusal"), *Label, B.Site.Candidate, B.Site.Heading));
+			}
+			else if (!A.bHasSite)
+			{
+				++Lost;
+				Failures.Expect(A.CandidateRejects.Contains(EReject::Pocket), FString::Printf(TEXT("%s: the pocket site went and no candidate carries Pocket"), *Label));
+			}
+			else if (A.Site.Candidate == B.Site.Candidate)
+			{
+				++MovedHeading;
+			}
+			else
+			{
+				++MovedCandidate;
+				Failures.Expect(A.CandidateRejects.IsValidIndex(B.Site.Candidate) && A.CandidateRejects[B.Site.Candidate] == EReject::Pocket,
+					FString::Printf(TEXT("%s: the site moved from candidate %d to %d and the first does not carry Pocket"), *Label, B.Site.Candidate, A.Site.Candidate));
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[EntrancePocketRefusal] %s cells=%d sites_off=%d sites_on=%d pockets_off=%d pockets_on=%d kept=%d lost=%d moved_heading=%d moved_candidate=%d pocket_rejects=%d"),
+			Window, OnCells.Num(), CountSites(OffCells), CountSites(OnCells), OffPockets, OnPockets, Kept, Lost, MovedHeading, MovedCandidate, PocketRejects));
+		TestEqual(FString::Printf(TEXT("%s: sites that are pockets with the refusal"), Window), OnPockets, 0);
+	};
+
+	FHeldWorld World = MakeEntranceWorld();
+	const FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+	TestTrue(TEXT("the context refuses pockets by default"), Context.bRefusePockets);
+	FVoxelCaveEntranceContext Off = Context;
+	Off.bRefusePockets = false;
+	const TArray<FCellRef> OnCells = MainWindowCells(*this, Context);
+	const TArray<FCellRef> OffCells = MainWindowCells(*this, Off);
+	RunWindow(Context, TEXT("window"), OnCells, OffCells);
+	{
+		FHeldWorld Relief = MakeEntranceReliefWorld();
+		FVoxelCaveEntranceContext ReliefOn = MakeEntranceContext(*Relief.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*Relief.Config));
+		FVoxelCaveEntranceContext ReliefOff = ReliefOn;
+		ReliefOff.bRefusePockets = false;
+		RunWindow(ReliefOn, TEXT("relief"), ComputeWindow(ReliefOn, FIntPoint(-5, -5), 10, 10), ComputeWindow(ReliefOff, FIntPoint(-5, -5), 10, 10));
+	}
+
+	// The refusal depends on the cell's own inputs: ten cells (those whose site was a pocket without it first) computed
+	// twice, and again after their eight neighbours, give the cell of the window
+	TArray<int32> Chosen;
+	for (int32 Index = 0; Index < OffCells.Num() && Chosen.Num() < 10; ++Index)
+	{
+		if (OffCells[Index]->bHasSite && FVoxelCaveEntrances::IsPocket(Off, OffCells[Index]->Site) == EVoxelCaveEntrancePocket::Pocket)
+		{
+			Chosen.Add(Index);
+		}
+	}
+	for (int32 Index = 0; Index < OnCells.Num() && Chosen.Num() < 10; Index += 37)
+	{
+		Chosen.AddUnique(Index);
+	}
+	int32 Differ = 0;
+	for (const int32 Index : Chosen)
+	{
+		const FIntPoint Cell = OnCells[Index]->Cell;
+		const TSharedRef<const FVoxelCaveEntranceCell> First = FVoxelCaveEntrances::ComputeCell(Context, Cell);
+		const TSharedRef<const FVoxelCaveEntranceCell> Second = FVoxelCaveEntrances::ComputeCell(Context, Cell);
+		for (int32 DY = -1; DY <= 1; ++DY)
+		{
+			for (int32 DX = -1; DX <= 1; ++DX)
+			{
+				if (DX || DY)
+				{
+					FVoxelCaveEntrances::ComputeCell(Context, Cell + FIntPoint(DX, DY));
+				}
+			}
+		}
+		const TSharedRef<const FVoxelCaveEntranceCell> After = FVoxelCaveEntrances::ComputeCell(Context, Cell);
+		const TPair<const TCHAR*, const FVoxelCaveEntranceCell*> Others[] = { { TEXT("first"), &First.Get() }, { TEXT("twice"), &Second.Get() },
+			{ TEXT("after its neighbours"), &After.Get() } };
+		for (const TPair<const TCHAR*, const FVoxelCaveEntranceCell*>& Other : Others)
+		{
+			FString Why;
+			if (!SameCell(*OnCells[Index], *Other.Value, Why))
+			{
+				++Differ;
+				Failures.Add(FString::Printf(TEXT("cell (%d, %d) computed %s differs from the window's in %s"), Cell.X, Cell.Y, Other.Key, *Why));
+			}
+		}
+	}
+	TestEqual(TEXT("the cells computed again"), Chosen.Num(), 10);
+	TestEqual(TEXT("cells computed again that differ"), Differ, 0);
+	TestEqual(TEXT("sites against the pocket refusal"), Failures.Count, 0);
 	return true;
 }
 

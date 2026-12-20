@@ -808,6 +808,15 @@ public:
 	bool HasChunkVoxelData(const FIntVector& ChunkCoord) const;
 
 	/**
+	 * The LOD level a tracked chunk streams at (its state's LODLevel), for diagnostics (voxel.World.VoxelAt). Game thread
+	 * only.
+	 *
+	 * @param ChunkCoord Chunk coordinate
+	 * @return The chunk's LOD level, or INDEX_NONE when the chunk is not tracked
+	 */
+	int32 GetChunkLODLevel(const FIntVector& ChunkCoord) const;
+
+	/**
 	 * Whether a chunk's voxels are held far-compressed (EVoxelDataResidency::Compressed): a settled chunk of a far band
 	 * of the streaming viewer's and, in a further viewer's ground window, of that viewer's too (G217).
 	 *

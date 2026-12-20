@@ -59,6 +59,13 @@ root proposed); new tests follow the module's existing folder. A test file is na
 (`VoxelSeamRegistryTests.cpp`, `VoxelEditRemeshTests.cpp`), and a test's name says the rule it pins, with the review ID
 in the file's comment (`VoxelWorlds.Streaming.EditRemesh.Plane`, G56/G57).
 
+A test's name must not be another test's name plus a dotted suffix: with tests `A` and `A.B`, the automation tree
+makes `A` a group, and the shorter test then runs neither in the whole suite nor under a filter, with nothing failing to
+show it (G452: `CaveEntrances.Floor` and `CaveRoute.WetRule` stopped running that way, and `Relief3D.ColumnAmplitudes`
+had not run since 2026-12-10). Name the longer one without the dot (`CaveEntrances.FloorMiddleArrival`).
+`python Scripts/qa/check_test_names.py` checks every test and spec name under `Source` and `Plugins` for such a
+prefix or a duplicate and exits 1 on one; it is part of the headless gate (`Scripts/qa/README.md`).
+
 The game module's `Source/VoxelEngine/Private/Testing/` holds the world collector (below) and the one test that spans
 the framework plugins, `VoxelEngine.Replication.Framework` (below): the plugins may not depend on each other that way,
 and CommonGameFramework, under all three, cannot depend on them.
@@ -151,8 +158,10 @@ GPU against the CPU:
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's D235 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-18_d235.txt` in the parent repository
-   (486 lines: T5e's 483 with the 27 lines of the nine cases that reach the ridged sum's turned gradient table moved, and
+   variety plan's T5f part 2 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-19_t5f2.txt` in the parent
+   repository (486 lines: D235's with the 9 lines of the cave entrance cases `Entrances border_a`, `Entrances border_b`
+   and `Entrances floor` at three LODs moved, the fixture's sites having moved with the entrance rule's version 3;
+   D235's record, `gpu_parity_lines_2026-12-18_d235.txt`, had 486 lines: T5e's 483 with the 27 lines of the nine cases that reach the ridged sum's turned gradient table moved, and
    `GPUvsCPUTerrainRegionsParity`'s `ridged_world` case at three LODs added; T5e's record,
    `gpu_parity_lines_2026-12-17_t5e.txt`, moved the cave entrance cases' 33 lines). T5c's record,
    `gpu_parity_lines_2026-12-15_t5c.txt`, had 483 lines: T5b's 465 unchanged and T5c's 18, six cases at three LODs: `GPUvsCPUCavesParity`'s "Caves five layers",
@@ -245,7 +254,12 @@ raised sea each dropping a candidate for their reason and a dense lattice (`.Rul
 cell the same alone, after its neighbours, twice, on a worker and from a wider gather (`.Regions`); the steepest
 candidate and candidate 0 (`.Steepest`, `.Candidate0`); the carve, a tunnel ending in cave air, the dry tube, the wall
 material, a chunk's border, the single-voxel reader and a store with no site (`.Carve`, `.ReachesCave`, `.Dry`,
-`.WallMaterial`, `.Border`, `.Reader`, `.Off`); and in the chunk manager the context (`.Context`, `.ContextRelief`),
+`.WallMaterial`, `.Border`, `.Reader`, `.Off`); since the plan's T5f part 2 (the rule's version 3) the pocket refusal
+(`.Pockets.Refused`: the main and relief windows with the refusal off and on, no site a pocket with it and every other
+site the same; `.Timing` alternates the two over 100 cells and logs their ratio), a middle arrival's drop from the end
+cap's bottom (`.FloorMiddleArrival`, which rests on the one middle arrival left in the window, cell (3, 9)) and the
+walk's tube test against the chunk in a world floor's fade (`.FloorFadeAgreesWithChunk`), with `.Fingerprint`
+asserting the term `CaveEntrances=3:` and an entrances-off world's fingerprint unchanged; and in the chunk manager the context (`.Context`, `.ContextRelief`),
 the hold (`.Wait`: with the cell jobs held, `SetCaveEntranceJobsHeldForTest`, no request is built), two orders of
 chunks (`.Order`), the synchronous request (`.SyncRequest`), the readers (`.Readers`), the listing (`.List`), a world
 without entrances (`.Off`), a teardown with a job in flight (`.Teardown`) and a source registered after cells were
@@ -277,7 +291,11 @@ lists each) runs `FVoxelCaveRoute` over fields of open cells written in the test
 rock, a climb limit, the node cap, a goal, the box, the sky) and the support rule (`.Support.*`: the grounded test, a
 bridge over a cavern, a pit, stairs, a fall, the rule off, the deepest grounded cell, the gap, the path's steps
 against the rule); `VoxelWorlds.Streaming.CaveRoute.OpenRule` (`VoxelCaveRouteOpenRuleTests.cpp`) the console's open
-rule on the entrance tests' plane at a depth of 200 m; `VoxelWorlds.Streaming.GenTimes` (`VoxelGenTimesTests.cpp`) the
+rule on the entrance tests' plane at a depth of 200 m, and since the plan's T5f part 2 its wet rules on a cell the
+flood cannot settle (`.WetRuleUnresolvedOpen`) and the unresolved list with the `dry=` parse (`.UnresolvedList`);
+`VoxelWorlds.Streaming.VoxelAt.Line` (`VoxelAtLineTests.cpp`) the line `voxel.World.VoxelAt` prints. Not covered
+headless: the survey's `pockets=0` and the moment the route snapshots `unresolved_asked` (both need a play world; read
+live in the plan's T5f part 2); `VoxelWorlds.Streaming.GenTimes` (`VoxelGenTimesTests.cpp`) the
 census on a streamed plane with the variable at 1 and at 0. The game module's `VoxelEngine.Debug.RouteWalk.Waypoints`
 and `.File` (`Source/VoxelEngine/Private/Testing/RouteWalkTest.cpp`) test the walker's waypoints, its pass rule and
 its reading of a route file; the suite's default filter leaves `VoxelEngine.Debug` out, so they run with

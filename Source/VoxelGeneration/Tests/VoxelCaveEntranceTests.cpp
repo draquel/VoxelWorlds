@@ -37,7 +37,8 @@
 // - Generation.CaveEntrances.Off: a store whose cells in reach hold no site changes no byte of a chunk.
 // - Generation.CaveEntrances.Timing: a measure, no time asserted. "[EntranceTiming] <case> ..." lines: the CPU generator's
 //   milliseconds a chunk without and with the store on 64 chunks tunnels cross and on 64 surface chunks no tunnel reaches
-//   (five passes, the median pass), ComputeCell's milliseconds over 100 cells, and the single-voxel reader's
+//   (five passes, the median pass), ComputeCell's milliseconds over 100 cells (and over the same cells without the pocket
+//   refusal and with it, alternated in pairs, the first discarded and eight kept: pockets=0|1, D247), and the single-voxel reader's
 //   microseconds a call without and with the store near tunnels and far from them. It asserts that the crossed chunks
 //   generated with the store differ from those without (the measure is not of a store that carves nothing).
 // - Generation.CaveEntrances.ChunkHash: on the timing fixture's 64 crossed chunks and 8 chunks no tunnel reaches, one
@@ -214,13 +215,16 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("... and the string a world without caves has"), Off.Shape, Bare);
 	TestTrue(TEXT("... and the term is empty"), FVoxelCaveEntrances::GetFingerprintTerm(*Config).IsEmpty());
 	TestEqual(TEXT("... and there is no warning"), CountWarnings(TEXT("")), 0);
+	// The string this world had at version 2: no version of the rule moves a world without entrances
+	TestEqual(TEXT("... and the string it had before version 3"), Off.Shape, FString(TEXT("VoxelSize=100.0;ChunkSize=32;WorldOrigin=(0.0,0.0,0.0);MeshingMode=DualContouring;NoiseSeed=0")));
 
-	// On: the off string plus one term, after every other
+	// On: the off string plus one term, after every other (version 3: G425, G426)
+	TestEqual(TEXT("the term's version"), FVoxelCaveEntrances::Version, 3);
 	Caves->Entrances.bEnableEntrances = true;
 	TestTrue(TEXT("a plane with caves applies"), FVoxelCaveEntrances::AppliesToWorld(*Config));
 	const FVoxelWorldFingerprint On = FVoxelWorldModeFactory::MakeFingerprint(*Config);
-	TestTrue(TEXT("the shape is the off shape plus the term"), On.Shape.StartsWith(Off.Shape + TEXT(";CaveEntrances=2:")));
-	const FString Digits = On.Shape.Mid(Off.Shape.Len() + FString(TEXT(";CaveEntrances=2:")).Len());
+	TestTrue(TEXT("the shape is the off shape plus the term"), On.Shape.StartsWith(Off.Shape + TEXT(";CaveEntrances=3:")));
+	const FString Digits = On.Shape.Mid(Off.Shape.Len() + FString(TEXT(";CaveEntrances=3:")).Len());
 	TestEqual(TEXT("... and eight hex digits end it"), Digits.Len(), 8);
 	bool bHex = true;
 	for (const TCHAR Char : Digits)
@@ -228,7 +232,7 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 		bHex &= FChar::IsHexDigit(Char) && !FChar::IsLower(Char);
 	}
 	TestTrue(TEXT("... upper-case hex"), bHex);
-	TestEqual(TEXT("the term is the one the world's own accessor gives"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestEqual(TEXT("the term is the one the world's own accessor gives"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
 	TestFalse(TEXT("a save made without entrances is refused"), On.Matches(Off));
 	TestEqual(TEXT("the generation version does not move"), On.GenerationVersion, Off.GenerationVersion);
 	TestEqual(TEXT("an applicable world has no warning"), CountWarnings(TEXT("")), 0);
@@ -236,15 +240,15 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	// A setting moves the digits; two settings that sanitise alike do not
 	Caves->Entrances.Width = 800.0f;
 	const FString Wider = FVoxelCaveEntrances::GetFingerprintTerm(*Config);
-	TestNotEqual(TEXT("changing Width changes the digits"), Wider, FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestNotEqual(TEXT("changing Width changes the digits"), Wider, FString(TEXT("CaveEntrances=3:")) + Digits);
 	Caves->Entrances.Width = FVoxelCaveEntranceSettings().Width;
 	Caves->Entrances.ArrivalDrop = 200.0f;
-	TestNotEqual(TEXT("changing ArrivalDrop changes the digits"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestNotEqual(TEXT("changing ArrivalDrop changes the digits"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
 	Caves->Entrances.ArrivalDrop = FVoxelCaveEntranceSettings().ArrivalDrop;
 	Caves->Entrances.Headings = 3;
-	TestNotEqual(TEXT("changing Headings changes the digits"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestNotEqual(TEXT("changing Headings changes the digits"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
 	Caves->Entrances.Headings = FVoxelCaveEntranceSettings().Headings;
-	TestEqual(TEXT("... and restored, the term is back"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=2:")) + Digits);
+	TestEqual(TEXT("... and restored, the term is back"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
 	Caves->Entrances.Candidates = 99;
 	const FString Many = FVoxelCaveEntrances::GetFingerprintTerm(*Config);
 	Caves->Entrances.Candidates = 32;
@@ -269,7 +273,7 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	Config->WorldMode = EWorldMode::IslandBowl;
 	Config->MeshingMode = EMeshingMode::DualContouring;
 	TestTrue(TEXT("an island applies"), FVoxelCaveEntrances::AppliesToWorld(*Config));
-	TestTrue(TEXT("... and has the term"), FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances=2:")));
+	TestTrue(TEXT("... and has the term"), FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances=3:")));
 	Config->WorldMode = EWorldMode::InfinitePlane;
 
 	// No enabled layer, caves off in the world, caves off in the asset: no term, the second warning
@@ -1040,6 +1044,88 @@ bool FVoxelCaveEntranceTimingTest::RunTest(const FString& Parameters)
 		CellMs.Sort();
 		AddInfo(FString::Printf(TEXT("[EntranceTiming] compute_cell cells=100 sites=%d candidates=%d median_ms=%.3f p90_ms=%.3f max_ms=%.3f headings=%d"),
 			WithSite, Timed.Settings.Candidates, CellMs[50], CellMs[90], CellMs.Last(), Headings));
+	}
+
+	// The pocket refusal's cost (D247): the same 100 cells without it (pockets=0) and with it (pockets=1), alternated in
+	// pairs in this process with the flag set on every run, the order flipped each pair; the first pair discarded, eight kept
+	{
+		constexpr int32 Pairs = 9;
+		const auto TimeCells = [&S](bool bRefuse, TArray<double>& OutMs)
+		{
+			FVoxelCaveEntranceContext Timed = S.Context;
+			Timed.bRefusePockets = bRefuse;
+			OutMs.Reset();
+			int32 WithSite = 0;
+			for (int32 Index = 0; Index < 100; ++Index)
+			{
+				const FIntPoint Cell(-5 + Index % 10, -5 + Index / 10);
+				const double Start = FPlatformTime::Seconds();
+				const TSharedRef<const FVoxelCaveEntranceCell> Result = FVoxelCaveEntrances::ComputeCell(Timed, Cell);
+				OutMs.Add(1000.0 * (FPlatformTime::Seconds() - Start));
+				WithSite += Result->bHasSite ? 1 : 0;
+			}
+			return WithSite;
+		};
+		TArray<double> AllMs[2];
+		TArray<double> PairMedians[2];
+		int32 SitesBy[2] = {};
+		for (int32 Pair = 0; Pair < Pairs; ++Pair)
+		{
+			double Medians[2] = {};
+			for (int32 Run = 0; Run < 2; ++Run)
+			{
+				const int32 Arm = (Pair % 2 == 0) ? Run : 1 - Run;
+				TArray<double> Ms;
+				SitesBy[Arm] = TimeCells(Arm == 1, Ms);
+				Medians[Arm] = Median(Ms);
+				if (Pair > 0)
+				{
+					AllMs[Arm].Append(Ms);
+				}
+			}
+			if (Pair > 0)
+			{
+				PairMedians[0].Add(Medians[0]);
+				PairMedians[1].Add(Medians[1]);
+				AddInfo(FString::Printf(TEXT("[EntranceTiming] compute_cell_pair pair=%d first=pockets=%d median_ms_pockets0=%.3f median_ms_pockets1=%.3f"), Pair,
+					Pair % 2 == 0 ? 0 : 1, Medians[0], Medians[1]));
+			}
+		}
+		// The cells whose site's candidate needed more than one pocket check: its deepest arrival is a pocket
+		FVoxelCaveEntranceContext On = S.Context;
+		On.bRefusePockets = true;
+		int32 MultiCheck = 0;
+		for (int32 Index = 0; Index < 100; ++Index)
+		{
+			const FIntPoint Cell(-5 + Index % 10, -5 + Index / 10);
+			const TSharedRef<const FVoxelCaveEntranceCell> Result = FVoxelCaveEntrances::ComputeCell(On, Cell);
+			if (!Result->bHasSite)
+			{
+				continue;
+			}
+			bool bAny = false;
+			FVoxelCaveEntranceSite Deepest;
+			for (int32 Heading = 0; Heading < FMath::Max(On.Settings.Headings, 1); ++Heading)
+			{
+				FVoxelCaveEntranceSite Tried;
+				if (FVoxelCaveEntrances::WalkCandidate(On, Cell, Result->Site.Candidate, Heading, Tried) == EVoxelCaveEntranceReject::None
+					&& (!bAny || Tried.ArrivalDepth > Deepest.ArrivalDepth))
+				{
+					Deepest = Tried;
+					bAny = true;
+				}
+			}
+			MultiCheck += bAny && FVoxelCaveEntrances::IsPocket(On, Deepest) == EVoxelCaveEntrancePocket::Pocket ? 1 : 0;
+		}
+		for (int32 Arm = 0; Arm < 2; ++Arm)
+		{
+			AllMs[Arm].Sort();
+			AddInfo(FString::Printf(TEXT("[EntranceTiming] compute_cell cells=100 sites=%d candidates=%d pockets=%d pairs=%d median_ms=%.3f p90_ms=%.3f max_ms=%.3f pooled_median_ms=%.3f headings=%d"),
+				SitesBy[Arm], S.Context.Settings.Candidates, Arm, PairMedians[Arm].Num(), Median(PairMedians[Arm]), AllMs[Arm][(AllMs[Arm].Num() * 9) / 10], AllMs[Arm].Last(),
+				Median(AllMs[Arm]), S.Context.Settings.Headings));
+		}
+		const double Base = Median(PairMedians[0]);
+		AddInfo(FString::Printf(TEXT("[EntranceTiming] compute_cell_pockets ratio=%.3f multi_check_sites=%d"), Base > 0.0 ? Median(PairMedians[1]) / Base : 0.0, MultiCheck));
 	}
 
 	// 64 chunks a tunnel's axis passes through and 64 surface chunks no tunnel reaches (MakeTimingChunks)

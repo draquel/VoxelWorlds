@@ -35,7 +35,8 @@
 //   segment are generated and extracted: the ground within the radius of the far end and further than it from the mouth
 //   (kept by the old disc) is removed, the ground past the far end by more than the radius is kept, and the twin at
 //   ClearRadius 0 extracts what no gather does, point for point.
-// - Scatter.CaveEntrances.ClearRadiusSetting: ClearRadius's default and range (held to MaxLength, as held, too), and that
+// - Scatter.CaveEntrances.ClearRadiusSetting: ClearRadius's default and range (held to MaxLength less 800 uu, as held,
+//   too, and to at least 0), and that
 //   it moves neither the settings' description nor the save fingerprint's entrance term.
 // ---------------------------------------------------------------------------
 
@@ -532,16 +533,27 @@ bool FVoxelScatterCaveEntranceClearRadiusSettingTest::RunTest(const FString& Par
 	Odd.ClearRadius = 5000.0f;
 	TestEqual(TEXT("ClearRadius 5000 is held to 3000"), Odd.Sanitized(75.0f).ClearRadius, 3000.0f);
 
-	// No wider than the longest tunnel, as held: the store's cells about a chunk hold the mouths within it
+	// No wider than the longest tunnel, as held, less the capsule's length (ScatterEntranceClearLength, 800): the store's
+	// cells about a chunk hold the mouths within the longest tunnel of it, and the capsule reaches its radius past its
+	// segment's far end (G441)
 	FVoxelCaveEntranceSettings Short;
 	Short.MaxLength = 1000.0f;
+	Short.ClearRadius = 600.0f;
+	TestEqual(TEXT("ClearRadius 600 with MaxLength 1000 is held to 200"), Short.Sanitized(75.0f).ClearRadius, 200.0f);
 	Short.ClearRadius = 2000.0f;
-	TestEqual(TEXT("ClearRadius 2000 with MaxLength 1000 is held to 1000"), Short.Sanitized(75.0f).ClearRadius, 1000.0f);
-	Short.ClearRadius = 800.0f;
-	TestEqual(TEXT("ClearRadius 800 with MaxLength 1000 stays 800"), Short.Sanitized(75.0f).ClearRadius, 800.0f);
+	TestEqual(TEXT("ClearRadius 2000 with MaxLength 1000 is held to MaxLength - ScatterEntranceClearLength (the 800 of VoxelCaveConfiguration.cpp is the constant)"),
+		Short.Sanitized(75.0f).ClearRadius, Short.MaxLength - ScatterEntranceClearLength);
+	Short.ClearRadius = 150.0f;
+	TestEqual(TEXT("ClearRadius 150 with MaxLength 1000 stays 150"), Short.Sanitized(75.0f).ClearRadius, 150.0f);
 	Short.MaxLength = 100.0f;
 	Short.ClearRadius = 2000.0f;
-	TestEqual(TEXT("MaxLength 100 is held to 600 first, and ClearRadius 2000 to that"), Short.Sanitized(75.0f).ClearRadius, 600.0f);
+	TestEqual(TEXT("MaxLength 100 is held to 600 first, and ClearRadius to at least 0 under it"), Short.Sanitized(75.0f).ClearRadius, 0.0f);
+	FVoxelCaveEntranceSettings Long;
+	Long.MaxLength = 3500.0f;
+	Long.ClearRadius = 3000.0f;
+	TestEqual(TEXT("ClearRadius 3000 with MaxLength 3500 is held to 2700"), Long.Sanitized(75.0f).ClearRadius, 2700.0f);
+	TestTrue(TEXT("the defaults sanitise unchanged (MaxLength 20000, ClearRadius 600)"),
+		Defaults.Sanitized(75.0f).ClearRadius == Defaults.ClearRadius && Defaults.Sanitized(75.0f).MaxLength == Defaults.MaxLength);
 
 	// Not in the description
 	FVoxelCaveEntranceSettings On;
@@ -559,7 +571,7 @@ bool FVoxelScatterCaveEntranceClearRadiusSettingTest::RunTest(const FString& Par
 	UVoxelCaveConfiguration* Caves = Held.Config->CaveConfiguration;
 	const FString Term = FVoxelCaveEntrances::GetFingerprintTerm(*Held.Config);
 	const FString Shape = FVoxelWorldModeFactory::MakeFingerprint(*Held.Config).Shape;
-	TestTrue(TEXT("the entrance world has the term"), Term.StartsWith(TEXT("CaveEntrances=2:")));
+	TestTrue(TEXT("the entrance world has the term"), Term.StartsWith(TEXT("CaveEntrances=3:")));
 	for (const float Other : { 0.0f, 1500.0f, 3000.0f })
 	{
 		Caves->Entrances.ClearRadius = Other;

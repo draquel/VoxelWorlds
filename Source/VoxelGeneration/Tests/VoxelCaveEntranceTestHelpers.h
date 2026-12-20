@@ -99,39 +99,54 @@ namespace VoxelCaveEntranceTestUtil
 	};
 
 	/**
-	 * The main window (WindowMin, WindowCells square) of MakeEntranceWorld's plane with the default settings and no
-	 * conditioning, computed once per process from a context the function builds itself and frees. The cache holds the
-	 * cells (shared, immutable data), the context's settings description and the seed, no world and no object, so that a test
-	 * may read it whenever it runs; the automation framework runs the tests on the game thread, one at a time.
-	 * A user asserts Describe and Seed against its own context before it reads a cell.
-	 * @return The cached window
+	 * The main window computed from a context the function builds itself and frees.
+	 * @param bRefusePockets The context's bRefusePockets
+	 * @return The window
 	 */
-	inline const FMainWindow& MainWindow()
+	inline FMainWindow ComputeMainWindow(bool bRefusePockets)
 	{
-		static const FMainWindow Window = []()
-		{
-			FMainWindow Result;
-			const double Start = FPlatformTime::Seconds();
-			FHeldWorld World = MakeEntranceWorld();
-			const FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
-			Result.Cells = ComputeWindow(Context, WindowMin, WindowCells, WindowCells);
-			Result.Describe = Context.Settings.Describe();
-			Result.Seed = Context.Noise.Seed;
-			Result.Seconds = FPlatformTime::Seconds() - Start;
-			return Result;
-		}();
-		return Window;
+		FMainWindow Result;
+		const double Start = FPlatformTime::Seconds();
+		FHeldWorld World = MakeEntranceWorld();
+		FVoxelCaveEntranceContext Context = MakeEntranceContext(*World.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*World.Config));
+		Context.bRefusePockets = bRefusePockets;
+		Result.Cells = ComputeWindow(Context, WindowMin, WindowCells, WindowCells);
+		Result.Describe = Context.Settings.Describe();
+		Result.Seed = Context.Noise.Seed;
+		Result.Seconds = FPlatformTime::Seconds() - Start;
+		return Result;
 	}
 
 	/**
-	 * The cached main window's cells, after checking that the context a test holds is the one they came from.
+	 * The main window (WindowMin, WindowCells square) of MakeEntranceWorld's plane with the default settings and no
+	 * conditioning, computed once per process from a context the function builds itself and frees, with the pocket refusal
+	 * (the default) or without it. The cache holds the cells (shared, immutable data), the context's settings description
+	 * and the seed, no world and no object, so that a test may read it whenever it runs; the automation framework runs the
+	 * tests on the game thread, one at a time. A user asserts Describe and Seed against its own context before it reads a cell.
+	 * @param bRefusePockets Which of the two windows: the context's bRefusePockets
+	 * @return The cached window
+	 */
+	inline const FMainWindow& MainWindow(bool bRefusePockets = true)
+	{
+		if (bRefusePockets)
+		{
+			static const FMainWindow Refused = ComputeMainWindow(true);
+			return Refused;
+		}
+		static const FMainWindow Kept = ComputeMainWindow(false);
+		return Kept;
+	}
+
+	/**
+	 * The cached main window's cells, after checking that the context a test holds is the one they came from: the window
+	 * computed with the context's bRefusePockets.
 	 * @param Test The test that reports a mismatch
 	 * @param Context The test's own context on MakeEntranceWorld with the default settings and no conditioning
 	 * @return The window's cells (an empty array when the context differs)
 	 */
 	inline TArray<FCellRef> MainWindowCells(FAutomationTestBase& Test, const FVoxelCaveEntranceContext& Context)
 	{
-		const FMainWindow& Window = MainWindow();
+		const FMainWindow& Window = MainWindow(Context.bRefusePockets);
 		const bool bSame = Window.Describe == Context.Settings.Describe() && Window.Seed == Context.Noise.Seed;
 		Test.TestTrue(TEXT("the cached main window was computed with this context's settings and seed"), bSame);
 		return bSame ? Window.Cells : TArray<FCellRef>();
@@ -172,20 +187,20 @@ namespace VoxelCaveEntranceTestUtil
 			|| Reject == EReject::Conditioning || Reject == EReject::Slope;
 	}
 
-	/** The rejects of a walk */
+	/** The rejects of a walk (Pocket: the candidate was walked and arrived, every arrival a pocket) */
 	inline bool IsWalkReject(EReject Reject)
 	{
 		return Reject == EReject::Surfaced || Reject == EReject::TooLong || Reject == EReject::Floor || Reject == EReject::ShallowStep
-			|| Reject == EReject::NoFloor;
+			|| Reject == EReject::NoFloor || Reject == EReject::Pocket;
 	}
 
 	/** How many rejects there are */
-	inline constexpr int32 NumRejects = static_cast<int32>(EReject::NoFloor) + 1;
+	inline constexpr int32 NumRejects = static_cast<int32>(EReject::Pocket) + 1;
 
 	inline const TCHAR* RejectName(EReject Reject)
 	{
 		static const TCHAR* Names[] = { TEXT("None"), TEXT("Probability"), TEXT("UnderWater"), TEXT("WaterBody"), TEXT("Conditioning"),
-			TEXT("Slope"), TEXT("Surfaced"), TEXT("TooLong"), TEXT("Floor"), TEXT("ShallowStep"), TEXT("NoFloor") };
+			TEXT("Slope"), TEXT("Surfaced"), TEXT("TooLong"), TEXT("Floor"), TEXT("ShallowStep"), TEXT("NoFloor"), TEXT("Pocket") };
 		static_assert(UE_ARRAY_COUNT(Names) == NumRejects, "a name for every reject");
 		const int32 Index = static_cast<int32>(Reject);
 		return Index < UE_ARRAY_COUNT(Names) ? Names[Index] : TEXT("?");

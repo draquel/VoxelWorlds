@@ -2385,6 +2385,12 @@ bool UVoxelChunkManager::HasChunkVoxelData(const FIntVector& ChunkCoord) const
 	return State && State->Descriptor.HasVoxelDataAvailable();
 }
 
+int32 UVoxelChunkManager::GetChunkLODLevel(const FIntVector& ChunkCoord) const
+{
+	const FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
+	return State ? State->LODLevel : INDEX_NONE;
+}
+
 bool UVoxelChunkManager::IsChunkFarCompressed(const FIntVector& ChunkCoord) const
 {
 	const FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);

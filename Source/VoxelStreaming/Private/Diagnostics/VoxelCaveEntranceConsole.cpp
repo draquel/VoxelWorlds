@@ -32,9 +32,9 @@ namespace VoxelCaveEntranceConsole
 
 	/** The rejects' names in the JSON, in the enum's order */
 	const TCHAR* const RejectKeys[] = { TEXT("none"), TEXT("probability"), TEXT("under_water"), TEXT("water_body"), TEXT("conditioning"),
-		TEXT("slope"), TEXT("surfaced"), TEXT("too_long"), TEXT("floor"), TEXT("shallow_step"), TEXT("no_floor") };
+		TEXT("slope"), TEXT("surfaced"), TEXT("too_long"), TEXT("floor"), TEXT("shallow_step"), TEXT("no_floor"), TEXT("pocket") };
 	constexpr int32 NumRejects = UE_ARRAY_COUNT(RejectKeys);
-	static_assert(NumRejects == static_cast<int32>(EVoxelCaveEntranceReject::NoFloor) + 1,
+	static_assert(NumRejects == static_cast<int32>(EVoxelCaveEntranceReject::Pocket) + 1,
 		"RejectKeys names every EVoxelCaveEntranceReject in order: a new reject needs its key here");
 
 	/**
@@ -51,7 +51,7 @@ namespace VoxelCaveEntranceConsole
 
 	/**
 	 * A run's options: the settings the keys leave, how many sites the check reads, whether each site is written, whether
-	 * the walk probes the tube's floor to either side
+	 * the walk probes the tube's floor to either side, whether the rule refuses a heading that arrives in a pocket
 	 */
 	struct FOptions
 	{
@@ -59,12 +59,14 @@ namespace VoxelCaveEntranceConsole
 		int32 Check = 0;
 		bool bSites = false;
 		bool bProbeTubeSides = VoxelCaveEntranceRules::bProbeTubeSides;
+		/** pockets=0|1: the survey's cells computed with the context's bRefusePockets set to this (D247) */
+		bool bRefusePockets = VoxelCaveEntranceRules::bRefusePockets;
 	};
 
 	/**
 	 * One key=value applied to the options: candidates=<n>, cell=<m>, angle=<degrees>, len=<m>, width=<m>, prob=<0..1>,
-	 * slope=<min>-<max> (degrees), into=<degrees>, drop=<m>, headings=<n>, sides=0|1, check=<sites>.
-	 * @return False for a key it does not know or a slope range it cannot read
+	 * slope=<min>-<max> (degrees), into=<degrees>, drop=<m>, headings=<n>, sides=0|1, pockets=0|1, check=<sites>.
+	 * @return False for a key it does not know, a slope range it cannot read or a pockets= other than 0 or 1
 	 */
 	bool ApplyKey(const FString& Key, const FString& Value, FOptions& Options)
 	{
@@ -80,6 +82,15 @@ namespace VoxelCaveEntranceConsole
 		else if (Key == TEXT("drop")) { S.ArrivalDrop = 100.0f * F; }
 		else if (Key == TEXT("headings")) { S.Headings = FCString::Atoi(*Value); }
 		else if (Key == TEXT("sides")) { Options.bProbeTubeSides = FCString::Atoi(*Value) != 0; }
+		else if (Key == TEXT("pockets"))
+		{
+			// Exactly 0 or 1, as dry= takes exactly 0, 1 or 2: anything else is refused with the key and its value
+			if (Value != TEXT("0") && Value != TEXT("1"))
+			{
+				return false;
+			}
+			Options.bRefusePockets = Value == TEXT("1");
+		}
 		else if (Key == TEXT("check")) { Options.Check = FMath::Max(0, FCString::Atoi(*Value)); }
 		else if (Key == TEXT("slope"))
 		{
@@ -251,7 +262,10 @@ namespace VoxelCaveEntranceConsole
 		const double SideDepth = Radius * FMath::Sqrt(0.75);
 		const auto Carved = [&](const FIntVector& Grid)
 		{
-			return VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(Radius), Context.VoxelSize, Chunks.PositionOf(Grid));
+			// At the voxel's floor fade, as the chunk carves it (G426)
+			const FVector At = Chunks.PositionOf(Grid);
+			return VoxelCaveEntranceCarve::CarvesToAir(Site.Points, static_cast<float>(Radius), Context.VoxelSize, At,
+				FVoxelCaveEntrances::GetFloorFadeAt(Context.WorldMode.Get(), Context.VoxelSize, At.Z));
 		};
 		const auto Air = [&](const FIntVector& Grid) { return !Chunks.IsSolidAt(Grid) || Carved(Grid); };
 		const int32 MostSkipped = FMath::CeilToInt32(2.0 * Radius / Context.VoxelSize) + 2;
@@ -581,6 +595,8 @@ namespace VoxelCaveEntranceConsole
 			const double T0 = FPlatformTime::Seconds();
 			Manager.MakeCaveEntranceContext(CellCoords[Index], S, Contexts[Index]);
 			Contexts[Index].bProbeTubeSides = Options.bProbeTubeSides;
+			// The survey computes its own cells from these contexts (not the world's store), so pockets=0 changes no stored cell
+			Contexts[Index].bRefusePockets = Options.bRefusePockets;
 			GatherMs[Index] = (FPlatformTime::Seconds() - T0) * 1.0e3;
 		}
 		TArray<TSharedPtr<const FVoxelCaveEntranceCell>> Cells;
@@ -636,7 +652,7 @@ namespace VoxelCaveEntranceConsole
 			{
 				const EReject Reject = Cell.CandidateRejects[K];
 				const bool bWalked = (Cell.bHasSite && K == Cell.Site.Candidate) || Reject == EReject::Surfaced || Reject == EReject::TooLong
-					|| Reject == EReject::Floor || Reject == EReject::ShallowStep || Reject == EReject::NoFloor;
+					|| Reject == EReject::Floor || Reject == EReject::ShallowStep || Reject == EReject::NoFloor || Reject == EReject::Pocket;
 				if (!bWalked)
 				{
 					continue;
@@ -699,7 +715,8 @@ namespace VoxelCaveEntranceConsole
 				for (int32 K = 0; K < Cell.CandidateRejects.Num(); ++K)
 				{
 					const EReject Reject = Cell.CandidateRejects[K];
-					if (Reject == EReject::Surfaced || Reject == EReject::TooLong || Reject == EReject::Floor || Reject == EReject::ShallowStep || Reject == EReject::NoFloor)
+					if (Reject == EReject::Surfaced || Reject == EReject::TooLong || Reject == EReject::Floor || Reject == EReject::ShallowStep || Reject == EReject::NoFloor
+						|| Reject == EReject::Pocket)
 					{
 						Steepest = FMath::Max(Steepest, Cell.CandidateSlopes[K]);
 					}
@@ -771,7 +788,7 @@ namespace VoxelCaveEntranceConsole
 		const FVector Origin = Config.WorldOrigin;
 		const FString Json = FString::Printf(
 			TEXT("{\n \"world\": \"%s\", \"tag\": \"%s\", \"version\": %d, \"centre\": [%.0f, %.0f], \"half\": %.0f, \"world_origin\": [%.1f, %.1f, %.1f], \"floor_z\": %.0f,\n")
-			TEXT(" \"settings\": {\"candidates\": %d, \"cell\": %.0f, \"probability\": %.3f, \"angle\": %.2f, \"len\": %.0f, \"width\": %.0f, \"slope\": [%.2f, %.2f], \"into\": %.2f, \"drop\": %.2f, \"headings\": %d, \"sides\": %d},\n")
+			TEXT(" \"settings\": {\"candidates\": %d, \"cell\": %.0f, \"probability\": %.3f, \"angle\": %.2f, \"len\": %.0f, \"width\": %.0f, \"slope\": [%.2f, %.2f], \"into\": %.2f, \"drop\": %.2f, \"headings\": %d, \"sides\": %d, \"pockets\": %d},\n")
 			TEXT(" \"cells\": %d, \"sites\": %d, \"no_site\": %d, \"through_floor\": %d, \"by_heading\": [%s], \"floor_violations\": %d, \"pockets\": %d, \"pockets_through_floor\": %d, \"pockets_capped\": %d, \"pockets_not_cave\": %d,\n \"rejects\": {%s},\n \"refusals\": {%s}, \"mouthless_steep\": %d,\n \"kept_rank\": [%s],\n")
 			TEXT(" \"not_steepest\": {\"under_15\": %d, \"15_to_30\": %d, \"30_to_45\": %d, \"45_up\": %d}, \"not_steepest_lost_15\": %d,\n")
 			TEXT(" \"share_slope_15\": %.4f, \"slope_classes\": {\"under_15\": %d, \"15_to_30\": %d, \"30_to_45\": %d, \"45_up\": %d},\n")
@@ -780,7 +797,7 @@ namespace VoxelCaveEntranceConsole
 			TEXT(" \"floor_width\": {\"sites\": %d, \"stations\": %d, \"columns\": %d, \"tolerance_m\": %.2f, \"round\": %s, \"centre\": %s, \"on_probed_lines\": %d, \"between_lines\": %d, \"between_lines_columns\": %d, \"underground_before_join_centre\": %d, \"underground_before_join_round_only\": %d, \"outside_tube\": %d, \"shared_columns\": %d, \"arrival_ambiguous\": %d, \"arrival_unmatched\": %d, \"chunks_added\": %d, \"ms\": %.1f}%s\n}\n"),
 			*Config.GetName(), *Tag, FVoxelCaveEntrances::Version, Centre.X, Centre.Y, Half, Origin.X, Origin.Y, Origin.Z, Contexts[0].FloorZ,
 			S.Candidates, S.CellSize, S.Probability, S.DescentAngle, S.MaxLength, S.Width, S.SlopeMin, S.SlopeMax, S.IntoSlopeMinAngle,
-			S.ArrivalDrop / 100.0f, S.Headings, Options.bProbeTubeSides ? 1 : 0,
+			S.ArrivalDrop / 100.0f, S.Headings, Options.bProbeTubeSides ? 1 : 0, Options.bRefusePockets ? 1 : 0,
 			CellCoords.Num(), Sites, CellCoords.Num() - Sites, ThroughFloor, *HeadingJson, FloorViolations, PocketCount, PocketThroughFloor, PocketCapped, PocketNotCave, *RejectJson, *RefusalJson, MouthlessSteep, *RankJson,
 			NotSteepest[0], NotSteepest[1], NotSteepest[2], NotSteepest[3], NotSteepestLost15,
 			ShareSlope15, SlopeClasses[0], SlopeClasses[1], SlopeClasses[2], SlopeClasses[3],
@@ -797,9 +814,9 @@ namespace VoxelCaveEntranceConsole
 		FFileHelper::SaveStringToFile(Json, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 
 		UE_LOG(LogVoxelStreaming, Log,
-			TEXT("voxel.World.CaveEntrances.Survey [%s]: (%.0f, %.0f) +- %.0f uu, %d candidates a cell, %d headings, drop %.0f uu, sides %d: %d cells, %d sites (%.1f %% at 15 degrees or more, %.2f a km2 of land; %d through the floor; %d into a pocket, %d of them through the floor, %d whose pocket fill hit its cap, %d whose arrival is not cave air; %d with a floor probe violation); ")
+			TEXT("voxel.World.CaveEntrances.Survey [%s]: (%.0f, %.0f) +- %.0f uu, %d candidates a cell, %d headings, drop %.0f uu, sides %d, pockets %d: %d cells, %d sites (%.1f %% at 15 degrees or more, %.2f a km2 of land; %d through the floor; %d into a pocket, %d of them through the floor, %d whose pocket fill hit its cap, %d whose arrival is not cave air; %d with a floor probe violation); ")
 			TEXT("rejects %s; headings walked %s, %d cells with no site on a valid candidate of 15 degrees or more; a cell's context %s ms, a cell %s ms; checked %d, %d failing, %d passing only by the tolerance of the 8; the floor across its full width on %d checked sites: cut from the round floor %s, from the centre floor %s, %d on the rule's three lines, %d between them (%d columns); underground before the join from the centre floor %d, from the round floor only %d; %d columns beside the tube not read; %d columns under two stations read once; openings matched at both axis points %d, at neither %d; %d chunks added, %.0f ms; %d shallow steps, %d violating -> %s"),
-			*Config.GetName(), Centre.X, Centre.Y, Half, S.Candidates, S.Headings, S.ArrivalDrop, Options.bProbeTubeSides ? 1 : 0, CellCoords.Num(), Sites,
+			*Config.GetName(), Centre.X, Centre.Y, Half, S.Candidates, S.Headings, S.ArrivalDrop, Options.bProbeTubeSides ? 1 : 0, Options.bRefusePockets ? 1 : 0, CellCoords.Num(), Sites,
 			100.0 * ShareSlope15, PerKm2Land, ThroughFloor, PocketCount, PocketThroughFloor, PocketCapped, PocketNotCave, FloorViolations, *RejectJson, *RefusalJson, MouthlessSteep,
 			*Spread(GatherMs, 1.0, true), *Spread(CellMs, 1.0, true), Checked, CheckFailures, CheckNoteCount, WidthTally.Sites, *WidthTally.MeasureLine(0), *WidthTally.MeasureLine(1),
 			WidthTally.OnLines, WidthTally.BetweenLines, WidthTally.BetweenLinesColumns, WidthTally.UndergroundBeforeCentre,
@@ -928,6 +945,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
 	TEXT("voxel.World.CaveEntrances.Survey [x y | pawn] [half=400000] [tag] [sites] [key=value ...]. ")
 	TEXT("The keys override the world's entrance settings for the run (so it runs on a world whose entrances are off): candidates=<n> cell=<m> angle=<degrees> ")
 	TEXT("len=<m> width=<m> prob=<0..1> slope=<min>-<max> into=<degrees> drop=<m> headings=<n>, sides=0|1 (the walk and the floor probe read the tube's floor to either side too), ")
+	TEXT("pockets=0|1 (exactly 0 or 1; default 1: a heading that arrives in a pocket is refused, D247; 0 computes the window's cells without the refusal, echoed as pockets in the line and the settings), ")
 	TEXT("and check=<n> checks the first n sites against the chunks the CPU generator makes (the arrival, the step before it, and the tube's floor at the centre and half the radius either side), ")
 		TEXT("and reads each checked site's floor across its full width in the same chunks (G433: a column at every voxel across, cut where no solid voxel lies within the drop and a voxel under the floor, ")
 		TEXT("measured from the tube's floor in the column read (the lowest point the carve removes there) and from the tube's floor under the axis; columns beside the tube not read (outside_tube); a column under two stations read once, at the nearer (shared_columns); ")
@@ -1019,7 +1037,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
 			{
 				if (!VoxelCaveEntranceConsole::ApplyKey(Key.Key, Key.Value, Options))
 				{
-					UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.CaveEntrances.Survey: the key %s=%s is not known (candidates, cell, angle, len, width, prob, slope=<min>-<max>, into, drop, headings, sides, check)"),
+					UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.CaveEntrances.Survey: the key %s=%s is not known (candidates, cell, angle, len, width, prob, slope=<min>-<max>, into, drop, headings, sides, pockets=0|1, check)"),
 						*Key.Key, *Key.Value);
 					bKeysRead = false;
 				}

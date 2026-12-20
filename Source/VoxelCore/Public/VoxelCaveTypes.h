@@ -199,8 +199,9 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	 * The radius, in world units on the ground's plane, inside which scatter places nothing on the ground about a mouth:
 	 * the cleared area is a capsule along the tunnel's first 8 m, from the mouth along the tube's first step in XY
 	 * (ScatterEntranceClearLength; D249), so the mouth and the ground over the tunnel's start read as bare ground (held to
-	 * 0 .. 3000; 0 = nothing cleared). Held to MaxLength too: scatter finds the mouths in
-	 * the store's cells about a chunk, which are sure to hold only those within the longest tunnel of it. Scatter's alone:
+	 * 0 .. 3000; 0 = nothing cleared). Held to MaxLength less 800 uu too, and to at least 0 (G441): scatter finds the
+	 * mouths in the store's cells about a chunk, which are sure to hold only those within the longest tunnel of it, and the
+	 * capsule reaches its radius past its 8 m segment's far end. Scatter's alone:
 	 * it changes no voxel, so it is not in Describe and not in the save fingerprint
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "3000", EditCondition = "bEnableEntrances"))

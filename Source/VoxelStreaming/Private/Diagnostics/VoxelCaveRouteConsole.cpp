@@ -63,8 +63,11 @@ namespace VoxelCaveRouteConsole
 		double FallM = 0.0;
 		/** With the support rule, the widest gap (level steps over cells that are not grounded) a path strides over, m; at least one cell */
 		double GapM = 1.5;
-		/** Whether a cell the game is not shown to keep dry (FReader::WetOf: Wet or Unresolved) is closed */
-		bool bDry = true;
+		/**
+		 * What the open rule does with the game's water (dry=0|1|2): 0 reads none, 1 closes a cell not shown dry (FReader::WetOf
+		 * Wet or Unresolved), 2 closes a cell shown wet and opens one whose water is not shown, counted (G435)
+		 */
+		EWetRule WetRule = EWetRule::Closed;
 		/** The depth under the ground that ends the search, m; 0: the deepest cell */
 		double TargetM = 0.0;
 		/** How many path cells the check compares with the generated chunks */
@@ -78,11 +81,11 @@ namespace VoxelCaveRouteConsole
 
 	/**
 	 * One key=value applied to the options: grid=<m>, clear=<cells>, radius=<m>, height=<m>, half=<m>, down=<m>, up=<m>,
-	 * max=<cells>, rise=<m>, support=<m>, fall=<m>, gap=<m>, dry=0|1, target=<m>, check=<cells>, tag=<name>, mouth=<x>,<y> (uu).
+	 * max=<cells>, rise=<m>, support=<m>, fall=<m>, gap=<m>, dry=0|1|2, target=<m>, check=<cells>, tag=<name>, mouth=<x>,<y> (uu).
 	 * @param Key The key, lower case
 	 * @param Value Its value
 	 * @param Options The options it is applied to
-	 * @return False for a key it does not know or a mouth point it cannot read
+	 * @return False for a key it does not know, a dry= other than 0, 1 or 2, or a mouth point it cannot read
 	 */
 	bool ApplyKey(const FString& Key, const FString& Value, FOptions& Options)
 	{
@@ -99,7 +102,13 @@ namespace VoxelCaveRouteConsole
 		else if (Key == TEXT("support")) { Options.SupportM = FMath::Max(0.0, F); }
 		else if (Key == TEXT("fall")) { Options.FallM = FMath::Max(0.0, F); }
 		else if (Key == TEXT("gap")) { Options.GapM = FMath::Max(0.0, F); }
-		else if (Key == TEXT("dry")) { Options.bDry = FCString::Atoi(*Value) != 0; }
+		else if (Key == TEXT("dry"))
+		{
+			if (!ParseWetRule(Value, Options.WetRule))
+			{
+				return false;
+			}
+		}
 		else if (Key == TEXT("target")) { Options.TargetM = FMath::Max(0.0, F); }
 		else if (Key == TEXT("check")) { Options.Check = FMath::Max(0, FCString::Atoi(*Value)); }
 		else if (Key == TEXT("tag")) { Options.Tag = Value; }
@@ -349,7 +358,7 @@ namespace VoxelCaveRouteConsole
 		Reader.Origin = Config.WorldOrigin;
 		Reader.Grid = Grid;
 		Reader.FloorZ = WorldMode->GetUndergroundDepth() > 0.0 ? WorldMode->GetFloorZ() : -TNumericLimits<double>::Max();
-		Reader.bDry = Options.bDry;
+		Reader.WetRule = Options.WetRule;
 		// The wet test reads the chunks as the streaming generates them (the water fill and the pull's rule: FReader::WetOf)
 		FCheckChunks WetGenerator(Manager, Config);
 		Reader.ChunkSize = Config.ChunkSize;
@@ -411,6 +420,9 @@ namespace VoxelCaveRouteConsole
 			}
 		}
 		const double Seconds = FPlatformTime::Seconds() - T1;
+		// The cells the search asked whose water was not shown, as the search ends: the reporting below (the open cube, the
+		// floor under each path cell) asks more cells, which are not the search's
+		const TSet<FIntVector> SearchUnresolved = Reader.UnresolvedCells;
 
 		// The path's cells: world position, depth, distance along, the open cube about each, the column's water
 		auto IsOpenAbsolute = [&Reader](const FIntVector& Cell) { return Reader.IsOpen(Cell); };
@@ -503,15 +515,27 @@ namespace VoxelCaveRouteConsole
 		FString PathJson;
 		PathJson.Reserve(N * 96);
 		int32 UnresolvedPathCells = 0;
+		// The path's cells the open rule opened with their water not shown (dry=2; 0 under dry=0 and dry=1), and the cells
+		// the search asked whose water was not shown, each once (0 under dry=0, which reads no water), listed by position
+		int32 UnresolvedOpen = 0;
+		const int32 UnresolvedAsked = SearchUnresolved.Num();
+		bool bUnresolvedTruncated = false;
+		FString UnresolvedJson;
+		for (const FIntVector& Cell : SortedCells(SearchUnresolved, MaxListedUnresolvedCells, bUnresolvedTruncated))
+		{
+			UnresolvedJson += FString::Printf(TEXT("%s%s"), UnresolvedJson.IsEmpty() ? TEXT("") : TEXT(", "), *JsonVector(Reader.PositionOf(Cell)));
+		}
 		for (int32 Index = 0; Index < N; ++Index)
 		{
 			const FIntVector Abs = StartCell + Result.Path[Index];
 			const FVector At = Reader.PositionOf(Abs);
 			const VoxelCaveRouteConsole::EWet Wet = Reader.WetOf(At);
 			UnresolvedPathCells += Wet == VoxelCaveRouteConsole::EWet::Unresolved ? 1 : 0;
-			PathJson += FString::Printf(TEXT("%s  {\"i\": %d, \"x\": %.1f, \"y\": %.1f, \"z\": %.1f, \"depth\": %.2f, \"along\": %.2f, \"cube\": %d, \"wet\": %d, \"g\": %d, \"floor\": %.2f}"),
+			const bool bUnresolved = SearchUnresolved.Contains(Abs);
+			UnresolvedOpen += bUnresolved ? 1 : 0;
+			PathJson += FString::Printf(TEXT("%s  {\"i\": %d, \"x\": %.1f, \"y\": %.1f, \"z\": %.1f, \"depth\": %.2f, \"along\": %.2f, \"cube\": %d, \"wet\": %d, \"g\": %d, \"floor\": %.2f, \"unresolved\": %d}"),
 				Index ? TEXT(",\n") : TEXT(""), Index, At.X, At.Y, At.Z, Reader.DepthOf(Abs), Index * Options.GridM, Cubes[Index], static_cast<int32>(Wet),
-				GroundedFlags[Index], FloorM[Index]);
+				GroundedFlags[Index], FloorM[Index], bUnresolved ? 1 : 0);
 		}
 		FString DifferingJson;
 		for (const FString& Line : DifferingLines)
@@ -535,6 +559,7 @@ namespace VoxelCaveRouteConsole
 			TEXT(" \"asked\": %s,\n%s")
 			TEXT(" \"stencil\": \"%s\", \"fall_since_grounded\": %d, \"wet_rule\": \"cell\", \"wet_chunks\": %d,\n")
 			TEXT(" \"wet_unresolved_path_cells\": %d, \"wet_unresolved_cells_asked\": %d, \"wet_unresolved_floods\": %d, \"wet_ungenerated_asks\": %d,\n")
+			TEXT(" \"unresolved_open\": %d, \"unresolved_asked\": %d, \"unresolved_cells_truncated\": %s, \"unresolved_cells\": [%s],\n")
 			TEXT(" \"start_index\": %d, \"nodes_all\": %d, \"starts\": [%s],\n")
 			TEXT(" \"start_found\": %s, \"goal_reached\": %s, \"capped\": %s, \"path_too_large\": %s, \"nodes\": %d, \"nodes_all_starts\": %d, \"reached\": %d, \"grounded\": %d,\n")
 			TEXT(" \"seconds\": %.2f, \"gather_seconds\": %.2f, \"check_seconds\": %.2f,\n")
@@ -542,11 +567,12 @@ namespace VoxelCaveRouteConsole
 			TEXT(" \"narrowest\": %s,\n \"checked\": %d, \"check_unchecked\": %d, \"check_differing\": %d, \"differing\": [%s],\n \"path\": [\n%s\n ]\n}\n"),
 			*Config.GetName(), *Options.Tag, *JsonVector(Config.WorldOrigin), Config.VoxelSize,
 			Reader.FloorZ > -1.0e300 ? *FString::Printf(TEXT("%.1f"), Reader.FloorZ) : TEXT("null"),
-			Options.GridM, Options.Clear, Options.HalfM, Options.DownM, Options.UpM, Options.Max, Options.RiseM, Params.MaxRiseCells, Options.bDry ? 1 : 0,
+			Options.GridM, Options.Clear, Options.HalfM, Options.DownM, Options.UpM, Options.Max, Options.RiseM, Params.MaxRiseCells, static_cast<int32>(Options.WetRule),
 			Options.TargetM, Options.Check, Options.RadiusM, Options.HeightM, Options.SupportM, SupportCells, Options.FallM, FallCells, Options.GapM, GapCells,
 			*JsonVector(Options.bMouth ? FVector(Options.MouthPoint, 0.0) : Point), *SiteJson,
 			*StencilText, Params.bFallSinceGrounded ? 1 : 0, Reader.WetChunks.Num(),
 			UnresolvedPathCells, Reader.WetUnresolvedVoxels.Num(), Reader.WetUnresolvedFloods, Reader.WetUngeneratedAsks,
+			UnresolvedOpen, UnresolvedAsked, bUnresolvedTruncated ? TEXT("true") : TEXT("false"), *UnresolvedJson,
 			StartIndex, NodesAll, *StartsJson,
 			Result.bStartFound ? TEXT("true") : TEXT("false"), Result.bGoalReached ? TEXT("true") : TEXT("false"), Result.bCapped ? TEXT("true") : TEXT("false"),
 			Result.bPathTooLarge ? TEXT("true") : TEXT("false"), Result.NodesPopped, NodesAll, Result.Reached, Result.Grounded, Seconds, GatherSeconds, CheckSeconds,
@@ -571,20 +597,22 @@ namespace VoxelCaveRouteConsole
 		UE_LOG(LogVoxelStreaming, Log,
 			TEXT("voxel.World.Caves.Route [%s] %s: grid %.2f m stencil %s dry %d rise %d cells support %d cells fall %d cells gap %d cells target %.0f m; start found %d%s at (%.0f, %.0f, %.0f) %.1f m deep; ")
 			TEXT("goal reached %d, capped %d, %d nodes, %d reached, %d grounded; deepest (%.0f, %.0f, %.0f) %.1f m deep; path %.1f m (%d cells), longest_fall_m %.2f, narrowest cube %d at cell %d %.1f m deep; ")
-			TEXT("checked %d, check_unchecked %d, %d differing; %.2f s (gather %.2f s, check %.2f s) -> %s"),
-			*Config.GetName(), *Options.Tag, Options.GridM, *StencilText, Options.bDry ? 1 : 0, Params.MaxRiseCells, SupportCells, FallCells, GapCells, Options.TargetM, Result.bStartFound ? 1 : 0,
+			TEXT("checked %d, check_unchecked %d, %d differing; unresolved_open=%d unresolved_asked=%d; %.2f s (gather %.2f s, check %.2f s) -> %s"),
+			*Config.GetName(), *Options.Tag, Options.GridM, *StencilText, static_cast<int32>(Options.WetRule), Params.MaxRiseCells, SupportCells, FallCells, GapCells, Options.TargetM, Result.bStartFound ? 1 : 0,
 			bSite ? *FString::Printf(TEXT(" (start %d of %d)"), StartIndex, Starts.Num()) : TEXT(""),
 			StartAt.X, StartAt.Y, StartAt.Z, Result.bStartFound ? Reader.DepthOf(StartCell + Result.Start) : 0.0,
 			Result.bGoalReached ? 1 : 0, Result.bCapped ? 1 : 0, Result.NodesPopped, Result.Reached, Result.Grounded,
 			DeepestAt.X, DeepestAt.Y, DeepestAt.Z, Result.bStartFound ? Reader.DepthOf(StartCell + Result.Deepest) : 0.0,
 			PathM, N, Result.LongestFallCells * Options.GridM, Narrowest != INDEX_NONE ? Cubes[Narrowest] : -1, Narrowest, Narrowest != INDEX_NONE ? Reader.DepthOf(StartCell + Result.Path[Narrowest]) : 0.0,
-			Checked, Unchecked, Differing, Seconds, GatherSeconds, CheckSeconds, *Path);
+			Checked, Unchecked, Differing, UnresolvedOpen, UnresolvedAsked, Seconds, GatherSeconds, CheckSeconds, *Path);
 		if (UnresolvedPathCells > 0 || Reader.WetUnresolvedVoxels.Num() > 0)
 		{
+			const FString RuleNote = Options.WetRule == EWetRule::Closed ? FString(TEXT(", and dry=1 closed those cells"))
+				: Options.WetRule == EWetRule::Open ? FString::Printf(TEXT(", and dry=2 opened those the search asked (%d, %d on the path)"), UnresolvedAsked, UnresolvedOpen)
+				: FString();
 			UE_LOG(LogVoxelStreaming, Warning,
 				TEXT("voxel.World.Caves.Route [%s] %s: the water is not shown at %d path cells and %d cells asked (wet 2: the water pull's flood stopped at a cap, %d floods); the route's dryness is not shown there%s"),
-				*Config.GetName(), *Options.Tag, UnresolvedPathCells, Reader.WetUnresolvedVoxels.Num(), Reader.WetUnresolvedFloods,
-				Options.bDry ? TEXT(", and dry=1 closed those cells") : TEXT(""));
+				*Config.GetName(), *Options.Tag, UnresolvedPathCells, Reader.WetUnresolvedVoxels.Num(), Reader.WetUnresolvedFloods, *RuleNote);
 		}
 		for (int32 Index = 0; Index < FMath::Min(DifferingLines.Num(), 20); ++Index)
 		{
@@ -594,12 +622,12 @@ namespace VoxelCaveRouteConsole
 }
 
 // Console: voxel.World.Caves.Route <x> <y> <z> | pawn | mouth=<x>,<y> [grid=0.25] [radius=0.34] [height=1.76] [clear=<k>] [half=300]
-// [down=250] [up=50] [max=4000000] [rise=0] [support=1.5] [fall=0] [gap=1.5] [dry=1] [target=0] [check=0] [tag=route]
+// [down=250] [up=50] [max=4000000] [rise=0] [support=1.5] [fall=0] [gap=1.5] [dry=1 (0|1|2)] [target=0] [check=0] [tag=route]
 static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("voxel.World.Caves.Route"),
 	TEXT("A route through the generated air under the ground of every play world that is a plane or an island meshed smooth with caves on: ")
 	TEXT("voxel.World.Caves.Route <x> <y> <z> | pawn | mouth=<x>,<y> [grid=0.25] [radius=0.34] [height=1.76] [clear=<k>] [half=300] [down=250] [up=50] [max=4000000] [rise=0] ")
-	TEXT("[support=1.5] [fall=0] [gap=1.5] [dry=1] [target=0] [check=0] [tag=route]. ")
+	TEXT("[support=1.5] [fall=0] [gap=1.5] [dry=1 (0|1|2)] [target=0] [check=0] [tag=route]. ")
 	TEXT("The clearance: the pawn's capsule by default, radius=<m> and height=<m> (its full height), the cells whose centres lie in it standing on a cell's bottom face: ")
 	TEXT("a path cell is the pawn's feet cell. clear=<k> selects instead the cube of k cells each way about a cell (a path cell its centre), every key then as before the capsule. ")
 	TEXT("Changed meanings: grid is 0.25 by default (was 0.75); with the capsule fall=<m> limits the fall since the last grounded cell (level steps over air between ")
@@ -612,7 +640,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("(the relief's top), at or above the world's floor and, with dry=1, is shown dry in the game: above every water level, or under one the water flag of the ")
 	TEXT("voxel nearest its centre in its chunk generated on the CPU from the streaming's request (the fill keeps caves dry), and for dry air under the water the water ")
 	TEXT("pull's rule over the chunks generated (air that meets the water across a chunk face fills, under any column); a flood that stops at its cap (64 chunks) ")
-	TEXT("leaves its cells not shown (wet 2), and dry=1 closes them. Passable when every cell of its clearance is open. ")
+	TEXT("leaves its cells not shown (wet 2), and dry=1 closes them. dry=2 closes only the cells shown wet and opens those not shown, counting them; dry=0 reads ")
+	TEXT("no water. Passable when every cell of its clearance is open. ")
 	TEXT("The search floods the box (half=<m> in X and Y, down=<m> and up=<m>) lowest first to the deepest passable cell, or with target=<m> to the first that far under ")
 	TEXT("its ground, and takes a shortest path; rise=<m> limits the climb above the last level step (0: none); max=<cells> caps the cells popped. ")
 	TEXT("support=<m> (default 1.5) keeps the route where a player can stand: a cell is grounded when a cell that is not open lies within that far under its ")
@@ -628,7 +657,12 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("Logs the numbers (longest_fall_m the tallest drop the path asks); the path (each cell's position, depth, distance along, open cube to 4, wet, ")
 	TEXT("g: grounded, floor: metres down to the first cell that is not open, -1 past 40 cells) goes to Saved/Caves/<configuration>_<tag>.json, with stencil ")
 	TEXT("(\"capsule r=<m> h=<m>\" or \"cube <k>\"), start_index (-1: none taken) and starts (the starts tried, in order), nodes_all, wet_rule (\"cell\"; wet 0 dry, 1 wet, 2 not shown), ")
-	TEXT("wet_unresolved_path_cells, wet_unresolved_cells_asked, wet_unresolved_floods and wet_ungenerated_asks; a run with cells not shown logs a Warning."),
+	TEXT("wet_unresolved_path_cells, wet_unresolved_cells_asked, wet_unresolved_floods and wet_ungenerated_asks; a run with cells not shown logs a Warning. ")
+	TEXT("The line and the file give unresolved_open (the path's cells dry=2 opened with their water not shown) and unresolved_asked (the cells the search ")
+	TEXT("asked whose water was not shown, each once, counted as the search ends, before the path's reporting asks more: closed under dry=1, opened under dry=2; ")
+	TEXT("0 under dry=0, which reads none). The file lists those cells in unresolved_cells (each cell's centre, [x, y, z] uu, sorted by the lattice's X, then Y, ")
+	TEXT("then Z; at most 4000, unresolved_cells_truncated true when cut; empty under dry=0), and each path cell's unresolved is 1 where it is one of them. ")
+	TEXT("dry= takes exactly 0, 1 or 2."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);
@@ -647,7 +681,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 				if (!VoxelCaveRouteConsole::ApplyKey(Key.ToLower(), Value, Options))
 				{
 					UE_LOG(LogVoxelStreaming, Warning,
-						TEXT("voxel.World.Caves.Route: the key %s=%s is not known (grid, clear, radius, height, half, down, up, max, rise, support, fall, gap, dry, target, check, tag, mouth=<x>,<y>); nothing run"),
+						TEXT("voxel.World.Caves.Route: the key %s=%s is not known (grid, clear, radius, height, half, down, up, max, rise, support, fall, gap, dry=0|1|2, target, check, tag, mouth=<x>,<y>); nothing run"),
 						*Key, *Value);
 					return;
 				}
