@@ -315,6 +315,18 @@ FVoxelCaveRouteParams FVoxelOverhangSurvey::MakeWalkParams(const FVoxelOverhangP
 	Route.MaxGapCells = CellsOf(1.5, GridM);
 	Route.bFallSinceGrounded = true;
 	Route.StartSnapCells = 4;
+	if (Params.bHold)
+	{
+		// The hold rule set (D254), voxel.World.Caves.Route's hold=1 at fall=1: support 1.25 m (a climb of at most 1 m,
+		// under the jump's apex), stood on with a floor within 0.5 m (the step height), gaps of 0.5 m (what the capsule
+		// bridges), and no cell stood on with a drop deeper than the stand and the fall within the capsule's radius and
+		// the margin
+		Route.SupportCells = FMath::Max(2, CellsOf(1.25, GridM));
+		Route.StandCells = CellsOf(0.5, GridM);
+		Route.MaxGapCells = CellsOf(0.5, GridM);
+		Route.EdgeColumns = FVoxelCaveRoute::MakeEdgeColumns(Params.CapsuleRadius + Params.HoldMargin, Params.Grid);
+		Route.EdgeDepthCells = Route.StandCells + Route.MaxFallCells;
+	}
 	return Route;
 }
 

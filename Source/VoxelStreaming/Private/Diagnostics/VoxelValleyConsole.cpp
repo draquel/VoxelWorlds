@@ -363,7 +363,8 @@ namespace VoxelValleyConsole
 		const TSharedPtr<FVoxelValleyNetwork> Network = FVoxelValleyNetwork::Create(Config);
 		if (!Network.IsValid())
 		{
-			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.Valleys.Survey [%s]: no valleys (no valley configuration, or not a plane, an island or a planet)"), *Config.GetName());
+			// A refusal by name, so a caller waiting for the survey's file knows at once that none comes (G458)
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.Valleys.Survey [%s]: no valleys (no valley configuration, or not a plane, an island or a planet); nothing run"), *Config.GetName());
 			return;
 		}
 		// A heightmap world's window; a planet's every tile (the window is not read: the whole planet, V5)
@@ -497,7 +498,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelValleySurveyCmd(
 	TEXT("The valley network over a window of every play world that has valleys (the valleys plan, section 6.1): voxel.World.Valleys.Survey [x y | pawn] [half=1200000] [tag] [lines]. ")
 	TEXT("Builds the window's tiles and logs the nodes, the sinks and breaches, the valley links and their length, the longest valley and the cost of a tile; ")
 	TEXT("a world whose valleys have ravines on gets a second line, its ravines over the window's tiles (lines: the JSON lists each kept ravine); ")
-	TEXT("the numbers go to Saved/Valleys/<configuration>_<tag>.json."),
+	TEXT("the numbers go to Saved/Valleys/<configuration>_<tag>.json. A world with no valleys (no valley configuration, or not a plane, an island or a planet) ")
+	TEXT("logs one Warning that ends \"nothing run\" and writes no file."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);

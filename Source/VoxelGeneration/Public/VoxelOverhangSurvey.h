@@ -29,6 +29,14 @@ struct VOXELGENERATION_API FVoxelOverhangParams
 	double StartTile = 6000.0;
 	/** World X and Y of the cliff pass's lattice cell (0,0): where the start tiles fall on the lattice */
 	FVector2D LatticeOrigin = FVector2D::ZeroVector;
+	/**
+	 * Whether the walk searches with the hold rule set, which models the pawn (D254): support 1.25 m, stand 0.5 m, gap
+	 * 0.5 m, the edge columns within the capsule's radius plus HoldMargin, the edge depth the stand's cells plus the
+	 * fall's. False: the reference line's rules (MakeWalkParams)
+	 */
+	bool bHold = false;
+	/** With bHold, how far past the capsule's radius the edge rule keeps a cell stood on clear of a drop, uu */
+	double HoldMargin = 34.0;
 };
 
 /** One start of a cliff's walks: the cliff's column pair of greatest drop within one start tile */
@@ -124,9 +132,11 @@ public:
 	/**
 	 * A walk on foot from a start under the sky to the first grounded cell under a roof: FVoxelCaveRoute::Search with the
 	 * capsule's stencil, the support rule, falls of 1 m at most since the last grounded cell, gaps of 1.5 m, and
-	 * IsUnderRoof on a grounded cell as the goal. Cells are relative to the start, (0,0,0), as the route search's are.
-	 * bGoalReached false: none in the box, or the search was capped (bCapped). bStartFound false also when no passable
-	 * start under the sky (IsUnderSky with SkyCells) lies within the snap.
+	 * IsUnderRoof on a grounded cell as the goal (MakeWalkParams; with Params.bHold the hold rule set, the goal then a cell
+	 * stood on). Cells are relative to the start, (0,0,0), as the route search's are. With bHold a cell whose edge columns
+	 * reach past the box's sides (within the capsule's radius and HoldMargin of them) is not stood on: the search reads no
+	 * floor outside its box. bGoalReached false: none in the box, or the search was capped (bCapped). bStartFound false also
+	 * when no passable start under the sky (IsUnderSky with SkyCells) lies within the snap.
 	 *
 	 * The start is the passable cell under the sky within the route's snap (4 cells each way) nearest the start cell, the
 	 * first in Z, Y, X order on a tie. IsOpen is asked at most once a cell; the roof and the sky are read through it
@@ -170,9 +180,11 @@ public:
 	/**
 	 * The route parameters FindWalkUnder searches with, in cells of Params.Grid: the capsule's stencil (CapsuleCells),
 	 * the support 1.5 m, the fall since the last grounded cell 1 m, the gap 1.5 m and the snap of 4 cells, the reference
-	 * line's values (voxel.World.Caves.Route's defaults with fall=1).
+	 * line's values (voxel.World.Caves.Route's defaults with fall=1). With Params.bHold the hold rule set (the route's
+	 * hold=1 at fall=1, D254): the support 1.25 m, the stand 0.5 m, the gap 0.5 m, the edge columns within the capsule's
+	 * radius plus HoldMargin (MakeEdgeColumns) and the edge depth the stand's cells plus the fall's.
 	 *
-	 * @param Params The walk's grid and the capsule
+	 * @param Params The walk's grid, the capsule and bHold
 	 * @return The parameters; the box and the node cap are the caller's
 	 */
 	static FVoxelCaveRouteParams MakeWalkParams(const FVoxelOverhangParams& Params);

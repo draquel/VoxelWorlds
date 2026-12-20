@@ -19,8 +19,8 @@
 // - Overhangs.WalkUnder: a flat floor and a wall with a ledge whose underside is 300 uu over the floor, 600 uu deep: a walk
 //   from open ground ends 200 uu or more in under the ledge, its first cell under the sky, its falls 4 cells or fewer.
 //   Not found: the underside at 150 uu (the capsule does not fit), the ledge 100 uu deep, a hollow sealed in rock, the
-//   floor under the ledge 300 uu under the start with no ramp, a band of water (the console's open rule: a cell under a
-//   water surface is closed) between the start and the ledge. No start: every cell within the snap under the ledge.
+//   floor under the ledge 300 uu under the start with no ramp, a band of water closed by the test's own open rule (the
+//   console passes water apart, as IsWet) between the start and the ledge. No start: every cell within the snap under the ledge.
 //   MaxNodes 10: capped.
 //   With water given as water (FindWalkUnder's IsWet: neither open nor a floor): a pit at floor level full of water
 //   between the start and the ledge, 11 cells wide: no walk, wet cells refused; the same with no water: found.
@@ -30,6 +30,9 @@
 //   start's top and foot inside its tile and its top the tile's greatest drop, the starts by drop, then the foot's X and
 //   Y; the same starts in the world from a lattice begun 2100 uu lower in Y; two tiles whose tops share one foot: one
 //   start; a start tile of 0: one start, the cliff's.
+// - Overhangs.Ledge: the ledge's roof behind a chasm 20 cells deep (X 8 to 30) crossed only by a ledge along X: 3 cells
+//   wide, the reference rules find the walk and the hold rule set (bHold, D254) none, the edge rule keeping every ledge
+//   cell from being stood on; 7 cells wide, the hold rule set finds it, its path checked clean (CheckPath).
 // ---------------------------------------------------------------------------
 
 namespace VoxelOverhangSurveyTests
@@ -64,6 +67,34 @@ namespace VoxelOverhangSurveyTests
 			}
 			const int32 Underside = (Drop > 0 && C.X >= DropFromX ? -Drop : 0) + Under;
 			return !(C.X >= WallX - Depth && C.Z >= Underside);
+		}
+	};
+
+	/**
+	 * The ledge's roof (WallX 60: the overhang from X 36 on) behind a chasm across the box from X FromX to ToX, its floor's
+	 * top Drop cells under the start's floor, crossed only by a ledge at the start's floor along X, HalfWidth cells each
+	 * side of Y 0
+	 */
+	struct FChasm
+	{
+		FLedge Roof;
+		int32 FromX = 8;
+		int32 ToX = 30;
+		int32 HalfWidth = 1;
+		int32 Drop = 20;
+
+		FChasm()
+		{
+			Roof.WallX = 60;
+		}
+
+		bool IsOpen(const FIntVector& C) const
+		{
+			if (C.X >= FromX && C.X <= ToX && FMath::Abs(C.Y) > HalfWidth)
+			{
+				return C.Z > -1 - Drop;
+			}
+			return Roof.IsOpen(C);
 		}
 	};
 
@@ -247,8 +278,9 @@ bool FVoxelOverhangWalkUnderTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("the floor 300 uu down: not capped"), Result.bCapped);
 	}
 
-	// A band of water across the box between the start and the ledge (X 4 to 12), its surface at Z 20: the console's open
-	// rule closes a cell whose centre lies under a water surface, so the band is a wall of 21 cells
+	// A band of water across the box between the start and the ledge (X 4 to 12), its surface at Z 20: this test's own open
+	// rule closes a cell whose centre lies under a water surface (the console passes water apart, as IsWet), so the band
+	// is a wall of 21 cells
 	{
 		const FLedge Ledge;
 		auto IsOpen = [&Ledge](const FIntVector& C)
@@ -434,6 +466,59 @@ bool FVoxelOverhangStartsTest::RunTest(const FString& Parameters)
 		{
 			TestEqual(TEXT("no tiles: the cliff's top"), Cliffs[0].Starts[0].High, Cliffs[0].High);
 			TestEqual(TEXT("no tiles: the cliff's foot"), Cliffs[0].Starts[0].Low, Cliffs[0].Low);
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelOverhangLedgeTest, "VoxelWorlds.Generation.Overhangs.Ledge",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FVoxelOverhangLedgeTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelOverhangSurveyTests;
+	// The box reaches under the chasm's floor (Z -21), so the drop is the chasm's and not the box's
+	const FIntVector ChasmBoxMin(-20, -40, -30);
+	auto Walk = [&ChasmBoxMin](const FChasm& Chasm, bool bHold)
+	{
+		FVoxelOverhangParams Params;
+		Params.bHold = bHold;
+		return FVoxelOverhangSurvey::FindWalkUnder(Params, ChasmBoxMin, BoxMax, SkyCells, MaxNodes,
+			[&Chasm](const FIntVector& C) { return Chasm.IsOpen(C); });
+	};
+
+	// A ledge 3 cells wide (Y -1 to 1): every ledge cell has the chasm within the capsule's radius and the margin (68 uu,
+	// 2 cells), so the hold rule set stands on none of its 23 cells, over its gap of 2
+	{
+		const FChasm Chasm;
+		const FVoxelCaveRouteResult Reference = Walk(Chasm, false);
+		TestTrue(TEXT("a ledge 3 cells wide, the reference rules: found"), Reference.bGoalReached && Reference.Path.Num() > 0);
+		const FVoxelCaveRouteResult Hold = Walk(Chasm, true);
+		TestTrue(TEXT("a ledge 3 cells wide, the hold rule set: a start"), Hold.bStartFound);
+		TestFalse(TEXT("a ledge 3 cells wide, the hold rule set: not found"), Hold.bGoalReached);
+		TestFalse(TEXT("a ledge 3 cells wide, the hold rule set: not capped"), Hold.bCapped);
+		if (Reference.Path.Num() > 0)
+		{
+			// The reference path replayed under the hold rule set breaks on the ledge
+			FVoxelOverhangParams HoldParams;
+			HoldParams.bHold = true;
+			const FVoxelCaveRouteCheck Check = FVoxelCaveRoute::CheckPath(FVoxelOverhangSurvey::MakeWalkParams(HoldParams), Reference.Path,
+				[&Chasm](const FIntVector& C) { return Chasm.IsOpen(C); });
+			TestTrue(FString::Printf(TEXT("the reference path under the hold rule set: a break (at %d)"), Check.Index), Check.Index != INDEX_NONE);
+		}
+	}
+
+	// A ledge 7 cells wide (Y -3 to 3): its cells Y -1 to 1 are stood on, and the hold rule set finds the walk
+	{
+		FChasm Chasm;
+		Chasm.HalfWidth = 3;
+		const FVoxelCaveRouteResult Hold = Walk(Chasm, true);
+		if (TestTrue(TEXT("a ledge 7 cells wide, the hold rule set: found"), Hold.bGoalReached && Hold.Path.Num() > 0))
+		{
+			FVoxelOverhangParams HoldParams;
+			HoldParams.bHold = true;
+			const FVoxelCaveRouteCheck Check = FVoxelCaveRoute::CheckPath(FVoxelOverhangSurvey::MakeWalkParams(HoldParams), Hold.Path,
+				[&Chasm](const FIntVector& C) { return Chasm.IsOpen(C); });
+			TestEqual(TEXT("a ledge 7 cells wide: its path checks clean under the hold rule set"), Check.Index, static_cast<int32>(INDEX_NONE));
 		}
 	}
 	return true;

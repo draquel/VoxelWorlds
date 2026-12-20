@@ -9,6 +9,7 @@
 #include "VoxelStreaming.h"
 #include "Diagnostics/VoxelConsoleHelpers.h"
 #include "Diagnostics/VoxelCaveRouteReader.h"
+#include "Diagnostics/VoxelCaveRouteRules.h"
 #include "VoxelCaveConfiguration.h"
 #include "VoxelCaveEntrances.h"
 #include "VoxelCaveRoute.h"
@@ -32,61 +33,6 @@
 
 namespace VoxelCaveRouteConsole
 {
-	/** A run's options, in the units the keys take (metres, cells, counts) */
-	struct FOptions
-	{
-		/** The cell's side, m */
-		double GridM = 0.25;
-		/** The cube's clearance, cells each way: read only with clear= (bCube) */
-		int32 Clear = 1;
-		/** The pawn's capsule: its radius and its full height, m; the clearance unless clear= is given */
-		double RadiusM = 0.34;
-		double HeightM = 1.76;
-		/** clear= was given: the cube of Clear cells each way about a cell in place of the capsule, and every key as before the capsule */
-		bool bCube = false;
-		/** radius= or height= was given */
-		bool bCapsuleKeys = false;
-		/** The box: half its side in X and Y, how far down and up from the start, m */
-		double HalfM = 300.0;
-		double DownM = 250.0;
-		double UpM = 50.0;
-		/** Cells popped before the search gives up */
-		int32 Max = 4000000;
-		/** The longest climb a path may hold, m (rounded down to cells, at least one when over 0); 0: no limit */
-		double RiseM = 0.0;
-		/** How far under a cell's clearance cube a floor must lie for the cell to be grounded, m; 0: no support rule; raised to 2 cells when on */
-		double SupportM = 1.5;
-		/**
-		 * The longest fall a path may hold, m; 0: no limit. With the capsule the steps down since the last grounded cell (level
-		 * steps over air between kept); with clear= a run of consecutive steps down
-		 */
-		double FallM = 0.0;
-		/** With the support rule, the widest gap (level steps over cells that are not grounded) a path strides over, m; at least one cell */
-		double GapM = 1.5;
-		/**
-		 * What the open rule does with the game's water (dry=0|1|2): 0 reads none, 1 closes a cell not shown dry (FReader::WetOf
-		 * Wet or Unresolved), 2 closes a cell shown wet and opens one whose water is not shown, counted (G435)
-		 */
-		EWetRule WetRule = EWetRule::Closed;
-		/** The depth under the ground that ends the search, m; 0: the deepest cell */
-		double TargetM = 0.0;
-		/** How many path cells the check compares with the generated chunks */
-		int32 Check = 0;
-		/** The output file's tag */
-		FString Tag = TEXT("route");
-		/** mouth=<x>,<y>: start in the tunnel of the site whose mouth is nearest this point */
-		bool bMouth = false;
-		FVector2D MouthPoint = FVector2D::ZeroVector;
-	};
-
-	/**
-	 * One key=value applied to the options: grid=<m>, clear=<cells>, radius=<m>, height=<m>, half=<m>, down=<m>, up=<m>,
-	 * max=<cells>, rise=<m>, support=<m>, fall=<m>, gap=<m>, dry=0|1|2, target=<m>, check=<cells>, tag=<name>, mouth=<x>,<y> (uu).
-	 * @param Key The key, lower case
-	 * @param Value Its value
-	 * @param Options The options it is applied to
-	 * @return False for a key it does not know, a dry= other than 0, 1 or 2, or a mouth point it cannot read
-	 */
 	bool ApplyKey(const FString& Key, const FString& Value, FOptions& Options)
 	{
 		const double F = FCString::Atod(*Value);
@@ -99,9 +45,9 @@ namespace VoxelCaveRouteConsole
 		else if (Key == TEXT("up")) { Options.UpM = FMath::Max(0.0, F); }
 		else if (Key == TEXT("max")) { Options.Max = FMath::Max(1, FCString::Atoi(*Value)); }
 		else if (Key == TEXT("rise")) { Options.RiseM = FMath::Max(0.0, F); }
-		else if (Key == TEXT("support")) { Options.SupportM = FMath::Max(0.0, F); }
+		else if (Key == TEXT("support")) { Options.SupportM = FMath::Max(0.0, F); Options.bSupportGiven = true; }
 		else if (Key == TEXT("fall")) { Options.FallM = FMath::Max(0.0, F); }
-		else if (Key == TEXT("gap")) { Options.GapM = FMath::Max(0.0, F); }
+		else if (Key == TEXT("gap")) { Options.GapM = FMath::Max(0.0, F); Options.bGapGiven = true; }
 		else if (Key == TEXT("dry"))
 		{
 			if (!ParseWetRule(Value, Options.WetRule))
@@ -122,6 +68,17 @@ namespace VoxelCaveRouteConsole
 			Options.bMouth = true;
 			Options.MouthPoint = FVector2D(FCString::Atod(*X), FCString::Atod(*Y));
 		}
+		else if (Key == TEXT("hold"))
+		{
+			// Exactly 0 or 1
+			if (Value != TEXT("0") && Value != TEXT("1"))
+			{
+				return false;
+			}
+			Options.bHold = Value == TEXT("1");
+		}
+		else if (Key == TEXT("stand")) { Options.StandM = FMath::Max(0.0, F); Options.bStandGiven = true; }
+		else if (Key == TEXT("margin")) { Options.MarginM = FMath::Max(0.0, F); Options.bMargin = true; Options.bMarginGiven = true; }
 		else
 		{
 			return false;
@@ -129,10 +86,209 @@ namespace VoxelCaveRouteConsole
 		return true;
 	}
 
-	/** @return A length in metres as whole cells: rounded down, but at least one cell when it is over 0; 0 stays 0 */
+	void ApplyHold(FOptions& Options)
+	{
+		if (!Options.bHold)
+		{
+			return;
+		}
+		if (!Options.bSupportGiven)
+		{
+			Options.SupportM = HoldSupportM;
+		}
+		if (!Options.bStandGiven)
+		{
+			Options.StandM = HoldStandM;
+		}
+		if (!Options.bGapGiven)
+		{
+			Options.GapM = HoldGapM;
+		}
+		if (!Options.bMarginGiven)
+		{
+			Options.MarginM = HoldMarginM;
+			Options.bMargin = true;
+		}
+	}
+
 	int32 CellsOf(double Metres, double GridM)
 	{
 		return Metres > 0.0 ? FMath::Max(1, FMath::FloorToInt32(Metres / GridM + 1.0e-6)) : 0;
+	}
+
+	FString JsonVector(const FVector& V)
+	{
+		return FString::Printf(TEXT("[%.1f, %.1f, %.1f]"), V.X, V.Y, V.Z);
+	}
+
+	bool MakeRules(FOptions& Options, const TCHAR* Command, const FString& WorldName, FRules& OutRules)
+	{
+		OutRules = FRules();
+		const double Grid = 100.0 * Options.GridM;
+
+		// The clearance: the pawn's capsule standing on the cell (the cell is the pawn's feet), or with clear= the cube about it
+		OutRules.bCapsule = !Options.bCube;
+		const bool bCapsule = OutRules.bCapsule;
+		if (Options.bCube && Options.bCapsuleKeys)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("%s [%s]: clear= selects the cube; radius= and height= are not read"), Command, *WorldName);
+		}
+		// The hold rule set and the edge rule model the pawn's capsule: the cube has no radius to keep clear of a drop
+		if (Options.bCube && (Options.bHold || Options.bMargin))
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("%s [%s]: %s models the pawn's capsule, and clear= selects the cube: give one of them; nothing run"),
+				Command, *WorldName, Options.bHold ? TEXT("hold=1") : TEXT("margin="));
+			return false;
+		}
+		TArray<FIntVector> Stencil;
+		OutRules.StencilReach = Options.Clear;
+		OutRules.GroundDepth = Options.Clear;
+		if (bCapsule)
+		{
+			Stencil = FVoxelCaveRoute::CapsuleCells(100.0 * Options.RadiusM, 50.0 * Options.HeightM, Grid);
+			OutRules.StencilReach = 0;
+			int32 LowestZ = 0;
+			for (const FIntVector& Offset : Stencil)
+			{
+				OutRules.StencilReach = FMath::Max(OutRules.StencilReach, FMath::Max3(FMath::Abs(Offset.X), FMath::Abs(Offset.Y), FMath::Abs(Offset.Z)));
+				LowestZ = FMath::Min(LowestZ, Offset.Z);
+			}
+			OutRules.GroundDepth = -LowestZ;
+		}
+		OutRules.StencilText = bCapsule ? FString::Printf(TEXT("capsule r=%.2f h=%.2f"), Options.RadiusM, Options.HeightM)
+			: FString::Printf(TEXT("cube %d"), Options.Clear);
+
+		// One support cell allows no climb at all (a step up stays in its column, whose cell under the source's cube is
+		// open): with the rule on the support is at least 2 cells, and support_m in the file is the value used
+		int32 SupportCells = CellsOf(Options.SupportM, Options.GridM);
+		if (SupportCells == 1)
+		{
+			const double AskedM = Options.SupportM;
+			SupportCells = 2;
+			Options.SupportM = SupportCells * Options.GridM;
+			UE_LOG(LogVoxelStreaming, Warning,
+				TEXT("%s: support=%.2f m is 1 cell at grid %.2f m, which allows no climb; using 2 cells (%.2f m)"),
+				Command, AskedM, Options.GridM, Options.SupportM);
+		}
+		// The capsule's fall counts from the last grounded cell, and only the support rule grounds a cell: without it the
+		// search would count a consecutive run instead, so the capsule refuses support=0
+		if (bCapsule && SupportCells == 0)
+		{
+			UE_LOG(LogVoxelStreaming, Warning,
+				TEXT("%s [%s]: support=0 with the capsule: fall= counts from the last grounded cell, which needs the support rule. Give support over 0, or clear=<k> for the cube; nothing run"),
+				Command, *WorldName);
+			return false;
+		}
+		// A cell stood on but not near a floor would let a step up land where no floor is near: the stand stays within the support
+		const int32 StandCells = CellsOf(Options.StandM, Options.GridM);
+		if (StandCells > SupportCells)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("%s [%s]: stand=%.2f m (%d cells) is over support=%.2f m (%d cells): stand must not be over support; nothing run"),
+				Command, *WorldName, Options.StandM, StandCells, Options.SupportM, SupportCells);
+			return false;
+		}
+		OutRules.StandUsedCells = StandCells > 0 ? StandCells : SupportCells;
+		const int32 FallCells = CellsOf(Options.FallM, Options.GridM);
+		const int32 GapCells = FMath::Max(1, CellsOf(Options.GapM, Options.GridM));
+
+		FVoxelCaveRouteParams& Params = OutRules.Params;
+		Params.Clearance = Options.Clear;
+		Params.ClearanceCells = Stencil;
+		Params.bFallSinceGrounded = bCapsule;
+		Params.MaxRiseCells = CellsOf(Options.RiseM, Options.GridM);
+		Params.SupportCells = SupportCells;
+		Params.MaxFallCells = FallCells;
+		Params.MaxGapCells = GapCells;
+		Params.StandCells = StandCells;
+		// The edge rule (D254): no cell stood on with a drop deeper than the stand and the fall within the capsule's radius
+		// and the margin. A fall with no limit has no depth to refuse, so fall=0 has no edge rule
+		if (Options.bMargin)
+		{
+			if (FallCells > 0)
+			{
+				Params.EdgeColumns = FVoxelCaveRoute::MakeEdgeColumns(100.0 * (Options.RadiusM + Options.MarginM), Grid);
+				Params.EdgeDepthCells = OutRules.StandUsedCells + FallCells;
+				int32 Side = 0;
+				for (const FIntPoint& Column : Params.EdgeColumns)
+				{
+					Side = FMath::Max3(Side, FMath::Abs(Column.X), FMath::Abs(Column.Y));
+				}
+				OutRules.EdgeReachCells = FMath::Max(Side, OutRules.GroundDepth + Params.EdgeDepthCells);
+			}
+			else
+			{
+				UE_LOG(LogVoxelStreaming, Warning, TEXT("%s [%s]: fall=0 sets no limit, so there is no edge rule: margin=%.2f is not read"),
+					Command, *WorldName, Options.MarginM);
+				Options.bMargin = false;
+			}
+		}
+		return true;
+	}
+
+	FCheckChunks::FCheckChunks(UVoxelChunkManager& InManager, const UVoxelWorldConfiguration& InConfig)
+		: Manager(InManager), Config(InConfig)
+	{
+		Generator.Initialize();
+	}
+
+	FCheckChunks::~FCheckChunks()
+	{
+		Generator.Shutdown();
+	}
+
+	bool FCheckChunks::Generate(const FIntVector& Chunk, TArray<FVoxelData>& OutVoxels)
+	{
+		FVoxelNoiseGenerationRequest Request;
+		Manager.GetGenerationRequestForChunk(Chunk, Request);
+		return Generator.GenerateChunkCPU(Request, OutVoxels);
+	}
+
+	bool FCheckChunks::TryIsSolidNear(const FVector& Position, bool& bOutSolid)
+	{
+		const FVector G = (Position - Config.WorldOrigin) / Config.VoxelSize;
+		const FIntVector Grid(FMath::RoundToInt32(G.X), FMath::RoundToInt32(G.Y), FMath::RoundToInt32(G.Z));
+		const int32 N = Config.ChunkSize;
+		const FIntVector Chunk(FMath::FloorToInt32(Grid.X / static_cast<double>(N)), FMath::FloorToInt32(Grid.Y / static_cast<double>(N)),
+			FMath::FloorToInt32(Grid.Z / static_cast<double>(N)));
+		TArray<FVoxelData>* Data = Chunks.Find(Chunk);
+		if (!Data)
+		{
+			Data = &Chunks.Add(Chunk);
+			if (!Generate(Chunk, *Data))
+			{
+				// Kept empty: every cell asked in this chunk is unchecked, and the chunk is not generated again
+				Data->Reset();
+			}
+		}
+		const FIntVector Local = Grid - Chunk * N;
+		const int32 Index = Local.X + Local.Y * N + Local.Z * N * N;
+		if (!Data->IsValidIndex(Index))
+		{
+			return false;
+		}
+		bOutSolid = (*Data)[Index].IsSolid();
+		return true;
+	}
+
+	void GatherReader(UVoxelChunkManager& Manager, const IVoxelWorldMode& WorldMode, const FBox& Box, double GridUU, EWetRule WetRule,
+		FCheckChunks& Chunks, FReader& Reader)
+	{
+		const UVoxelWorldConfiguration& Config = *Manager.GetConfiguration();
+		Manager.EnsureCaveEntranceCells(Box);
+		Reader.Noise = Config.GetNoiseParams();
+		Reader.VoxelSize = Config.VoxelSize;
+		Reader.bEnableBiomes = Config.bEnableBiomes;
+		Reader.Caves = Config.bEnableCaves ? Config.CaveConfiguration.Get() : nullptr;
+		Reader.Entrances = Manager.GetCaveEntrances();
+		Manager.GatherConditioning(FBox2D(FVector2D(Box.Min), FVector2D(Box.Max)), EVoxelConditioningGather::Complete, Reader.Conditioning);
+		Reader.Water = Manager.GatherWaterLevelsForChunkReader(Box);
+		Reader.Origin = Config.WorldOrigin;
+		Reader.Grid = GridUU;
+		Reader.FloorZ = WorldMode.GetUndergroundDepth() > 0.0 ? WorldMode.GetFloorZ() : -TNumericLimits<double>::Max();
+		Reader.WetRule = WetRule;
+		// The wet test reads the chunks as the streaming generates them (the water fill and the pull's rule: FReader::WetOf)
+		Reader.ChunkSize = Config.ChunkSize;
+		Reader.GenerateChunk = [&Chunks](const FIntVector& Chunk, TArray<FVoxelData>& OutVoxels) { return Chunks.Generate(Chunk, OutVoxels); };
 	}
 
 	/** How far down the floor search under a path cell looks, cells */
@@ -140,79 +296,6 @@ namespace VoxelCaveRouteConsole
 
 	/** How far OpenCube looks about a path cell, cells */
 	constexpr int32 CubeReachCells = 4;
-
-	/** @return The JSON array of a vector's components */
-	FString JsonVector(const FVector& V)
-	{
-		return FString::Printf(TEXT("[%.1f, %.1f, %.1f]"), V.X, V.Y, V.Z);
-	}
-
-	/** The voxels of the chunks the check reads, each generated once by the CPU generator from the streaming's own request */
-	struct FCheckChunks
-	{
-		UVoxelChunkManager& Manager;
-		const UVoxelWorldConfiguration& Config;
-		FVoxelCPUNoiseGenerator Generator;
-		TMap<FIntVector, TArray<FVoxelData>> Chunks;
-
-		FCheckChunks(UVoxelChunkManager& InManager, const UVoxelWorldConfiguration& InConfig)
-			: Manager(InManager), Config(InConfig)
-		{
-			Generator.Initialize();
-		}
-
-		~FCheckChunks()
-		{
-			Generator.Shutdown();
-		}
-
-		/**
-		 * A chunk's voxels as the streaming generates them: its own request (GetGenerationRequestForChunk) on the CPU
-		 * generator, the water fill included. Not kept: the caller keeps what it needs (the reader's wet test does).
-		 * @param Chunk The chunk
-		 * @param OutVoxels Its voxels
-		 * @return False when it did not generate
-		 */
-		bool Generate(const FIntVector& Chunk, TArray<FVoxelData>& OutVoxels)
-		{
-			FVoxelNoiseGenerationRequest Request;
-			Manager.GetGenerationRequestForChunk(Chunk, Request);
-			return Generator.GenerateChunkCPU(Request, OutVoxels);
-		}
-
-		/**
-		 * Whether the voxel nearest a world position is solid in its generated chunk (the tunnels' cells included).
-		 * @param Position The world position
-		 * @param bOutSolid Whether that voxel is solid, when the call returns true
-		 * @return False when the chunk did not generate or holds no voxel there: the cell is not checked
-		 */
-		bool TryIsSolidNear(const FVector& Position, bool& bOutSolid)
-		{
-			const FVector G = (Position - Config.WorldOrigin) / Config.VoxelSize;
-			const FIntVector Grid(FMath::RoundToInt32(G.X), FMath::RoundToInt32(G.Y), FMath::RoundToInt32(G.Z));
-			const int32 N = Config.ChunkSize;
-			const FIntVector Chunk(FMath::FloorToInt32(Grid.X / static_cast<double>(N)), FMath::FloorToInt32(Grid.Y / static_cast<double>(N)),
-				FMath::FloorToInt32(Grid.Z / static_cast<double>(N)));
-			TArray<FVoxelData>* Data = Chunks.Find(Chunk);
-			if (!Data)
-			{
-				Data = &Chunks.Add(Chunk);
-				if (!Generate(Chunk, *Data))
-				{
-					// Kept empty: every cell asked in this chunk is unchecked, and the chunk is not generated again
-					Data->Reset();
-				}
-			}
-			const FIntVector Local = Grid - Chunk * N;
-			const int32 Index = Local.X + Local.Y * N + Local.Z * N * N;
-			if (!Data->IsValidIndex(Index))
-			{
-				return false;
-			}
-			bOutSolid = (*Data)[Index].IsSolid();
-			return true;
-		}
-	};
 
 	/**
 	 * The route on one world: the start (a point, or the first passable point of a site's tunnel from its mouth on), the
@@ -231,52 +314,19 @@ namespace VoxelCaveRouteConsole
 		}
 		const double Grid = 100.0 * Options.GridM;
 
-		// The clearance: the pawn's capsule standing on the cell (the cell is the pawn's feet), or with clear= the cube about it
-		const bool bCapsule = !Options.bCube;
-		if (Options.bCube && Options.bCapsuleKeys)
+		// The rule set: the clearance (the pawn's capsule standing on the cell, the cell the pawn's feet, or with clear= the
+		// cube about it), the support (raised to 2 cells from 1), the stand, the fall, the gap and the edge rule; refused by
+		// name where the keys do not make one
+		FRules Rules;
+		if (!MakeRules(Options, TEXT("voxel.World.Caves.Route"), Config.GetName(), Rules))
 		{
-			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.Caves.Route [%s]: clear= selects the cube; radius= and height= are not read"), *Config.GetName());
-		}
-		TArray<FIntVector> Stencil;
-		int32 StencilReach = Options.Clear;
-		// How far under a path cell its stencil's lowest cells lie: the support rule looks under them
-		int32 GroundDepth = Options.Clear;
-		if (bCapsule)
-		{
-			Stencil = FVoxelCaveRoute::CapsuleCells(100.0 * Options.RadiusM, 50.0 * Options.HeightM, Grid);
-			StencilReach = 0;
-			int32 LowestZ = 0;
-			for (const FIntVector& Offset : Stencil)
-			{
-				StencilReach = FMath::Max(StencilReach, FMath::Max3(FMath::Abs(Offset.X), FMath::Abs(Offset.Y), FMath::Abs(Offset.Z)));
-				LowestZ = FMath::Min(LowestZ, Offset.Z);
-			}
-			GroundDepth = -LowestZ;
-		}
-		const FString StencilText = bCapsule ? FString::Printf(TEXT("capsule r=%.2f h=%.2f"), Options.RadiusM, Options.HeightM)
-			: FString::Printf(TEXT("cube %d"), Options.Clear);
-
-		// One support cell allows no climb at all (a step up stays in its column, whose cell under the source's cube is
-		// open): with the rule on the support is at least 2 cells, and support_m in the file is the value used
-		int32 SupportCells = CellsOf(Options.SupportM, Options.GridM);
-		if (SupportCells == 1)
-		{
-			const double AskedM = Options.SupportM;
-			SupportCells = 2;
-			Options.SupportM = SupportCells * Options.GridM;
-			UE_LOG(LogVoxelStreaming, Warning,
-				TEXT("voxel.World.Caves.Route: support=%.2f m is 1 cell at grid %.2f m, which allows no climb; using 2 cells (%.2f m)"),
-				AskedM, Options.GridM, Options.SupportM);
-		}
-		// The capsule's fall counts from the last grounded cell, and only the support rule grounds a cell: without it the
-		// search would count a consecutive run instead, so the capsule refuses support=0
-		if (bCapsule && SupportCells == 0)
-		{
-			UE_LOG(LogVoxelStreaming, Warning,
-				TEXT("voxel.World.Caves.Route [%s]: support=0 with the capsule: fall= counts from the last grounded cell, which needs the support rule. Give support over 0, or clear=<k> for the cube; nothing run"),
-				*Config.GetName());
 			return;
 		}
+		const bool bCapsule = Rules.bCapsule;
+		const int32 StencilReach = Rules.StencilReach;
+		const int32 GroundDepth = Rules.GroundDepth;
+		const FString& StencilText = Rules.StencilText;
+		const int32 SupportCells = Rules.Params.SupportCells;
 
 		// The starts to try, in order: the point, or the site's tube points from the mouth on (with the capsule each on the
 		// tube's floor, then the mouth's axis point and the arrival)
@@ -334,11 +384,13 @@ namespace VoxelCaveRouteConsole
 		}
 
 		// The pieces the reader takes, gathered once over every start's box grown by the farthest cell read from a cell in
-		// the box: the clearance's stencil and the support cells under it, the floor search under a path cell and OpenCube's reach
+		// the box: the clearance's stencil and the support cells under it, the floor search under a path cell, OpenCube's
+		// reach and, with the edge rule, the edge columns and their depth. The search itself reads no floor outside its box:
+		// with the edge rule a cell whose edge columns reach past the box's sides is not stood on
 		const double T0 = FPlatformTime::Seconds();
-		const int32 FallCells = CellsOf(Options.FallM, Options.GridM);
-		const int32 GapCells = FMath::Max(1, CellsOf(Options.GapM, Options.GridM));
-		const int32 PadCells = FMath::Max3(StencilReach + SupportCells, FloorSearchCells, CubeReachCells) + 2;
+		const int32 FallCells = Rules.Params.MaxFallCells;
+		const int32 GapCells = Rules.Params.MaxGapCells;
+		const int32 PadCells = FMath::Max(FMath::Max3(StencilReach + SupportCells, FloorSearchCells, CubeReachCells), Rules.EdgeReachCells) + 2;
 		const double Pad = Grid * PadCells + 2.0 * Config.VoxelSize;
 		FBox Box(ForceInit);
 		for (const FVector& Start : Starts)
@@ -346,39 +398,18 @@ namespace VoxelCaveRouteConsole
 			Box += FBox(Start - FVector(100.0 * Options.HalfM + Pad, 100.0 * Options.HalfM + Pad, 100.0 * Options.DownM + Pad),
 				Start + FVector(100.0 * Options.HalfM + Pad, 100.0 * Options.HalfM + Pad, 100.0 * Options.UpM + Pad));
 		}
-		Manager.EnsureCaveEntranceCells(Box);
-		FReader Reader(*WorldMode);
-		Reader.Noise = Config.GetNoiseParams();
-		Reader.VoxelSize = Config.VoxelSize;
-		Reader.bEnableBiomes = Config.bEnableBiomes;
-		Reader.Caves = Config.bEnableCaves ? Config.CaveConfiguration.Get() : nullptr;
-		Reader.Entrances = Manager.GetCaveEntrances();
-		Manager.GatherConditioning(FBox2D(FVector2D(Box.Min), FVector2D(Box.Max)), EVoxelConditioningGather::Complete, Reader.Conditioning);
-		Reader.Water = Manager.GatherWaterLevelsForChunkReader(Box);
-		Reader.Origin = Config.WorldOrigin;
-		Reader.Grid = Grid;
-		Reader.FloorZ = WorldMode->GetUndergroundDepth() > 0.0 ? WorldMode->GetFloorZ() : -TNumericLimits<double>::Max();
-		Reader.WetRule = Options.WetRule;
-		// The wet test reads the chunks as the streaming generates them (the water fill and the pull's rule: FReader::WetOf)
 		FCheckChunks WetGenerator(Manager, Config);
-		Reader.ChunkSize = Config.ChunkSize;
-		Reader.GenerateChunk = [&WetGenerator](const FIntVector& Chunk, TArray<FVoxelData>& OutVoxels) { return WetGenerator.Generate(Chunk, OutVoxels); };
+		FReader Reader(*WorldMode);
+		GatherReader(Manager, *WorldMode, Box, Grid, Options.WetRule, WetGenerator, Reader);
 		const double GatherSeconds = FPlatformTime::Seconds() - T0;
 
 		// The search: with the capsule from the starts in turn until one leaves its start by 2 m; with clear= from each
 		// start in turn until one is passable
-		FVoxelCaveRouteParams Params;
-		Params.Clearance = Options.Clear;
-		Params.ClearanceCells = Stencil;
-		Params.bFallSinceGrounded = bCapsule;
+		FVoxelCaveRouteParams Params = Rules.Params;
 		const int32 HalfCells = FMath::CeilToInt32(Options.HalfM / Options.GridM);
 		Params.BoxMin = FIntVector(-HalfCells, -HalfCells, -FMath::CeilToInt32(Options.DownM / Options.GridM));
 		Params.BoxMax = FIntVector(HalfCells, HalfCells, FMath::CeilToInt32(Options.UpM / Options.GridM));
 		Params.MaxNodes = Options.Max;
-		Params.MaxRiseCells = CellsOf(Options.RiseM, Options.GridM);
-		Params.SupportCells = SupportCells;
-		Params.MaxFallCells = FallCells;
-		Params.MaxGapCells = GapCells;
 		const double T1 = FPlatformTime::Seconds();
 		FVoxelCaveRouteResult Result;
 		FIntVector StartCell = FIntVector::ZeroValue;
@@ -552,10 +583,14 @@ namespace VoxelCaveRouteConsole
 			StartsJson += FString::Printf(TEXT("%s%s"), StartsJson.IsEmpty() ? TEXT("") : TEXT(", "), *JsonVector(Start));
 		}
 		const double PathM = N > 0 ? (N - 1) * Options.GridM : 0.0;
+		// The stand that applies (the support when stand= is 0) and the margin of the edge rule (null without it)
+		const double StandUsedM = Rules.Params.StandCells > 0 ? Options.StandM : Options.SupportM;
+		const FString MarginText = Rules.Params.EdgeColumns.Num() > 0 ? FString::Printf(TEXT("%.2f"), Options.MarginM) : FString(TEXT("null"));
 		const FString Json = FString::Printf(
 			TEXT("{\n \"world\": \"%s\", \"tag\": \"%s\", \"world_origin\": %s, \"voxel_size\": %.1f, \"floor_z\": %s,\n")
 			TEXT(" \"params\": {\"grid\": %.3f, \"clear\": %d, \"half\": %.1f, \"down\": %.1f, \"up\": %.1f, \"max\": %d, \"rise\": %.2f, \"rise_cells\": %d, \"dry\": %d, \"target\": %.1f, \"check\": %d, \"radius\": %.2f, \"height\": %.2f},\n")
 			TEXT(" \"support_m\": %.2f, \"support_cells\": %d, \"fall_m\": %.2f, \"fall_cells\": %d, \"gap_m\": %.2f, \"gap_cells\": %d,\n")
+			TEXT(" \"hold\": %d, \"stand_m\": %.2f, \"stand_cells\": %d, \"margin_m\": %s, \"edge_columns\": %d, \"edge_depth_cells\": %d, \"exposed_path_cells\": %d,\n")
 			TEXT(" \"asked\": %s,\n%s")
 			TEXT(" \"stencil\": \"%s\", \"fall_since_grounded\": %d, \"wet_rule\": \"cell\", \"wet_chunks\": %d,\n")
 			TEXT(" \"wet_unresolved_path_cells\": %d, \"wet_unresolved_cells_asked\": %d, \"wet_unresolved_floods\": %d, \"wet_ungenerated_asks\": %d,\n")
@@ -569,6 +604,7 @@ namespace VoxelCaveRouteConsole
 			Reader.FloorZ > -1.0e300 ? *FString::Printf(TEXT("%.1f"), Reader.FloorZ) : TEXT("null"),
 			Options.GridM, Options.Clear, Options.HalfM, Options.DownM, Options.UpM, Options.Max, Options.RiseM, Params.MaxRiseCells, static_cast<int32>(Options.WetRule),
 			Options.TargetM, Options.Check, Options.RadiusM, Options.HeightM, Options.SupportM, SupportCells, Options.FallM, FallCells, Options.GapM, GapCells,
+			Options.bHold ? 1 : 0, StandUsedM, Rules.StandUsedCells, *MarginText, Rules.Params.EdgeColumns.Num(), Rules.Params.EdgeDepthCells, Result.ExposedPathCells,
 			*JsonVector(Options.bMouth ? FVector(Options.MouthPoint, 0.0) : Point), *SiteJson,
 			*StencilText, Params.bFallSinceGrounded ? 1 : 0, Reader.WetChunks.Num(),
 			UnresolvedPathCells, Reader.WetUnresolvedVoxels.Num(), Reader.WetUnresolvedFloods, Reader.WetUngeneratedAsks,
@@ -595,13 +631,14 @@ namespace VoxelCaveRouteConsole
 		const FVector StartAt = Reader.PositionOf(StartCell + Result.Start);
 		const FVector DeepestAt = Reader.PositionOf(StartCell + Result.Deepest);
 		UE_LOG(LogVoxelStreaming, Log,
-			TEXT("voxel.World.Caves.Route [%s] %s: grid %.2f m stencil %s dry %d rise %d cells support %d cells fall %d cells gap %d cells target %.0f m; start found %d%s at (%.0f, %.0f, %.0f) %.1f m deep; ")
-			TEXT("goal reached %d, capped %d, %d nodes, %d reached, %d grounded; deepest (%.0f, %.0f, %.0f) %.1f m deep; path %.1f m (%d cells), longest_fall_m %.2f, narrowest cube %d at cell %d %.1f m deep; ")
+			TEXT("voxel.World.Caves.Route [%s] %s: grid %.2f m stencil %s dry %d rise %d cells support %d cells fall %d cells gap %d cells hold %d stand_m %.2f margin_m %s target %.0f m; start found %d%s at (%.0f, %.0f, %.0f) %.1f m deep; ")
+			TEXT("goal reached %d, capped %d, %d nodes, %d reached, %d grounded, exposed_path_cells %d; deepest (%.0f, %.0f, %.0f) %.1f m deep; path %.1f m (%d cells), longest_fall_m %.2f, narrowest cube %d at cell %d %.1f m deep; ")
 			TEXT("checked %d, check_unchecked %d, %d differing; unresolved_open=%d unresolved_asked=%d; %.2f s (gather %.2f s, check %.2f s) -> %s"),
-			*Config.GetName(), *Options.Tag, Options.GridM, *StencilText, static_cast<int32>(Options.WetRule), Params.MaxRiseCells, SupportCells, FallCells, GapCells, Options.TargetM, Result.bStartFound ? 1 : 0,
+			*Config.GetName(), *Options.Tag, Options.GridM, *StencilText, static_cast<int32>(Options.WetRule), Params.MaxRiseCells, SupportCells, FallCells, GapCells,
+			Options.bHold ? 1 : 0, StandUsedM, *MarginText, Options.TargetM, Result.bStartFound ? 1 : 0,
 			bSite ? *FString::Printf(TEXT(" (start %d of %d)"), StartIndex, Starts.Num()) : TEXT(""),
 			StartAt.X, StartAt.Y, StartAt.Z, Result.bStartFound ? Reader.DepthOf(StartCell + Result.Start) : 0.0,
-			Result.bGoalReached ? 1 : 0, Result.bCapped ? 1 : 0, Result.NodesPopped, Result.Reached, Result.Grounded,
+			Result.bGoalReached ? 1 : 0, Result.bCapped ? 1 : 0, Result.NodesPopped, Result.Reached, Result.Grounded, Result.ExposedPathCells,
 			DeepestAt.X, DeepestAt.Y, DeepestAt.Z, Result.bStartFound ? Reader.DepthOf(StartCell + Result.Deepest) : 0.0,
 			PathM, N, Result.LongestFallCells * Options.GridM, Narrowest != INDEX_NONE ? Cubes[Narrowest] : -1, Narrowest, Narrowest != INDEX_NONE ? Reader.DepthOf(StartCell + Result.Path[Narrowest]) : 0.0,
 			Checked, Unchecked, Differing, UnresolvedOpen, UnresolvedAsked, Seconds, GatherSeconds, CheckSeconds, *Path);
@@ -623,11 +660,12 @@ namespace VoxelCaveRouteConsole
 
 // Console: voxel.World.Caves.Route <x> <y> <z> | pawn | mouth=<x>,<y> [grid=0.25] [radius=0.34] [height=1.76] [clear=<k>] [half=300]
 // [down=250] [up=50] [max=4000000] [rise=0] [support=1.5] [fall=0] [gap=1.5] [dry=1 (0|1|2)] [target=0] [check=0] [tag=route]
+// [hold=0|1] [stand=<m>] [margin=<m>]
 static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("voxel.World.Caves.Route"),
 	TEXT("A route through the generated air under the ground of every play world that is a plane or an island meshed smooth with caves on: ")
 	TEXT("voxel.World.Caves.Route <x> <y> <z> | pawn | mouth=<x>,<y> [grid=0.25] [radius=0.34] [height=1.76] [clear=<k>] [half=300] [down=250] [up=50] [max=4000000] [rise=0] ")
-	TEXT("[support=1.5] [fall=0] [gap=1.5] [dry=1 (0|1|2)] [target=0] [check=0] [tag=route]. ")
+	TEXT("[support=1.5] [fall=0] [gap=1.5] [dry=1 (0|1|2)] [target=0] [check=0] [tag=route] [hold=0|1] [stand=<m>] [margin=<m>]. ")
 	TEXT("The clearance: the pawn's capsule by default, radius=<m> and height=<m> (its full height), the cells whose centres lie in it standing on a cell's bottom face: ")
 	TEXT("a path cell is the pawn's feet cell. clear=<k> selects instead the cube of k cells each way about a cell (a path cell its centre), every key then as before the capsule. ")
 	TEXT("Changed meanings: grid is 0.25 by default (was 0.75); with the capsule fall=<m> limits the fall since the last grounded cell (level steps over air between ")
@@ -662,7 +700,16 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("asked whose water was not shown, each once, counted as the search ends, before the path's reporting asks more: closed under dry=1, opened under dry=2; ")
 	TEXT("0 under dry=0, which reads none). The file lists those cells in unresolved_cells (each cell's centre, [x, y, z] uu, sorted by the lattice's X, then Y, ")
 	TEXT("then Z; at most 4000, unresolved_cells_truncated true when cut; empty under dry=0), and each path cell's unresolved is 1 where it is one of them. ")
-	TEXT("dry= takes exactly 0, 1 or 2."),
+	TEXT("dry= takes exactly 0, 1 or 2. ")
+	TEXT("hold=1 is the hold rule set, which models the pawn (D254): support=1.25, stand=0.5, gap=0.5 and margin=0.34 where the line gives none. ")
+	TEXT("stand=<m> (default 0: the support): a cell is stood on when a floor lies within that far under it, and a level step, the gap's and the fall's ")
+	TEXT("counts and the route's end take a cell stood on where they took a grounded one; a step up still needs a floor within the support. stand over ")
+	TEXT("support is refused and nothing runs. margin=<m> turns on the edge rule: a cell is stood on only when every column within the capsule's radius ")
+	TEXT("plus the margin holds a floor from the cell's height down the stand's cells plus the fall's; with fall=0 (no limit) there is no edge rule, with ")
+	TEXT("a Warning. The search reads no floor outside its box, so with the edge rule a cell whose columns reach past the box's sides is not stood on. ")
+	TEXT("hold=1 or margin= with clear= is refused and nothing runs (they model the capsule). hold= takes exactly 0 or 1. The line and the file give ")
+	TEXT("hold, stand_m (the stand that applies), margin_m (null without the edge rule) and exposed_path_cells (path cells with a floor within the ")
+	TEXT("stand that the edge rule kept from being stood on); the file also stand_cells, edge_columns and edge_depth_cells."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);
@@ -681,7 +728,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 				if (!VoxelCaveRouteConsole::ApplyKey(Key.ToLower(), Value, Options))
 				{
 					UE_LOG(LogVoxelStreaming, Warning,
-						TEXT("voxel.World.Caves.Route: the key %s=%s is not known (grid, clear, radius, height, half, down, up, max, rise, support, fall, gap, dry=0|1|2, target, check, tag, mouth=<x>,<y>); nothing run"),
+						TEXT("voxel.World.Caves.Route: the key %s=%s is not known (grid, clear, radius, height, half, down, up, max, rise, support, fall, gap, dry=0|1|2, target, check, tag, mouth=<x>,<y>, hold=0|1, stand, margin); nothing run"),
 						*Key, *Value);
 					return;
 				}
@@ -691,6 +738,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 				Positional.Add(Arg);
 			}
 		}
+		VoxelCaveRouteConsole::ApplyHold(Options);
 		FVector Point = FVector::ZeroVector;
 		if (!Options.bMouth)
 		{
