@@ -771,7 +771,7 @@ TArray<FIntVector> FVoxelCaveRoute::CapsuleCells(double RadiusUU, double HalfHei
 	return Cells;
 }
 
-TArray<FIntVector> FVoxelCaveRoute::CapsuleCellsTouched(double RadiusUU, double HalfHeightUU, double GridUU)
+TArray<FIntVector> FVoxelCaveRoute::CapsuleCellsTouched(double RadiusUU, double HalfHeightUU, double GridUU, double StepHeightUU)
 {
 	TArray<FIntVector> Cells;
 	Cells.Add(FIntVector::ZeroValue);
@@ -803,6 +803,16 @@ TArray<FIntVector> FVoxelCaveRoute::CapsuleCellsTouched(double RadiusUU, double 
 				const double DX = FMath::Max(0.0, FMath::Abs(X) * GridUU - Half);
 				if ((X != 0 || Y != 0 || Z != 0) && DX * DX + DY * DY + DZ * DZ < Radius * Radius)
 				{
+					// A cell the touch adds (its centre outside the capsule, as CapsuleCells reads it) whose cube's top face lies
+					// at or under the step height over the feet: a lip the pawn steps over, left out
+					const FVector3d Centre(X * GridUU, Y * GridUU, Z * GridUU);
+					const FVector3d OnAxis(0.0, 0.0, FMath::Clamp(Centre.Z, LowZ, HighZ));
+					const bool bCentreHeld = FVector3d::DistSquared(Centre, OnAxis) <= Radius * Radius;
+					const double TopOverFeet = (Z + 1) * GridUU;
+					if (!bCentreHeld && StepHeightUU > 0.0 && TopOverFeet <= StepHeightUU + 1.0e-6)
+					{
+						continue;
+					}
 					Cells.Add(FIntVector(X, Y, Z));
 				}
 			}

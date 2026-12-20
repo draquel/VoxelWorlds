@@ -89,6 +89,13 @@
 //   (sampled); a shaft whose centre and axis columns are open and one diagonal column rock is gone down with CapsuleCells
 //   and not with CapsuleCellsTouched (with every column open, with both); a passage 7 cells high (175 uu, under the
 //   capsule's 176) passes with CapsuleCells and not with CapsuleCellsTouched, one 8 cells high (200 uu) with both.
+// - Caves.Route.Hold.StepCells: CapsuleCellsTouched with the pawn's step height of 50 is the touched cells less exactly
+//   the diagonal cells at Z 0 and 1 (56 cells), every cell of CapsuleCells kept, the same lowest layer; a step of 0 or 10
+//   leaves out nothing, one of 25 only Z 0 of the diagonals.
+// - Caves.Route.Hold.StepLip: a bend three cells wide whose outer corner holds a lip of 25 or 50 uu: passed with the
+//   step-50 stencil (and CapsuleCells), not with the step-0 one.
+// - Caves.Route.Hold.StepWall: rock at Z 2 on that corner, and the measured place (a shaft whose diagonal column holds
+//   rock two cells high): refused with the step-50 stencil as with the step-0 one; CapsuleCells goes down the shaft.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRouteTests
@@ -1832,6 +1839,159 @@ bool FVoxelCaveRouteHoldStencilTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("7 cells high (175 uu): CapsuleCellsTouched does not"), Passes(7, Touched));
 	TestTrue(TEXT("8 cells high (200 uu): CapsuleCells passes"), Passes(8, Centres));
 	TestTrue(TEXT("8 cells high (200 uu): CapsuleCellsTouched passes"), Passes(8, Touched));
+	return true;
+}
+
+namespace VoxelCaveRouteTests
+{
+	/** The pawn's step height, uu: the hold rule set's stencil leaves out the touched cells at or under it */
+	constexpr double PawnStep = 50.0;
+
+	/** @return The search's parameters with a stencil, on the open fields of the step tests: the support rule at 6 cells */
+	FVoxelCaveRouteParams StepParams(const TArray<FIntVector>& Stencil)
+	{
+		FVoxelCaveRouteParams Params = SmallParams(0);
+		Params.ClearanceCells = Stencil;
+		Params.SupportCells = 6;
+		return Params;
+	}
+
+	/**
+	 * An L-shaped corridor three cells wide over a rock floor (the cells at Z 0 stand on it), 8 cells high (Z 0 to 7, what
+	 * the touched stencil needs, so no cell one up is passable): along +X at Y -1 to 1 from X -2 to 11, then along +Y at X 9
+	 * to 11 to Y 30. The capsule passes the bend only on its centre line, so the corner cell (10, 0, 0) is on every way
+	 * through, and the bend's outer corner (11, -1) is its diagonal and no other path cell's stencil cell along the axes
+	 */
+	FRouteField MakeBend()
+	{
+		FRouteField Field;
+		Field.AddBox(FIntVector(-2, -1, 0), FIntVector(11, 1, 7));
+		Field.AddBox(FIntVector(9, -1, 0), FIntVector(11, 30, 7));
+		return Field;
+	}
+
+	/** @return Whether the search from the start passes a field to a cell at Y 28 or more */
+	bool PassesBend(const FRouteField& Field, const TArray<FIntVector>& Stencil)
+	{
+		return FVoxelCaveRoute::Search(StepParams(Stencil), [&Field](const FIntVector& C) { return Field.Open.Contains(C); },
+			[](const FIntVector& C) { return C.Y >= 28; }).bGoalReached;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldStepCellsTest, "VoxelWorlds.Generation.Caves.Route.Hold.StepCells",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldStepCellsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	constexpr double Grid = 25.0;
+	const TArray<FIntVector> Touched = FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, Grid);
+	const TArray<FIntVector> Stepped = FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, Grid, PawnStep);
+	const TArray<FIntVector> Centres = FVoxelCaveRoute::CapsuleCells(PawnRadius, PawnHalfHeight, Grid);
+
+	// Step 50: the touched cells less exactly the eight diagonal cells at Z 0 and 1, in the same order
+	TArray<FIntVector> Expected;
+	for (const FIntVector& Cell : Touched)
+	{
+		const bool bDiagonal = FMath::Abs(Cell.X) == 1 && FMath::Abs(Cell.Y) == 1;
+		if (!(bDiagonal && (Cell.Z == 0 || Cell.Z == 1)))
+		{
+			Expected.Add(Cell);
+		}
+	}
+	TestEqual(TEXT("step 50: eight cells left out"), Touched.Num() - Expected.Num(), 8);
+	TestEqual(TEXT("step 50: 56 cells"), Stepped.Num(), 56);
+	TestTrue(TEXT("step 50: the touched cells less the diagonals at Z 0 and 1, in order"), Stepped == Expected);
+	int32 Missing = 0;
+	for (const FIntVector& Cell : Centres)
+	{
+		Missing += Stepped.Contains(Cell) ? 0 : 1;
+	}
+	TestEqual(TEXT("step 50: every cell of CapsuleCells stays"), Missing, 0);
+	TestEqual(TEXT("step 50: the same lowest layer"), LowestZ(Stepped), LowestZ(Centres));
+	TestTrue(TEXT("step 50: (0,0,0) first"), Stepped.Num() > 0 && Stepped[0] == FIntVector::ZeroValue);
+
+	// A step of 0 or under one cell leaves out nothing; one of a cell leaves out only Z 0 of the diagonals
+	TestTrue(TEXT("step 0: every touched cell"), FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, Grid, 0.0) == Touched);
+	TestTrue(TEXT("step 10: every touched cell"), FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, Grid, 10.0) == Touched);
+	const TArray<FIntVector> OneCell = FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, Grid, 25.0);
+	TArray<FIntVector> ExpectedOne;
+	for (const FIntVector& Cell : Touched)
+	{
+		if (!(FMath::Abs(Cell.X) == 1 && FMath::Abs(Cell.Y) == 1 && Cell.Z == 0))
+		{
+			ExpectedOne.Add(Cell);
+		}
+	}
+	TestEqual(TEXT("step 25: 60 cells"), OneCell.Num(), 60);
+	TestTrue(TEXT("step 25: the touched cells less the diagonals at Z 0"), OneCell == ExpectedOne);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldStepLipTest, "VoxelWorlds.Generation.Caves.Route.Hold.StepLip",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldStepLipTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	const TArray<FIntVector> Stepped = FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, 25.0, PawnStep);
+	const TArray<FIntVector> Touched = FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, 25.0);
+	const TArray<FIntVector> Centres = FVoxelCaveRoute::CapsuleCells(PawnRadius, PawnHalfHeight, 25.0);
+
+	TestTrue(TEXT("the open bend: the step-0 stencil passes"), PassesBend(MakeBend(), Touched));
+
+	// A lip of one cell (25 uu) on the bend's outer corner, the corner cell's diagonal at Z 0
+	FRouteField Lip = MakeBend();
+	Lip.Open.Remove(FIntVector(11, -1, 0));
+	TestTrue(TEXT("a lip of 25 uu: CapsuleCells passes"), PassesBend(Lip, Centres));
+	TestTrue(TEXT("a lip of 25 uu: the step-50 stencil passes"), PassesBend(Lip, Stepped));
+	TestFalse(TEXT("a lip of 25 uu: the step-0 stencil does not"), PassesBend(Lip, Touched));
+
+	// A lip of two cells (50 uu, the step height), Z 0 and 1
+	FRouteField Lip2 = MakeBend();
+	Lip2.Open.Remove(FIntVector(11, -1, 0));
+	Lip2.Open.Remove(FIntVector(11, -1, 1));
+	TestTrue(TEXT("a lip of 50 uu: the step-50 stencil passes"), PassesBend(Lip2, Stepped));
+	TestFalse(TEXT("a lip of 50 uu: the step-0 stencil does not"), PassesBend(Lip2, Touched));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldStepWallTest, "VoxelWorlds.Generation.Caves.Route.Hold.StepWall",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldStepWallTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	const TArray<FIntVector> Stepped = FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, 25.0, PawnStep);
+	const TArray<FIntVector> Touched = FVoxelCaveRoute::CapsuleCellsTouched(PawnRadius, PawnHalfHeight, 25.0);
+
+	// Rock just over the step height on the bend's outer corner: the corner cell's diagonal at Z 2 (50 to 75 uu up)
+	FRouteField Wall = MakeBend();
+	Wall.Open.Remove(FIntVector(11, -1, 2));
+	TestFalse(TEXT("rock at Z 2: the step-50 stencil refuses"), PassesBend(Wall, Stepped));
+	TestFalse(TEXT("rock at Z 2: the step-0 stencil refuses"), PassesBend(Wall, Touched));
+
+	// The measured place (relief mouth 53, G456): a shaft three cells across between two rooms, open in its centre and
+	// axis columns, rock in one diagonal column at two cells; every cell going down the shaft sees it at offsets 5 and 6
+	// from some cell, over the step height
+	auto Shaft = []()
+	{
+		FRouteField Field;
+		Field.AddBox(FIntVector(-6, -6, 0), FIntVector(6, 6, 9));
+		Field.AddBox(FIntVector(-1, -1, -20), FIntVector(1, 1, -1));
+		Field.AddBox(FIntVector(-6, -6, -30), FIntVector(6, 6, -21));
+		Field.RemoveBox(FIntVector(-1, -1, -12), FIntVector(-1, -1, -11));
+		return Field;
+	};
+	const FRouteField Measured = Shaft();
+	auto GoesDown = [&Measured](const TArray<FIntVector>& Stencil)
+	{
+		return FVoxelCaveRoute::Search(StepParams(Stencil), [&Measured](const FIntVector& C) { return Measured.Open.Contains(C); },
+			[](const FIntVector& C) { return C.Z <= -28; }).bGoalReached;
+	};
+	TestTrue(TEXT("the measured place: CapsuleCells goes down"), GoesDown(FVoxelCaveRoute::CapsuleCells(PawnRadius, PawnHalfHeight, 25.0)));
+	TestFalse(TEXT("the measured place: the step-50 stencil refuses"), GoesDown(Stepped));
+	TestFalse(TEXT("the measured place: the step-0 stencil refuses"), GoesDown(Touched));
 	return true;
 }
 

@@ -29,6 +29,55 @@ namespace VoxelCaveRouteConsole
 	constexpr double HoldGapM = 0.5;
 	/** The hold rule set's margin past the capsule's radius, m: the edge columns lie within the radius and this */
 	constexpr double HoldMarginM = 0.34;
+	/**
+	 * The hold rule set's step height, m: the pawn's own (50 uu). The touched stencil leaves out the cells the touch adds
+	 * whose cubes lie at or under it (FVoxelCaveRoute::CapsuleCellsTouched): the pawn steps over such a lip. The overhang
+	 * survey in the generation module cannot include this private header (the generation module is under the streaming
+	 * one), so it states the same value as FVoxelOverhangParams::HoldStepHeight, and voxel.World.Relief.Overhangs sets that
+	 * from this constant
+	 */
+	constexpr double HoldStepM = 0.5;
+
+	/**
+	 * Which capsule stencil a run searches with and how its files and lines say it: the one place the route console,
+	 * voxel.World.Caves.RouteCheck and the overhang console decide it (G456)
+	 */
+	struct FStencilChoice
+	{
+		/** Every cell the capsule touches (the hold rule set), else the cells whose centres it holds (CapsuleCells) */
+		bool bTouched = false;
+		/** With bTouched, the step height at or under which the touched cells are left out, m; 0: none (a hold file from before the step) */
+		double StepM = 0.0;
+
+		/**
+		 * @param RadiusUU The capsule's radius
+		 * @param HalfHeightUU Its half height
+		 * @param GridUU The cell's side
+		 * @return The stencil: CapsuleCellsTouched with the step, or CapsuleCells
+		 */
+		TArray<FIntVector> Build(double RadiusUU, double HalfHeightUU, double GridUU) const;
+
+		/**
+		 * @return The keys the files write after the stencil's text, each followed by a comma: none for the centres (a
+		 *         reference file as before), "stencil_cells": "touched" for the touched stencil, and "stencil_step_m" after
+		 *         it when the step is over 0
+		 */
+		FString JsonKeys() const;
+
+		/** @return The line's words, each after a space: none for the centres, stencil_cells=touched, and stencil_step_m=<m> with a step */
+		FString LineText() const;
+
+		/** @return Whether two choices give the same stencil */
+		bool operator==(const FStencilChoice& Other) const { return bTouched == Other.bTouched && (!bTouched || FMath::IsNearlyEqual(StepM, Other.StepM, 1.0e-4)); }
+	};
+
+	/**
+	 * @param bHold The hold rule set
+	 * @param StepM The step height, m; under 0: the hold rule set's own, HoldStepM
+	 * @return The stencil a run searches with: with bHold every cell the capsule touches less those at or under the step,
+	 *         else the cells whose centres it holds
+	 */
+	FStencilChoice ChooseStencil(bool bHold, double StepM = -1.0);
 
 	/** A run's options, in the units the keys take (metres, cells, counts) */
 	struct FOptions
@@ -88,6 +137,11 @@ namespace VoxelCaveRouteConsole
 		bool bStandGiven = false;
 		bool bGapGiven = false;
 		bool bMarginGiven = false;
+		/**
+		 * The hold stencil's step height, m; under 0: HoldStepM. voxel.World.Caves.RouteCheck sets it from a hold file it
+		 * checks by the file's own rules (0 for a file written before the step), so the stencil is the one the file used
+		 */
+		double StencilStepM = -1.0;
 	};
 
 	/**
@@ -132,11 +186,11 @@ namespace VoxelCaveRouteConsole
 		/** "capsule r=<m> h=<m>" or "cube <k>" */
 		FString StencilText;
 		/**
-		 * Which of the capsule's cells the stencil holds: "touched" (every cell the capsule touches, CapsuleCellsTouched: the
-		 * hold rule set, G456) or "centres" (the cells whose centres it holds, CapsuleCells; and the cube's). Written beside
-		 * the stencil as stencil_cells; the stencil's own text is as before, which the walker reads
+		 * Which of the capsule's cells the stencil holds (ChooseStencil): the touched cells and the step (the hold rule set,
+		 * G456), or the centres (and the cube's). Written beside the stencil as stencil_cells and stencil_step_m; the
+		 * stencil's own text is as before, which the walker reads
 		 */
-		FString StencilCellsText;
+		FStencilChoice Stencil;
 		/** The cells under a cell a floor must lie within for it to be stood on: StandCells, else SupportCells */
 		int32 StandUsedCells = 0;
 		/** The edge columns' reach past a cell (the larger of their side and their depth), cells; 0 without the edge rule */

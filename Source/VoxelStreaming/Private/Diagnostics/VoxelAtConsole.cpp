@@ -6,7 +6,9 @@
 //
 // voxel.World.CollisionAt: at one point, what the pawn's collision holds (a line trace on the pawn capsule's channel)
 // against what the voxel readers read in the same column (the resident chunk's voxels, the chunk generated again, the
-// route's open rule at its lattice), with the chunk's level of detail and collision state (G456). Changes nothing.
+// route's open rule at its lattice), with the chunk's level of detail and collision state (G456).
+// It reads the world only: it fills the cave entrance cells the generation requests read and counts those generation
+// requests; no voxel, mesh or collision changes.
 
 #include "VoxelChunkManager.h"
 #include "VoxelCollisionManager.h"
@@ -287,7 +289,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelWorldCollisionAtCmd(
 	TEXT("chunk's floor, the route's floor at 0.25 m with dry=2, the hit's chunk); with a pawn, a line [CollisionAt.Sweep] (its capsule swept down the span: ")
 	TEXT("where its feet come to rest, the impact and how far from the point it lies); a line [CollisionAt.Route] (the route's cells, top down); and each voxel ")
 	TEXT("of the column as voxel.World.VoxelAt lists it with gen_density=, the voxel generated again. The resident and generated columns are the nearest ")
-	TEXT("column of the voxel lattice (75 uu), up to 37 uu off the point in X and Y, so diff_uu on a slope holds the slope over that offset. Changes nothing."),
+	TEXT("column of the voxel lattice (75 uu), up to 37 uu off the point in X and Y, so diff_uu on a slope holds the slope over that offset. It fills the cave entrance cells the generation requests ")
+	TEXT("read and counts those generation requests; no voxel, mesh or collision changes."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);

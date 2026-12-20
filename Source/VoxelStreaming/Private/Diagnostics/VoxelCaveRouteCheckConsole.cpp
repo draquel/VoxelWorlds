@@ -271,6 +271,18 @@ namespace VoxelCaveRouteCheckConsole
 			}
 		}
 		VoxelCaveRouteConsole::ApplyHold(Options);
+		// The stencil the file was searched with: stencil_cells "touched" (with stencil_step_m from the step on; without it a
+		// hold file from before the step, step 0), else the centres. Checked by the file's own rules (no hold key), the
+		// stencil is rebuilt as the file used it; with a hold key, the hold's own (G456)
+		FString FileStencilCells;
+		Root->TryGetStringField(TEXT("stencil_cells"), FileStencilCells);
+		double FileStepM = 0.0;
+		Root->TryGetNumberField(TEXT("stencil_step_m"), FileStepM);
+		const VoxelCaveRouteConsole::FStencilChoice FileStencil = VoxelCaveRouteConsole::ChooseStencil(FileStencilCells == TEXT("touched"), FMath::Max(0.0, FileStepM));
+		if (!bHoldGiven && FileStencil.bTouched)
+		{
+			Options.StencilStepM = FileStencil.StepM;
+		}
 		if (Options.Tag.IsEmpty())
 		{
 			Options.Tag = Options.bHold ? TEXT("hold1") : TEXT("hold0");
@@ -280,22 +292,19 @@ namespace VoxelCaveRouteCheckConsole
 		{
 			return;
 		}
-		// The stencil follows the hold the check runs under (touched with hold on, G456); a file written under another (a hold
-		// file from before the touched stencil, which has no stencil_cells key) is named, and checked with the hold's
-		FString FileStencilCells;
-		Root->TryGetStringField(TEXT("stencil_cells"), FileStencilCells);
-		if (FileStencilCells.IsEmpty())
+		// A file searched with another stencil than the check's (a hold file from before the touched stencil or the step,
+		// checked with hold=1) is named, and checked with the check's
+		auto Describe = [](const VoxelCaveRouteConsole::FStencilChoice& Choice)
 		{
-			FileStencilCells = TEXT("centres");
-		}
-		if (FileStencilCells != Rules.StencilCellsText)
+			return Choice.bTouched ? FString::Printf(TEXT("touched cells, step %.2f m"), Choice.StepM) : FString(TEXT("centres"));
+		};
+		if (!(FileStencil == Rules.Stencil))
 		{
-			UE_LOG(LogVoxelStreaming, Log, TEXT("%s [%s]: the file's path was searched with the stencil's %s cells; checked with its %s cells (hold=%d)"),
-				Command, *WorldName, *FileStencilCells, *Rules.StencilCellsText, Options.bHold ? 1 : 0);
+			UE_LOG(LogVoxelStreaming, Log, TEXT("%s [%s]: the file's path was searched with the stencil's %s; checked with its %s (hold=%d)"),
+				Command, *WorldName, *Describe(FileStencil), *Describe(Rules.Stencil), Options.bHold ? 1 : 0);
 		}
 		// Written only for the touched stencil, so a check under the reference line is as before
-		const bool bTouched = Rules.StencilCellsText == TEXT("touched");
-		const FString StencilCellsJson = bTouched ? FString(TEXT(" \"stencil_cells\": \"touched\",")) : FString();
+		const FString StencilCellsJson = Rules.Stencil.JsonKeys();
 		const double Grid = 100.0 * Options.GridM;
 
 		// The path: every cell's position, each a cell's centre. The file must hold every path cell
@@ -342,18 +351,31 @@ namespace VoxelCaveRouteCheckConsole
 		{
 			if (Key.Key == TEXT("from"))
 			{
-				if (!Key.Value.IsNumeric() || Key.Value.Contains(TEXT(".")) || Key.Value.Contains(TEXT("-")))
+				// Digits only, parsed to 64 bits: a sign, a fraction or a value past the path's cells is refused by name
+				const FString Digits = Key.Value.StartsWith(TEXT("-")) ? Key.Value.RightChop(1) : Key.Value;
+				bool bDigits = Digits.Len() > 0 && Digits.Len() <= 18;
+				for (const TCHAR C : Digits)
+				{
+					bDigits = bDigits && FChar::IsDigit(C);
+				}
+				if (!bDigits)
 				{
 					Refuse(FString::Printf(TEXT("from=%s is not a path index"), *Key.Value));
 					return;
 				}
-				From = FCString::Atoi(*Key.Value);
+				const int64 Value = FCString::Atoi64(*Key.Value);
+				if (Value < 0)
+				{
+					Refuse(FString::Printf(TEXT("from=%s is negative"), *Key.Value));
+					return;
+				}
+				if (Value >= Positions.Num())
+				{
+					Refuse(FString::Printf(TEXT("from=%s is outside the path's %d cells"), *Key.Value, Positions.Num()));
+					return;
+				}
+				From = static_cast<int32>(Value);
 			}
-		}
-		if (From >= Positions.Num())
-		{
-			Refuse(FString::Printf(TEXT("from=%d is outside the path's %d cells"), From, Positions.Num()));
-			return;
 		}
 		VoxelCaveRouteConsole::FCheckChunks WetGenerator(Manager, Config);
 		VoxelCaveRouteConsole::FReader Reader(*WorldMode);
@@ -536,7 +558,7 @@ namespace VoxelCaveRouteCheckConsole
 		}
 		UE_LOG(LogVoxelStreaming, Log, TEXT("[RouteCheck] file=%s hold=%d break=%s why=%s at=(%.1f, %.1f, %.1f) depth_m=%.2f stood=%d exposed=%d cells=%d%s from=%d%s"),
 			*FPaths::GetCleanFilename(FileName), Options.bHold ? 1 : 0, *BreakText, BreakName(Result.Why), At.X, At.Y, At.Z, DepthM, Result.Stood, Result.Exposed, Path.Num(),
-			bTouched ? TEXT(" stencil_cells=touched") : TEXT(""), From, *DetailLine);
+			*Rules.Stencil.LineText(), From, *DetailLine);
 	}
 }
 
@@ -547,8 +569,10 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCheckCmd(
 	TEXT("The file is a name or a relative path in Saved/Caves: a walk file of voxel.World.Relief.Overhangs (it has a cliff key) or else a route file of ")
 	TEXT("voxel.World.Caves.Route, of the world playing (its configuration's name). The rules: the file's grid, stencil (the capsule's radius and height, ")
 	TEXT("or the cube), support, stand, gap, fall, margin and hold, and a route file's dry; the stencil's cells follow the hold checked under: with hold on every cell the ")
-	TEXT("capsule touches (FVoxelCaveRoute::CapsuleCellsTouched, G456), else the cells whose centres it holds, whatever the file was searched with (its ")
-	TEXT("stencil_cells key, touched or absent; a difference is logged); hold= given takes support, stand, gap and margin to that hold's ")
+	TEXT("capsule touches except the cells the touch adds at or under the step height, a lip the pawn steps over (FVoxelCaveRoute::CapsuleCellsTouched, ")
+	TEXT("G456), else the cells whose centres it holds. Given no hold key, a hold file's stencil is rebuilt as it was searched (stencil_cells \"touched\" ")
+	TEXT("with stencil_step_m, or without it a file from before the step: step 0); given hold=1, the hold rule set's step of 0.5 m whatever the file ")
+	TEXT("was searched with (a difference is logged); hold= given takes support, stand, gap and margin to that hold's ")
 	TEXT("(hold=1 the hold rule set's 1.25, 0.5, 0.5 and 0.34; hold=0 the route's defaults 1.5, the support, 1.5 and no edge rule), and each key given ")
 	TEXT("takes its own value, as voxel.World.Caves.Route takes them (stand over support refused, no edge rule at fall=0). The world is read as the ")
 	TEXT("command that wrote the file read it: a route file by the route's open rule with the file's dry (every closed cell a floor), a walk file by ")
@@ -556,9 +580,11 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCheckCmd(
 	TEXT("is turned back into its cell: a route file's on the lattice of its grid from the world's origin, a walk file's from its foot's top read again ")
 	TEXT("(half a cell over it); a position off a cell's centre, a file whose path does not hold its cells count, a foot off the relief's top or ")
 	TEXT("another world's file is refused by name (a Warning ending \"nothing run\"). FVoxelCaveRoute::CheckPath replays the path (from=<index>, default 0: from that ")
-	TEXT("path cell on, labelled as the search labels a start there; the break's index is the whole path's; a from outside the path is refused), the first cell the ")
+	TEXT("path cell on, labelled as the search labels a start there; the break's index is the whole path's; a from that is negative, not a whole number or ")
+	TEXT("outside the path is refused by name), the first cell the ")
 	TEXT("rules refuse named: logs [RouteCheck] file=<name> hold=<0|1> break=<index|none> why=<none|not_a_step|not_passable|climb|gap|fall|rise|end_not_stood> ")
-	TEXT("at=(x, y, z) depth_m=<m> stood=<cells> exposed=<cells> cells=<n> [stencil_cells=touched] from=<index> [detail] (the detail, for a break: not_passable gives ")
+	TEXT("at=(x, y, z) depth_m=<m> stood=<cells> exposed=<cells> cells=<n> [stencil_cells=touched [stencil_step_m=<m>]] from=<index> [detail] (with from=, stood and exposed count over ")
+	TEXT("the checked part only) (the detail, for a break: not_passable gives ")
 	TEXT("closed_count=<n> closed= (dx,dy,dz)... (the stencil's closed cells, at most 16 listed); any other gives centre_floor=0|1 (a floor within the stand under the ")
 	TEXT("cell's centre column) support_floor=0|1 (within the support) cell_stood=0|1 and cell_stood_no_edge=0|1 (the cell alone stood on, with and without the edge rule) ")
 	TEXT("edge_held=0|1 (the edge rule does not refuse it) wet=dry|wet|unresolved floor_under_cells=<n|none> (the first floor under the stencil, within 80 cells); ")

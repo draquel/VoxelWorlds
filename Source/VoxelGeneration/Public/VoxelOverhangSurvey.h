@@ -32,12 +32,19 @@ struct VOXELGENERATION_API FVoxelOverhangParams
 	/**
 	 * Whether the walk searches with the hold rule set, which models the pawn (D254): support 1.25 m, stand 0.5 m, gap
 	 * 0.5 m, the edge columns within the capsule's radius plus HoldMargin, the edge depth the stand's cells plus the
-	 * fall's, the stencil every cell the capsule touches (FVoxelCaveRoute::CapsuleCellsTouched, G456). False: the
+	 * fall's, the stencil every cell the capsule touches but those the touch adds at or under HoldStepHeight
+	 * (FVoxelCaveRoute::CapsuleCellsTouched, G456). False: the
 	 * reference line's rules, the cells whose centres the capsule holds (MakeWalkParams)
 	 */
 	bool bHold = false;
 	/** With bHold, how far past the capsule's radius the edge rule keeps a cell stood on clear of a drop, uu */
 	double HoldMargin = 34.0;
+	/**
+	 * With bHold, the pawn's step height, uu: the touched stencil leaves out the cells the touch adds at or under it (a lip
+	 * the pawn steps over). The same value as the route consoles' HoldStepM (VoxelCaveRouteRules.h in the streaming module,
+	 * which this module cannot include); voxel.World.Relief.Overhangs sets it from that constant
+	 */
+	double HoldStepHeight = 50.0;
 };
 
 /** One start of a cliff's walks: the cliff's column pair of greatest drop within one start tile */

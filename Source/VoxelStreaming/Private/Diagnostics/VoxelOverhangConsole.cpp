@@ -9,6 +9,7 @@
 #include "VoxelChunkManager.h"
 #include "VoxelStreaming.h"
 #include "Diagnostics/VoxelConsoleHelpers.h"
+#include "Diagnostics/VoxelCaveRouteRules.h"
 #include "Diagnostics/VoxelOverhangField.h"
 #include "IVoxelWorldMode.h"
 #include "VoxelCaveRoute.h"
@@ -209,6 +210,8 @@ namespace VoxelOverhangConsole
 		Params.UnderMin = 100.0 * Options.UnderM;
 		Params.StartTile = StartTile;
 		Params.bHold = Options.bHold;
+		// The route consoles' step height, so the survey's hold stencil and the files' label are theirs
+		Params.HoldStepHeight = 100.0 * VoxelCaveRouteConsole::HoldStepM;
 		const FVoxelCaveRouteParams Route = FVoxelOverhangSurvey::MakeWalkParams(Params);
 		const double T0 = FPlatformTime::Seconds();
 
@@ -375,7 +378,7 @@ namespace VoxelOverhangConsole
 					TEXT(" \"path_m\": %.2f, \"cells\": %d, \"longest_fall_m\": %.2f, \"nodes\": %d, \"reached\": %d, \"wet_cells\": %d, \"on_water_cells\": %d, \"wet_refused\": %d, \"exposed_path_cells\": %d,\n")
 					TEXT(" \"path\": [\n%s\n ]\n}\n"),
 					*WorldName, *Options.Tag, Index, StartIndex, GridM, Route.SupportCells, Route.MaxFallCells, Route.MaxGapCells, Params.bHold ? 1 : 0, StandCells, *MarginText,
-						Route.EdgeDepthCells, *Stencil, Params.bHold ? TEXT(" \"stencil_cells\": \"touched\",") : TEXT(""),
+						Route.EdgeDepthCells, *Stencil, *VoxelCaveRouteConsole::ChooseStencil(Params.bHold, Params.HoldStepHeight / 100.0).JsonKeys(),
 					*JsonVector(Field.PositionOf(Result.Start)), *JsonVector(Walk.Goal), *JsonVector(FVector(FootXY, Start.LowZ)),
 					*JsonVector(FVector(ColumnXY(Start.High), Start.HighZ)), Start.Drop() / 100.0,
 					Walk.LengthM, Walk.Cells, Result.LongestFallCells * GridM, Result.NodesPopped, Result.Reached, WetCells, OnWaterCells, Walk.WetRefused,
@@ -549,7 +552,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelReliefOverhangsCmd(
 	TEXT("every cliff with its box, columns, drop, top and foot in uu, its walk: found, else capped when a start capped, else untried when a start was not tried, else none; the start of its found walk of greatest drop, ")
 	TEXT("and its starts with their walks) and each walk found as Saved/Caves/<configuration>_<tag>_overhang<i>_<s>.json, i the cliff's index and s the start's, ")
 	TEXT("in the shape vox.WalkRoute reads; the survey file and each walk file carry hold, stand_cells, margin_m (null without the edge rule) and edge_depth_cells, ")
-	TEXT("each walk file exposed_path_cells (and with hold=1 stencil_cells \"touched\": the walk searched with every cell the capsule touches, G456). A value out of its range is refused by name. Blocks the game thread for its run."),
+	TEXT("each walk file exposed_path_cells (and with hold=1 stencil_cells \"touched\" and stencil_step_m 0.50: the walk searched with every cell the capsule touches except those the touch adds at or under the pawn's step height, a lip it steps over, G456). A value out of its range is refused by name. Blocks the game thread for its run."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);
