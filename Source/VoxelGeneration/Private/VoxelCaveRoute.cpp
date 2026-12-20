@@ -116,7 +116,11 @@ namespace VoxelCaveRouteSearch
 		return true;
 	}
 
-	/** The cells' answers, each asked once: open, passable at the search's clearance or stencil, grounded */
+	/**
+	 * The cells' answers, each asked once: open, passable at the search's clearance or stencil, near a floor (grounded, the
+	 * support rule's test: what a step up needs) and stood on (what a level step, the gap and fall counts and the end need).
+	 * With StandCells 0 (or equal to SupportCells) and no edge columns the two are one test, the cell grounded
+	 */
 	struct FCells
 	{
 		const FVoxelCaveRouteParams& Params;
@@ -125,9 +129,18 @@ namespace VoxelCaveRouteSearch
 		const TFunction<bool(const FIntVector&)>* IsNoFloor = nullptr;
 		TMap<FIntVector, bool> Open;
 		TMap<FIntVector, bool> Passable;
-		TMap<FIntVector, bool> Grounded;
+		/** Cells with a floor within SupportCells under them */
+		TMap<FIntVector, bool> NearFloor;
+		/** Cells with a floor within the stand depth under them, the edge rule not read */
+		TMap<FIntVector, bool> StandFloor;
+		/** Cells whose edge columns each hold a floor within EdgeDepthCells */
+		TMap<FIntVector, bool> EdgeHeld;
 		/** How far under a cell the support's cells begin: the clearance cube's half side, or the stencil's lowest cells' depth */
 		int32 GroundDepth = 0;
+		/** How far under a cell a floor must lie for it to be stood on: StandCells, or SupportCells when that is 0 */
+		int32 StandDepth = 0;
+		/** Whether stood on is a test of its own; false: stood on is near a floor */
+		bool bStandApart = false;
 
 		FCells(const FVoxelCaveRouteParams& InParams, TFunctionRef<bool(const FIntVector&)> InIsOpen)
 			: Params(InParams), IsOpen(InIsOpen)
@@ -142,6 +155,8 @@ namespace VoxelCaveRouteSearch
 				}
 				GroundDepth = -LeastZ;
 			}
+			StandDepth = Params.StandCells > 0 ? Params.StandCells : FMath::Max(0, Params.SupportCells);
+			bStandApart = StandDepth != FMath::Max(0, Params.SupportCells) || Params.EdgeColumns.Num() > 0;
 		}
 
 		/** @return Whether the fall is counted since the last grounded cell: the flag with the support rule */
@@ -210,52 +225,165 @@ namespace VoxelCaveRouteSearch
 		}
 
 		/**
-		 * @return Whether a cell is grounded (FVoxelCaveRoute::IsGrounded), computed once. A cell under the box is no floor:
-		 *         the search does not know it, so a cell over the box's bottom is grounded only by a floor inside the box
+		 * @return Whether a cell is no floor: open, outside the box, or closed but refused as a floor (IsNoFloor). A cell under
+		 *         the box is no floor: the search does not know it, so a cell over the box's bottom stands only on a floor inside it
 		 */
-		bool IsGroundedCell(const FIntVector& C)
+		bool IsNotFloor(const FIntVector& C)
+		{
+			return !InBox(C) || IsOpenCell(C) || (IsNoFloor && *IsNoFloor && (*IsNoFloor)(C));
+		}
+
+		/** @return Whether a cell's own column holds a floor within Depth cells under it (FVoxelCaveRoute::IsGrounded), cached in a map */
+		bool HasFloorWithin(const FIntVector& C, int32 Depth, TMap<FIntVector, bool>& Cache)
+		{
+			if (const bool* Known = Cache.Find(C))
+			{
+				return *Known;
+			}
+			const bool bFloor = FVoxelCaveRoute::IsGrounded(C, GroundDepth, Depth, [this](const FIntVector& Under) { return IsNotFloor(Under); });
+			Cache.Add(C, bFloor);
+			return bFloor;
+		}
+
+		/** @return Whether a cell is near a floor: grounded at SupportCells, what a step up needs; false without the support rule */
+		bool IsNearFloorCell(const FIntVector& C)
+		{
+			return Params.SupportCells > 0 && HasFloorWithin(C, Params.SupportCells, NearFloor);
+		}
+
+		/** @return Whether a cell's own column holds a floor within the stand depth; false without the support rule */
+		bool HasStandFloor(const FIntVector& C)
 		{
 			if (Params.SupportCells <= 0)
 			{
 				return false;
 			}
-			if (const bool* Known = Grounded.Find(C))
-			{
-				return *Known;
-			}
-			// A cell is no floor when open, outside the box, or closed but refused as a floor (IsNoFloor)
-			const bool bGrounded = FVoxelCaveRoute::IsGrounded(C, GroundDepth, Params.SupportCells,
-				[this](const FIntVector& Under) { return !InBox(Under) || IsOpenCell(Under) || (IsNoFloor && *IsNoFloor && (*IsNoFloor)(Under)); });
-			Grounded.Add(C, bGrounded);
-			return bGrounded;
+			return bStandApart ? HasFloorWithin(C, StandDepth, StandFloor) : IsNearFloorCell(C);
 		}
 
 		/**
-		 * The support rule for a step onto a passable cell: onto a grounded cell always (the gap count goes back to 0); onto
-		 * one that is not, down always (the count kept), level while the count stays within MaxGap, up never. Always true
-		 * without the rule.
-		 * @param To The cell stepped onto
-		 * @param Step The step
-		 * @param Gap The count before the step
-		 * @param MaxGap The most level steps over cells that are not grounded
-		 * @param OutGap The count after the step
-		 * @return Whether the step may be taken
+		 * @return Whether every edge column about a cell holds a floor from the cell's lowest support depth (its own height
+		 *         for the capsule) down EdgeDepthCells more; true without edge columns
 		 */
-		bool SupportAllows(const FIntVector& To, const FIntVector& Step, int32 Gap, int32 MaxGap, int32& OutGap)
+		bool IsEdgeHeld(const FIntVector& C)
 		{
-			OutGap = 0;
-			if (Params.SupportCells <= 0 || IsGroundedCell(To))
+			if (Params.EdgeColumns.Num() == 0)
 			{
 				return true;
 			}
+			if (const bool* Known = EdgeHeld.Find(C))
+			{
+				return *Known;
+			}
+			const int32 Depth = FMath::Max(0, Params.EdgeDepthCells);
+			bool bHeld = true;
+			for (int32 Index = 0; bHeld && Index < Params.EdgeColumns.Num(); ++Index)
+			{
+				const FIntPoint& Column = Params.EdgeColumns[Index];
+				bool bFloor = false;
+				for (int32 Below = 0; !bFloor && Below <= Depth; ++Below)
+				{
+					bFloor = !IsNotFloor(C + FIntVector(Column.X, Column.Y, -GroundDepth - Below));
+				}
+				bHeld = bFloor;
+			}
+			EdgeHeld.Add(C, bHeld);
+			return bHeld;
+		}
+
+		/**
+		 * @return Whether a cell is stood on: a floor within the stand depth in its own column and the edge rule held (D254).
+		 *         With StandCells 0 and no edge columns, grounded as before; false without the support rule
+		 */
+		bool IsStoodOnCell(const FIntVector& C)
+		{
+			return HasStandFloor(C) && IsEdgeHeld(C);
+		}
+
+		/** @return Whether a cell has a floor within the stand depth that the edge rule alone keeps from being stood on */
+		bool IsExposedCell(const FIntVector& C)
+		{
+			return Params.EdgeColumns.Num() > 0 && HasStandFloor(C) && !IsEdgeHeld(C);
+		}
+
+		/**
+		 * The support rule for a step onto a passable cell: onto a cell stood on always (the gap count goes back to 0); onto
+		 * one that is not, down always (the count kept), level while the count stays within MaxGap, up only onto a cell near
+		 * a floor (the count kept). Always allowed without the rule.
+		 * @param To The cell stepped onto
+		 * @param Step The step
+		 * @param Gap The count before the step
+		 * @param MaxGap The most level steps over cells not stood on
+		 * @param OutGap The count after the step
+		 * @return None when the step may be taken; Climb or Gap when not
+		 */
+		EVoxelCaveRouteBreak SupportAllows(const FIntVector& To, const FIntVector& Step, int32 Gap, int32 MaxGap, int32& OutGap)
+		{
+			OutGap = 0;
+			if (Params.SupportCells <= 0 || IsStoodOnCell(To))
+			{
+				return EVoxelCaveRouteBreak::None;
+			}
 			if (Step.Z > 0)
 			{
-				return false;
+				OutGap = Gap;
+				return IsNearFloorCell(To) ? EVoxelCaveRouteBreak::None : EVoxelCaveRouteBreak::Climb;
 			}
 			OutGap = Gap + (Step.Z == 0 ? 1 : 0);
-			return OutGap <= MaxGap;
+			return OutGap <= MaxGap ? EVoxelCaveRouteBreak::None : EVoxelCaveRouteBreak::Gap;
 		}
 	};
+
+	/**
+	 * The step rules read before the cell stepped onto is asked: the rise run and the consecutive fall (the fall since the
+	 * ground needs the cell, StepOntoCell). The search, the shortest-path pass and CheckPath all step through this and
+	 * StepOntoCell, in that order.
+	 * @param Cells The cells' answers and the rules
+	 * @param From The label stepped from
+	 * @param Step The step
+	 * @param MaxRise The rise limit; 0: none
+	 * @param MaxFall The fall limit; 0: none
+	 * @param Out The label after the step: its rise, and its fall when the fall is the consecutive one
+	 * @return None when the step may be taken; Rise or Fall when not
+	 */
+	EVoxelCaveRouteBreak StepBeforeCell(const FCells& Cells, const FLabel& From, const FIntVector& Step, int32 MaxRise, int32 MaxFall, FLabel& Out)
+	{
+		if (!NextRise(From.Rise, Step, MaxRise, Out.Rise))
+		{
+			return EVoxelCaveRouteBreak::Rise;
+		}
+		if (!Cells.FallSinceGrounded() && !NextFall(From.Fall, Step, MaxFall, Out.Fall))
+		{
+			return EVoxelCaveRouteBreak::Fall;
+		}
+		return EVoxelCaveRouteBreak::None;
+	}
+
+	/**
+	 * The step rules read once the cell stepped onto is known passable: the support (the climb and the gap) and the fall
+	 * since the last cell stood on.
+	 * @param Cells The cells' answers and the rules
+	 * @param From The label stepped from
+	 * @param To The cell stepped onto
+	 * @param Step The step
+	 * @param MaxFall The fall limit; 0: none
+	 * @param MaxGap The gap limit
+	 * @param Out The label after the step: its gap, and its fall when the fall is counted since the ground
+	 * @return None when the step may be taken; Climb, Gap or Fall when not
+	 */
+	EVoxelCaveRouteBreak StepOntoCell(FCells& Cells, const FLabel& From, const FIntVector& To, const FIntVector& Step, int32 MaxFall, int32 MaxGap, FLabel& Out)
+	{
+		const EVoxelCaveRouteBreak Support = Cells.SupportAllows(To, Step, From.Gap, MaxGap, Out.Gap);
+		if (Support != EVoxelCaveRouteBreak::None)
+		{
+			return Support;
+		}
+		if (Cells.FallSinceGrounded() && !NextFallSinceGrounded(From.Fall, Step, MaxFall, Cells.IsStoodOnCell(To), Out.Fall))
+		{
+			return EVoxelCaveRouteBreak::Fall;
+		}
+		return EVoxelCaveRouteBreak::None;
+	}
 
 	/**
 	 * The start: the start cell when passable, else the passable cell within StartSnapCells (a cube) nearest it, the first
@@ -326,7 +454,6 @@ namespace VoxelCaveRouteSearch
 		const int32 PerCell = static_cast<int32>(Rises * Falls * Gaps);
 		const int32 FallGaps = static_cast<int32>(Falls * Gaps);
 		const int32 GapCount = static_cast<int32>(Gaps);
-		const bool bSinceGrounded = Cells.FallSinceGrounded();
 		TArray<int32> Parent;
 		Parent.Init(INDEX_NONE, static_cast<int32>(States));
 		const int32 StartState = *StartIndex * PerCell + StartLabel.Gap;
@@ -343,22 +470,20 @@ namespace VoxelCaveRouteSearch
 				Found = State;
 				break;
 			}
-			const int32 Rise = (State % PerCell) / FallGaps;
-			const int32 Fall = (State % FallGaps) / GapCount;
-			const int32 Gap = State % GapCount;
+			FLabel From;
+			From.Rise = (State % PerCell) / FallGaps;
+			From.Fall = (State % FallGaps) / GapCount;
+			From.Gap = State % GapCount;
 			for (const FIntVector& Step : Steps)
 			{
 				const int32* Next = IndexOf.Find(Cell + Step);
-				int32 NextRiseRun = 0;
-				int32 NextFallRun = 0;
-				int32 NextGap = 0;
-				if (!Next || !NextRise(Rise, Step, MaxRise, NextRiseRun) || (!bSinceGrounded && !NextFall(Fall, Step, MaxFall, NextFallRun))
-					|| !Cells.SupportAllows(Cell + Step, Step, Gap, MaxGap, NextGap)
-					|| (bSinceGrounded && !NextFallSinceGrounded(Fall, Step, MaxFall, Cells.IsGroundedCell(Cell + Step), NextFallRun)))
+				FLabel To;
+				if (!Next || StepBeforeCell(Cells, From, Step, MaxRise, MaxFall, To) != EVoxelCaveRouteBreak::None
+					|| StepOntoCell(Cells, From, Cell + Step, Step, MaxFall, MaxGap, To) != EVoxelCaveRouteBreak::None)
 				{
 					continue;
 				}
-				const int32 NextState = *Next * PerCell + NextRiseRun * FallGaps + NextFallRun * GapCount + NextGap;
+				const int32 NextState = *Next * PerCell + To.Rise * FallGaps + To.Fall * GapCount + To.Gap;
 				if (Parent[NextState] == INDEX_NONE)
 				{
 					Parent[NextState] = State;
@@ -384,8 +509,8 @@ namespace VoxelCaveRouteSearch
 
 	/**
 	 * The longest unbroken run of steps down on a path (a level or upward step ends it) that ends on or passes through a
-	 * cell that is not grounded; every run counts without the support rule. With the fall counted since the last grounded
-	 * cell, the most steps down between two grounded cells of the path (level steps over air between them kept).
+	 * cell that is not stood on; every run counts without the support rule. With the fall counted since the last cell stood
+	 * on, the most steps down between two cells of the path stood on (level steps over air between them kept).
 	 */
 	int32 LongestFall(FCells& Cells, const TArray<FIntVector>& Path)
 	{
@@ -400,7 +525,7 @@ namespace VoxelCaveRouteSearch
 				{
 					Longest = FMath::Max(Longest, ++Since);
 				}
-				if (Cells.IsGroundedCell(Path[Index]))
+				if (Cells.IsStoodOnCell(Path[Index]))
 				{
 					Since = 0;
 				}
@@ -415,10 +540,10 @@ namespace VoxelCaveRouteSearch
 			{
 				if (Run == 0)
 				{
-					bLoose = !bSupport || !Cells.IsGroundedCell(Path[Index - 1]);
+					bLoose = !bSupport || !Cells.IsStoodOnCell(Path[Index - 1]);
 				}
 				++Run;
-				bLoose = bLoose || !bSupport || !Cells.IsGroundedCell(Path[Index]);
+				bLoose = bLoose || !bSupport || !Cells.IsStoodOnCell(Path[Index]);
 				if (bLoose)
 				{
 					Longest = FMath::Max(Longest, Run);
@@ -450,7 +575,6 @@ FVoxelCaveRouteResult FVoxelCaveRoute::Search(const FVoxelCaveRouteParams& InPar
 	FVoxelCaveRouteResult Result;
 	FCells Cells(Params, IsOpen);
 	Cells.IsNoFloor = &IsNoFloor;
-	const bool bSinceGrounded = Cells.FallSinceGrounded();
 	FIntVector Start;
 	if (!FindStart(Cells, FMath::Max(0, Params.StartSnapCells), Start))
 	{
@@ -459,18 +583,18 @@ FVoxelCaveRouteResult FVoxelCaveRoute::Search(const FVoxelCaveRouteParams& InPar
 	Result.bStartFound = true;
 	Result.Start = Start;
 	Result.Deepest = Start;
-	// Without the rule every reached cell may end the search; with it only a grounded one
-	auto MayEnd = [&Cells, bSupport](const FIntVector& Cell) { return !bSupport || Cells.IsGroundedCell(Cell); };
+	// Without the rule every reached cell may end the search; with it only a cell stood on (grounded, without StandCells and EdgeColumns)
+	auto MayEnd = [&Cells, bSupport](const FIntVector& Cell) { return !bSupport || Cells.IsStoodOnCell(Cell); };
 	bool bDeepestFound = MayEnd(Start);
 
 	// The reached cells, each with the labels (rise, fall and gap runs) no other label of the cell covers. A start that is
-	// not grounded may only drop until a grounded cell: its gap count starts full
+	// not stood on may only drop until a cell stood on: its gap count starts full
 	FLabel StartLabel;
-	StartLabel.Gap = bSupport && !Cells.IsGroundedCell(Start) ? MaxGap : 0;
+	StartLabel.Gap = bSupport && !Cells.IsStoodOnCell(Start) ? MaxGap : 0;
 	TMap<FIntVector, TArray<FLabel, TInlineAllocator<1>>> Reached;
 	Reached.Add(Start).Add(StartLabel);
 	Result.Reached = 1;
-	Result.Grounded = bSupport && Cells.IsGroundedCell(Start) ? 1 : 0;
+	Result.Grounded = bSupport && Cells.IsStoodOnCell(Start) ? 1 : 0;
 	if (IsGoal && MayEnd(Start) && IsGoal(Start))
 	{
 		Result.bGoalReached = true;
@@ -498,9 +622,9 @@ FVoxelCaveRouteResult FVoxelCaveRoute::Search(const FVoxelCaveRouteParams& InPar
 		{
 			const FIntVector Next = Node.Cell + Step;
 			FLabel Label;
-			// The consecutive fall is checked before the cell is asked, as it always was; the fall since the ground needs
-			// the cell's grounded state, so it is checked after the cell is known passable
-			if (!NextRise(Node.Label.Rise, Step, MaxRise, Label.Rise) || (!bSinceGrounded && !NextFall(Node.Label.Fall, Step, MaxFall, Label.Fall)))
+			// The rise and the consecutive fall are checked before the cell is asked, as they always were; the support and
+			// the fall since the ground need the cell's floor, so they are checked after the cell is known passable
+			if (StepBeforeCell(Cells, Node.Label, Step, MaxRise, MaxFall, Label) != EVoxelCaveRouteBreak::None)
 			{
 				continue;
 			}
@@ -509,11 +633,7 @@ FVoxelCaveRouteResult FVoxelCaveRoute::Search(const FVoxelCaveRouteParams& InPar
 			{
 				continue;
 			}
-			if (!Cells.SupportAllows(Next, Step, Node.Label.Gap, MaxGap, Label.Gap))
-			{
-				continue;
-			}
-			if (bSinceGrounded && !NextFallSinceGrounded(Node.Label.Fall, Step, MaxFall, Cells.IsGroundedCell(Next), Label.Fall))
+			if (StepOntoCell(Cells, Node.Label, Next, Step, MaxFall, MaxGap, Label) != EVoxelCaveRouteBreak::None)
 			{
 				continue;
 			}
@@ -557,6 +677,10 @@ FVoxelCaveRouteResult FVoxelCaveRoute::Search(const FVoxelCaveRouteParams& InPar
 	}
 	Result.Path = ShortestPath(Cells, Reached, Result.Start, StartLabel, Result.Deepest, MaxRise, MaxFall, MaxGap, Result.bPathTooLarge);
 	Result.LongestFallCells = LongestFall(Cells, Result.Path);
+	for (const FIntVector& Cell : Result.Path)
+	{
+		Result.ExposedPathCells += Cells.IsExposedCell(Cell) ? 1 : 0;
+	}
 	return Result;
 }
 
@@ -645,6 +769,131 @@ TArray<FIntVector> FVoxelCaveRoute::CapsuleCells(double RadiusUU, double HalfHei
 		}
 	}
 	return Cells;
+}
+
+TArray<FIntPoint> FVoxelCaveRoute::MakeEdgeColumns(double RadiusUU, double GridUU)
+{
+	TArray<FIntPoint> Columns;
+	if (!(GridUU > 0.0))
+	{
+		Columns.Add(FIntPoint(0, 0));
+		return Columns;
+	}
+	const double Radius = FMath::Max(0.0, RadiusUU);
+	const int32 Side = FMath::FloorToInt(Radius / GridUU);
+	for (int32 Y = -Side; Y <= Side; ++Y)
+	{
+		for (int32 X = -Side; X <= Side; ++X)
+		{
+			const double DX = X * GridUU;
+			const double DY = Y * GridUU;
+			if (DX * DX + DY * DY <= Radius * Radius)
+			{
+				Columns.Add(FIntPoint(X, Y));
+			}
+		}
+	}
+	// By distance from the axis, ties by Y then X: (0,0) first
+	Columns.Sort([](const FIntPoint& A, const FIntPoint& B)
+	{
+		const int32 DA = A.X * A.X + A.Y * A.Y;
+		const int32 DB = B.X * B.X + B.Y * B.Y;
+		return DA != DB ? DA < DB : A.Y != B.Y ? A.Y < B.Y : A.X < B.X;
+	});
+	return Columns;
+}
+
+FVoxelCaveRouteCheck FVoxelCaveRoute::CheckPath(const FVoxelCaveRouteParams& InParams, TConstArrayView<FIntVector> Path,
+	TFunctionRef<bool(const FIntVector&)> IsOpen, TFunction<bool(const FIntVector&)> IsNoFloor)
+{
+	using namespace VoxelCaveRouteSearch;
+	FVoxelCaveRouteCheck Check;
+	if (Path.Num() == 0)
+	{
+		return Check;
+	}
+	FVoxelCaveRouteParams Params = InParams;
+	Params.SupportCells = FMath::Max(0, Params.SupportCells);
+	const bool bSupport = Params.SupportCells > 0;
+	const int32 MaxRise = FMath::Max(0, Params.MaxRiseCells);
+	const int32 MaxFall = FMath::Max(0, Params.MaxFallCells);
+	const int32 MaxGap = FMath::Max(1, Params.MaxGapCells);
+
+	// The rules' reach about a cell: the clearance cube or the stencil, the edge columns, the floors looked for under it
+	int32 Side = Params.ClearanceCells.Num() > 0 ? 0 : FMath::Max(0, Params.Clearance);
+	int32 Up = Side;
+	int32 LeastZ = -Side;
+	for (const FIntVector& Offset : Params.ClearanceCells)
+	{
+		Side = FMath::Max3(Side, FMath::Abs(Offset.X), FMath::Abs(Offset.Y));
+		Up = FMath::Max(Up, Offset.Z);
+		LeastZ = FMath::Min(LeastZ, Offset.Z);
+	}
+	for (const FIntPoint& Column : Params.EdgeColumns)
+	{
+		Side = FMath::Max3(Side, FMath::Abs(Column.X), FMath::Abs(Column.Y));
+	}
+	const int32 Down = -LeastZ + FMath::Max3(Params.SupportCells, FMath::Max(0, Params.StandCells), FMath::Max(0, Params.EdgeDepthCells));
+	FIntVector Min = Path[0];
+	FIntVector Max = Path[0];
+	for (const FIntVector& Cell : Path)
+	{
+		Min = FIntVector(FMath::Min(Min.X, Cell.X), FMath::Min(Min.Y, Cell.Y), FMath::Min(Min.Z, Cell.Z));
+		Max = FIntVector(FMath::Max(Max.X, Cell.X), FMath::Max(Max.Y, Cell.Y), FMath::Max(Max.Z, Cell.Z));
+	}
+	Params.BoxMin = Min - FIntVector(Side, Side, Down);
+	Params.BoxMax = Max + FIntVector(Side, Side, Up);
+
+	FCells Cells(Params, IsOpen);
+	Cells.IsNoFloor = &IsNoFloor;
+	for (const FIntVector& Cell : Path)
+	{
+		Check.Stood += Cells.IsStoodOnCell(Cell) ? 1 : 0;
+		Check.Exposed += Cells.IsExposedCell(Cell) ? 1 : 0;
+	}
+	auto Break = [&Check](int32 Index, EVoxelCaveRouteBreak Why)
+	{
+		Check.Index = Index;
+		Check.Why = Why;
+		return Check;
+	};
+
+	if (!Cells.IsPassable(Path[0]))
+	{
+		return Break(0, EVoxelCaveRouteBreak::NotPassable);
+	}
+	// The start's label as Search sets it: a start not stood on may only drop until a cell stood on
+	FLabel Label;
+	Label.Gap = bSupport && !Cells.IsStoodOnCell(Path[0]) ? MaxGap : 0;
+	for (int32 Index = 1; Index < Path.Num(); ++Index)
+	{
+		const FIntVector Step = Path[Index] - Path[Index - 1];
+		if (FMath::Abs(Step.X) + FMath::Abs(Step.Y) + FMath::Abs(Step.Z) != 1)
+		{
+			return Break(Index, EVoxelCaveRouteBreak::NotAStep);
+		}
+		FLabel Next;
+		EVoxelCaveRouteBreak Why = StepBeforeCell(Cells, Label, Step, MaxRise, MaxFall, Next);
+		if (Why != EVoxelCaveRouteBreak::None)
+		{
+			return Break(Index, Why);
+		}
+		if (!Cells.IsPassable(Path[Index]))
+		{
+			return Break(Index, EVoxelCaveRouteBreak::NotPassable);
+		}
+		Why = StepOntoCell(Cells, Label, Path[Index], Step, MaxFall, MaxGap, Next);
+		if (Why != EVoxelCaveRouteBreak::None)
+		{
+			return Break(Index, Why);
+		}
+		Label = Next;
+	}
+	if (bSupport && !Cells.IsStoodOnCell(Path.Last()))
+	{
+		return Break(Path.Num() - 1, EVoxelCaveRouteBreak::EndNotStood);
+	}
+	return Check;
 }
 
 int32 FVoxelCaveRoute::OpenCube(const FIntVector& Cell, int32 MaxHalf, TFunctionRef<bool(const FIntVector&)> IsOpen)

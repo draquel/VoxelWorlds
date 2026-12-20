@@ -67,6 +67,23 @@
 //   its start by 2 m at every grid, and from points on the tube's axis too. The cube search (one cell each way, the fall
 //   a run in a row) from the axis also leaves at every grid with a fall of 1 m in cells or none; with a fall of one cell
 //   (G420 (b)) it does not at grid 25. This straight tube does not reproduce G420 (d).
+//
+// The hold rule set (D254: StandCells, EdgeColumns, EdgeDepthCells), with the capsule at grid 25 on fields whose floor is
+// every cell under Z 0; hold is SupportCells 5, StandCells 2, MaxGapCells 2, MaxFallCells 4 since the ground, old is
+// SupportCells 6, MaxGapCells 6 and the same fall; the goal a stood cell at X 30 or more:
+// - Caves.Route.Hold.Stand: a trench across the way, X 10 to 17, 4 cells deep: old walks over it level; hold steps down
+//   into it and climbs out, falling at most 4, never more than 2 cells in a row over it at Z 0. 5 cells deep: old walks
+//   over it, hold does not reach the goal (the climb out is over 4 cells).
+// - Caves.Route.Hold.Gap: a slot 40 cells deep: 2 cells wide hold strides it, 3 cells wide hold does not and old does.
+// - Caves.Route.Hold.Edge: a ledge along X between a wall and a drop, with the 21 edge columns of 68 uu and EdgeDepthCells
+//   6: 3 cells wide beside a drop of 20 not walked (walked without the edge columns); 7 wide walked by the wall, off the
+//   two rows nearest the drop; 3 wide beside a drop of 4 walked.
+// - Caves.Route.Hold.Climb: a step up across the way: 4 cells high climbed, 5 not.
+// - Caves.Route.Hold.Off: on every field above, old with StandCells 6 gives the path of StandCells 0.
+// - Caves.Route.Hold.Check: CheckPath finds no break in hold's paths; old's level path over the deep trench breaks with
+//   Gap at its third cell over the trench; old's path on the narrow ledge breaks with Gap under the edge rule and counts
+//   cells exposed; a path with a jump breaks with NotAStep; an empty path breaks nowhere.
+// - Caves.Route.Hold.Columns: MakeEdgeColumns gives 21 columns for 68 uu at grid 25, (0,0) first, and 5 for 34 uu.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRouteTests
@@ -1246,6 +1263,387 @@ bool FVoxelCaveRouteTubeStartTest::RunTest(const FString& Parameters)
 			}
 		}
 	}
+	return true;
+}
+
+namespace VoxelCaveRouteTests
+{
+	/** The hold fields' extent: X from HoldMinX to HoldMaxX, Y each way HoldHalfY (the ledges their own), Z up to HoldTopZ */
+	constexpr int32 HoldMinX = -4;
+	constexpr int32 HoldMaxX = 36;
+	constexpr int32 HoldHalfY = 5;
+	constexpr int32 HoldTopZ = 12;
+	/** A path's goal: a cell at this X or more */
+	constexpr int32 HoldGoalX = 30;
+
+	/**
+	 * A field for the hold rule set, in its own frame: its open cells, the box they lie in (every cell of the field outside
+	 * them closed), the start cell and the goal's row
+	 */
+	struct FHoldField
+	{
+		FString Name;
+		FRouteField Field;
+		FIntVector BoxMin = FIntVector::ZeroValue;
+		FIntVector BoxMax = FIntVector::ZeroValue;
+		FIntVector Start = FIntVector::ZeroValue;
+		/** The row the goal must lie in; INDEX_NONE: any */
+		int32 GoalY = INDEX_NONE;
+
+		/** @return Whether a cell of the field's frame is open */
+		bool IsOpen(const FIntVector& Cell) const { return Field.Open.Contains(Cell); }
+	};
+
+	/** @return A field open from Z 0 up over the whole box, closed under it: a flat floor, the box's bottom at MinZ */
+	FHoldField MakeGround(const FString& Name, int32 MinZ)
+	{
+		FHoldField Hold;
+		Hold.Name = Name;
+		Hold.BoxMin = FIntVector(HoldMinX, -HoldHalfY, MinZ);
+		Hold.BoxMax = FIntVector(HoldMaxX, HoldHalfY, HoldTopZ);
+		Hold.Field.AddBox(FIntVector(HoldMinX, -HoldHalfY, 0), Hold.BoxMax);
+		return Hold;
+	}
+
+	/** @return The flat floor with a trench across the way (every Y), X 10 to 17, Depth cells deep: its floor at Z -Depth - 1 */
+	FHoldField MakeTrench(int32 Depth)
+	{
+		FHoldField Hold = MakeGround(FString::Printf(TEXT("a trench %d deep"), Depth), -Depth - 6);
+		Hold.Field.AddBox(FIntVector(10, -HoldHalfY, -Depth), FIntVector(17, HoldHalfY, -1));
+		return Hold;
+	}
+
+	/** @return The flat floor with a slot across the way from X 10, Width cells wide, 40 deep: its floor at Z -41 */
+	FHoldField MakeSlot(int32 Width)
+	{
+		FHoldField Hold = MakeGround(FString::Printf(TEXT("a slot %d wide"), Width), -50);
+		Hold.Field.AddBox(FIntVector(10, -HoldHalfY, -40), FIntVector(9 + Width, HoldHalfY, -1));
+		return Hold;
+	}
+
+	/** @return The flat floor with a step up across the way at X 10, Height cells high: the floor from X 10 on at Z Height - 1 */
+	FHoldField MakeStep(int32 Height)
+	{
+		FHoldField Hold = MakeGround(FString::Printf(TEXT("a step %d high"), Height), -4);
+		Hold.Field.RemoveBox(FIntVector(10, -HoldHalfY, 0), FIntVector(HoldMaxX, HoldHalfY, Height - 1));
+		return Hold;
+	}
+
+	/**
+	 * @return A ledge along X: a wall at Y -1 (closed at every Z, the box's lowest row), the ledge Y 0 to Width - 1 with its
+	 *         floor under Z 0, past it a drop six rows wide whose floor lies under Z -Drop. The start at (0, 1, 0), the
+	 *         capsule's row nearest the wall
+	 */
+	FHoldField MakeLedge(int32 Width, int32 Drop)
+	{
+		FHoldField Hold;
+		Hold.Name = FString::Printf(TEXT("a ledge %d wide over a drop of %d"), Width, Drop);
+		Hold.BoxMin = FIntVector(HoldMinX, -1, -Drop - 4);
+		Hold.BoxMax = FIntVector(HoldMaxX, Width + 5, HoldTopZ);
+		Hold.Field.AddBox(FIntVector(HoldMinX, 0, 0), Hold.BoxMax);
+		Hold.Field.AddBox(FIntVector(HoldMinX, Width, -Drop), FIntVector(HoldMaxX, Width + 5, -1));
+		Hold.Start = FIntVector(0, 1, 0);
+		return Hold;
+	}
+
+	/** @return The hold rule set at grid 25 with the pawn's capsule, no edge columns */
+	FVoxelCaveRouteParams HoldRules()
+	{
+		FVoxelCaveRouteParams Params;
+		Params.Clearance = 0;
+		Params.ClearanceCells = FVoxelCaveRoute::CapsuleCells(PawnRadius, PawnHalfHeight, 25.0);
+		Params.SupportCells = 5;
+		Params.StandCells = 2;
+		Params.MaxGapCells = 2;
+		Params.MaxFallCells = 4;
+		Params.bFallSinceGrounded = true;
+		return Params;
+	}
+
+	/** @return The hold rule set with the edge rule: the columns within 68 uu, an edge column's floor within 6 cells */
+	FVoxelCaveRouteParams EdgeRules()
+	{
+		FVoxelCaveRouteParams Params = HoldRules();
+		Params.EdgeColumns = FVoxelCaveRoute::MakeEdgeColumns(68.0, 25.0);
+		Params.EdgeDepthCells = 6;
+		return Params;
+	}
+
+	/** @return The reference line's rules at grid 25: support and gap of 6 cells, the same capsule and fall */
+	FVoxelCaveRouteParams OldRules()
+	{
+		FVoxelCaveRouteParams Params = HoldRules();
+		Params.SupportCells = 6;
+		Params.StandCells = 0;
+		Params.MaxGapCells = 6;
+		return Params;
+	}
+
+	/** @return The search of a hold field from its start to its goal, the box the field's, every cell of the result in the field's frame */
+	FVoxelCaveRouteResult SearchHold(const FHoldField& Hold, const FVoxelCaveRouteParams& Rules)
+	{
+		FVoxelCaveRouteParams Params = Rules;
+		const FIntVector Origin = Hold.Start;
+		Params.BoxMin = Hold.BoxMin - Origin;
+		Params.BoxMax = Hold.BoxMax - Origin;
+		const int32 GoalY = Hold.GoalY;
+		FVoxelCaveRouteResult Result = FVoxelCaveRoute::Search(Params, [&Hold, Origin](const FIntVector& C) { return Hold.IsOpen(C + Origin); },
+			[Origin, GoalY](const FIntVector& C)
+			{
+				const FIntVector Cell = C + Origin;
+				return Cell.X >= HoldGoalX && (GoalY == INDEX_NONE || Cell.Y == GoalY);
+			});
+		Result.Start += Origin;
+		Result.Deepest += Origin;
+		for (FIntVector& Cell : Result.Path)
+		{
+			Cell += Origin;
+		}
+		return Result;
+	}
+
+	/** @return CheckPath of a path in a hold field's frame under a rule set */
+	FVoxelCaveRouteCheck CheckHold(const FHoldField& Hold, const FVoxelCaveRouteParams& Rules, const TArray<FIntVector>& Path)
+	{
+		return FVoxelCaveRoute::CheckPath(Rules, Path, [&Hold](const FIntVector& C) { return Hold.IsOpen(C); });
+	}
+
+	/** @return A break's name, for messages */
+	const TCHAR* BreakName(EVoxelCaveRouteBreak Why)
+	{
+		switch (Why)
+		{
+		case EVoxelCaveRouteBreak::None: return TEXT("None");
+		case EVoxelCaveRouteBreak::NotAStep: return TEXT("NotAStep");
+		case EVoxelCaveRouteBreak::NotPassable: return TEXT("NotPassable");
+		case EVoxelCaveRouteBreak::Climb: return TEXT("Climb");
+		case EVoxelCaveRouteBreak::Gap: return TEXT("Gap");
+		case EVoxelCaveRouteBreak::Fall: return TEXT("Fall");
+		case EVoxelCaveRouteBreak::Rise: return TEXT("Rise");
+		case EVoxelCaveRouteBreak::EndNotStood: return TEXT("EndNotStood");
+		}
+		return TEXT("?");
+	}
+
+	/** @return Whether a path is not empty and every cell of it lies at a Z */
+	bool AllAtZ(const TArray<FIntVector>& Path, int32 Z)
+	{
+		return Path.Num() > 0 && !Path.ContainsByPredicate([Z](const FIntVector& Cell) { return Cell.Z != Z; });
+	}
+
+	/** @return Whether a cell lies over the trench (X 10 to 17) at the ground's height, Z 0 */
+	bool OverTrench(const FIntVector& Cell)
+	{
+		return Cell.X >= 10 && Cell.X <= 17 && Cell.Z == 0;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldStandTest, "VoxelWorlds.Generation.Caves.Route.Hold.Stand",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldStandTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	{
+		const FHoldField Trench = MakeTrench(4);
+		const FVoxelCaveRouteResult Level = SearchHold(Trench, OldRules());
+		TestTrue(TEXT("4 deep, old: the goal is reached"), Level.bGoalReached);
+		TestTrue(TEXT("4 deep, old: every path cell at Z 0 (over the trench, level)"), AllAtZ(Level.Path, 0));
+
+		const FVoxelCaveRouteResult Hold = SearchHold(Trench, HoldRules());
+		TestTrue(TEXT("4 deep, hold: the goal is reached"), Hold.bGoalReached);
+		TestTrue(TEXT("4 deep, hold: every step a face neighbour"), FaceSteps(Hold.Path));
+		int32 LeastZ = MAX_int32;
+		int32 Run = 0;
+		int32 LongestOver = 0;
+		for (const FIntVector& Cell : Hold.Path)
+		{
+			LeastZ = FMath::Min(LeastZ, Cell.Z);
+			Run = OverTrench(Cell) ? Run + 1 : 0;
+			LongestOver = FMath::Max(LongestOver, Run);
+		}
+		TestTrue(*FString::Printf(TEXT("4 deep, hold: the path goes down into the trench (least Z %d)"), LeastZ), Hold.Path.Num() > 0 && LeastZ < 0);
+		TestTrue(*FString::Printf(TEXT("4 deep, hold: the longest fall is 4 or less (%d)"), Hold.LongestFallCells), Hold.LongestFallCells <= 4);
+		TestTrue(*FString::Printf(TEXT("4 deep, hold: at most 2 cells in a row over the trench at Z 0 (%d)"), LongestOver), LongestOver <= 2);
+	}
+	{
+		const FHoldField Trench = MakeTrench(5);
+		const FVoxelCaveRouteResult Level = SearchHold(Trench, OldRules());
+		TestTrue(TEXT("5 deep, old: the goal is reached"), Level.bGoalReached);
+		TestTrue(TEXT("5 deep, old: every path cell at Z 0"), AllAtZ(Level.Path, 0));
+		TestFalse(TEXT("5 deep, hold: the goal is not reached (the climb out is over 4 cells)"), SearchHold(Trench, HoldRules()).bGoalReached);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldGapTest, "VoxelWorlds.Generation.Caves.Route.Hold.Gap",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldGapTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	TestTrue(TEXT("2 wide, hold: strided, the goal reached"), SearchHold(MakeSlot(2), HoldRules()).bGoalReached);
+	const FHoldField Wide = MakeSlot(3);
+	TestFalse(TEXT("3 wide, hold: not strided"), SearchHold(Wide, HoldRules()).bGoalReached);
+	TestTrue(TEXT("3 wide, old: strided"), SearchHold(Wide, OldRules()).bGoalReached);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldEdgeTest, "VoxelWorlds.Generation.Caves.Route.Hold.Edge",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldEdgeTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	{
+		const FHoldField Narrow = MakeLedge(3, 20);
+		TestFalse(TEXT("3 wide over 20: with the edge rule the goal is not reached"), SearchHold(Narrow, EdgeRules()).bGoalReached);
+		TestTrue(TEXT("3 wide over 20: without edge columns the goal is reached"), SearchHold(Narrow, HoldRules()).bGoalReached);
+	}
+	{
+		FHoldField Wide = MakeLedge(7, 20);
+		Wide.GoalY = 1;
+		const FVoxelCaveRouteResult Result = SearchHold(Wide, EdgeRules());
+		TestTrue(TEXT("7 wide over 20: the goal by the wall is reached"), Result.bGoalReached);
+		TestTrue(TEXT("7 wide over 20: every step a face neighbour"), FaceSteps(Result.Path));
+		TestFalse(TEXT("7 wide over 20: no path cell in the two rows nearest the drop (Y 5 and 6) or past them"),
+			Result.Path.ContainsByPredicate([](const FIntVector& Cell) { return Cell.Y >= 5; }));
+		TestEqual(TEXT("7 wide over 20: no path cell exposed"), Result.ExposedPathCells, 0);
+	}
+	TestTrue(TEXT("3 wide over 4: with the edge rule the goal is reached"), SearchHold(MakeLedge(3, 4), EdgeRules()).bGoalReached);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldClimbTest, "VoxelWorlds.Generation.Caves.Route.Hold.Climb",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldClimbTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	TestTrue(TEXT("a step 4 high, hold: climbed, the goal reached"), SearchHold(MakeStep(4), HoldRules()).bGoalReached);
+	TestFalse(TEXT("a step 5 high, hold: not climbed"), SearchHold(MakeStep(5), HoldRules()).bGoalReached);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldOffTest, "VoxelWorlds.Generation.Caves.Route.Hold.Off",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldOffTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	FHoldField WideLedge = MakeLedge(7, 20);
+	WideLedge.GoalY = 1;
+	const FHoldField Fields[] = { MakeTrench(4), MakeTrench(5), MakeSlot(2), MakeSlot(3), MakeStep(4), MakeStep(5),
+		MakeLedge(3, 20), WideLedge, MakeLedge(3, 4) };
+	FVoxelCaveRouteParams Six = OldRules();
+	Six.StandCells = 6;
+	for (const FHoldField& Hold : Fields)
+	{
+		const FVoxelCaveRouteResult Zero = SearchHold(Hold, OldRules());
+		const FVoxelCaveRouteResult Same = SearchHold(Hold, Six);
+		TestEqual(*FString::Printf(TEXT("%s: StandCells 6 with SupportCells 6, the same goal"), *Hold.Name), Same.bGoalReached, Zero.bGoalReached);
+		TestTrue(*FString::Printf(TEXT("%s: StandCells 6 with SupportCells 6, the same path"), *Hold.Name), Same.Path == Zero.Path);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldCheckTest, "VoxelWorlds.Generation.Caves.Route.Hold.Check",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldCheckTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRouteTests;
+	// Every path the search finds under a rule set checks clean under it, the goal reached or not
+	{
+		FHoldField WideLedge = MakeLedge(7, 20);
+		WideLedge.GoalY = 1;
+		const TPair<FHoldField, FVoxelCaveRouteParams> Cases[] = {
+			{ MakeTrench(4), HoldRules() }, { MakeTrench(5), HoldRules() }, { MakeSlot(2), HoldRules() }, { MakeSlot(3), HoldRules() },
+			{ MakeStep(4), HoldRules() }, { MakeStep(5), HoldRules() }, { MakeLedge(3, 20), HoldRules() }, { WideLedge, EdgeRules() },
+			{ MakeLedge(3, 4), EdgeRules() } };
+		for (const TPair<FHoldField, FVoxelCaveRouteParams>& Case : Cases)
+		{
+			const FVoxelCaveRouteResult Result = SearchHold(Case.Key, Case.Value);
+			const FVoxelCaveRouteCheck Check = CheckHold(Case.Key, Case.Value, Result.Path);
+			TestTrue(*FString::Printf(TEXT("%s: a path is found"), *Case.Key.Name), Result.Path.Num() > 0);
+			TestTrue(*FString::Printf(TEXT("%s: the search's path checks clean (got %s at %d)"), *Case.Key.Name, BreakName(Check.Why), Check.Index),
+				Check.Index == INDEX_NONE && Check.Why == EVoxelCaveRouteBreak::None);
+			TestTrue(*FString::Printf(TEXT("%s: the path's cells stood on (%d) and exposed (%d) number at most its cells"), *Case.Key.Name,
+				Check.Stood, Check.Exposed), Check.Stood + Check.Exposed <= Result.Path.Num());
+		}
+	}
+	// The narrow ledge over the drop under the edge rule: nothing is stood on, the path is the start alone, which no one stands on
+	{
+		const FHoldField Narrow = MakeLedge(3, 20);
+		const FVoxelCaveRouteResult Result = SearchHold(Narrow, EdgeRules());
+		const FVoxelCaveRouteCheck Check = CheckHold(Narrow, EdgeRules(), Result.Path);
+		TestEqual(TEXT("3 wide over 20, the edge rule: the path is the start alone"), Result.Path.Num(), 1);
+		TestTrue(*FString::Printf(TEXT("3 wide over 20, the edge rule: it ends where nothing is stood on (got %s at %d)"), BreakName(Check.Why), Check.Index),
+			Check.Index == 0 && Check.Why == EVoxelCaveRouteBreak::EndNotStood);
+	}
+	// Old's level path over the trench 5 deep, under hold: the third cell over the trench is the third level step over air
+	{
+		const FHoldField Trench = MakeTrench(5);
+		const FVoxelCaveRouteResult Level = SearchHold(Trench, OldRules());
+		int32 Third = INDEX_NONE;
+		for (int32 Index = 0, Over = 0; Index < Level.Path.Num(); ++Index)
+		{
+			if (OverTrench(Level.Path[Index]) && ++Over == 3)
+			{
+				Third = Index;
+				break;
+			}
+		}
+		TestTrue(TEXT("5 deep: old's path has three cells over the trench"), Third != INDEX_NONE);
+		const FVoxelCaveRouteCheck Check = CheckHold(Trench, HoldRules(), Level.Path);
+		TestTrue(*FString::Printf(TEXT("5 deep: old's path under hold breaks with Gap at its third cell over the trench, %d (got %s at %d)"), Third,
+			BreakName(Check.Why), Check.Index), Check.Why == EVoxelCaveRouteBreak::Gap && Check.Index == Third);
+		const FVoxelCaveRouteCheck Same = CheckHold(Trench, OldRules(), Level.Path);
+		TestTrue(*FString::Printf(TEXT("5 deep: old's path under old checks clean (got %s at %d)"), BreakName(Same.Why), Same.Index), Same.Index == INDEX_NONE);
+	}
+	// Old's path along the narrow ledge, under hold with the edge rule: no cell of it is stood on
+	{
+		const FHoldField Narrow = MakeLedge(3, 20);
+		const FVoxelCaveRouteResult Old = SearchHold(Narrow, OldRules());
+		TestTrue(TEXT("3 wide over 20: old reaches the goal"), Old.bGoalReached);
+		const FVoxelCaveRouteCheck Check = CheckHold(Narrow, EdgeRules(), Old.Path);
+		TestTrue(*FString::Printf(TEXT("3 wide over 20: old's path under the edge rule breaks with Gap by its third cell (got %s at %d)"),
+			BreakName(Check.Why), Check.Index), Check.Why == EVoxelCaveRouteBreak::Gap && Check.Index >= 0 && Check.Index <= 2);
+		TestTrue(*FString::Printf(TEXT("3 wide over 20: cells exposed by the edge rule are counted (%d)"), Check.Exposed), Check.Exposed > 0);
+		TestEqual(TEXT("3 wide over 20: none stood on"), Check.Stood, 0);
+	}
+	// A jump and an empty path
+	{
+		const FHoldField Trench = MakeTrench(4);
+		const TArray<FIntVector> Jump = { FIntVector(0, 0, 0), FIntVector(2, 0, 0) };
+		const FVoxelCaveRouteCheck Check = CheckHold(Trench, HoldRules(), Jump);
+		TestTrue(*FString::Printf(TEXT("a jump of two cells breaks with NotAStep at the second (got %s at %d)"), BreakName(Check.Why), Check.Index),
+			Check.Why == EVoxelCaveRouteBreak::NotAStep && Check.Index == 1);
+		const FVoxelCaveRouteCheck Empty = CheckHold(Trench, HoldRules(), TArray<FIntVector>());
+		TestTrue(TEXT("an empty path: no break"), Empty.Index == INDEX_NONE && Empty.Why == EVoxelCaveRouteBreak::None);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveRouteHoldColumnsTest, "VoxelWorlds.Generation.Caves.Route.Hold.Columns",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveRouteHoldColumnsTest::RunTest(const FString& Parameters)
+{
+	const TArray<FIntPoint> Wide = FVoxelCaveRoute::MakeEdgeColumns(68.0, 25.0);
+	TestEqual(TEXT("68 uu at grid 25: 21 columns"), Wide.Num(), 21);
+	TestTrue(TEXT("68 uu at grid 25: (0,0) first"), Wide.Num() > 0 && Wide[0] == FIntPoint(0, 0));
+	bool bOrdered = true;
+	for (int32 Index = 1; Index < Wide.Num(); ++Index)
+	{
+		const FIntPoint& A = Wide[Index - 1];
+		const FIntPoint& B = Wide[Index];
+		const int32 DA = A.X * A.X + A.Y * A.Y;
+		const int32 DB = B.X * B.X + B.Y * B.Y;
+		bOrdered = bOrdered && (DA < DB || (DA == DB && (A.Y < B.Y || (A.Y == B.Y && A.X < B.X))));
+	}
+	TestTrue(TEXT("68 uu at grid 25: by distance, ties by Y then X"), bOrdered);
+	TestEqual(TEXT("34 uu at grid 25: 5 columns"), FVoxelCaveRoute::MakeEdgeColumns(34.0, 25.0).Num(), 5);
 	return true;
 }
 
