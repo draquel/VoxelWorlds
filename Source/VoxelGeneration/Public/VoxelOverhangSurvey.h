@@ -147,8 +147,11 @@ public:
 	 * FindWalkUnder with water: a wet cell is neither open nor a floor nor a roof. The walk does not enter it (the search's
 	 * open rule is IsOpen and not IsWet), does not stand on it (the support rule's floor is a cell neither open nor wet:
 	 * FVoxelCaveRoute::Search's IsNoFloor), and the roof and the sky read IsOpen alone (the rock's field), so water over a
-	 * place is no roof. A found walk therefore has no path cell in water and none standing on water by construction (the
-	 * console's walk file counts both as wet_cells and on_water_cells, 0 for every found walk, as a check).
+	 * place is no roof. A found walk therefore has no path cell in water (the console's walk file counts them as wet_cells,
+	 * 0 for every found walk). It can stand over water: a cell is grounded when any of the support reach's cells under it
+	 * (6 cells, 1.5 m) is a floor, so water shallower than the reach can lie directly under a path cell, and the gap rule
+	 * lets a few cells in a row stand on no floor at all; the walk file counts the path cells whose cell below is wet as
+	 * on_water_cells, which is then over 0.
 	 *
 	 * @param Params The walk's grid, the roof, the distance and the capsule
 	 * @param BoxMin The search box's lowest corner, cells relative to the start, inclusive

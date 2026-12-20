@@ -385,8 +385,9 @@ namespace VoxelOverhangConsole
 				Walk.LengthM = (Result.Path.Num() - 1) * GridM;
 				Walk.LongestFallCells = Result.LongestFallCells;
 				// The walk file, in the route's shape (vox.WalkRoute): each path cell is the pawn's feet cell. wet_cells: path
-				// cells under a water surface; on_water_cells: path cells over a cell under a water surface (standing on water);
-				// both 0 by construction (a wet cell is neither open nor a floor to the walk), kept as a check.
+				// cells under a water surface, 0 for a found walk (a wet cell is not open to the walk); on_water_cells: path cells
+				// over a cell under a water surface, over 0 where water shallower than the support reach (1.5 m) lies under the
+				// walk with a floor under it, or under a cell the gap rule lets stand on no floor.
 				// wet_refused: the cells the walk asked that the water refused
 				FString PathJson;
 				PathJson.Reserve(Result.Path.Num() * 80);
