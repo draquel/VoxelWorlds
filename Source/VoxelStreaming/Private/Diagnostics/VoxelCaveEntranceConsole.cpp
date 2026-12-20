@@ -66,7 +66,7 @@ namespace VoxelCaveEntranceConsole
 	/**
 	 * One key=value applied to the options: candidates=<n>, cell=<m>, angle=<degrees>, len=<m>, width=<m>, prob=<0..1>,
 	 * slope=<min>-<max> (degrees), into=<degrees>, drop=<m>, headings=<n>, sides=0|1, pockets=0|1, check=<sites>.
-	 * @return False for a key it does not know or a slope range it cannot read
+	 * @return False for a key it does not know, a slope range it cannot read or a pockets= other than 0 or 1
 	 */
 	bool ApplyKey(const FString& Key, const FString& Value, FOptions& Options)
 	{
@@ -82,7 +82,15 @@ namespace VoxelCaveEntranceConsole
 		else if (Key == TEXT("drop")) { S.ArrivalDrop = 100.0f * F; }
 		else if (Key == TEXT("headings")) { S.Headings = FCString::Atoi(*Value); }
 		else if (Key == TEXT("sides")) { Options.bProbeTubeSides = FCString::Atoi(*Value) != 0; }
-		else if (Key == TEXT("pockets")) { Options.bRefusePockets = FCString::Atoi(*Value) != 0; }
+		else if (Key == TEXT("pockets"))
+		{
+			// Exactly 0 or 1, as dry= takes exactly 0, 1 or 2: anything else is refused with the key and its value
+			if (Value != TEXT("0") && Value != TEXT("1"))
+			{
+				return false;
+			}
+			Options.bRefusePockets = Value == TEXT("1");
+		}
 		else if (Key == TEXT("check")) { Options.Check = FMath::Max(0, FCString::Atoi(*Value)); }
 		else if (Key == TEXT("slope"))
 		{
@@ -937,7 +945,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
 	TEXT("voxel.World.CaveEntrances.Survey [x y | pawn] [half=400000] [tag] [sites] [key=value ...]. ")
 	TEXT("The keys override the world's entrance settings for the run (so it runs on a world whose entrances are off): candidates=<n> cell=<m> angle=<degrees> ")
 	TEXT("len=<m> width=<m> prob=<0..1> slope=<min>-<max> into=<degrees> drop=<m> headings=<n>, sides=0|1 (the walk and the floor probe read the tube's floor to either side too), ")
-	TEXT("pockets=0|1 (default 1: a heading that arrives in a pocket is refused, D247; 0 computes the window's cells without the refusal, echoed as pockets in the line and the settings), ")
+	TEXT("pockets=0|1 (exactly 0 or 1; default 1: a heading that arrives in a pocket is refused, D247; 0 computes the window's cells without the refusal, echoed as pockets in the line and the settings), ")
 	TEXT("and check=<n> checks the first n sites against the chunks the CPU generator makes (the arrival, the step before it, and the tube's floor at the centre and half the radius either side), ")
 		TEXT("and reads each checked site's floor across its full width in the same chunks (G433: a column at every voxel across, cut where no solid voxel lies within the drop and a voxel under the floor, ")
 		TEXT("measured from the tube's floor in the column read (the lowest point the carve removes there) and from the tube's floor under the axis; columns beside the tube not read (outside_tube); a column under two stations read once, at the nearer (shared_columns); ")
@@ -1029,7 +1037,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveEntranceSurveyCmd(
 			{
 				if (!VoxelCaveEntranceConsole::ApplyKey(Key.Key, Key.Value, Options))
 				{
-					UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.CaveEntrances.Survey: the key %s=%s is not known (candidates, cell, angle, len, width, prob, slope=<min>-<max>, into, drop, headings, sides, pockets, check)"),
+					UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.CaveEntrances.Survey: the key %s=%s is not known (candidates, cell, angle, len, width, prob, slope=<min>-<max>, into, drop, headings, sides, pockets=0|1, check)"),
 						*Key.Key, *Key.Value);
 					bKeysRead = false;
 				}
