@@ -626,7 +626,8 @@ start not found, or the search capped).
   clear of a drop deeper than the allowed fall. With the fields at their defaults (`StandCells` 0, no edge columns) both
   tests are `IsGrounded` and every result is as before. `stand=` and `margin=` can be given alone; a stand over the
   support, and `hold=1` or `margin=` with `clear=`, are refused and nothing runs. The search reads no floor outside its
-  box, so a cell whose edge columns reach past the box's sides is not stood on (the console pads the box for them). The
+  box, so a cell whose edge columns reach past the box's sides is not stood on (the console gathers the reader that far
+  past the box; the search's box is not widened). The
   line and the file give `hold`, `stand_m`, `margin_m` (null without the edge rule) and `exposed_path_cells` (path
   cells with a floor within the stand that the edge rule kept from being stood on); the file also `stand_cells`,
   `edge_columns` and `edge_depth_cells`. The hold line is the reference line with `hold=1` (`cave_qa.HOLD_ROUTE_KEYS`):
