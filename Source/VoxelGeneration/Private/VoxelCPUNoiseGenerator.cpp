@@ -13,6 +13,7 @@
 #include "VoxelBiomeRegistry.h"
 #include "VoxelBiomeConfiguration.h"
 #include "VoxelBiomeSnapshot.h"
+#include "VoxelDeepRock.h"
 #include "VoxelCaveConfiguration.h"
 #include "VoxelCaveEntrances.h"
 #include "VoxelMaterialRegistry.h"
@@ -510,6 +511,8 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 	// the loop reads them. The dither keys, the materials, the caves and the ores stay per voxel.
 	const bool bBiomeConfigPath = Request.bEnableBiomes && BiomeConfig && BiomeConfig->IsValid();
 	const bool bBiomeRegistryPath = !bBiomeConfigPath && Request.bEnableBiomes;
+	// The deep rock (G407): the biome configuration's path only, read from the snapshot
+	const bool bDeepRock = bBiomeConfigPath && BiomeSnapshot.bEnableDeepRock;
 	TArray<FBiomeBlend> ColumnBlends;
 	TArray<uint8> ColumnBiomeIDs;
 	if (bBiomeConfigPath || bBiomeRegistryPath)
@@ -662,6 +665,9 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 				// Determine material and biome
 				uint8 MaterialID = 0;
 				uint8 BiomeID = 0;
+				// Whether an ore vein gave the voxel its material: an ore is never replaced by a cave wall material, so the
+				// tube's wall rule below leaves it
+				bool bOreVoxel = false;
 
 				if (bBiomeConfigPath)
 				{
@@ -714,6 +720,14 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 						MaterialID = Request.CaveConfiguration->CaveWallMaterialID;
 					}
 
+					// The deep rock: a solid voxel at the configuration's depth or deeper, dithered over its band, takes the
+					// deep rock in place of every material before it; the ores after it still win (G407).
+					if (bDeepRock && Density >= VOXEL_SURFACE_THRESHOLD
+						&& VoxelDeepRock::Applies(MaterialDepth, BiomeSnapshot.DeepRockMinDepth, BiomeSnapshot.DeepRockBlendDepth, DitherBase + FIntVector(X, Y, Z)))
+					{
+						MaterialID = BiomeSnapshot.DeepRockMaterialID;
+					}
+
 					// Apply ore vein overrides (only for solid voxels well below surface)
 					// Use depth > 10 to ensure ores aren't visible on smooth terrain surfaces
 					// (smooth mesher scans up to 8 voxels for material selection)
@@ -726,6 +740,7 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 						if (CheckOreVeinPlacement(WorldPos, MaterialDepth, ApplicableOres, Request.NoiseParams.Seed, OreMaterial))
 						{
 							MaterialID = OreMaterial;
+							bOreVoxel = true;
 						}
 					}
 				}
@@ -778,16 +793,21 @@ bool FVoxelCPUNoiseGenerator::GenerateChunkHeightmap(
 				// The tube's carve, after the caves of every path and before the flags: a voxel solid before the caves and
 				// air after the tube carries the cave and underground flags as a cave's does, so the water fill keeps it dry.
 				// Then the voxels still solid within 1.5 voxels of the tube take the cave wall material, after the ores and
-				// with no minimum depth (the lip is at the surface). P is the voxel less the chunk's origin, in single precision.
+				// with no minimum depth (the lip is at the surface), except an ore voxel, which keeps its ore: an ore is never
+				// replaced by a cave wall material, here as at the noise caves' walls, where the ores run after the override.
+				// P is the voxel less the chunk's origin, in single precision.
 				// Over a world's floor the tube fades out as the caves do, and carves nothing at or under it (D228).
+				// Where the deep rock's rule holds the wall takes the deep rock in place of the cave wall material (G407).
 				if (bEntrances)
 				{
 					const float EntranceDistance = EntranceSegments.DistanceAt(FVector3f(X * VoxelSize, Y * VoxelSize, Z * VoxelSize));
 					const float EntranceFloorFade = VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS ? GetCaveFloorFade(VoxelsAboveFloor) : 1.0f;
 					if (VoxelCaveEntranceCarve::Apply(EntranceDistance, VoxelSize, Density, EntranceFloorFade)
-						&& bEntranceWall && Density >= VOXEL_SURFACE_THRESHOLD && EntranceDistance < 1.5f * VoxelSize)
+						&& bEntranceWall && !bOreVoxel && Density >= VOXEL_SURFACE_THRESHOLD && EntranceDistance < 1.5f * VoxelSize)
 					{
-						MaterialID = EntranceWallID;
+						MaterialID = (bDeepRock && VoxelDeepRock::Applies(MaterialDepth, BiomeSnapshot.DeepRockMinDepth,
+							BiomeSnapshot.DeepRockBlendDepth, DitherBase + FIntVector(X, Y, Z)))
+							? BiomeSnapshot.DeepRockMaterialID : EntranceWallID;
 					}
 				}
 

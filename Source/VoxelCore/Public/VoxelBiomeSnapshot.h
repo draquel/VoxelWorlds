@@ -108,6 +108,20 @@ struct VOXELCORE_API FVoxelBiomeSnapshot
 	/** Height material rules, PRIORITY-SORTED at capture (mirrors the config's SortedHeightRules cache). */
 	TArray<FHeightMaterialRule> SortedHeightRules;
 
+	// ==================== Deep rock (G407) ====================
+
+	/** Mirrors UVoxelBiomeConfiguration::bEnableDeepRock. False (default) = no voxel takes the deep rock. */
+	bool bEnableDeepRock = false;
+
+	/** Mirrors UVoxelBiomeConfiguration::DeepRockMaterialID. */
+	uint8 DeepRockMaterialID = 2;
+
+	/** Mirrors UVoxelBiomeConfiguration::DeepRockMinDepth (voxels under the surface). */
+	float DeepRockMinDepth = 80.0f;
+
+	/** Mirrors UVoxelBiomeConfiguration::DeepRockBlendDepth (voxels; 0 = a sharp line). */
+	float DeepRockBlendDepth = 4.0f;
+
 	// Temperature / moisture noise parameters. Defaults match both the config defaults and the
 	// CPU generator's no-config fallback (seed +1234 / freq 0.00005, seed +5678 / freq 0.00007),
 	// so a default snapshot reproduces the legacy fallback climate sampling.

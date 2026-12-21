@@ -807,7 +807,8 @@ enum class EVoxelCaveEntranceUnstored : uint8
  * written in the order the shader repeats them.
  * The wall: after the carve, a voxel still solid (density at the surface threshold or over) within 1.5 voxels of the
  * tube takes the cave configuration's wall material when the request has caves on (bEnableCaves) and its cave
- * configuration overrides the wall material (bOverrideCaveWallMaterial), with no minimum depth. The chunk generators
+ * configuration overrides the wall material (bOverrideCaveWallMaterial), with no minimum depth, except a voxel an ore vein
+ * gave its material, which keeps its ore (an ore is never replaced by a cave wall material). The chunk generators
  * apply it (the shader's CaveWallOverrideEnabled is the same condition); the single-voxel reader gives no material.
  */
 namespace VoxelCaveEntranceCarve

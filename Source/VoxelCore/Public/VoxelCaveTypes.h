@@ -208,6 +208,18 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	float ClearRadius = 600.0f;
 
 	/**
+	 * The width, in world units on the ground's plane, of a band past ClearRadius in which scatter thins toward the
+	 * capsule's edge instead of stopping at it (G417): a point on the ground at a distance d from the clear segment, with
+	 * ClearRadius <= d < ClearRadius + ClearFeather, keeps its spawn weight times the smoothstep of
+	 * (d - ClearRadius) / ClearFeather, rising from 0 at the radius to 1 at the band's outer edge. 0 by default: the edge is
+	 * hard, as before. Held to 0 .. 3000 and so that ClearRadius plus it is at most MaxLength less 800 uu, for the reason
+	 * ClearRadius is (G441). Nothing is thinned when ClearRadius is 0. Scatter's alone: it changes no voxel, so it is not
+	 * in Describe and not in the save fingerprint
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "3000", EditCondition = "bEnableEntrances"))
+	float ClearFeather = 0.0f;
+
+	/**
 	 * These settings held in their ranges.
 	 *
 	 * @param VoxelSize The world's voxel size in world units (the least width is two voxels)
@@ -216,7 +228,8 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	FVoxelCaveEntranceSettings Sanitized(float VoxelSize) const;
 
 	/**
-	 * A text of the values that shape the entrances, for the save fingerprint (not ClearRadius, which shapes no voxel).
+	 * A text of the values that shape the entrances, for the save fingerprint (not ClearRadius or ClearFeather, which shape
+	 * no voxel).
 	 * Call it on the sanitised settings: two settings that sanitise alike then describe alike.
 	 *
 	 * @return Empty when entrances are off, else the values in a fixed format

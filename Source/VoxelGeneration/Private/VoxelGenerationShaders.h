@@ -51,7 +51,12 @@ public:
 	// per chunk (the request has the world's store), so a world without entrances keeps its GPU output (G379) and two
 	// chunks of a world with them never differ by a variant's rounding.
 	class FCaveEntrances : SHADER_PERMUTATION_BOOL("VOXELGEN_CAVE_ENTRANCES");
-	using FPermutationDomain = TShaderPermutationDomain<FTerrainRegions, FRavines, FCaveEntrances>;
+	// The deep rock (G407; GpuDeepRockApplies) as a variant of its own: true compiles its four globals, the rule and its
+	// two call sites (the material step and the tube's wall), false compiles none of them (VOXELGEN_DEEP_ROCK 0). Chosen
+	// where the biome configuration's setting is on and the chunk takes the biome path on a heightmap world, so a world
+	// with it off keeps its GPU output (code skipped at run time moved 207 parity lines by a rounding, G379).
+	class FDeepRock : SHADER_PERMUTATION_BOOL("VOXELGEN_DEEP_ROCK");
+	using FPermutationDomain = TShaderPermutationDomain<FTerrainRegions, FRavines, FCaveEntrances, FDeepRock>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER(FVector3f, ChunkWorldPosition)
@@ -149,6 +154,12 @@ public:
 		SHADER_PARAMETER(int32, CaveWallOverrideEnabled)
 		SHADER_PARAMETER(uint32, CaveWallMaterialID)
 		SHADER_PARAMETER(float, CaveWallMaterialMinDepth)
+		// The deep rock (G407): on with the biome configuration's setting on its biome path; the material, the depth
+		// and the band in voxels. Declared and read only by the variant with the deep rock (FDeepRock)
+		SHADER_PARAMETER(int32, DeepRockEnabled)
+		SHADER_PARAMETER(uint32, DeepRockMaterialID)
+		SHADER_PARAMETER(float, DeepRockMinDepth)
+		SHADER_PARAMETER(float, DeepRockBlendDepth)
 		// Terrain conditioning zones (Phase B) — 2 float4s each:
 		// [CenterX,CenterY,InnerRadius,FalloffWidth][TargetHeight,Strength,0,0]
 		SHADER_PARAMETER(int32, ConditioningZoneCount)

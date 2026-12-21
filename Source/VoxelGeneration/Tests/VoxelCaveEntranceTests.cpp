@@ -14,6 +14,7 @@
 #include "Misc/Crc.h"
 #include <cmath>
 #include "IVoxelWorldMode.h"
+#include "VoxelBiomeConfiguration.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelGenerationTestRequests.h"
 #include "VoxelCaveEntranceTestHelpers.h"
@@ -30,7 +31,11 @@
 // - Generation.CaveEntrances.Dry: under a sea level the test chooses (the most tunnels partly under it) the tube's voxels
 //   carry no water after the fill, and the chunks without the store hold the water they held.
 // - Generation.CaveEntrances.WallMaterial: with the cave wall override every solid voxel within 1.5 voxels of the tube
-//   takes the wall material, at the mouth too, and a solid voxel past the band keeps its own; without it no material moves.
+//   takes the wall material, at the mouth too, except an ore voxel, which keeps its ore; a solid voxel past the band keeps
+//   its own; without it no material moves.
+// - Generation.CaveEntrances.WallOres: an ore is never replaced by the wall material: with an ore configured, a voxel of the
+//   tube's wall band that is the ore with the override off keeps the ore with it on, every other solid one takes the wall.
+// - Generation.Caves.WallOres: the noise caves' twin, a pin of the order (the ores run after the caves' wall override).
 // - Generation.CaveEntrances.Border: at 10 segments crossing a chunk's face each chunk's facing layer is carved by the
 //   tube's formula, and voxels well inside the tube are air on both sides.
 // - Generation.CaveEntrances.Reader: the single-voxel reader with the store is solid where the chunk is, near 10 tunnels.
@@ -584,11 +589,27 @@ bool FVoxelCaveEntranceWallMaterialTest::RunTest(const FString& Parameters)
 	}
 	UVoxelCaveConfiguration* Caves = S.World.Config->CaveConfiguration;
 	const uint8 WallID = 201;
+	// The world's three default ores take materials of their own (10, 11, 12; free IDs, as the deep rock tests' ores), so an
+	// ore voxel is known by its material: an ore is never replaced by the wall material (CaveEntrances.WallOres)
+	UVoxelBiomeConfiguration* Biomes = S.World.Config->BiomeConfiguration;
+	if (!Biomes || Biomes->GlobalOreVeins.Num() != 3)
+	{
+		AddError(TEXT("the entrance world's biomes do not hold the three default ores"));
+		return false;
+	}
+	const uint8 OreIDs[3] = { 10, 11, 12 };
+	for (int32 Ore = 0; Ore < 3; ++Ore)
+	{
+		Biomes->GlobalOreVeins[Ore].MaterialID = OreIDs[Ore];
+	}
+	Biomes->RebuildCaches();
+	auto IsOre = [&OreIDs](uint8 Material) { return Material == OreIDs[0] || Material == OreIDs[1] || Material == OreIDs[2]; };
 	const FGrid Grid(S.Config());
 	const double R = S.R();
 	const double V = S.V();
 	FFailures Failures(*this);
 	int64 Wall = 0;
+	int64 WallOres = 0;
 	int64 WallAtMouths = 0;
 	int32 MouthsWithWall = 0;
 	int64 OffCompared = 0;
@@ -602,8 +623,9 @@ bool FVoxelCaveEntranceWallMaterialTest::RunTest(const FString& Parameters)
 
 		// Off: no material differs from the chunk without the store
 		Caves->bOverrideCaveWallMaterial = false;
+		FChunks OffWith;
 		{
-			FChunks With;
+			FChunks& With = OffWith;
 			FChunks Without;
 			GeneratePairs(S, S.Store, S.Context, Coords, With, Without);
 			for (const FIntVector& Coord : Coords)
@@ -669,7 +691,18 @@ bool FVoxelCaveEntranceWallMaterialTest::RunTest(const FString& Parameters)
 							++Wall;
 							const bool bMouth = FVector::Distance(P, Site->Points[0]) < R + 2.0 * V;
 							SiteMouth += bMouth ? 1 : 0;
-							if (A[Index].MaterialID != WallID)
+							// The exception: a voxel that is an ore with the override off keeps that ore, and only that ore
+							const uint8 OffMaterial = OffWith[Coord][Index].MaterialID;
+							if (IsOre(OffMaterial))
+							{
+								++WallOres;
+								if (A[Index].MaterialID != OffMaterial)
+								{
+									Failures.Add(FString::Printf(TEXT("%s: chunk %s voxel %s, %.1f from the tube, the ore %d with the override off, has material %d"), *Label,
+										*Coord.ToString(), *Local.ToString(), D - R, OffMaterial, A[Index].MaterialID));
+								}
+							}
+							else if (A[Index].MaterialID != WallID)
 							{
 								Failures.Add(FString::Printf(TEXT("%s: chunk %s voxel %s, %.1f from the tube%s, has material %d"), *Label,
 									*Coord.ToString(), *Local.ToString(), D - R, bMouth ? TEXT(" at the mouth") : TEXT(""), A[Index].MaterialID));
@@ -683,12 +716,234 @@ bool FVoxelCaveEntranceWallMaterialTest::RunTest(const FString& Parameters)
 		}
 	}
 	Caves->bOverrideCaveWallMaterial = false;
-	AddInfo(FString::Printf(TEXT("WallMaterial: %d sites; %lld solid voxels within 1.5 voxels of a tube, %lld of them at %d mouths; %lld solid voxels between 1.5 and 2 voxels of a tube kept their material; %lld voxels compared with the override off"),
-		Sites.Num(), Wall, WallAtMouths, MouthsWithWall, Kept, OffCompared));
+	AddInfo(FString::Printf(TEXT("WallMaterial: %d sites; %lld solid voxels within 1.5 voxels of a tube, %lld of them at %d mouths; %lld solid voxels between 1.5 and 2 voxels of a tube kept their material; %lld voxels compared with the override off; %lld of the band's voxels ores with the override off"),
+		Sites.Num(), Wall, WallAtMouths, MouthsWithWall, Kept, OffCompared, WallOres));
 	TestTrue(TEXT("solid voxels lie in the wall band"), Wall > 0);
 	TestTrue(TEXT("solid voxels lie past the wall band within the carve"), Kept > 0);
 	TestTrue(TEXT("the wall band reaches the mouths"), MouthsWithWall > 0);
 	TestEqual(TEXT("voxels off the wall material's rule"), Failures.Count, 0);
+	return true;
+}
+
+namespace VoxelCaveWallOresTestUtil
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+
+	/** The ore's material in the wall ore tests (a free ID: no biome, rule or other ore of the world gives it) */
+	constexpr uint8 OreID = 10;
+	/** The cave wall material of the wall ore tests */
+	constexpr uint8 WallID = 201;
+	/** The sites whose tubes' chunks are generated */
+	constexpr int32 SiteCount = 5;
+
+	/**
+	 * Configures the world's ores explicitly, so the tests do not rest on the defaults: one blob ore of its own material
+	 * from 12 voxels down with no lower limit (the parity fixture's Iron: frequency 0.02, threshold 0.55, rarity 1), or no ore.
+	 * @param Biomes The world's biomes
+	 * @param bEnable Whether the ore is there
+	 */
+	inline void SetWallOres(UVoxelBiomeConfiguration* Biomes, bool bEnable)
+	{
+		Biomes->bEnableOreVeins = bEnable;
+		Biomes->GlobalOreVeins.Empty();
+		FOreVeinConfig Ore;
+		Ore.Name = TEXT("WallOre"); Ore.MaterialID = OreID; Ore.MinDepth = 12.0f; Ore.MaxDepth = 0.0f;
+		Ore.Shape = EOreVeinShape::Blob; Ore.Frequency = 0.02f; Ore.Threshold = 0.55f;
+		Ore.SeedOffset = 111; Ore.Rarity = 1.0f; Ore.Priority = 0;
+		Biomes->GlobalOreVeins.Add(Ore);
+		Biomes->RebuildCaches();
+	}
+
+	/** The entrance world with its store and the chunks the first sites' tubes reach */
+	struct FWallOresWorld
+	{
+		FStoreWorld S;
+		TArray<FIntVector> Coords;
+		bool bReady = false;
+
+		explicit FWallOresWorld(FAutomationTestBase& Test)
+			: S(MakeEntranceWorld())
+		{
+			if (!S.Store.IsValid() || !S.World.Config->BiomeConfiguration || !S.World.Config->CaveConfiguration)
+			{
+				Test.AddError(TEXT("the entrance world makes no store, or has no biomes or caves"));
+				return;
+			}
+			const TArray<FCellRef> Cells = MainWindowCells(Test, S.Context);
+			StoreAll(*S.Store, Cells);
+			const FSiteList Sites = FirstSites(Cells, SiteCount, 6);
+			if (Sites.Num() < SiteCount)
+			{
+				Test.AddError(FString::Printf(TEXT("vacuous: %d sites of 6 points or more in the window"), Sites.Num()));
+				return;
+			}
+			const FGrid Grid(S.Config());
+			TSet<FIntVector> Set;
+			for (const FVoxelCaveEntranceSite* Site : Sites)
+			{
+				AddChunksAlong(*Site, Grid, S.R() + 2.0 * S.V(), Set);
+			}
+			Coords = Set.Array();
+			Coords.Sort([](const FIntVector& A, const FIntVector& B)
+			{
+				return A.Z != B.Z ? A.Z < B.Z : (A.Y != B.Y ? A.Y < B.Y : A.X < B.X);
+			});
+			bReady = Coords.Num() > 0;
+		}
+
+		/**
+		 * Generates the chunks with the ore on or off and the cave wall override on or off
+		 * @param bStore Whether the requests carry the store (the tubes) or not (the noise caves alone)
+		 */
+		FChunks Generate(bool bOres, bool bOverride, bool bStore)
+		{
+			SetWallOres(S.World.Config->BiomeConfiguration, bOres);
+			UVoxelCaveConfiguration* Caves = S.World.Config->CaveConfiguration;
+			Caves->bOverrideCaveWallMaterial = bOverride;
+			Caves->CaveWallMaterialID = WallID;
+			FChunks With;
+			FChunks Unused;
+			const TFunction<void(FVoxelNoiseGenerationRequest&)> Modify = bStore
+				? TFunction<void(FVoxelNoiseGenerationRequest&)>()
+				: TFunction<void(FVoxelNoiseGenerationRequest&)>([](FVoxelNoiseGenerationRequest& Request) { Request.CaveEntrances.Reset(); });
+			GeneratePairs(S, S.Store, S.Context, Coords, With, Unused, Modify, false);
+			Caves->bOverrideCaveWallMaterial = false;
+			return With;
+		}
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceWallOresTest,
+	"VoxelWorlds.Generation.CaveEntrances.WallOres",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceWallOresTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveWallOresTestUtil;
+	// An ore is never replaced by a cave wall material: in the tube's wall band (the solid voxels within 1.5 voxels of the
+	// tube) a voxel that is the ore with the override off keeps the ore with the override on, and every other solid voxel of
+	// the band takes the wall material. The ore is configured here (SetWallOres), the deep rock is off.
+	FWallOresWorld W(*this);
+	if (!W.bReady)
+	{
+		return false;
+	}
+	const FChunks Off = W.Generate(true, false, true);
+	const FChunks On = W.Generate(true, true, true);
+	const FGrid Grid(W.S.Config());
+	const double R = W.S.R();
+	const double V = W.S.V();
+	const TArray<FVoxelCaveEntranceSite> All = AllSites(*W.S.Store);
+	FFailures Failures(*this);
+	int64 BandOres = 0;
+	int64 BandOther = 0;
+	int64 OresOff = 0;
+	for (const FIntVector& Coord : W.Coords)
+	{
+		const TArray<FVoxelData>& A = On[Coord];
+		const TArray<FVoxelData>& B = Off[Coord];
+		const FSiteList Near = SitesNear(All, Grid.ChunkBox(Coord), 3.0 * V);
+		for (int32 Index = 0; Index < B.Num(); ++Index)
+		{
+			OresOff += B[Index].MaterialID == OreID ? 1 : 0;
+		}
+		for (int32 Z = 0; Z < Grid.ChunkSize; ++Z)
+		{
+			for (int32 Y = 0; Y < Grid.ChunkSize; ++Y)
+			{
+				for (int32 X = 0; X < Grid.ChunkSize; ++X)
+				{
+					const FIntVector Local(X, Y, Z);
+					const int32 Index = Grid.Index(Local);
+					if (!A[Index].IsSolid())
+					{
+						continue;
+					}
+					// Half a unit inside the band's edge: the carve's single precision distance and this double one agree to far less
+					const double D = AxisDistance(Near, Grid.Position(Coord, Local), 3.0 * V);
+					if (D - R >= 1.5 * V - 0.5)
+					{
+						continue;
+					}
+					if (B[Index].MaterialID == OreID)
+					{
+						++BandOres;
+						Failures.Expect(A[Index].MaterialID == OreID, FString::Printf(TEXT("chunk %s voxel %s, %.1f from the tube, the ore with the override off, has material %d with it on"),
+							*Coord.ToString(), *Local.ToString(), D - R, A[Index].MaterialID));
+					}
+					else
+					{
+						++BandOther;
+						Failures.Expect(A[Index].MaterialID == WallID, FString::Printf(TEXT("chunk %s voxel %s, %.1f from the tube, not an ore, has material %d"),
+							*Coord.ToString(), *Local.ToString(), D - R, A[Index].MaterialID));
+					}
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("WallOres: %d chunks; %lld ore voxels with the override off; in the tubes' wall band %lld solid voxels of the ore and %lld of other materials"),
+		W.Coords.Num(), OresOff, BandOres, BandOther));
+	TestTrue(TEXT("ore voxels in the tubes' wall band (non-vacuous)"), BandOres > 0);
+	TestTrue(TEXT("other solid voxels in the tubes' wall band (non-vacuous)"), BandOther > 0);
+	TestEqual(TEXT("voxels of the band off the rule (an ore keeps its ore, every other solid voxel the wall material)"), Failures.Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCavesWallOresTest,
+	"VoxelWorlds.Generation.Caves.WallOres",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCavesWallOresTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveWallOresTestUtil;
+	// The noise caves' twin of CaveEntrances.WallOres, a pin of the order (the ores run after the cave wall override): in
+	// the chunks without the store, a noise cave's wall voxel (the wall material with the override on and the ore off) that
+	// is the ore with the override off keeps the ore with the override on, and every other wall voxel takes the wall material.
+	FWallOresWorld W(*this);
+	if (!W.bReady)
+	{
+		return false;
+	}
+	const FChunks Off = W.Generate(true, false, false);
+	const FChunks On = W.Generate(true, true, false);
+	const FChunks WallOnly = W.Generate(false, true, false);
+	FFailures Failures(*this);
+	int64 WallOres = 0;
+	int64 WallOther = 0;
+	int64 OreWithoutOres = 0;
+	for (const FIntVector& Coord : W.Coords)
+	{
+		const TArray<FVoxelData>& A = On[Coord];
+		const TArray<FVoxelData>& B = Off[Coord];
+		const TArray<FVoxelData>& C = WallOnly[Coord];
+		for (int32 Index = 0; Index < A.Num(); ++Index)
+		{
+			// The ore's ID is free: without the ore no voxel has it
+			OreWithoutOres += C[Index].MaterialID == OreID ? 1 : 0;
+			if (!A[Index].IsSolid() || C[Index].MaterialID != WallID)
+			{
+				continue;
+			}
+			if (B[Index].MaterialID == OreID)
+			{
+				++WallOres;
+				Failures.Expect(A[Index].MaterialID == OreID, FString::Printf(TEXT("chunk %s voxel %d, a cave wall and the ore with the override off, has material %d with it on"),
+					*Coord.ToString(), Index, A[Index].MaterialID));
+			}
+			else
+			{
+				++WallOther;
+				Failures.Expect(A[Index].MaterialID == WallID, FString::Printf(TEXT("chunk %s voxel %d, a cave wall not an ore, has material %d"),
+					*Coord.ToString(), Index, A[Index].MaterialID));
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("Caves.WallOres: %d chunks; the noise caves' walls hold %lld voxels of the ore and %lld of the wall material"),
+		W.Coords.Num(), WallOres, WallOther));
+	TestEqual(TEXT("voxels of the ore's material with the ore off"), OreWithoutOres, int64(0));
+	TestTrue(TEXT("ore voxels in the noise caves' walls (non-vacuous)"), WallOres > 0);
+	TestTrue(TEXT("wall material voxels in the noise caves' walls (non-vacuous)"), WallOther > 0);
+	TestEqual(TEXT("cave wall voxels off the rule (an ore keeps its ore, every other wall voxel the wall material)"), Failures.Count, 0);
 	return true;
 }
 

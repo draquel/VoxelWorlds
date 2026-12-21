@@ -86,6 +86,38 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore Veins", meta = (EditCondition = "bEnableOreVeins"))
 	TArray<FOreVeinConfig> GlobalOreVeins;
 
+	// ==================== Deep rock (G407) ====================
+
+	/**
+	 * A rock of its own below a depth under the surface: a solid voxel at DeepRockMinDepth or deeper takes DeepRockMaterialID
+	 * in place of the material the biome, the height rules, a conditioning line's band and the cave wall override gave it,
+	 * and an entrance tube's wall takes it in place of the cave wall material there; the ores still win over it. Read by
+	 * both generators on heightmap worlds (the plane, the island, a block world) and by the surface readers; a planet
+	 * ignores it. Off by default: no voxel changes (VoxelDeepRock::Applies).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Biomes|Deep rock")
+	bool bEnableDeepRock = false;
+
+	/** The deep rock's material */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Biomes|Deep rock", meta = (EditCondition = "bEnableDeepRock"))
+	uint8 DeepRockMaterialID = 2;
+
+	/**
+	 * The depth the deep rock starts at, in voxels under the surface: the depth the materials read (in the 3D relief's band
+	 * the depth under the relief's surface). With a minimum under half of DeepRockBlendDepth the deep rock reaches the
+	 * surface in the generated chunks and in the surface conditions, while the surface material shares that the far field
+	 * and the map read do not take it, so keep the minimum at or above half the blend.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Biomes|Deep rock", meta = (ClampMin = "0", EditCondition = "bEnableDeepRock"))
+	float DeepRockMinDepth = 80.0f;
+
+	/**
+	 * The band about DeepRockMinDepth over which the change is dithered, in voxels: a voxel's start depth is DeepRockMinDepth
+	 * plus up to half of this either way, by a hash of its position. 0: a sharp line at DeepRockMinDepth
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Biomes|Deep rock", meta = (ClampMin = "0", EditCondition = "bEnableDeepRock"))
+	float DeepRockBlendDepth = 4.0f;
+
 	// ==================== Underwater Material Settings ====================
 
 	/**

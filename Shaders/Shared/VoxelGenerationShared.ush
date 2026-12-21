@@ -139,6 +139,12 @@
 // Smoothstep at a voxel's offset 0..3 in its 4-voxel lattice cell, in 32nds: 3t^2 - 2t^3 at t = 0, 1/4, 1/2, 3/4.
 #define VOXELGEN_BLEND_DITHER_FAR_WEIGHT { 0u, 5u, 16u, 27u }
 
+// ==================== The deep rock (VoxelDeepRock, GpuDeepRockApplies; G407) ====================
+
+// The seed the deep rock's hash takes on the voxel's dither key (the shared lattice hash on the key itself, not on the
+// blend dither's 4-voxel lattice), so its pattern is not the biome borders' dither.
+#define VOXELGEN_DEEP_ROCK_SALT 0x2D7E9
+
 // ==================== Climate equalisation (FVoxelBiomeSnapshot::EqualizeField, ClimateShaping.ush) ====================
 
 // The 2-octave climate field's CDF (FVoxelNoise::MakeFieldParams: Simplex, persistence 0.5, lacunarity 2) at

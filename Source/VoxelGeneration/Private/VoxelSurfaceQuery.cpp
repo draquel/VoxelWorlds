@@ -1,6 +1,7 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelSurfaceQuery.h"
+#include "VoxelDeepRock.h"
 #include "IVoxelWorldMode.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelCPUNoiseGenerator.h"
@@ -955,6 +956,23 @@ namespace
 		// Height material rules (snow on peaks, etc.)
 		return BiomeSnapshot.ApplyHeightMaterialRules(Material, TerrainHeight, MaterialDepthVoxels);
 	}
+
+	/**
+	 * The deep rock over a surface voxel's material at a material depth, as generation writes it after the band and before
+	 * the ores (G407): the surface's voxel's dither key, the key BlendMaterialAtDepth reads. Heightmap worlds' readers only.
+	 * @return The deep rock's material where its rule holds at the depth, Material otherwise
+	 */
+	uint8 ApplyDeepRockAtDepth(const FVoxelBiomeSnapshot& BiomeSnapshot, uint8 Material, float WorldX, float WorldY,
+		float TerrainHeight, float VoxelSize, float MaterialDepthVoxels)
+	{
+		if (!BiomeSnapshot.bEnableDeepRock)
+		{
+			return Material;
+		}
+		return VoxelDeepRock::Applies(MaterialDepthVoxels, BiomeSnapshot.DeepRockMinDepth, BiomeSnapshot.DeepRockBlendDepth,
+			FVoxelBiomeBlendDither::KeyAt(FVector(WorldX, WorldY, TerrainHeight), VoxelSize))
+			? BiomeSnapshot.DeepRockMaterialID : Material;
+	}
 }
 
 void FVoxelSurfaceQuery::QuerySurfaceConditions(
@@ -998,6 +1016,9 @@ void FVoxelSurfaceQuery::QuerySurfaceConditions(
 	{
 		Conditioning->GetBandAt(WorldX, WorldY, OutSurfaceMaterial);
 	}
+
+	// The deep rock at the material depth, after the band, as generation writes it (G407)
+	OutSurfaceMaterial = ApplyDeepRockAtDepth(BiomeSnapshot, OutSurfaceMaterial, WorldX, WorldY, TerrainHeight, VoxelSize, MaterialDepthVoxels);
 }
 
 FVoxelSurfaceSample FVoxelSurfaceQuery::SampleSurface(
@@ -1316,6 +1337,8 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 		// over it where one lies, as there
 		*OutMaterialAtDepth = bBand ? Band : BlendMaterialAtDepth(BiomeSnapshot, Blend, WorldX, WorldY, TerrainHeight, VoxelSize, WorldSeed,
 			bEnableWaterLevel, WaterLevel, MaterialDepthVoxels, LayerShiftVoxels);
+		// ... and the deep rock over both, as there (G407)
+		*OutMaterialAtDepth = ApplyDeepRockAtDepth(BiomeSnapshot, *OutMaterialAtDepth, WorldX, WorldY, TerrainHeight, VoxelSize, MaterialDepthVoxels);
 	}
 	if (bBand)
 	{

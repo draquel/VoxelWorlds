@@ -1243,8 +1243,33 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 			if (Probed.Carved >= MinCarved && Probed.Wall >= 20)
 			{
 				Used.Add(Coord);
+				const TArray<FVoxelData> WithOres = Probed.With;
 				AddCase(TEXT("Entrances wall"), Request, Probed);
 				bFound = true;
+				// The ores in the tube's wall band, a line after the case's (on the CPU; the GPU's are held by the material
+				// comparison): with the world's ores off, the voxels the tube's wall gives the wall material (with the store
+				// and not without it); of them, those with another material with the ores on keep their ore (an ore is never
+				// replaced by a cave wall material)
+				UVoxelBiomeConfiguration* OreBiomes = Main.World.Config->BiomeConfiguration;
+				if (OreBiomes)
+				{
+					const bool bOres = OreBiomes->bEnableOreVeins;
+					OreBiomes->bEnableOreVeins = false;
+					const FProbe NoOres = Probe(CPU, Request);
+					OreBiomes->bEnableOreVeins = bOres;
+					int32 TubeWall = 0;
+					int32 WallOres = 0;
+					for (int32 Voxel = 0; Voxel < NoOres.With.Num() && Voxel < WithOres.Num(); ++Voxel)
+					{
+						if (NoOres.With[Voxel].IsSolid() && NoOres.With[Voxel].MaterialID == WallMaterialID && NoOres.Without[Voxel].MaterialID != WallMaterialID)
+						{
+							++TubeWall;
+							WallOres += WithOres[Voxel].MaterialID != WallMaterialID ? 1 : 0;
+						}
+					}
+					AddInfo(FString::Printf(TEXT("Entrances wall: with the ores off %d solid voxels of the tube's wall band take the wall material; with them on %d of them keep an ore"),
+						TubeWall, WallOres));
+				}
 			}
 		}
 		TestTrue(TEXT("wall: a chunk where the tube carves and gives 20 voxels or more the wall material"), bFound);
@@ -1802,6 +1827,192 @@ bool FVoxelGPUvsCPUOreVariantParityTest::RunTest(const FString& Parameters)
 	GPUGenerator.Shutdown();
 	BiomeConfig->RemoveFromRoot();
 	TestTrue(TEXT("GPU==CPU ore-variant parity (streak + per-biome) across LOD 0/1/2"), bAllPass);
+	return true;
+}
+
+// G407: the deep rock on the GPU (GpuDeepRockApplies at the material site and the tube's wall, GenerateVoxelDensity.usf)
+// equals the CPU's (VoxelDeepRock::Applies), on with material 15, depth 20 and a band of 4, on one chunk, "DeepRock
+// entrances": the entrance digest's chunk (VoxelGenerationTestRequests::MakeEntrances: a tunnel's middle, the store on the
+// request; 64 voxels a side from the surface down into the caves) with the cave wall material 9 on and the default ores
+// given materials 10 to 12, so the material site, the cave walls, the ores and the tube's wall all meet the rule. At each
+// LOD the material is the same on every voxel whose density is the same on both sides, and on every voxel either side
+// gives the deep rock; the chunk holds the deep rock and another material (non-vacuous). GPUvsCPUMaterialParity's
+// 16-voxel chunk lies above depth 20 and holds no deep rock, so it is not a case. A second case, "DeepRock relief", takes
+// the same settings on the 3D relief's world (MakeEntranceReliefWorld), where the rule's depth is the depth under the
+// relief's surface (FVoxelRelief3D::MaterialDepthVoxels) and not the vertical one; its lines come after the first case's.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUDeepRockParityTest, "VoxelWorlds.Generation.GPUvsCPUDeepRockParity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelGPUvsCPUDeepRockParityTest::RunTest(const FString& Parameters)
+{
+	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
+
+	namespace Requests = VoxelGenerationTestRequests;
+	constexpr uint8 DeepID = 15;
+	auto SetDeepRock = [](UVoxelBiomeConfiguration* Biomes)
+	{
+		Biomes->bEnableDeepRock = true;
+		Biomes->DeepRockMaterialID = DeepID;
+		Biomes->DeepRockMinDepth = 20.0f;
+		Biomes->DeepRockBlendDepth = 4.0f;
+	};
+	VoxelParityHarness::FParityThresholds Thr;
+	Thr.MatWhenDensEq = 100.0f;
+	Thr.WatchMaterialID = DeepID;
+	Thr.WatchMaterialMatch = 100.0f;
+
+	FVoxelGPUNoiseGenerator GPUGenerator;
+	GPUGenerator.Initialize();
+	bool bAllPass = true;
+	auto Run = [&](const FVoxelNoiseGenerationRequest& Request, const TCHAR* Label)
+	{
+		// Non-vacuous: the deep rock and another material
+		TArray<FVoxelData> Probe;
+		GPUGenerator.GenerateChunkCPU(Request, Probe);
+		int32 Deep = 0;
+		for (const FVoxelData& Voxel : Probe)
+		{
+			Deep += Voxel.MaterialID == DeepID ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d voxels of the deep rock of %d on the CPU"), Label, Deep, Probe.Num()));
+		TestTrue(*FString::Printf(TEXT("%s: the deep rock shows (non-vacuous)"), Label), Deep > 0);
+		TestTrue(*FString::Printf(TEXT("%s: not every voxel is the deep rock (non-vacuous)"), Label), Deep < Probe.Num());
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Request, Label, Thr);
+	};
+
+	{
+		bool bFound = false;
+		Requests::FHeldRequest Held = Requests::MakeEntrances(bFound);
+		TestTrue(TEXT("the entrance digest's tunnel is found"), bFound);
+		if (bFound && Held.Request.BiomeConfiguration && Held.Request.CaveConfiguration && Held.Request.BiomeConfiguration->GlobalOreVeins.Num() == 3)
+		{
+			UVoxelBiomeConfiguration* Biomes = Held.Request.BiomeConfiguration;
+			for (int32 Ore = 0; Ore < 3; ++Ore)
+			{
+				Biomes->GlobalOreVeins[Ore].MaterialID = static_cast<uint8>(10 + Ore);
+			}
+			SetDeepRock(Biomes);
+			Biomes->RebuildCaches();
+			Held.Request.CaveConfiguration->bOverrideCaveWallMaterial = true;
+			Held.Request.CaveConfiguration->CaveWallMaterialID = 9;
+			Run(Held.Request, TEXT("DeepRock entrances"));
+		}
+		else
+		{
+			AddError(TEXT("the entrance digest's request holds no biomes, caves or three ores"));
+			bAllPass = false;
+		}
+	}
+
+	// "DeepRock relief", after the entrances' case so its lines keep their place: the entrance world with the 3D relief
+	// (MakeEntranceReliefWorld, no store: the variant with the relief and without the entrances), the same deep rock, ores and
+	// wall material. The chunk: of the chunk columns (0..1, 0..1) and the layers from the lowest height less the relief's reach
+	// and 22 voxels to the highest plus the reach, the one with the most solid voxels that are not ores where the rule's depth
+	// (the material depth, under the relief's surface) and the vertical depth disagree on the CPU: the deep rock above the
+	// band of the vertical depth (an underside's or carved ground's) or another material under it (ground the relief raised).
+	// At least 50 such voxels, so the case holds the GPU's material depth in the relief's band to the CPU's.
+	{
+		Requests::FHeldWorld World = Requests::MakeEntranceReliefWorld();
+		UVoxelBiomeConfiguration* Biomes = World.Config->BiomeConfiguration;
+		UVoxelCaveConfiguration* Caves = World.Config->CaveConfiguration;
+		if (Biomes && Caves && Biomes->GlobalOreVeins.Num() == 3)
+		{
+			for (int32 Ore = 0; Ore < 3; ++Ore)
+			{
+				Biomes->GlobalOreVeins[Ore].MaterialID = static_cast<uint8>(10 + Ore);
+			}
+			SetDeepRock(Biomes);
+			Biomes->RebuildCaches();
+			Caves->bOverrideCaveWallMaterial = true;
+			Caves->CaveWallMaterialID = 9;
+			const float V = World.Config->VoxelSize;
+			const double ChunkWorldSize = World.Config->ChunkSize * V;
+			FVoxelNoiseGenerationRequest Best;
+			int32 BestCount = -1;
+			int32 BestAbove = 0;
+			int32 BestBelow = 0;
+			for (int32 CY = 0; CY <= 1; ++CY)
+			{
+				for (int32 CX = 0; CX <= 1; ++CX)
+				{
+					FVoxelNoiseGenerationRequest Request = Requests::MakeWorldRequest(*World.Config, FIntVector(CX, CY, 0));
+					const FWorldModeTerrainParams TerrainParams(Request.SeaLevel, Request.HeightScale, Request.BaseHeight);
+					const FInfinitePlaneWorldMode Mode(TerrainParams);
+					FVoxelColumnHeights Columns;
+					FVoxelColumnHeights::Build(Request, Mode, FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration), Columns);
+					const int32 N = Request.ChunkSize;
+					if (Columns.Heights.Num() != N * N || !Request.Relief3D.bEnabled)
+					{
+						continue;
+					}
+					float Low = TNumericLimits<float>::Max();
+					float High = TNumericLimits<float>::Lowest();
+					for (const float Height : Columns.Heights)
+					{
+						Low = FMath::Min(Low, Height);
+						High = FMath::Max(High, Height);
+					}
+					const int32 MinZ = FMath::FloorToInt32((Low - Request.Relief3D.ReachBelow() - 22.0 * V - World.Config->WorldOrigin.Z) / ChunkWorldSize);
+					const int32 MaxZ = FMath::FloorToInt32((High + Request.Relief3D.ReachAbove() - World.Config->WorldOrigin.Z) / ChunkWorldSize);
+					for (int32 CZ = MinZ; CZ <= MaxZ; ++CZ)
+					{
+						Request.ChunkCoord.Z = CZ;
+						TArray<FVoxelData> Voxels;
+						GPUGenerator.GenerateChunkCPU(Request, Voxels);
+						if (Voxels.Num() != N * N * N)
+						{
+							continue;
+						}
+						const FVector ChunkWorldPos = Request.GetChunkWorldPosition();
+						int32 Above = 0;
+						int32 Below = 0;
+						for (int32 Index = 0; Index < Voxels.Num(); ++Index)
+						{
+							const FVoxelData& Voxel = Voxels[Index];
+							if (!Voxel.IsSolid() || (Voxel.MaterialID >= 10 && Voxel.MaterialID <= 12))
+							{
+								continue;
+							}
+							const int32 X = Index % N;
+							const int32 Y = (Index / N) % N;
+							const int32 Z = Index / (N * N);
+							const FVector WorldPos = ChunkWorldPos + FVector(X * V, Y * V, Z * V);
+							const float Vertical = (Columns.Heights[X + Y * N] - WorldPos.Z) / V;
+							Above += (Vertical < 18.0f && Voxel.MaterialID == DeepID) ? 1 : 0;
+							Below += (Vertical > 22.0f && Voxel.MaterialID != DeepID) ? 1 : 0;
+						}
+						if (Above + Below > BestCount)
+						{
+							Best = Request;
+							BestCount = Above + Below;
+							BestAbove = Above;
+							BestBelow = Below;
+						}
+					}
+				}
+			}
+			AddInfo(FString::Printf(TEXT("DeepRock relief: chunk (%d, %d, %d), %d solid voxels not ores of the deep rock above the vertical band, %d of another material under it"),
+				Best.ChunkCoord.X, Best.ChunkCoord.Y, Best.ChunkCoord.Z, BestAbove, BestBelow));
+			TestTrue(TEXT("DeepRock relief: the rule's depth and the vertical depth disagree at 50 voxels or more (non-vacuous)"), BestCount >= 50);
+			if (BestCount >= 0)
+			{
+				Run(Best, TEXT("DeepRock relief"));
+			}
+			else
+			{
+				AddError(TEXT("DeepRock relief: no chunk generated"));
+				bAllPass = false;
+			}
+		}
+		else
+		{
+			AddError(TEXT("the relief world holds no biomes, caves or three ores"));
+			bAllPass = false;
+		}
+	}
+
+	GPUGenerator.Shutdown();
+	TestTrue(TEXT("GPU==CPU deep rock parity across LOD 0/1/2"), bAllPass);
 	return true;
 }
 
