@@ -236,8 +236,10 @@ surface shares, read at depth 0, do not apply it (generation gives the deep rock
 a variant of the density shader of its own (`FGenerateVoxelDensityCS::FDeepRock`, `GPU_PIPELINE.md`), so a world with it
 off runs the shader's text from before it and keeps its GPU output and the parity record. The setting off changes no
 voxel, so it takes no generation version and no term in the save fingerprint. Tests:
-`VoxelWorlds.Generation.DeepRock.Off`, `.Depth`, `.Blend`, `.Ores`, `.Walls` and, in the editor,
-`Generation.GPUvsCPUDeepRockParity`.
+`VoxelWorlds.Generation.DeepRock.Off`, `.Depth`, `.Blend`, `.Ores`, `.Walls`, `.Relief` (on the 3D relief's world, where
+the material depth, the vertical depth and the caves' depth disagree: the material follows the material depth),
+`.SurfaceQuery` (the surface readers, on and off) and, in the editor, `Generation.GPUvsCPUDeepRockParity` (the entrances'
+chunk and a chunk of the relief's world).
 
 See [MATERIAL_SYSTEM.md](MATERIAL_SYSTEM.md) for how material IDs are drawn and
 [SCATTER_SYSTEM.md](SCATTER_SYSTEM.md) for vegetation placement.

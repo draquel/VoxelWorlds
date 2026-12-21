@@ -41,7 +41,11 @@ namespace VoxelDeepRock
 	 */
 	FORCEINLINE bool Applies(float MaterialDepth, float MinDepth, float BlendDepth, const FIntVector& DitherKey)
 	{
-		const float Threshold = MinDepth + (Hash01(DitherKey) - 0.5f) * BlendDepth;
+		// The multiply and the add in two statements, each rounded on its own: a compiler that contracts within a statement
+		// (clang's default, -ffp-contract=on) cannot fuse them into a multiply-add, which rounds once and would part from the
+		// shader's precise threshold (GpuDeepRockApplies)
+		const float Offset = (Hash01(DitherKey) - 0.5f) * BlendDepth;
+		const float Threshold = MinDepth + Offset;
 		return MaterialDepth >= Threshold;
 	}
 }
