@@ -225,7 +225,10 @@ A biome configuration can give the ground a rock of its own under a depth (G407)
 `DeepRockMaterialID` (2), `DeepRockMinDepth` (80 voxels) and `DeepRockBlendDepth` (4 voxels), in the category
 "Biomes|Deep rock". With it on, a solid voxel whose material depth (the depth the layers and the ores read; in the 3D
 relief's band the depth under the relief's surface) is at `DeepRockMinDepth` or deeper takes `DeepRockMaterialID` in
-place of what the steps before it gave, the cave wall override's included; the ores still win over it. The change is
+place of what the steps before it gave, the cave wall override's included; the ores still win over it. It reads the
+material depth, not the layer depth a ravine's wall adds its cut to (D240): on a ravine's wall the layers show the rock
+the cut uncovered, while the deep rock follows the voxel's own material depth, so a ravine's wall takes no deep rock
+from its cut. The change is
 dithered over the band: a voxel's start depth is `DeepRockMinDepth + (h - 0.5) x DeepRockBlendDepth`, h the shared
 lattice hash of the voxel's dither key (the key the blend dither reads) with its own seed,
 `VOXELGEN_DEEP_ROCK_SALT`, as a multiple of 2^-24 in [0, 1) (`VoxelDeepRock::Applies` in `VoxelDeepRock.h`, the
