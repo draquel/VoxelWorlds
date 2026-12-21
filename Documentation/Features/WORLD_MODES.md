@@ -1163,16 +1163,34 @@ writes them from a control file's `terrain_shape.relief3d`.
     entrances, so the overhang is the relief's and a closed hollow or a tunnel is none
     (`VoxelWorlds.Generation.Overhangs.WalkUnder`, `.Heightfield`); a 29 m drop and a 31 m drop over 25 m are no
     cliff (`.Cliffs`); a start in each tile, the tiles on multiples of 60 m from the world's origin, is `.Starts`.
+  - **The rules of the walk** (`hold=`, `FVoxelOverhangParams::bHold`). Since the plan's T6a route search the default
+    is `hold=1`, the route's hold rule set (`CAVE_SYSTEM.md`, "The route"): a support of 1.25 m, a cell stood on with a
+    floor within 0.5 m and every column within the capsule's radius and 0.34 m floored within 1.5 m, gaps of 0.5 m, the
+    goal a cell stood on, and the stencil every cell the capsule touches above the step height. `hold=0` gives the
+    reference rules (the support 1.5 m, falls of 1 m, gaps of 1.5 m). A ledge 3 cells wide beside a chasm is walked by
+    the reference rules and not by the hold set, one 7 cells wide by both (`.Ledge`).
   - A cell under a water surface is neither open, nor a floor, nor a roof. A walk can still stand over water shallower
     than the support (1.5 m) and over the few cells the gap rule lets stand on no floor; its file counts those cells
     (`on_water_cells`). The walk file is in the route's shape, so `vox.WalkRoute` walks the pawn along it and back.
-  - The survey reads the terrain's field, not the played world: a cave or a tunnel can cut a walk it finds, and the
-    walk's support rule can accept a line the pawn does not keep (G455). A walk found is proven only by the pawn's walk
-    in the play. Two runs on one window write the same cliffs and walks.
+  - The survey reads the terrain's field, not the played world: a cave or a tunnel can cut a walk it finds, and under
+    `hold=0` the walk's support rule can accept a line the pawn does not keep (G455; under the hold set every walk the
+    pawn walked was held). A walk found is proven only by the pawn's walk in the play. Two runs on one window write the
+    same cliffs and walks.
+  - **What it writes.** A cliff's walk reads `found`, else `capped` when a start capped, else `untried` when a start was
+    not tried, else `none` (a start's own label is `not_tried`). `max=` (200) caps the walks tried: the starts past it
+    are left untried, and the targets' judge then reads the cliff as undecided. The survey file and each walk file
+    carry `hold`, `stand_cells`, `margin_m` and `edge_depth_cells`, each walk file `exposed_path_cells` and, under the
+    hold set, `stencil_cells` and `stencil_step_m`. A walk file carries `hold` inside `params` only, so `vox.WalkRoute`
+    walks it closely only when given `close=1` (G465). A cliff whose foot lies under the sea is listed and its starts
+    tried with no wet cell refused, though a column under water should be no foot (G463).
 
   On VoxelDemo's two candidates (the plan's section 9, T6a): the relief candidate has 4 cliffs of 30 m within 2 km and
   no walk at the default definition, one at `under=1`; the candidate with relief per region has a walk under cliff 5,
-  443 m from the spawn; today's VoxelDemo has no cliff of 30 m.
+  443 m from the spawn; today's VoxelDemo has no cliff of 30 m. Under the hold set (the plan's T6a route search) the
+  regions candidate's 22 starts within 2 km at 30 m give no walk (12 of them with their feet under the sea); at
+  `cliff=20` one, under cliff 70 (a drop of 20.97 m, 409 m from the spawn, walked there and back with no fall, the rock
+  3 m over the pawn's head), which the plan's D256 takes as the cliff target there; within 4 km 27 walks at 30 m, all
+  3.7 to 4.0 km from the spawn.
 
 ---
 
