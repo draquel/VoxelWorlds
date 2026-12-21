@@ -42,6 +42,7 @@ public class VoxelStreaming : ModuleRules
 				"RHI", // the bench's GPU frame time
 				"PhysicsCore", // VoxelCollisionManager.cpp: UPhysicalMaterial; the public headers reach FCollisionShape through Engine
 				"VoxelScatter", // the chunk manager and the bench; VoxelChunkManager.h only forward-declares UVoxelScatterManager
+				"Json", // voxel.World.Caves.RouteCheck reads a route or walk file
 			}
 		);
 

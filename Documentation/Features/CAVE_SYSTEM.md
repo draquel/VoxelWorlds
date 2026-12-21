@@ -582,7 +582,9 @@ start not found, or the search capped).
   (`FVoxelCaveRoute::CapsuleCells`), so a path cell is the pawn's feet cell. That is 35 cells at a grid of 0.25 m (five
   columns of seven), 4 at 0.5 m and 2 at 0.75 m: at grids of 0.5 m and coarser the capsule is one column wide and its
   width is not checked, so the gates are read at 0.25 m only. The capsule is sampled at cell centres, so a wall between
-  two centres is missed by up to half a cell. `clear=<k>` takes instead the cube of k cells each way about a cell (a
+  two centres is missed by up to half a cell (G456: at a stall on the relief candidate of the terrain variety plan's
+  T6a, rock 28 uu off the axis on a diagonal column; the reference line keeps this stencil, the hold rule set below
+  does not). `clear=<k>` takes instead the cube of k cells each way about a cell (a
   path cell its centre), as before T5f: every key keeps its old meaning then, but `fall=`, `grid=`'s default and the
   wet rule.
 - **The starts.** `mouth=<x>,<y>` takes the site whose mouth is nearest. With the capsule its starts are the tunnel's
@@ -610,6 +612,52 @@ start not found, or the search capped).
   run of steps down, as before, and `support=0` turns the rule off. `rise=` limits a run of steps up (0: none). The
   metre keys are rounded down to cells, at least one when over 0. Without the rule a route runs level through the air
   over a void, which no player walks.
+- **The hold rule set** (`hold=1`; D254, the terrain variety plan's T6a route search). A rule set that models the pawn
+  (capsule radius 34 uu, half height 88 uu, step height 50 uu, jump apex 113 uu), beside the reference line, which it
+  does not change. `hold=1` sets `support=1.25` (a climb of at most 4 cells, 1.0 m, under the jump's apex), `stand=0.5`
+  (the step height), `gap=0.5` (what the capsule bridges) and `margin=0.34` wherever the line gives none. It splits
+  the support rule's grounded test in two. A cell is near a floor when its centre column holds a floor within the
+  support. It is stood on when its centre column holds a floor within the stand (`StandCells`) and every edge column
+  (`EdgeColumns`, from `FVoxelCaveRoute::MakeEdgeColumns`: the 21 columns within the capsule's radius and the margin,
+  68 uu) holds a floor between the cell's height and `EdgeDepthCells` under it, the stand's cells and the fall's (6 at
+  `fall=1`; at `fall=0` there is no edge rule, with a Warning). A step down is always taken; a step up only onto a cell
+  near a floor; a level step onto a cell stood on, or over at most the gap of cells not stood on; the fall counts from
+  the last cell stood on, and the route ends on one. So a path can step down a small step, and it keeps one radius
+  clear of a drop deeper than the allowed fall. With the fields at their defaults (`StandCells` 0, no edge columns) both
+  tests are `IsGrounded` and every result is as before. `stand=` and `margin=` can be given alone; a stand over the
+  support, and `hold=1` or `margin=` with `clear=`, are refused and nothing runs. The search reads no floor outside its
+  box, so a cell whose edge columns reach past the box's sides is not stood on (the console gathers the reader that far
+  past the box; the search's box is not widened). The
+  line and the file give `hold`, `stand_m`, `margin_m` (null without the edge rule) and `exposed_path_cells` (path
+  cells with a floor within the stand that the edge rule kept from being stood on); the file also `stand_cells`,
+  `edge_columns` and `edge_depth_cells`. The hold line is the reference line with `hold=1` (`cave_qa.HOLD_ROUTE_KEYS`):
+  D229's targets are read by it, the entrance gates by the reference line.
+- **The stencil under hold** (G456, D255). `hold=1` takes the capsule's stencil from
+  `FVoxelCaveRoute::CapsuleCellsTouched` with the pawn's step height: every cell whose cube the capsule reaches (the
+  3 x 3 columns from Z 0 to 6 and the centre cell at Z 7, 64 cells at the grid of 0.25 m), less the cells the touch adds
+  whose cube's top face lies at or under the step height over the feet (Z 0 and Z 1 of the four diagonal columns: a lip
+  the pawn steps over), so 56 cells; every cell `CapsuleCells` holds stays. A hold file carries `stencil_cells`
+  "touched" and `stencil_step_m` 0.50 beside its unchanged `stencil`; a file without them was searched with
+  `CapsuleCells`. The stencil errs strict: the open rule takes one sample at a cell's centre, and the stencil counts a
+  closed sample as rock that fills its cube, so the Z 7 cell asks for air 187.5 uu over the floor face against the
+  capsule's 176 uu, and a level passage needs about 1.9 to 2.0 m (G464).
+- **The replay** (`voxel.World.Caves.RouteCheck <file>`, `FVoxelCaveRoute::CheckPath`). A stored path, a route file
+  or an overhang walk file (one with a `cliff` key) in `Saved/Caves/`, is replayed under a rule set, and the first cell
+  the rules refuse is named with its reason (`not_a_step`, `not_passable`, `climb`, `gap`, `fall`, `rise`,
+  `end_not_stood`) and its detail: for `not_passable` the stencil's closed offsets; for the rest whether the centre
+  column has a floor within the stand and within the support, whether the cell alone is stood on and the edge rule
+  holds it, its water, and how far under the stencil the first floor lies. The rules are the file's, with each key the
+  line gives (`hold`, `stand`, `margin`, `support`, `gap`, `fall`; a `hold=` given first takes the other four to that
+  hold's values); the stencil follows the hold it is checked under. The world is read as the command that wrote the
+  file read it. `from=<index>` replays from that path cell on. The check runs the search's own step rules, so a path the
+  search finds checks clean under the same parameters (`Hold.Check`); at the box's sides it is less strict than the
+  search, since it grows its own box. It logs one `[RouteCheck]` line and writes `<file>_check_<tag>.json`;
+  `cave_qa.route_check` drives it.
+- **The collision at a point** (`voxel.World.CollisionAt <x> <y> <z>`, G456). A line trace on the pawn capsule's
+  channel against the voxel readers' column at the point (the resident chunk, the chunk generated again, the route's
+  cells), with the chunk's level of detail and collision state, the pawn's capsule swept down the span, and each voxel
+  of the column. Its resident and generated columns are the nearest of the voxel lattice, up to 37 uu off the point, so
+  on a steep wall read its `route_floor_z` (G460).
 - **The wet rule** (G416, G435). `dry=` takes exactly 0, 1 or 2; any other text is refused and nothing runs. `dry=0`
   reads no water; `dry=1` closes a cell the game would not show dry; `dry=2`, the gates' rule since T5f part 2, closes
   a cell shown wet and opens a cell whose water is not shown, counting it. Each cell has one of three answers, the
@@ -648,7 +696,10 @@ start not found, or the search capped).
   and jumps only, and logs its jumps, its falls and how far it got. It reads the file's `stencil`: a capsule route's
   path cell is the pawn's feet cell and a cube route's the centre of its cube, and the waypoints are lifted to match.
   Since T5f (G415) a walk ends as a player lets go of the keys, at an arrival, a stall, `stop` or a new walk: its input
-  and a held jump are released and the movement brakes by its own rules; the pawn is not stopped on the spot.
+  and a held jump are released and the movement brakes by its own rules; the pawn is not stopped on the spot. Since the
+  terrain variety plan's T6a route search `close=1` follows the path closely, a waypoint every 0.5 m passed within
+  0.5 m (else every 1.5 m, within 1.2 m); with no `close=` a walk is close exactly when the file's top-level `hold` is
+  1, which an overhang walk file does not carry (it has `hold` inside `params` only, G465).
 
 What it costs (the plan's T5f on its two candidates, the reference line `grid=0.25 dry=1 half=400 down=260 target=150
 fall=1`): 1177 s for the 103 dry mouths within 2 km on plain land and 1124 s for the 102 on relief, most of it in the
@@ -672,12 +723,17 @@ What the route does not say: whether a player can come back up. A route down may
 from the mouth with one-cell drops (`rise=` or `fall=` at the grid), and a walk of it. Nor whether a walk holds its
 last metres: on plain land the route of the mouth in cell (-1, 0) ends in a staircase over air beside a shaft, which
 the support and gap rules accept; the pawn reached 41.31 m, drifted about 2.5 m off the line and fell 20 m into the
-shaft, and from the route's end it could not climb back (G448).
+shaft, and from the route's end it could not climb back (G448). The hold rule set answers that: on the regions
+candidate every path it found that the pawn walked was held, with no fall (G448 and G455 closed; the plan's section 9,
+"T6a, the route search holds"). What it gives up there: its deepest route reaches 100.08 m, and the reference line's
+routes to 150 m cross dips and pits 8 to 19 m deep that the pawn falls into and cannot climb out of.
 
 Tests: `VoxelWorlds.Generation.Caves.Route.*` (`VoxelCaveRouteTests.cpp`, the search and the support rule on fields of
 cells written in the test, and since T5f the capsule's cells against the analytic capsule at three grids and a
 corridor it passes and one it does not (`.Capsule`), the fall since the last grounded cell (`.FallSinceGrounded`) and
-the starts on a tube's floor at four grids (`.TubeStart`); its header lists them); `VoxelWorlds.Streaming.CaveRoute.*`
+the starts on a tube's floor at four grids (`.TubeStart`); since the T6a route search the hold rule set (`.Hold.Stand`,
+`.Hold.Gap`, `.Hold.Edge`, `.Hold.Climb`, `.Hold.Off`, `.Hold.Check`, `.Hold.Columns`, `.Hold.Stencil`, `.Hold.StepCells`,
+`.Hold.StepLip`, `.Hold.StepWall`); its header lists them); `VoxelWorlds.Streaming.CaveRoute.*`
 (`VoxelCaveRouteOpenRuleTests.cpp`: the open rule on the entrance tests' plane at a depth of 200 m, the sky, the
 ground's skin, rock, a cave, the floor (`.OpenRule`); the wet rule per cell on a raised sea and the pull's rule on
 hand-written chunks (`.WetRule`); the wet rule against the streamed game's water, 1,038,146 air voxels all agreeing,
@@ -686,7 +742,7 @@ opened and ignored, counted once (`.WetRuleUnresolvedOpen`), and the unresolved 
 `dry=` parse (`.UnresolvedList`)); `VoxelWorlds.Streaming.VoxelAt.Line` (`VoxelAtLineTests.cpp`: the line `voxel.World.VoxelAt`
 prints, each flag alone and a chunk with no data); and the game module's `VoxelEngine.Debug.RouteWalk.*`
 (`Source/VoxelEngine/Private/Testing/RouteWalkTest.cpp`: the route file's stencil read, the waypoints, a waypoint's lift by stencil, `vox.TP` under
-a held view), which the headless suite's default roots leave out (`run_suite.ps1 -Filter VoxelEngine.Debug.RouteWalk`).
+a held view, the close walk `.Close`), which the headless suite's default roots leave out (`run_suite.ps1 -Filter VoxelEngine.Debug.RouteWalk`).
 
 ## What a deep configuration costs
 
