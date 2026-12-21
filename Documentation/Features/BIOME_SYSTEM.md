@@ -215,7 +215,9 @@ Per solid voxel, on the CPU (`FVoxelCPUNoiseGenerator`) and the GPU (`BiomeMater
 6. Ore veins in the leading biome's list.
 
 After the ores, an entrance tube's wall takes the cave wall material (`CAVE_SYSTEM.md`, "Entrances"), or the deep rock
-where its rule holds there.
+where its rule holds there, except at an ore voxel. An ore is never replaced by a cave wall material: at a noise cave's
+wall the ores run after the override, and an ore voxel in a tube's wall band keeps its ore (on the CPU and the GPU;
+tests `VoxelWorlds.Generation.CaveEntrances.WallOres` and `Generation.Caves.WallOres`).
 
 ## The deep rock
 

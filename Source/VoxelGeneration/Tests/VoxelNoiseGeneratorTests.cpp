@@ -1243,8 +1243,33 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 			if (Probed.Carved >= MinCarved && Probed.Wall >= 20)
 			{
 				Used.Add(Coord);
+				const TArray<FVoxelData> WithOres = Probed.With;
 				AddCase(TEXT("Entrances wall"), Request, Probed);
 				bFound = true;
+				// The ores in the tube's wall band, a line after the case's (on the CPU; the GPU's are held by the material
+				// comparison): with the world's ores off, the voxels the tube's wall gives the wall material (with the store
+				// and not without it); of them, those with another material with the ores on keep their ore (an ore is never
+				// replaced by a cave wall material)
+				UVoxelBiomeConfiguration* OreBiomes = Main.World.Config->BiomeConfiguration;
+				if (OreBiomes)
+				{
+					const bool bOres = OreBiomes->bEnableOreVeins;
+					OreBiomes->bEnableOreVeins = false;
+					const FProbe NoOres = Probe(CPU, Request);
+					OreBiomes->bEnableOreVeins = bOres;
+					int32 TubeWall = 0;
+					int32 WallOres = 0;
+					for (int32 Voxel = 0; Voxel < NoOres.With.Num() && Voxel < WithOres.Num(); ++Voxel)
+					{
+						if (NoOres.With[Voxel].IsSolid() && NoOres.With[Voxel].MaterialID == WallMaterialID && NoOres.Without[Voxel].MaterialID != WallMaterialID)
+						{
+							++TubeWall;
+							WallOres += WithOres[Voxel].MaterialID != WallMaterialID ? 1 : 0;
+						}
+					}
+					AddInfo(FString::Printf(TEXT("Entrances wall: with the ores off %d solid voxels of the tube's wall band take the wall material; with them on %d of them keep an ore"),
+						TubeWall, WallOres));
+				}
 			}
 		}
 		TestTrue(TEXT("wall: a chunk where the tube carves and gives 20 voxels or more the wall material"), bFound);

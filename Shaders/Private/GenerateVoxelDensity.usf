@@ -1027,6 +1027,11 @@ void MainCS(
             Density = ApplyCaveCarve(Density, CaveCarve);
         }
 
+#if VOXELGEN_CAVE_ENTRANCES
+        // Whether an ore vein gave the voxel its material: an ore is never replaced by a cave wall material, so the tube's
+        // wall rule below leaves it (the CPU's bOreVoxel)
+        bool bOreVoxel = false;
+#endif
         // Assign material: biome pipeline (Phase B) when biomes are configured, else legacy depth-based.
         if (BiomeCount > 0)
         {
@@ -1078,6 +1083,9 @@ void MainCS(
                 if (GpuCheckPlanetOreVein(VoxelOffset, RarityKey, MaterialDepth, OreStart, OreCount, NoiseSeed, OreMat))
                 {
                     MaterialID = OreMat;
+#if VOXELGEN_CAVE_ENTRANCES
+                    bOreVoxel = true;
+#endif
                 }
             }
         }
@@ -1104,7 +1112,8 @@ void MainCS(
         // The tube's carve (the CPU's VoxelCaveEntranceCarve::Apply), after the caves and the material and before the
         // flags: a voxel solid before the caves and air after the tube carries the cave and underground flags as a cave's
         // does. Then the voxels still solid within 1.5 voxels of the tube take the cave wall material, with no minimum
-        // depth (the lip is at the surface). P is the voxel's offset from the chunk's origin, as the CPU's. Over a world's
+        // depth (the lip is at the surface), except an ore voxel (bOreVoxel), which keeps its ore: an ore is never replaced
+        // by a cave wall material. P is the voxel's offset from the chunk's origin, as the CPU's. Over a world's
         // floor the tube fades toward solid as the caves do and is not there at or under it (D228; the CPU's
         // VoxelCaveEntranceCarve::Apply with the floor's fade).
         [branch]
@@ -1120,7 +1129,7 @@ void MainCS(
                     Tube = (uint)(255.0f - (255.0f - float(Tube)) * EntranceFloorFade);
                 }
                 Density = min(Density, Tube);
-                if (CaveWallOverrideEnabled != 0 && Density >= 127u && EntranceDistance < 1.5f * EffectiveVoxelSize)
+                if (CaveWallOverrideEnabled != 0 && !bOreVoxel && Density >= 127u && EntranceDistance < 1.5f * EffectiveVoxelSize)
                 {
 #if VOXELGEN_DEEP_ROCK
                     // Where the deep rock's rule holds, the deep rock in place of the cave wall material (G407)

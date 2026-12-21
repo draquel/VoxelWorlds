@@ -28,8 +28,8 @@ Per voxel, in the CPU generator (`FVoxelCPUNoiseGenerator`) and the density shad
 6. Height material rules.
 7. The cave-wall material override (optional).
 8. Ore veins (only voxels still solid: a carved voxel is air).
-9. On a world with cave entrances, a chunk a tunnel reaches: the tube's carve and its wall material ("Entrances",
-   below), then the flags.
+9. On a world with cave entrances, a chunk a tunnel reaches: the tube's carve and its wall material, which leaves an
+   ore voxel its ore ("Entrances", below), then the flags.
 
 ## Cave Types (`ECaveType`)
 
@@ -483,7 +483,9 @@ tunnel under the water level dry, on the CPU and the GPU (`Generation.CaveEntran
 
 **The wall material.** After the carve a voxel still solid within 1.5 voxels of the tube takes `CaveWallMaterialID`
 when the request has caves on and the cave configuration has `bOverrideCaveWallMaterial`, after the ores and with no
-minimum depth (the lip is at the surface), on both generators. Without the override the tube's wall keeps the material
+minimum depth (the lip is at the surface), on both generators. A voxel an ore vein gave its material keeps its ore: an
+ore is never replaced by a cave wall material, at a tube's wall as at a noise cave's, where the ores run after the
+override (tests `Generation.CaveEntrances.WallOres`, `Generation.Caves.WallOres`). Without the override the tube's wall keeps the material
 the column's depth gives it, which near the mouth is the surface's (G398: the island's tubes showed grass).
 
 **On the GPU** the carve is a variant of the density shader of its own (`FGenerateVoxelDensityCS::FCaveEntrances`,
