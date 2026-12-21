@@ -104,7 +104,9 @@ public:
 
 	/**
 	 * The depth the deep rock starts at, in voxels under the surface: the depth the materials read (in the 3D relief's band
-	 * the depth under the relief's surface)
+	 * the depth under the relief's surface). With a minimum under half of DeepRockBlendDepth the deep rock reaches the
+	 * surface in the generated chunks and in the surface conditions, while the surface material shares that the far field
+	 * and the map read do not take it, so keep the minimum at or above half the blend.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Biomes|Deep rock", meta = (ClampMin = "0", EditCondition = "bEnableDeepRock"))
 	float DeepRockMinDepth = 80.0f;
