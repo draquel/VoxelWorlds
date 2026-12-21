@@ -38,6 +38,16 @@
 // - Scatter.CaveEntrances.ClearRadiusSetting: ClearRadius's default and range (held to MaxLength less 800 uu, as held,
 //   too, and to at least 0), and that
 //   it moves neither the settings' description nor the save fingerprint's entrance term.
+// - Scatter.CaveEntrances.ClearFeather: on the same world at ClearRadius 600 and ClearFeather 600 (G417), the first site
+//   whose tube's first step leaves the mouth in XY. A small box 900 uu past the segment's far end gathers the site's
+//   segment with the feather and not without it. The chunks about the segment are extracted with the site's segment
+//   alone set on the context: no point on the ground within 600 of it; between 600 and 1200 each keeps a weight in
+//   (0, 1), the smoothstep of the band, that does not fall as the distance grows; past 1200 every weight is 1; the points
+//   under the ground keep theirs. A disc set 900 uu from a ground point gives that point 0.5. With the gathers of the
+//   stores: at ClearFeather 0 the points are the ring's of before (the open twin's, less the ground within the radius of a
+//   segment), every field; with the feather each weight is the smallest factor of the segments.
+// - Scatter.CaveEntrances.ClearFeatherSetting: ClearFeather's default (0) and range (0 .. 3000, and ClearRadius plus it
+//   held to MaxLength less 800 uu), and that it moves neither the description nor the fingerprint's entrance term.
 // ---------------------------------------------------------------------------
 
 namespace VoxelScatterEntranceTestUtils
@@ -577,6 +587,413 @@ bool FVoxelScatterCaveEntranceClearRadiusSettingTest::RunTest(const FString& Par
 		Caves->Entrances.ClearRadius = Other;
 		TestEqual(FString::Printf(TEXT("ClearRadius %.0f leaves the entrance term"), Other), FVoxelCaveEntrances::GetFingerprintTerm(*Held.Config), Term);
 		TestEqual(FString::Printf(TEXT("ClearRadius %.0f leaves the fingerprint's shape"), Other), FVoxelWorldModeFactory::MakeFingerprint(*Held.Config).Shape, Shape);
+	}
+	return true;
+}
+
+namespace VoxelScatterEntranceFeatherTestUtils
+{
+	/** The feather's factor at a distance D from a segment, computed here apart from the extraction: the smoothstep of the band */
+	double FeatherFactor(double D, double Radius, double Feather)
+	{
+		const double T = FMath::Clamp((D - Radius) / Feather, 0.0, 1.0);
+		return T * T * (3.0 - 2.0 * T);
+	}
+
+	/** The least distance, in XY, from a point to the segments; a large number with none */
+	double NearestDistance(const FVoxelSurfacePoint& Point, const TArray<FScatterEntranceClearSegment>& Segments)
+	{
+		const FVector2D Position(Point.Position.X, Point.Position.Y);
+		double Best = TNumericLimits<double>::Max();
+		for (const FScatterEntranceClearSegment& Segment : Segments)
+		{
+			Best = FMath::Min(Best, FMath::Sqrt(Segment.DistSquaredTo(Position)));
+		}
+		return Best;
+	}
+
+	/** The smallest factor of the segments at a point (1 past every band) */
+	double SmallestFactor(const FVoxelSurfacePoint& Point, const TArray<FScatterEntranceClearSegment>& Segments, double Radius, double Feather)
+	{
+		const FVector2D Position(Point.Position.X, Point.Position.Y);
+		double Least = 1.0;
+		for (const FScatterEntranceClearSegment& Segment : Segments)
+		{
+			Least = FMath::Min(Least, FeatherFactor(FMath::Sqrt(Segment.DistSquaredTo(Position)), Radius, Feather));
+		}
+		return Least;
+	}
+
+	/** Whether two points are the same but for their spawn weight */
+	bool SameButWeight(const FVoxelSurfacePoint& P, const FVoxelSurfacePoint& Q)
+	{
+		FVoxelSurfacePoint Copy = Q;
+		Copy.SpawnWeight = P.SpawnWeight;
+		return VoxelScatterEntranceTestUtils::SamePoints({ P }, { Copy });
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterCaveEntranceClearFeatherTest,
+	"VoxelWorlds.Scatter.CaveEntrances.ClearFeather",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterCaveEntranceClearFeatherTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelScatterEntranceTestUtils;
+	using namespace VoxelScatterEntranceFeatherTestUtils;
+	FHeldWorld Held = MakeEntranceWorld();
+	UVoxelCaveConfiguration* Caves = Held.Config->CaveConfiguration;
+	const float Radius = 600.0f;
+	const float Feather = 600.0f;
+	Caves->Entrances.ClearRadius = Radius;
+	Caves->Entrances.ClearFeather = Feather;
+	FStoreWorld S(MoveTemp(Held));
+	const TSharedPtr<FVoxelCaveEntrances> Store = S.Store;
+	// The hard twin (the same radius, no feather) and the open twin (no clear area), their stores holding the same cells
+	Caves->Entrances.ClearFeather = 0.0f;
+	const TSharedPtr<FVoxelCaveEntrances> HardStore = FVoxelCaveEntrances::Create(S.Config());
+	Caves->Entrances.ClearRadius = 0.0f;
+	const TSharedPtr<FVoxelCaveEntrances> OpenStore = FVoxelCaveEntrances::Create(S.Config());
+	Caves->Entrances.ClearRadius = Radius;
+	Caves->Entrances.ClearFeather = Feather;
+	if (!TestTrue(TEXT("the entrance world has its stores"), Store.IsValid() && HardStore.IsValid() && OpenStore.IsValid()))
+	{
+		return false;
+	}
+	TestEqual(TEXT("the store holds the feather"), Store->GetSettings().ClearFeather, Feather);
+	TestEqual(TEXT("the hard twin's store holds none"), HardStore->GetSettings().ClearFeather, 0.0f);
+	const TArray<FCellRef> Cells = MainWindowCells(*this, S.Context);
+	StoreAll(*Store, Cells);
+	StoreAll(*HardStore, Cells);
+	StoreAll(*OpenStore, Cells);
+	const FGrid Grid(S.Config());
+
+	// The first site, in the window's order, whose tube's first step leaves the mouth in XY
+	const FVoxelCaveEntranceSite* Site = nullptr;
+	for (const FCellRef& Cell : Cells)
+	{
+		if (Cell->bHasSite && Cell->Site.Points.Num() >= 2)
+		{
+			const FVector Step = Cell->Site.Points[1] - Cell->Site.Points[0];
+			if (FVector2D(Step.X, Step.Y).Size() >= 1.0)
+			{
+				Site = &Cell->Site;
+				break;
+			}
+		}
+	}
+	if (!TestNotNull(TEXT("a site's tube leaves its mouth in XY"), Site))
+	{
+		return false;
+	}
+	const FScatterEntranceClearSegment Own = FScatterEntranceClearSegment::FromSite(*Site);
+	const auto IsSiteSegment = [&Own](const FScatterEntranceClearSegment& Segment) { return Segment == Own; };
+
+	// The gather's reach: a small box 900 uu past the far end, inside the band, gathers the site's segment with the feather
+	// and not without it; one past the band does not gather it
+	{
+		const double Half = 50.0;
+		const FVector2D Direction = (Own.B - Own.A).GetSafeNormal();
+		const FVector2D InBand = Own.B + Direction * (static_cast<double>(Radius) + 0.5 * Feather);
+		const FVector2D PastBand = Own.B + Direction * (static_cast<double>(Radius) + Feather + 2.0 * Half);
+		const auto BoxAbout = [Half](const FVector2D& C) { return FBox(FVector(C.X - Half, C.Y - Half, 0.0), FVector(C.X + Half, C.Y + Half, 1.0)); };
+		FScatterExtractionContext Feathered;
+		Feathered.GatherEntranceMouths(Store.Get(), BoxAbout(InBand));
+		TestTrue(TEXT("a box in the band gathers the site's segment with the feather"), Feathered.EntranceClearSegments.ContainsByPredicate(IsSiteSegment));
+		TestEqual(TEXT("... and the context holds the feather"), Feathered.EntranceClearFeather, Feather);
+		TestEqual(TEXT("... and the radius"), Feathered.EntranceClearRadius, Radius);
+		FScatterExtractionContext Hard;
+		Hard.GatherEntranceMouths(HardStore.Get(), BoxAbout(InBand));
+		TestFalse(TEXT("the same box does not gather it without the feather"), Hard.EntranceClearSegments.ContainsByPredicate(IsSiteSegment));
+		TestEqual(TEXT("... and a gather without the feather holds none"), Hard.EntranceClearFeather, 0.0f);
+		FScatterExtractionContext Past;
+		Past.GatherEntranceMouths(Store.Get(), BoxAbout(PastBand));
+		TestFalse(TEXT("a box past the band does not gather it"), Past.EntranceClearSegments.ContainsByPredicate(IsSiteSegment));
+	}
+
+	// The chunks whose columns meet the segment's box grown by the band and 300 more, in the mouth's chunk layer and the
+	// layers over and under it
+	FBox2D Area(ForceInit);
+	Area += Own.A;
+	Area += Own.B;
+	Area = Area.ExpandBy(static_cast<double>(Radius) + Feather + 300.0);
+	const int32 MouthLayer = Grid.ChunkOfPosition(Site->Mouth).Z;
+	const FIntVector Low = Grid.ChunkOfPosition(FVector(Area.Min.X, Area.Min.Y, Site->Mouth.Z));
+	const FIntVector High = Grid.ChunkOfPosition(FVector(Area.Max.X, Area.Max.Y, Site->Mouth.Z));
+	TArray<FIntVector> Coords;
+	for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+	{
+		for (int32 X = Low.X; X <= High.X; ++X)
+		{
+			for (int32 DZ = -1; DZ <= 1; ++DZ)
+			{
+				Coords.Add(FIntVector(X, Y, MouthLayer + DZ));
+			}
+		}
+	}
+	FChunks Chunks;
+	FChunks Unused;
+	GeneratePairs(S, Store, S.Context, Coords, Chunks, Unused, TFunction<void(FVoxelNoiseGenerationRequest&)>(), false);
+
+	// The open twin's points (no clear area), the hard twin's (the ring of before) and the feathered store's
+	const auto Gathered = [&](const TSharedPtr<FVoxelCaveEntrances>& From, TArray<FScatterEntranceClearSegment>& OutSegments)
+	{
+		return ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
+		{
+			FScatterExtractionContext Context = MakeContext(S, Store, Grid, Coord);
+			Context.GatherEntranceMouths(From.Get(), Grid.ChunkBox(Coord));
+			for (const FScatterEntranceClearSegment& Segment : Context.EntranceClearSegments)
+			{
+				OutSegments.AddUnique(Segment);
+			}
+			return Context;
+		});
+	};
+	TArray<FScatterEntranceClearSegment> OpenSegments;
+	TArray<FScatterEntranceClearSegment> HardSegments;
+	TArray<FScatterEntranceClearSegment> Segments;
+	const TArray<FVoxelSurfacePoint> Open = Gathered(OpenStore, OpenSegments);
+	const TArray<FVoxelSurfacePoint> Hard = Gathered(HardStore, HardSegments);
+	const TArray<FVoxelSurfacePoint> FeatheredPoints = Gathered(Store, Segments);
+	TestEqual(TEXT("the open twin gathers no segment"), OpenSegments.Num(), 0);
+	TestTrue(TEXT("the hard twin's gathers find the site's segment"), HardSegments.ContainsByPredicate(IsSiteSegment));
+
+	// At ClearFeather 0 the points are the ring's of before: the open twin's, less the ground within the radius of a
+	// segment, in the same order, every field (the spawn weight included)
+	{
+		TArray<FVoxelSurfacePoint> Expected = Open;
+		Expected.RemoveAll([&HardSegments, Radius](const FVoxelSurfacePoint& Point)
+		{
+			return !Point.bIsUnderground && InCapsules(Point, HardSegments, Radius);
+		});
+		TestTrue(TEXT("the open twin has ground inside the ring (non-vacuous)"), Expected.Num() < Open.Num());
+		TestTrue(TEXT("at ClearFeather 0 the points are the hard ring's of before, point for point"), SamePoints(Expected, Hard));
+	}
+
+	TMap<FIntVector, int32> OpenIndex;
+	for (int32 Index = 0; Index < Open.Num(); ++Index)
+	{
+		OpenIndex.Add(PointKey(Open[Index]), Index);
+	}
+
+	// The site's segment alone, set by hand on the context, so one segment decides every weight
+	const TArray<FVoxelSurfacePoint> Single = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
+	{
+		FScatterExtractionContext Context = MakeContext(S, Store, Grid, Coord);
+		Context.EntranceClearSegments = { Own };
+		Context.EntranceClearRadius = Radius;
+		Context.EntranceClearFeather = Feather;
+		return Context;
+	});
+	{
+		const TArray<FScatterEntranceClearSegment> OwnOnly = { Own };
+		TSet<FIntVector> Kept;
+		int32 NotOpen = 0;
+		int32 Changed = 0;
+		int32 GroundInside = 0;
+		int32 Band = 0;
+		int32 BandOutOfRange = 0;
+		int32 BandOffCurve = 0;
+		int32 Falls = 0;
+		int32 Past = 0;
+		int32 PastNotOne = 0;
+		int32 UndergroundNear = 0;
+		int32 UndergroundInside = 0;
+		int32 UndergroundTouched = 0;
+		TArray<TPair<double, float>> BandWeights;
+		for (const FVoxelSurfacePoint& Point : Single)
+		{
+			Kept.Add(PointKey(Point));
+			const int32* Index = OpenIndex.Find(PointKey(Point));
+			if (!Index)
+			{
+				++NotOpen;
+				continue;
+			}
+			const FVoxelSurfacePoint& Before = Open[*Index];
+			Changed += SameButWeight(Before, Point) ? 0 : 1;
+			const double D = NearestDistance(Point, OwnOnly);
+			if (Point.bIsUnderground)
+			{
+				UndergroundNear += D < Radius + Feather ? 1 : 0;
+				UndergroundInside += D < Radius ? 1 : 0;
+				UndergroundTouched += Point.SpawnWeight == Before.SpawnWeight ? 0 : 1;
+				continue;
+			}
+			if (D < Radius)
+			{
+				++GroundInside;
+			}
+			else if (D < Radius + Feather)
+			{
+				++Band;
+				const float Expected = static_cast<float>(Before.SpawnWeight * FeatherFactor(D, Radius, Feather));
+				BandOffCurve += FMath::IsNearlyEqual(Point.SpawnWeight, Expected, 1.0e-5f) ? 0 : 1;
+				if (D > Radius + 1.0e-3 && !(Point.SpawnWeight > 0.0f && Point.SpawnWeight < 1.0f))
+				{
+					++BandOutOfRange;
+				}
+				BandWeights.Emplace(D, Point.SpawnWeight);
+			}
+			else
+			{
+				++Past;
+				PastNotOne += (Point.SpawnWeight == 1.0f && Point.SpawnWeight == Before.SpawnWeight) ? 0 : 1;
+			}
+		}
+		BandWeights.Sort([](const TPair<double, float>& L, const TPair<double, float>& R) { return L.Key < R.Key; });
+		for (int32 Index = 1; Index < BandWeights.Num(); ++Index)
+		{
+			Falls += BandWeights[Index].Value < BandWeights[Index - 1].Value - 1.0e-6f ? 1 : 0;
+		}
+		// The ground the open twin has inside the radius, which the ring must drop, and the points it must keep
+		int32 OpenGroundInside = 0;
+		int32 KeptMissing = 0;
+		for (const FVoxelSurfacePoint& Point : Open)
+		{
+			const bool bInside = !Point.bIsUnderground && NearestDistance(Point, OwnOnly) < Radius;
+			OpenGroundInside += bInside ? 1 : 0;
+			KeptMissing += (!bInside && !Kept.Contains(PointKey(Point))) ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("[EntranceFeather] %d chunks; %d open points, %d on the ground inside %.0f of the site's segment; with the feather %d points: %d in the band (%d off the curve, %d out of (0, 1), %d falls), %d past it (%d not 1), %d under the ground within the band (%d inside the radius, %d touched)"),
+			Coords.Num(), Open.Num(), OpenGroundInside, Radius, Single.Num(), Band, BandOffCurve, BandOutOfRange, Falls, Past, PastNotOne, UndergroundNear, UndergroundInside, UndergroundTouched));
+		TestEqual(TEXT("every point with the feather is an open twin's point"), NotOpen, 0);
+		TestEqual(TEXT("... the same but for its weight"), Changed, 0);
+		TestTrue(TEXT("the open twin has ground inside the radius (non-vacuous)"), OpenGroundInside > 0);
+		TestEqual(TEXT("no point on the ground within the radius of the segment"), GroundInside, 0);
+		TestEqual(TEXT("every point outside the radius, and under the ground, is kept"), KeptMissing, 0);
+		TestTrue(TEXT("points lie on the ground in the band (non-vacuous)"), Band > 10);
+		TestEqual(TEXT("every weight in the band is in (0, 1)"), BandOutOfRange, 0);
+		TestEqual(TEXT("every weight in the band is the band's smoothstep"), BandOffCurve, 0);
+		TestEqual(TEXT("no weight in the band falls as the distance grows"), Falls, 0);
+		TestTrue(TEXT("points lie on the ground past the band (non-vacuous)"), Past > 0);
+		TestEqual(TEXT("every weight past the band is 1"), PastNotOne, 0);
+		TestTrue(TEXT("points lie under the ground within the band (non-vacuous)"), UndergroundNear > 0);
+		TestEqual(TEXT("the points under the ground keep their weight"), UndergroundTouched, 0);
+	}
+
+	// A disc 900 uu from a ground point, in X: the point lies mid-band, at weight 0.5
+	{
+		const FVoxelSurfacePoint* Ground = Open.FindByPredicate([](const FVoxelSurfacePoint& Point) { return !Point.bIsUnderground && Point.SpawnWeight == 1.0f; });
+		if (TestNotNull(TEXT("the open twin has a ground point"), Ground))
+		{
+			FScatterEntranceClearSegment Disc;
+			Disc.A = FVector2D(Ground->Position.X + 900.0, Ground->Position.Y);
+			Disc.B = Disc.A;
+			const FIntVector GroundKey = PointKey(*Ground);
+			const TArray<FVoxelSurfacePoint> Mid = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
+			{
+				FScatterExtractionContext Context = MakeContext(S, Store, Grid, Coord);
+				Context.EntranceClearSegments = { Disc };
+				Context.EntranceClearRadius = Radius;
+				Context.EntranceClearFeather = Feather;
+				return Context;
+			});
+			const FVoxelSurfacePoint* Found = Mid.FindByPredicate([&GroundKey](const FVoxelSurfacePoint& Point) { return PointKey(Point) == GroundKey; });
+			TestNotNull(TEXT("the point 900 uu from the disc is kept"), Found);
+			TestTrue(FString::Printf(TEXT("... at weight 0.5 (%.4f)"), Found ? Found->SpawnWeight : -1.0f), Found && FMath::IsNearlyEqual(Found->SpawnWeight, 0.5f, 0.01f));
+		}
+	}
+
+	// The stores' gathers, several segments: no ground within the radius of any, and each weight the smallest factor
+	{
+		int32 GroundInside = 0;
+		int32 OffSmallest = 0;
+		int32 Thinned = 0;
+		for (const FVoxelSurfacePoint& Point : FeatheredPoints)
+		{
+			const int32* Index = OpenIndex.Find(PointKey(Point));
+			const float Before = Index ? Open[*Index].SpawnWeight : -1.0f;
+			if (Point.bIsUnderground)
+			{
+				OffSmallest += Point.SpawnWeight == Before ? 0 : 1;
+				continue;
+			}
+			GroundInside += InCapsules(Point, Segments, Radius) ? 1 : 0;
+			const double Factor = SmallestFactor(Point, Segments, Radius, Feather);
+			Thinned += Factor < 1.0 ? 1 : 0;
+			OffSmallest += FMath::IsNearlyEqual(Point.SpawnWeight, static_cast<float>(Before * Factor), 1.0e-5f) ? 0 : 1;
+		}
+		AddInfo(FString::Printf(TEXT("[EntranceFeather] the stores' gathers: %d segments with the feather, %d without; %d points with the feather (%d thinned), %d without, %d open"),
+			Segments.Num(), HardSegments.Num(), FeatheredPoints.Num(), Thinned, Hard.Num(), Open.Num()));
+		TestTrue(TEXT("the gathers with the feather find the site's segment"), Segments.ContainsByPredicate(IsSiteSegment));
+		TestEqual(TEXT("no ground point within the radius of a gathered segment"), GroundInside, 0);
+		TestTrue(TEXT("points are thinned (non-vacuous)"), Thinned > 0);
+		TestEqual(TEXT("each weight is the open twin's times the smallest factor of the segments"), OffSmallest, 0);
+		TestEqual(TEXT("the feather drops no more than the hard ring"), FeatheredPoints.Num(), Hard.Num());
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterCaveEntranceClearFeatherSettingTest,
+	"VoxelWorlds.Scatter.CaveEntrances.ClearFeatherSetting",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterCaveEntranceClearFeatherSettingTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceTestUtil;
+	const FVoxelCaveEntranceSettings Defaults;
+	TestEqual(TEXT("ClearFeather is 0 by default"), Defaults.ClearFeather, 0.0f);
+	TestEqual(TEXT("the default sanitises to 0"), Defaults.Sanitized(75.0f).ClearFeather, 0.0f);
+	FVoxelCaveEntranceSettings Odd;
+	Odd.ClearFeather = -5.0f;
+	TestEqual(TEXT("ClearFeather -5 is held to 0"), Odd.Sanitized(75.0f).ClearFeather, 0.0f);
+	Odd.ClearFeather = 9000.0f;
+	TestEqual(TEXT("ClearFeather 9000 is held to 3000 (MaxLength 20000, ClearRadius 600)"), Odd.Sanitized(75.0f).ClearFeather, 3000.0f);
+	Odd.ClearFeather = 600.0f;
+	TestEqual(TEXT("ClearFeather 600 stays 600"), Odd.Sanitized(75.0f).ClearFeather, 600.0f);
+
+	// ClearRadius plus the feather no wider than the longest tunnel, as held, less the capsule's length (G441)
+	FVoxelCaveEntranceSettings Short;
+	Short.MaxLength = 1600.0f;
+	Short.ClearRadius = 600.0f;
+	Short.ClearFeather = 600.0f;
+	TestEqual(TEXT("ClearFeather 600 with ClearRadius 600 and MaxLength 1600 is held to 200"), Short.Sanitized(75.0f).ClearFeather, 200.0f);
+	Short.ClearFeather = 100.0f;
+	TestEqual(TEXT("ClearFeather 100 there stays 100"), Short.Sanitized(75.0f).ClearFeather, 100.0f);
+	Short.ClearRadius = 2000.0f;
+	Short.ClearFeather = 600.0f;
+	TestEqual(TEXT("ClearRadius 2000 there is held to 800 and the feather to 0"), Short.Sanitized(75.0f).ClearFeather, 0.0f);
+	TestEqual(TEXT("... the radius first"), Short.Sanitized(75.0f).ClearRadius, 800.0f);
+	int32 OverLimit = 0;
+	for (const float Length : { 100.0f, 1000.0f, 1600.0f, 3500.0f, 20000.0f })
+	{
+		for (const float Radius : { 0.0f, 300.0f, 600.0f, 3000.0f })
+		{
+			for (const float Feather : { 0.0f, 250.0f, 600.0f, 3000.0f, 9000.0f })
+			{
+				FVoxelCaveEntranceSettings Settings;
+				Settings.MaxLength = Length;
+				Settings.ClearRadius = Radius;
+				Settings.ClearFeather = Feather;
+				const FVoxelCaveEntranceSettings Held = Settings.Sanitized(75.0f);
+				OverLimit += (Held.ClearFeather < 0.0f || Held.ClearFeather > 3000.0f
+					|| Held.ClearRadius + Held.ClearFeather > FMath::Max(0.0f, Held.MaxLength - ScatterEntranceClearLength)) ? 1 : 0;
+			}
+		}
+	}
+	TestEqual(TEXT("ClearRadius plus ClearFeather, as held, is never past MaxLength less ScatterEntranceClearLength"), OverLimit, 0);
+	TestEqual(TEXT("the feather leaves ClearRadius as it held it"), Odd.Sanitized(75.0f).ClearRadius, Defaults.Sanitized(75.0f).ClearRadius);
+
+	// Not in the description
+	FVoxelCaveEntranceSettings On;
+	On.bEnableEntrances = true;
+	FVoxelCaveEntranceSettings Soft = On;
+	Soft.ClearFeather = 1500.0f;
+	TestEqual(TEXT("a feather describes alike"), Soft.Sanitized(75.0f).Describe(), On.Sanitized(75.0f).Describe());
+	TestFalse(TEXT("the description names no feather"), Soft.Sanitized(75.0f).Describe().Contains(TEXT("Feather")));
+
+	// Not in the fingerprint: the entrance world's term and shape at three feathers
+	FHeldWorld Held = MakeEntranceWorld();
+	UVoxelCaveConfiguration* Caves = Held.Config->CaveConfiguration;
+	const FString Term = FVoxelCaveEntrances::GetFingerprintTerm(*Held.Config);
+	const FString Shape = FVoxelWorldModeFactory::MakeFingerprint(*Held.Config).Shape;
+	TestTrue(TEXT("the entrance world has the term"), Term.StartsWith(TEXT("CaveEntrances=3:")));
+	for (const float Other : { 0.0f, 600.0f, 3000.0f })
+	{
+		Caves->Entrances.ClearFeather = Other;
+		TestEqual(FString::Printf(TEXT("ClearFeather %.0f leaves the entrance term"), Other), FVoxelCaveEntrances::GetFingerprintTerm(*Held.Config), Term);
+		TestEqual(FString::Printf(TEXT("ClearFeather %.0f leaves the fingerprint's shape"), Other), FVoxelWorldModeFactory::MakeFingerprint(*Held.Config).Shape, Shape);
 	}
 	return true;
 }

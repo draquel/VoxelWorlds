@@ -287,10 +287,23 @@ What that rule fixed:
   200 m). The radius is read from the store's sanitised settings, held to 3000 and to `MaxLength`, so a live edit of it
   does not re-scatter chunks already scattered. It is not in the save fingerprint (it changes no voxel), and a world
   without entrances, or with a radius of 0, scatters as before. Not honoured by the PCG surface sampler or the voxel
-  tree injector (G422); on grass it reads as a bald patch at some mouths (G417). Tests
-  `VoxelWorlds.Scatter.CaveEntrances.ClearRing` (at a radius of 1500, with its entrances-off twin), `.ClearCapsule` (the
-  ground by the segment's far end that the disc kept is removed, and the gather on two small boxes finds the site's
-  segment) and `.ClearRadiusSetting`.
+  tree injector (G422): neither reads the ring nor its feather, so a PCG point or an injected tree can stand anywhere in
+  either. On grass a hard edge reads as a bald patch at some mouths (G417), so the ring can thin toward its edge: the
+  entrance settings' `ClearFeather` (0 by default, held to 0 .. 3000 and so that `ClearRadius` plus it is at most
+  `MaxLength` less 800 uu, for the reason the radius is) is a band past the radius in which a point on the ground at a
+  distance d from a clear segment keeps its spawn weight (`FVoxelSurfacePoint::SpawnWeight`, which multiplies every
+  definition's probability) times the smoothstep of (d - `ClearRadius`) / `ClearFeather`, 0 at the radius and 1 at the
+  band's edge, the smallest factor of the segments in reach. The gather then reads the cells within the radius, the
+  feather and 800 uu of the chunk's columns and keeps a site whose segment comes within the radius plus the feather
+  (`FScatterExtractionContext::EntranceClearFeather` carries it). With a feather of 0 the reach, the drop and every
+  weight are those of before, so a world that sets none scatters as it did; with a radius of 0 nothing is thinned
+  either. It is not in the save fingerprint. Every scattered type, HISM or skinned, is placed through the weight
+  (`FVoxelScatterPlacement::GenerateSpawnPointsForType`), cached points included; the voxel trees and PCG are not
+  scatter's (G422). Tests `VoxelWorlds.Scatter.CaveEntrances.ClearRing` (at a radius of 1500, with its entrances-off
+  twin), `.ClearCapsule` (the ground by the segment's far end that the disc kept is removed, and the gather on two small
+  boxes finds the site's segment), `.ClearRadiusSetting`, `.ClearFeather` (at 600 and 600: nothing on the ground within
+  the radius, the band's weights in (0, 1) and rising, 0.5 mid-band, 1 past it, the points under the ground untouched,
+  a feather of 0 the ring of before point for point) and `.ClearFeatherSetting`.
 - **The voxel over a heightmap chunk's top layer** (G26, G28). Solid, the chunk's top voxel is no surface (the chunk above
   extracts it) and the column below is covered; air, the crossing interpolates against it. Before G26 it was taken for
   air, which copied the surface onto the chunk's top face up to 1.5 voxels under the ground; before G28 it still was

@@ -130,13 +130,22 @@ struct FScatterExtractionContext
 	 * The stored cave entrance sites' clear areas whose capsule (EntranceClearRadius about the segment from the mouth along
 	 * the tunnel's heading, FScatterEntranceClearSegment; D249) meets the chunk's columns, whether or not a tunnel's rows
 	 * reach the chunk (GatherEntranceMouths). A surface point on the ground inside a capsule is dropped
-	 * (UVoxelScatterManager::ExtractChunkSurfacePoints), so nothing is placed there. Empty: no clear area (a world without
-	 * entrances, a radius of 0, or no capsule near the chunk).
+	 * (UVoxelScatterManager::ExtractChunkSurfacePoints), so nothing is placed there; one in the feather's band past it
+	 * (EntranceClearFeather) is thinned. Empty: no clear area (a world without entrances, a radius of 0, or no capsule or
+	 * band near the chunk).
 	 */
 	TArray<FScatterEntranceClearSegment> EntranceClearSegments;
 
 	/** The capsules' radius about each of EntranceClearSegments, in world units (the entrance settings' ClearRadius); 0 with none */
 	float EntranceClearRadius = 0.0f;
+
+	/**
+	 * The width of the band past EntranceClearRadius in which a surface point on the ground keeps a share of its spawn
+	 * weight, the smoothstep of (d - EntranceClearRadius) / EntranceClearFeather at a distance d from the nearest of
+	 * EntranceClearSegments (the entrance settings' ClearFeather; G417). 0: the hard edge, and no weight is touched; 0 with
+	 * no segment
+	 */
+	float EntranceClearFeather = 0.0f;
 
 	/** Whether the world's biomes are on (bEnableBiomes): which biome generation gives a planet voxel, for the cave
 	 *  configuration's biome overrides (GetVoxelOutsideChunk). */
@@ -199,10 +208,11 @@ struct FScatterExtractionContext
 		const float* GeneratedHeight = nullptr) const;
 
 	/**
-	 * Sets EntranceClearSegments and EntranceClearRadius for a chunk: the stored sites whose clear segment
-	 * (FScatterEntranceClearSegment::FromSite) comes within the store's ClearRadius of the chunk's columns in XY; the cells
-	 * read are those within ClearRadius plus ScatterEntranceClearLength of the columns. Clears both when there is no store,
-	 * the radius is 0 or no segment is that near. Only the stored cells are read (a cell not computed yet has no site here).
+	 * Sets EntranceClearSegments, EntranceClearRadius and EntranceClearFeather for a chunk: the stored sites whose clear
+	 * segment (FScatterEntranceClearSegment::FromSite) comes within the store's ClearRadius plus ClearFeather of the
+	 * chunk's columns in XY; the cells read are those within that reach plus ScatterEntranceClearLength of the columns
+	 * (G417). Clears all three when there is no store, the radius is 0 or no segment is that near. Only the stored cells are
+	 * read (a cell not computed yet has no site here).
 	 * Game thread or any thread: the store is thread-safe.
 	 * @param Store The world's store of cave entrance cells, or null for a world without entrances
 	 * @param ChunkBox The chunk's box in world units (its Z is not read)

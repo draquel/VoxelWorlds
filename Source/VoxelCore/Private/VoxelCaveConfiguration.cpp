@@ -232,6 +232,8 @@ FVoxelCaveEntranceSettings FVoxelCaveEntranceSettings::Sanitized(float VoxelSize
 	// waits only for the store's cells holding every mouth within the longest tunnel of it: the radius is held to the
 	// longest tunnel less the segment, and to at least 0 (G441)
 	Held.ClearRadius = FMath::Clamp(ClearRadius, 0.0f, FMath::Max(0.0f, FMath::Min(3000.0f, Held.MaxLength - 800.0f)));
+	// The feather's band reaches past the radius, so the radius and the band together are held to the same limit (G417)
+	Held.ClearFeather = FMath::Clamp(ClearFeather, 0.0f, FMath::Max(0.0f, FMath::Min(3000.0f, Held.MaxLength - 800.0f - Held.ClearRadius)));
 	return Held;
 }
 

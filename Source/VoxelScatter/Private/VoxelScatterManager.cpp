@@ -3193,19 +3193,24 @@ bool FScatterExtractionContext::GatherEntranceMouths(const FVoxelCaveEntrances* 
 {
 	EntranceClearSegments.Reset();
 	EntranceClearRadius = 0.0f;
+	EntranceClearFeather = 0.0f;
 	const float Radius = Store ? Store->GetSettings().ClearRadius : 0.0f;
 	if (Radius <= 0.0f)
 	{
 		return false;
 	}
+	// The capsule's outer edge: the radius, and past it the feather's band where scatter thins (G417). With no feather
+	// this is the radius itself (adding 0 changes no float), so the cells read and the sites kept are those of before.
+	const float Feather = Store->GetSettings().ClearFeather;
+	const float Outer = Radius + Feather;
 	// A mouth lies in its own cell (FVoxelCaveEntrances::CellAt) and a segment's far end at most ScatterEntranceClearLength
-	// from it: the stored cells under the chunk's columns grown by the radius and that length, and of their sites those
-	// whose capsule (the points under the radius from the segment) meets the columns themselves (D249)
+	// from it: the stored cells under the chunk's columns grown by the outer edge and that length, and of their sites those
+	// whose capsule (the points under the outer edge from the segment) meets the columns themselves (D249)
 	const FBox2D Columns(FVector2D(ChunkBox.Min.X, ChunkBox.Min.Y), FVector2D(ChunkBox.Max.X, ChunkBox.Max.Y));
-	const FBox2D Reach = Columns.ExpandBy(static_cast<double>(Radius) + ScatterEntranceClearLength);
+	const FBox2D Reach = Columns.ExpandBy(static_cast<double>(Outer) + ScatterEntranceClearLength);
 	const FIntPoint Low = FVoxelCaveEntrances::CellAt(Store->GetSettings(), Reach.Min.X, Reach.Min.Y);
 	const FIntPoint High = FVoxelCaveEntrances::CellAt(Store->GetSettings(), Reach.Max.X, Reach.Max.Y);
-	const double RadiusSquared = FMath::Square(static_cast<double>(Radius));
+	const double OuterSquared = FMath::Square(static_cast<double>(Outer));
 	for (int32 Y = Low.Y; Y <= High.Y; ++Y)
 	{
 		for (int32 X = Low.X; X <= High.X; ++X)
@@ -3216,7 +3221,7 @@ bool FScatterExtractionContext::GatherEntranceMouths(const FVoxelCaveEntrances* 
 				continue;
 			}
 			const FScatterEntranceClearSegment Segment = FScatterEntranceClearSegment::FromSite(Cell->Site);
-			if (VoxelScatterEntranceClear::SegmentDistSquaredToBox(Segment, Columns) < RadiusSquared)
+			if (VoxelScatterEntranceClear::SegmentDistSquaredToBox(Segment, Columns) < OuterSquared)
 			{
 				EntranceClearSegments.Add(Segment);
 			}
@@ -3225,6 +3230,7 @@ bool FScatterExtractionContext::GatherEntranceMouths(const FVoxelCaveEntrances* 
 	if (EntranceClearSegments.Num() > 0)
 	{
 		EntranceClearRadius = Radius;
+		EntranceClearFeather = Feather;
 	}
 	return EntranceClearSegments.Num() > 0;
 }
@@ -3319,6 +3325,39 @@ void UVoxelScatterManager::ExtractChunkSurfacePoints(
 			}
 			return false;
 		});
+
+		// The feather (G417): past the radius, within the band, a point on the ground keeps a share of its spawn weight, the
+		// smoothstep of how far into the band it lies, the smallest of the segments in reach, so the ring thins toward its
+		// edge instead of ending at it. Every point kept lies at the radius or further from each segment. With no feather no
+		// weight is touched, and a factor of 1 multiplies none.
+		if (Context.EntranceClearFeather > 0.0f)
+		{
+			const double Radius = static_cast<double>(Context.EntranceClearRadius);
+			const double Feather = static_cast<double>(Context.EntranceClearFeather);
+			const double OuterSquared = FMath::Square(Radius + Feather);
+			for (FVoxelSurfacePoint& Point : OutSurfaceData.SurfacePoints)
+			{
+				if (Point.bIsUnderground)
+				{
+					continue;
+				}
+				const FVector2D Position(Point.Position.X, Point.Position.Y);
+				double Factor = 1.0;
+				for (const FScatterEntranceClearSegment& Segment : Segments)
+				{
+					const double DistSquared = Segment.DistSquaredTo(Position);
+					if (DistSquared < OuterSquared)
+					{
+						const double T = FMath::Clamp((FMath::Sqrt(DistSquared) - Radius) / Feather, 0.0, 1.0);
+						Factor = FMath::Min(Factor, T * T * (3.0 - 2.0 * T));
+					}
+				}
+				if (Factor < 1.0)
+				{
+					Point.SpawnWeight *= static_cast<float>(Factor);
+				}
+			}
+		}
 	}
 }
 

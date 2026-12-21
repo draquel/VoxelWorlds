@@ -235,6 +235,7 @@ through `Sanitized`, which holds it in range (the last column) and swaps a slope
 | `ArrivalDrop` | 100 | half a voxel to 400 | the most a cave's floor may lie under or over the tube's floor where the tunnel meets it, in uu (under a pawn's jump of about 113 uu) |
 | `Headings` | 8 | 1 to 8 | how many headings each candidate is walked on, the deepest arrival kept |
 | `ClearRadius` | 600 | 0 to 3000, and to `MaxLength` less 800 uu (G441) | the radius, in uu on the ground's plane, of the capsule along the tunnel's first 8 m inside which scatter places nothing on the ground (D249; 0: nothing cleared) |
+| `ClearFeather` | 0 | 0 to 3000, and so that `ClearRadius` plus it is at most `MaxLength` less 800 uu | the width, in uu on the ground's plane, of a band past `ClearRadius` in which scatter thins toward the capsule's edge: a point's spawn weight times the smoothstep of how far into the band it lies (G417; 0: the hard edge of before) |
 
 How the cost scales away from the defaults (arithmetic from `GetCellsInReach`, not measured): a chunk waits for the
 cells within its reach, a span on each axis of the chunk's side and four voxels plus twice (`MaxLength` + R + two
@@ -265,7 +266,7 @@ and a block world ignore them, and so does a world with no enabled cave layer: `
 warning for each case, and the world has no store and no term. Where they apply and are on, the save fingerprint gets
 the term `CaveEntrances=3:<crc>` (`GetFingerprintTerm`: the version, 2 since the floor rule moved the sites and 3
 since T5f part 2's pocket refusal and its two corrected measures moved them again, and a CRC of the sanitised settings'
-`Describe`, which holds the bound and the headings but not `ClearRadius`, since scatter's cleared area changes no
+`Describe`, which holds the bound and the headings but not `ClearRadius` or `ClearFeather`, since scatter's cleared area changes no
 voxel), so a save made without them, with other settings or under an earlier version of the rule, is refused. A world
 with entrances off has no term, and its fingerprint is the one it had. The cave layers are not in the fingerprint (no cave
 setting is): a world that changes its layers moves its mouths, as it moves its caves, without the fingerprint moving.
@@ -502,7 +503,8 @@ the column's depth gives it, which near the mouth is the surface's (G398: the is
   8 m along the tunnel's first step in the ground's plane (`ScatterEntranceClearLength`), for the sites of the stored
   cells whose capsule reaches a chunk's columns, read from the store and not from the chunk's rows. Where `MaxLength`
   is under about 10 m the store may not yet hold a site whose capsule reaches a chunk, and trees can stand in its
-  cleared area at a chunk's border (G441).
+  cleared area at a chunk's border (G441). Past the capsule, `ClearFeather`'s band thins scatter toward its edge (G417),
+  and the sites gathered for a chunk are those whose capsule and band reach it.
 - A reader sees a tunnel only where its cells are stored: nothing computes a cell for a reader. The cells in reach of a
   loaded chunk are stored; an arrow over ground whose cells no request has asked for yet stops at the generated ground.
 - The tunnel's own walk asks for the voxel without caves and without entrances.
@@ -559,7 +561,7 @@ and 40 lost on relief (version 2). Since T5f part 2 its `pockets=0|1` (1 by defa
 without the pocket refusal, the world's store untouched, echoed as `pockets` in the line and in the file's settings;
 its floor read takes the world floor's fade. No headless test covers the key: it was read in a play of each candidate.
 `voxel.World.VoxelAt` prints a resident voxel's density, material, biome and flags at a point (below, "The route"). The cleared area's tests are scatter's (`VoxelWorlds.Scatter.CaveEntrances.ClearRing`,
-`.ClearCapsule`, `.ClearRadiusSetting`).
+`.ClearCapsule`, `.ClearRadiusSetting`, `.ClearFeather`, `.ClearFeatherSetting`).
 
 ## The route
 
