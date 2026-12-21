@@ -215,6 +215,7 @@ float GpuBiomeBlendDither(int3 Key, int WorldSeed)
     return (float)(Lo + (((Hi - Lo) * Frac14) >> 14)) * (1.0f / 16777216.0f);
 }
 
+#if VOXELGEN_DEEP_ROCK
 // VoxelDeepRock::Applies (G407): whether a voxel at MaterialDepth takes the deep rock, its start depth moved by up to half
 // BlendDepth either way by the shared lattice hash of its dither key (VOXELGEN_DEEP_ROCK_SALT the seed). The threshold is
 // precise so no multiply-add is fused: the CPU forms it in the same two single precision steps.
@@ -224,6 +225,7 @@ bool GpuDeepRockApplies(float MaterialDepth, float MinDepth, float BlendDepth, i
     precise float Threshold = MinDepth + (Hash01 - 0.5f) * BlendDepth;
     return MaterialDepth >= Threshold;
 }
+#endif
 
 // UVoxelBiomeConfiguration::GetBlendedMaterial[WithWater] (FVoxelBiomeSnapshot::PickBlendIndex): the dominant biome, or a
 // weighted pick by the dither at DitherKey walking the biomes in BiomeID order (G39; the old pick's leg went in G97).

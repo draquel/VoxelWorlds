@@ -318,7 +318,9 @@ bool FVoxelDeepRockOresTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	// The ores run after the deep rock and win: each ore's voxels are as many with the deep rock on as off
+	// The ores run after the deep rock and win: each ore's voxels are as many with the deep rock on as off. Coal (10, 12 to
+	// 60 voxels down) and Iron (11, 15 to 100) occur in these chunks and both reach under the band; Gold (12, from 30, the
+	// rarest) gives no voxel here, so its count is logged and not relied on.
 	FChunks Off;
 	W.SetDeepRock(false, 2, 80.0f, 4.0f);
 	W.Generate(Off);
@@ -347,8 +349,9 @@ bool FVoxelDeepRockOresTest::RunTest(const FString& Parameters)
 		OffCounts[0], OffCounts[1], OffCounts[2], OnCounts[0], OnCounts[1], OnCounts[2], DeepOres, Fifteen));
 	TestTrue(TEXT("ore voxels under the deep rock's band (non-vacuous)"), DeepOres > 0);
 	TestTrue(TEXT("the deep rock shows with the setting on (non-vacuous)"), Fifteen > 0);
-	for (int32 Ore = 0; Ore < 3; ++Ore)
+	for (int32 Ore = 0; Ore < 2; ++Ore)
 	{
+		TestTrue(*FString::Printf(TEXT("material %d occurs with the deep rock off (non-vacuous)"), OreIDs[Ore]), OffCounts[Ore] > 0);
 		TestEqual(*FString::Printf(TEXT("material %d's voxels with the deep rock on and off"), OreIDs[Ore]), OnCounts[Ore], OffCounts[Ore]);
 	}
 	return true;

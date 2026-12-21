@@ -417,6 +417,21 @@ static bool UsesGpuCaveEntrances(const FVoxelNoiseGenerationRequest& Request)
 	return Request.CaveEntrances.IsValid();
 }
 
+/**
+ * Whether a request's chunk takes the density shader's variant with the deep rock (FDeepRock, G407): the biome
+ * configuration's setting on, the chunk on the biome path (the shader's BiomeCount > 0) and a heightmap world (the planet
+ * branch does not read it), as the CPU generator's heightmap path applies it.
+ *
+ * @param Request The generation request
+ * @return True when the deep rock's variant and parameters are used
+ */
+static bool UsesGpuDeepRock(const FVoxelNoiseGenerationRequest& Request)
+{
+	const UVoxelBiomeConfiguration* BiomeConfig = Request.BiomeConfiguration;
+	return Request.WorldMode != EWorldMode::SphericalPlanet && Request.bEnableBiomes && BiomeConfig
+		&& BiomeConfig->BakedGpuBiomeCount > 0 && BiomeConfig->bEnableDeepRock;
+}
+
 // ==================== Shared Shader Parameter Setup ====================
 
 /**
@@ -622,7 +637,8 @@ static FRDGBufferSRVRef CreateFloat4StructuredSRV(FRDGBuilder& GraphBuilder, con
  * where the request uses one of them, the same conditions that set ErosionEnabled and NoiseShapeEnabled; otherwise the
  * variant whose height step and biome gate are the ones from before the terms, so a world without them keeps its GPU output.
  * The ravines' cut likewise only where the request's world has ravines (UsesGpuRavines), so a world without them
- * compiles none of its code, and the cave entrances' tubes only where it has entrances (UsesGpuCaveEntrances).
+ * compiles none of its code, the cave entrances' tubes only where it has entrances (UsesGpuCaveEntrances), and the
+ * deep rock only where its setting is on for the chunk's biome path (UsesGpuDeepRock).
  *
  * @param Request The generation request
  * @return The permutation vector to fetch FGenerateVoxelDensityCS with
@@ -633,6 +649,7 @@ static FGenerateVoxelDensityCS::FPermutationDomain DensityShaderPermutation(cons
 	Permutation.Set<FGenerateVoxelDensityCS::FTerrainRegions>(UsesGpuErosion(Request) || UsesGpuNoiseShape(Request));
 	Permutation.Set<FGenerateVoxelDensityCS::FRavines>(UsesGpuRavines(Request));
 	Permutation.Set<FGenerateVoxelDensityCS::FCaveEntrances>(UsesGpuCaveEntrances(Request));
+	Permutation.Set<FGenerateVoxelDensityCS::FDeepRock>(UsesGpuDeepRock(Request));
 	return Permutation;
 }
 
@@ -897,13 +914,13 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 		Parameters->CaveWallMaterialMinDepth = Request.CaveConfiguration->CaveWallMaterialMinDepth;
 	}
 
-	// The deep rock (G407): the biome configuration's, on its biome path only, as the CPU generator's heightmap path reads
-	// it (the planet branch of the shader does not read it).
+	// The deep rock (G407): the biome configuration's, on its biome path of a heightmap world only, as the CPU generator's
+	// heightmap path reads it; only the variant with the deep rock (FDeepRock, chosen by the same test) declares them.
 	Parameters->DeepRockEnabled = 0;
 	Parameters->DeepRockMaterialID = 0;
 	Parameters->DeepRockMinDepth = 0.0f;
 	Parameters->DeepRockBlendDepth = 0.0f;
-	if (bUseBiomes && BiomeConfig->bEnableDeepRock)
+	if (UsesGpuDeepRock(Request))
 	{
 		Parameters->DeepRockEnabled = 1;
 		Parameters->DeepRockMaterialID = BiomeConfig->DeepRockMaterialID;

@@ -230,8 +230,12 @@ lattice hash of the voxel's dither key (the key the blend dither reads) with its
 shader's `GpuDeepRockApplies` in `BiomeMaterial.ush`); a band of 0 is a sharp line. Both generators read it on
 heightmap worlds (the plane, the island, a block world); a planet ignores it. The surface readers apply it after the
 band at the depth they read (`FVoxelSurfaceQuery::QuerySurfaceConditions` and the material at a depth of
-`QuerySurfaceMaterialMix`: the far field's underside rock, the map, scatter), from the surface voxel's key. The setting
-off changes no voxel, so it takes no generation version and no term in the save fingerprint. Tests:
+`QuerySurfaceMaterialMix`: the far field's underside rock, the map, scatter), from the surface voxel's key; the mix's
+surface shares, read at depth 0, do not apply it (generation gives the deep rock no voxel shallower than
+`DeepRockMinDepth - DeepRockBlendDepth / 2`). Block worlds take the heightmap path and so the deep rock. On the GPU it is
+a variant of the density shader of its own (`FGenerateVoxelDensityCS::FDeepRock`, `GPU_PIPELINE.md`), so a world with it
+off runs the shader's text from before it and keeps its GPU output and the parity record. The setting off changes no
+voxel, so it takes no generation version and no term in the save fingerprint. Tests:
 `VoxelWorlds.Generation.DeepRock.Off`, `.Depth`, `.Blend`, `.Ores`, `.Walls` and, in the editor,
 `Generation.GPUvsCPUDeepRockParity`.
 

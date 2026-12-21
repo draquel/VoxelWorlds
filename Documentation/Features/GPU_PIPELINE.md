@@ -259,6 +259,12 @@ the CPU). Per voxel, in the CPU generator's order:
    the material depth and the voxel's dither key (`BlendDitherBase` plus the voxel's coordinate) and forms the CPU's
    threshold in the same two steps, `precise` so no multiply-add is fused. It is called at the material step and at the
    tube's wall, behind a branch on the flag, with no loop and no buffer read; the planet branch does not read it.
+   - **The variant.** The deep rock is a permutation of its own, `FGenerateVoxelDensityCS::FDeepRock`
+     (`VOXELGEN_DEEP_ROCK`), beside `FCaveEntrances`: sixteen variants. The dispatch takes the true variant where the
+     chunk is on the biome path of a heightmap world with the setting on (`UsesGpuDeepRock`, which also sets the four
+     parameters); the false variant declares neither the parameters nor the rule, so the shader's text is the one from
+     before the deep rock. With the code compiled into every variant and skipped at run time, 207 of the 486 parity lines
+     of worlds with the setting off moved by a rounding (G379's case); with the variant they are the record's.
 
    **The water over a column** (the hydrology plan's H2; `WATER_SYSTEM.md`, "A chunk's water columns"). Steps 3 and
    4 compare the column's terrain with the water over it: one level for the chunk (`WaterLevelEnabled`,
