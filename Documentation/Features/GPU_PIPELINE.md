@@ -207,7 +207,7 @@ the CPU). Per voxel, in the CPU generator's order:
    CPU's operations in the CPU's order (`VoxelCaveEntranceCarve::SegmentDistance`) at the voxel's offset from the chunk's
    origin; under two voxels the density becomes the lesser of itself and `SignedDistanceToDensity` of the distance, and a
    voxel still solid within 1.5 voxels takes `CaveWallMaterialID` where `CaveWallOverrideEnabled` is set (the CPU's
-   condition: caves on and the configuration's override). The voxel size is the base voxel size at every LOD
+   condition: caves on and the configuration's override), or the deep rock where its rule holds (G407). The voxel size is the base voxel size at every LOD
    (`EffectiveVoxelSize`). The cave and underground flags then follow from the density before the caves, so the
    post-passes keep a tunnel under the water level dry.
    - **The variant.** The carve is a permutation of its own, `FGenerateVoxelDensityCS::FCaveEntrances`
@@ -253,7 +253,12 @@ the CPU). Per voxel, in the CPU generator's order:
    (`VOXELGEN_CAVE_FLOOR_FADE_VOXELS`) and nothing carves under it (`CAVE_SYSTEM.md`, "The layers' rules" and "The
    floor"). No permutation: a world without a floor or the flag binds 0 for both. The GPU has no chunk skip.
 4. **Material**: the blended biome material (dithered in blend zones, G39), underwater materials, height rules, the
-   cave-wall override and ore veins.
+   cave-wall override, the deep rock and ore veins. The deep rock (G407; `BIOME_SYSTEM.md`, "The deep rock") is four
+   parameters, `DeepRockEnabled`, `DeepRockMaterialID`, `DeepRockMinDepth` and `DeepRockBlendDepth`, set on the biome
+   path with the configuration's `bEnableDeepRock` on and 0 otherwise; `GpuDeepRockApplies` (`BiomeMaterial.ush`) takes
+   the material depth and the voxel's dither key (`BlendDitherBase` plus the voxel's coordinate) and forms the CPU's
+   threshold in the same two steps, `precise` so no multiply-add is fused. It is called at the material step and at the
+   tube's wall, behind a branch on the flag, with no loop and no buffer read; the planet branch does not read it.
 
    **The water over a column** (the hydrology plan's H2; `WATER_SYSTEM.md`, "A chunk's water columns"). Steps 3 and
    4 compare the column's terrain with the water over it: one level for the chunk (`WaterLevelEnabled`,
@@ -337,7 +342,7 @@ server process"). `-VoxelForceCPU` and
 
 Generation on the GPU must equal the CPU's within float rounding. The `VoxelWorlds.Generation.GPUvsCPU*Parity` tests
 (`Material`, `BlendDither`, `IslandBowl`, `Caves`, `NoiseType`, `Water`, `OreVariant`, `Spherical`, `ClimateShaping`,
-`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, `Relief3D`, `TerrainRegions`, `Ravine`, `GPUvsCPURavineBrookParity`, `GPUvsCPUCaveEntranceParity`, and `GPUvsCPUValleyPlanetParity`) and
+`Line`, `WaterBodies`, `Valley`, `SlopeDensity`, `Relief3D`, `TerrainRegions`, `Ravine`, `GPUvsCPURavineBrookParity`, `GPUvsCPUCaveEntranceParity`, `GPUvsCPUValleyPlanetParity`, and `GPUvsCPUDeepRockParity`) and
 `Generation.GPUNoiseGeneratorAsync` compare whole chunks and log a CRC per case. They need a real RHI: under
 `-nullrhi` they skip themselves, so run them in the editor (the project `CLAUDE.md`, "Running correctness tests").
 `GPUvsCPUSlopeDensityParity` holds the steep-face density to the CPU's at LOD 0, 1 and 2: the steep plane at voxel

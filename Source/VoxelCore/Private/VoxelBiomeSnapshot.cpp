@@ -52,6 +52,12 @@ FVoxelBiomeSnapshot FVoxelBiomeSnapshot::FromConfig(const UVoxelBiomeConfigurati
 			});
 		}
 
+		// The deep rock (G407)
+		Snapshot.bEnableDeepRock = Config->bEnableDeepRock;
+		Snapshot.DeepRockMaterialID = Config->DeepRockMaterialID;
+		Snapshot.DeepRockMinDepth = Config->DeepRockMinDepth;
+		Snapshot.DeepRockBlendDepth = Config->DeepRockBlendDepth;
+
 		// Temperature / moisture noise
 		Snapshot.TemperatureSeedOffset = Config->TemperatureSeedOffset;
 		Snapshot.TemperatureNoiseFrequency = Config->TemperatureNoiseFrequency;

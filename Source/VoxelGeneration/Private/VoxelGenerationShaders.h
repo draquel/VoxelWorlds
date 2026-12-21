@@ -149,6 +149,12 @@ public:
 		SHADER_PARAMETER(int32, CaveWallOverrideEnabled)
 		SHADER_PARAMETER(uint32, CaveWallMaterialID)
 		SHADER_PARAMETER(float, CaveWallMaterialMinDepth)
+		// The deep rock (G407): on with the biome configuration's setting on its biome path; the material, the depth
+		// and the band in voxels
+		SHADER_PARAMETER(int32, DeepRockEnabled)
+		SHADER_PARAMETER(uint32, DeepRockMaterialID)
+		SHADER_PARAMETER(float, DeepRockMinDepth)
+		SHADER_PARAMETER(float, DeepRockBlendDepth)
 		// Terrain conditioning zones (Phase B) — 2 float4s each:
 		// [CenterX,CenterY,InnerRadius,FalloffWidth][TargetHeight,Strength,0,0]
 		SHADER_PARAMETER(int32, ConditioningZoneCount)

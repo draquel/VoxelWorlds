@@ -897,6 +897,20 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 		Parameters->CaveWallMaterialMinDepth = Request.CaveConfiguration->CaveWallMaterialMinDepth;
 	}
 
+	// The deep rock (G407): the biome configuration's, on its biome path only, as the CPU generator's heightmap path reads
+	// it (the planet branch of the shader does not read it).
+	Parameters->DeepRockEnabled = 0;
+	Parameters->DeepRockMaterialID = 0;
+	Parameters->DeepRockMinDepth = 0.0f;
+	Parameters->DeepRockBlendDepth = 0.0f;
+	if (bUseBiomes && BiomeConfig->bEnableDeepRock)
+	{
+		Parameters->DeepRockEnabled = 1;
+		Parameters->DeepRockMaterialID = BiomeConfig->DeepRockMaterialID;
+		Parameters->DeepRockMinDepth = BiomeConfig->DeepRockMinDepth;
+		Parameters->DeepRockBlendDepth = BiomeConfig->DeepRockBlendDepth;
+	}
+
 	// The planet noise's per-chunk origins and the anchor they belong to (WM-BP5).
 	// (every world mode since MP4: a heightmap chunk's origins at its origin corner)
 	const bool bPlanetChunk = Request.WorldMode == EWorldMode::SphericalPlanet;

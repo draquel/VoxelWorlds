@@ -209,8 +209,31 @@ Per solid voxel, on the CPU (`FVoxelCPUNoiseGenerator`) and the GPU (`BiomeMater
    `CAVE_SYSTEM.md`).
 2. The blended material by depth: `GetMaterialAtDepth` of the picked biome, or its underwater variant where the
    column's terrain is under the sea.
-3. Height rules.
-4. The cave-wall override, then ore veins in the leading biome's list.
+3. Height rules, then a conditioning line's band to its depth.
+4. The cave-wall override.
+5. The deep rock, where it is on (below).
+6. Ore veins in the leading biome's list.
+
+After the ores, an entrance tube's wall takes the cave wall material (`CAVE_SYSTEM.md`, "Entrances"), or the deep rock
+where its rule holds there.
+
+## The deep rock
+
+A biome configuration can give the ground a rock of its own under a depth (G407): `bEnableDeepRock` (off by default),
+`DeepRockMaterialID` (2), `DeepRockMinDepth` (80 voxels) and `DeepRockBlendDepth` (4 voxels), in the category
+"Biomes|Deep rock". With it on, a solid voxel whose material depth (the depth the layers and the ores read; in the 3D
+relief's band the depth under the relief's surface) is at `DeepRockMinDepth` or deeper takes `DeepRockMaterialID` in
+place of what the steps before it gave, the cave wall override's included; the ores still win over it. The change is
+dithered over the band: a voxel's start depth is `DeepRockMinDepth + (h - 0.5) x DeepRockBlendDepth`, h the shared
+lattice hash of the voxel's dither key (the key the blend dither reads) with its own seed,
+`VOXELGEN_DEEP_ROCK_SALT`, as a multiple of 2^-24 in [0, 1) (`VoxelDeepRock::Applies` in `VoxelDeepRock.h`, the
+shader's `GpuDeepRockApplies` in `BiomeMaterial.ush`); a band of 0 is a sharp line. Both generators read it on
+heightmap worlds (the plane, the island, a block world); a planet ignores it. The surface readers apply it after the
+band at the depth they read (`FVoxelSurfaceQuery::QuerySurfaceConditions` and the material at a depth of
+`QuerySurfaceMaterialMix`: the far field's underside rock, the map, scatter), from the surface voxel's key. The setting
+off changes no voxel, so it takes no generation version and no term in the save fingerprint. Tests:
+`VoxelWorlds.Generation.DeepRock.Off`, `.Depth`, `.Blend`, `.Ores`, `.Walls` and, in the editor,
+`Generation.GPUvsCPUDeepRockParity`.
 
 See [MATERIAL_SYSTEM.md](MATERIAL_SYSTEM.md) for how material IDs are drawn and
 [SCATTER_SYSTEM.md](SCATTER_SYSTEM.md) for vegetation placement.

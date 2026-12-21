@@ -1805,6 +1805,83 @@ bool FVoxelGPUvsCPUOreVariantParityTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// G407: the deep rock on the GPU (GpuDeepRockApplies at the material site and the tube's wall, GenerateVoxelDensity.usf)
+// equals the CPU's (VoxelDeepRock::Applies), on with material 15, depth 20 and a band of 4, on one chunk, "DeepRock
+// entrances": the entrance digest's chunk (VoxelGenerationTestRequests::MakeEntrances: a tunnel's middle, the store on the
+// request; 64 voxels a side from the surface down into the caves) with the cave wall material 9 on and the default ores
+// given materials 10 to 12, so the material site, the cave walls, the ores and the tube's wall all meet the rule. At each
+// LOD the material is the same on every voxel whose density is the same on both sides, and on every voxel either side
+// gives the deep rock; the chunk holds the deep rock and another material (non-vacuous). GPUvsCPUMaterialParity's
+// 16-voxel chunk lies above depth 20 and holds no deep rock, so it is not a case.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUDeepRockParityTest, "VoxelWorlds.Generation.GPUvsCPUDeepRockParity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelGPUvsCPUDeepRockParityTest::RunTest(const FString& Parameters)
+{
+	if (GUsingNullRHI) { AddInfo(TEXT("Skipped: GPU test requires a real RHI (run without -nullrhi)")); return true; }
+
+	namespace Requests = VoxelGenerationTestRequests;
+	constexpr uint8 DeepID = 15;
+	auto SetDeepRock = [](UVoxelBiomeConfiguration* Biomes)
+	{
+		Biomes->bEnableDeepRock = true;
+		Biomes->DeepRockMaterialID = DeepID;
+		Biomes->DeepRockMinDepth = 20.0f;
+		Biomes->DeepRockBlendDepth = 4.0f;
+	};
+	VoxelParityHarness::FParityThresholds Thr;
+	Thr.MatWhenDensEq = 100.0f;
+	Thr.WatchMaterialID = DeepID;
+	Thr.WatchMaterialMatch = 100.0f;
+
+	FVoxelGPUNoiseGenerator GPUGenerator;
+	GPUGenerator.Initialize();
+	bool bAllPass = true;
+	auto Run = [&](const FVoxelNoiseGenerationRequest& Request, const TCHAR* Label)
+	{
+		// Non-vacuous: the deep rock and another material
+		TArray<FVoxelData> Probe;
+		GPUGenerator.GenerateChunkCPU(Request, Probe);
+		int32 Deep = 0;
+		for (const FVoxelData& Voxel : Probe)
+		{
+			Deep += Voxel.MaterialID == DeepID ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d voxels of the deep rock of %d on the CPU"), Label, Deep, Probe.Num()));
+		TestTrue(*FString::Printf(TEXT("%s: the deep rock shows (non-vacuous)"), Label), Deep > 0);
+		TestTrue(*FString::Printf(TEXT("%s: not every voxel is the deep rock (non-vacuous)"), Label), Deep < Probe.Num());
+		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Request, Label, Thr);
+	};
+
+	{
+		bool bFound = false;
+		Requests::FHeldRequest Held = Requests::MakeEntrances(bFound);
+		TestTrue(TEXT("the entrance digest's tunnel is found"), bFound);
+		if (bFound && Held.Request.BiomeConfiguration && Held.Request.CaveConfiguration && Held.Request.BiomeConfiguration->GlobalOreVeins.Num() == 3)
+		{
+			UVoxelBiomeConfiguration* Biomes = Held.Request.BiomeConfiguration;
+			for (int32 Ore = 0; Ore < 3; ++Ore)
+			{
+				Biomes->GlobalOreVeins[Ore].MaterialID = static_cast<uint8>(10 + Ore);
+			}
+			SetDeepRock(Biomes);
+			Biomes->RebuildCaches();
+			Held.Request.CaveConfiguration->bOverrideCaveWallMaterial = true;
+			Held.Request.CaveConfiguration->CaveWallMaterialID = 9;
+			Run(Held.Request, TEXT("DeepRock entrances"));
+		}
+		else
+		{
+			AddError(TEXT("the entrance digest's request holds no biomes, caves or three ores"));
+			bAllPass = false;
+		}
+	}
+
+	GPUGenerator.Shutdown();
+	TestTrue(TEXT("GPU==CPU deep rock parity across LOD 0/1/2"), bAllPass);
+	return true;
+}
+
 // Spherical Phase 2 (SP-B4, SP-I3; WORLD_MODES_REVIEW_PLAN.md §16): GPU==CPU parity for a planet, the full FVoxelData
 // at LOD 0/1/2, on a planet like Review_Planet (R 250,000, the demo's noise, continentalness, biomes with underwater
 // materials, a height rule by altitude, an ore, caves with biome overrides and the underwater minimum depth, water at

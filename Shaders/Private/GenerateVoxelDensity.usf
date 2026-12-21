@@ -127,6 +127,11 @@ StructuredBuffer<float4> OreVeinData;
 int CaveWallOverrideEnabled;
 uint CaveWallMaterialID;
 float CaveWallMaterialMinDepth;
+// The deep rock (G407; GpuDeepRockApplies): set on the biome path with the biome configuration's setting on
+int DeepRockEnabled;
+uint DeepRockMaterialID;
+float DeepRockMinDepth;
+float DeepRockBlendDepth;
 int ConditioningZoneCount;
 StructuredBuffer<float4> ConditioningZoneData;
 // The chunk's conditioning line segments (FVoxelChunkLineSegments), 5 float4s a segment; layout in ConditioningLines.ush.
@@ -1047,6 +1052,15 @@ void MainCS(
                 MaterialID = CaveWallMaterialID;
             }
 
+            // The deep rock: a solid voxel at its depth or deeper, dithered over its band, in place of every material
+            // before it; the ores after it still win (the CPU's VoxelDeepRock::Applies; G407)
+            [branch]
+            if (DeepRockEnabled != 0 && Density >= 127u
+                && GpuDeepRockApplies(MaterialDepth, DeepRockMinDepth, DeepRockBlendDepth, BlendDitherBase + int3(VoxelCoord)))
+            {
+                MaterialID = DeepRockMaterialID;
+            }
+
             // Ore vein overrides (solid voxels well below surface; depth > 10 matches the CPU guard): since MP4 the
             // planet's ore path on a heightmap world too (GpuCheckPlanetOreVein): the ore noise at the chunk's ore origin +
             // the voxel's offset through the streak's linear map, the Rarity hash on the absolute position rounded to
@@ -1102,7 +1116,10 @@ void MainCS(
                 Density = min(Density, Tube);
                 if (CaveWallOverrideEnabled != 0 && Density >= 127u && EntranceDistance < 1.5f * EffectiveVoxelSize)
                 {
-                    MaterialID = CaveWallMaterialID;
+                    // Where the deep rock's rule holds, the deep rock in place of the cave wall material (G407)
+                    MaterialID = (DeepRockEnabled != 0
+                        && GpuDeepRockApplies(MaterialDepth, DeepRockMinDepth, DeepRockBlendDepth, BlendDitherBase + int3(VoxelCoord)))
+                        ? DeepRockMaterialID : CaveWallMaterialID;
                 }
             }
         }
