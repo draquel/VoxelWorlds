@@ -845,9 +845,13 @@ void UVoxelRegionComponent::UpdateSeamMeshFromCPUData(
 	{
 		// The bucket's own primitive (G116) at its owner chunk's origin; its box from the vertices (owner-local)
 		FBox SeamBounds(ForceInit);
-		for (const FVoxelVertex& Vertex : Vertices)
 		{
-			SeamBounds += FVector(Vertex.Position);
+			// The bucket's box from its converted vertices, a second pass over them (F1 step 0 measures it)
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Bounds);
+			for (const FVoxelVertex& Vertex : Vertices)
+			{
+				SeamBounds += FVector(Vertex.Position);
+			}
 		}
 		SubmitChunkPrimitive(FadeKey, MoveTemp(Vertices), MoveTemp(Indices), LODLevel, SeamBounds, OwnerWorldPosition, bFade, PrebuiltCards);
 		return;

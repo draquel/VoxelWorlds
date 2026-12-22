@@ -732,7 +732,11 @@ void FVoxelMeshRenderer::UpdateSeamMeshFromCPU(
 	// Convert CPU mesh data to FVoxelVertex array (bounds computed in the proxy for seams)
 	TArray<FVoxelVertex> Vertices;
 	FBox UnusedBounds(ForceInit);
-	ConvertToVoxelVertices(MeshData, Vertices, UnusedBounds);
+	{
+		// The merged bucket's conversion on the game thread (F1 step 0 measures what a worker would take off it)
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Convert);
+		ConvertToVoxelVertices(MeshData, Vertices, UnusedBounds);
+	}
 
 	// Owner chunk world position — same layout the chunk path uses (WorldOrigin + coord * chunk size)
 	const FVector WorldOrigin = CachedConfig.IsValid() ? CachedConfig->WorldOrigin : FVector::ZeroVector;

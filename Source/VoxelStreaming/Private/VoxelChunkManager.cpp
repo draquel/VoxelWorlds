@@ -12,6 +12,7 @@
 #include "VoxelSeamRegistry.h"
 #include "VoxelBoundedDrain.h"
 #include "VoxelSeamTransitionHolds.h"
+#include "VoxelSeamBucketMerge.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelCubeSphere.h"
 #include "VoxelBiomeConfiguration.h"
@@ -8274,6 +8275,47 @@ void UVoxelChunkManager::ProcessCompletedSeamMeshes()
 	}
 }
 
+void MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepared, FChunkMeshData& OutMerged, bool& bOutPrepared)
+{
+	// The prepared path (F1, the next step) is not built: every input takes the attribute merge, the code
+	// SubmitSeamOwnerBucket ran inline until F1's step 0, moved here unchanged
+	bOutPrepared = false;
+	for (const FChunkMeshData* SlotPtr : Slots)
+	{
+		if (!SlotPtr || !SlotPtr->IsValid())
+		{
+			continue;
+		}
+		const FChunkMeshData& SlotMesh = *SlotPtr;
+		const uint32 Base = static_cast<uint32>(OutMerged.Positions.Num());
+		{
+			// The attribute half of the merge, timed apart from the index half (F1 step 0 asks what moving it saves)
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_MergeAttributes);
+			OutMerged.Positions.Append(SlotMesh.Positions);
+			OutMerged.Normals.Append(SlotMesh.Normals);
+			OutMerged.UVs.Append(SlotMesh.UVs);
+			OutMerged.UV1s.Append(SlotMesh.UV1s);
+			OutMerged.Colors.Append(SlotMesh.Colors);
+			// The material blends (VP2-O4): a slot without them (not Dual Contouring) has none, so the merged array is
+			// padded to stay one entry per vertex
+			if (SlotMesh.MaterialBlends.Num() > 0 || OutMerged.MaterialBlends.Num() > 0)
+			{
+				OutMerged.MaterialBlends.SetNumZeroed(Base);
+				OutMerged.MaterialBlends.Append(SlotMesh.MaterialBlends);
+				OutMerged.MaterialBlends.SetNumZeroed(OutMerged.Positions.Num());
+			}
+		}
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_MergeIndices);
+			OutMerged.Indices.Reserve(OutMerged.Indices.Num() + SlotMesh.Indices.Num());
+			for (const uint32 Idx : SlotMesh.Indices)
+			{
+				OutMerged.Indices.Add(Base + Idx);
+			}
+		}
+	}
+}
+
 void UVoxelChunkManager::SubmitSeamOwnerBucket(const FIntVector& Owner)
 {
 	FSeamOwnerSlots* OwnerSlots = SeamOwnerSlots.Find(Owner);
@@ -8284,48 +8326,40 @@ void UVoxelChunkManager::SubmitSeamOwnerBucket(const FIntVector& Owner)
 
 	FChunkMeshData Merged;
 	int32 MinLOD = TNumericLimits<int32>::Max();
-	TArray<TSharedPtr<const FVoxelPrebuiltChunkMeshCards, ESPMode::ThreadSafe>, TInlineAllocator<7>> SlotCards;
-	for (int32 s = 0; s < 7; ++s)
 	{
-		FChunkMeshData& SlotMesh = OwnerSlots->Slots[s];
-		if (!SlotMesh.IsValid())
+		// The bucket's merge on the game thread, apart from the conversion and the bounds the renderer and the region
+		// do after it (F1 step 0: VoxelSeam_Convert, VoxelSeam_Bounds)
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Merge);
+		TArray<TSharedPtr<const FVoxelPrebuiltChunkMeshCards, ESPMode::ThreadSafe>, TInlineAllocator<7>> SlotCards;
+		FChunkMeshData* SlotMeshes[7];
+		for (int32 s = 0; s < 7; ++s)
 		{
-			continue;
+			FChunkMeshData& SlotMesh = OwnerSlots->Slots[s];
+			SlotMeshes[s] = &SlotMesh;
+			if (!SlotMesh.IsValid())
+			{
+				continue;
+			}
+			// A seam kept from before a Lumen cards change (lost render data re-sends the slots without meshing them again)
+			// has its cards fitted again, once, here. Before the merge below: the refit reads and writes the slot's cards
+			// alone, which the merge neither reads nor copies
+			if (AreVoxelPrebuiltChunkMeshCardsStale(SlotMesh))
+			{
+				SlotMesh.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(SlotMesh);
+			}
+			SlotCards.Add(SlotMesh.PrebuiltLumenCards);
+			MinLOD = FMath::Min(MinLOD, FMath::Max(OwnerSlots->SlotLOD[s], 0));
 		}
-		// A seam kept from before a Lumen cards change (lost render data re-sends the slots without meshing them again) has
-		// its cards fitted again, once, here
-		if (AreVoxelPrebuiltChunkMeshCardsStale(SlotMesh))
+		// The prepared path is not built yet (voxel.Seam.PrepareRenderVertices does not exist): the attribute merge
+		bool bMergedPrepared = false;
+		MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*>(SlotMeshes), /*bUsePrepared*/ false, Merged, bMergedPrepared);
+		if (MinLOD == TNumericLimits<int32>::Max())
 		{
-			SlotMesh.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(SlotMesh);
+			MinLOD = 0; // all slots empty: the submit removes the bucket, the LOD is unused
 		}
-		SlotCards.Add(SlotMesh.PrebuiltLumenCards);
-		MinLOD = FMath::Min(MinLOD, FMath::Max(OwnerSlots->SlotLOD[s], 0));
-		const uint32 Base = static_cast<uint32>(Merged.Positions.Num());
-		Merged.Positions.Append(SlotMesh.Positions);
-		Merged.Normals.Append(SlotMesh.Normals);
-		Merged.UVs.Append(SlotMesh.UVs);
-		Merged.UV1s.Append(SlotMesh.UV1s);
-		Merged.Colors.Append(SlotMesh.Colors);
-		// The material blends (VP2-O4): a slot without them (not Dual Contouring) has none, so the merged array is padded
-		// to stay one entry per vertex
-		if (SlotMesh.MaterialBlends.Num() > 0 || Merged.MaterialBlends.Num() > 0)
-		{
-			Merged.MaterialBlends.SetNumZeroed(Base);
-			Merged.MaterialBlends.Append(SlotMesh.MaterialBlends);
-			Merged.MaterialBlends.SetNumZeroed(Merged.Positions.Num());
-		}
-		Merged.Indices.Reserve(Merged.Indices.Num() + SlotMesh.Indices.Num());
-		for (const uint32 Idx : SlotMesh.Indices)
-		{
-			Merged.Indices.Add(Base + Idx);
-		}
+		// The bucket's Lumen cards from its seams' (G116; null when a seam has none: the upload fits the bucket then)
+		Merged.PrebuiltLumenCards = MergeVoxelPrebuiltChunkMeshCards(SlotCards);
 	}
-	if (MinLOD == TNumericLimits<int32>::Max())
-	{
-		MinLOD = 0; // all slots empty: the submit removes the bucket, the LOD is unused
-	}
-	// The bucket's Lumen cards from its seams' (G116; null when a seam has none: the upload fits the bucket then)
-	Merged.PrebuiltLumenCards = MergeVoxelPrebuiltChunkMeshCards(SlotCards);
 
 	if (SeamHolds.IsSeamOwnerHeld(Owner))
 	{
