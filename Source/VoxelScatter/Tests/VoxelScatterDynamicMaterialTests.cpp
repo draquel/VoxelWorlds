@@ -90,6 +90,7 @@ bool FVoxelScatterDynamicMaterialsTest::RunTest(const FString& Parameters)
 	}
 	UMaterialInstanceDynamic* MaterialA = Cast<UMaterialInstanceDynamic>(RegionA->GetMaterial(0));
 	TestNotNull(TEXT("Region A draws a dynamic instance"), MaterialA);
+	TestTrue(TEXT("A scatter component carries the scatter tag (G480)"), RegionA->ComponentTags.Contains(UVoxelScatterRenderer::GetScatterComponentTag()));
 	TestTrue(TEXT("Two components"), RegionA != RegionB);
 	TestTrue(TEXT("... the same one as region B"), MaterialA && RegionB->GetMaterial(0) == MaterialA);
 	TestTrue(TEXT("... made from the override material"), MaterialA && MaterialA->Parent == Parent);

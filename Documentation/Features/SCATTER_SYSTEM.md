@@ -1113,6 +1113,8 @@ renderer starts, for an A/B in one editor; `voxel.Scatter.Stats hism` and the re
 components, capsules and the time their adds and removals took. Scatter has no net-mode branch: a dedicated server, a
 listen server and a client each build the same capsules from the seed.
 
+Every collision-bearing component the renderer creates (the HISMs, the skinned instances, the collision and trunk capsules) carries the component tag `UVoxelScatterRenderer::GetScatterComponentTag()` (`VoxelScatter`), so a query for the ground alone can skip what stands on it: the spawn's ground trace does (`FVCTerrainQueryHelper::IsSpawnGround`, G480). A structure's instanced floor does not carry it.
+
 Measured on `VoxelDemo` in the editor, the two sides alternated (`Scripts/qa/tree_collision.py`, two rounds, each run a
 fresh world, the wind calmed; the base on `dev` 55dee9d the same as the 0 side):
 
