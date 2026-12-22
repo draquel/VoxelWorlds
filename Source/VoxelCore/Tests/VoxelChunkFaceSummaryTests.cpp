@@ -24,6 +24,13 @@
 //   voxels drops it (GetVoxelDataMutable, SetVoxel, SetVoxelByIndex, DetachVoxelArray, SetResidentVoxelData without one,
 //   AllocateVoxelData, ClearVoxelData); a residency change keeps it (a uniform collapse and its expansion, a compression
 //   and its expansion, the drop of the resident array for the cached form), as does a copy of the descriptor.
+// - Core.FaceSummary.WetColumns (F3): the water tile's column mask held by the summary (Build and BuildUniform with
+//   bWithWetColumns) equals the shared scan's (BuildWetColumns, the body of FVoxelWaterMesher::BuildColumnMask, which this
+//   module cannot call) and a column-by-column reference written from FVoxelData's own tests, with the same return value:
+//   random voxels at sizes 32 and 64 (rock, a sparse sea, a cave's underground-flagged water), uniform water, rock and cave
+//   water, water only in the top slice and only at Z 0. After a flood (air flagged, some of it underground), the update
+//   (WithWaterAdded with the voxels after) holds the columns built after it and the faces of the faces-only update. Without
+//   the flag no mask is built, and a summary without one answers no water.
 // ---------------------------------------------------------------------------
 
 namespace VoxelChunkFaceSummaryTestUtils
@@ -233,6 +240,250 @@ bool FVoxelChunkFaceSummaryWaterAddedTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("a face flooded whole: no dry air left"), static_cast<int32>(Wet->GetKind(4, FVoxelChunkFaceSummary::Dry)), static_cast<int32>(FVoxelChunkFaceSummary::EMaskKind::None));
 		TestEqual(TEXT("a side face: one row of water, as bits"), static_cast<int32>(Wet->GetKind(0, FVoxelChunkFaceSummary::Water)), static_cast<int32>(FVoxelChunkFaceSummary::EMaskKind::Bits));
 	}
+	return true;
+}
+
+namespace VoxelChunkFaceSummaryTestUtils
+{
+	/**
+	 * Voxels for the column mask: 40 % rock, the rest air (a fifth of it of some density under the surface's); in the air a
+	 * sparse sea (flagged air, so some columns stay dry), a denser cave's water (flagged and underground-flagged, which the
+	 * mask leaves out) and some underground-flagged dry air.
+	 */
+	TArray<FVoxelData> MakeColumnVoxels(int32 ChunkSize, int32 Seed)
+	{
+		FRandomStream Random(Seed);
+		TArray<FVoxelData> Data;
+		Data.SetNumUninitialized(ChunkSize * ChunkSize * ChunkSize);
+		for (FVoxelData& V : Data)
+		{
+			if (Random.FRand() < 0.4f)
+			{
+				V = FVoxelData::Solid(static_cast<uint8>(Random.RandRange(1, 9)));
+				continue;
+			}
+			V = FVoxelData::Air();
+			if (Random.FRand() < 0.2f)
+			{
+				V.Density = static_cast<uint8>(Random.RandRange(0, VOXEL_SURFACE_THRESHOLD - 1));
+			}
+			const float R = Random.FRand();
+			if (R < 0.004f)
+			{
+				V.SetWaterFlag(true); // the sea's water
+			}
+			else if (R < 0.03f)
+			{
+				V.SetWaterFlag(true); // a cave's water
+				V.SetUndergroundFlag(true);
+			}
+			else if (R < 0.05f)
+			{
+				V.SetUndergroundFlag(true); // a dry cave
+			}
+		}
+		return Data;
+	}
+
+	/** The mask by the column, written out here from FVoxelData's own tests (BuildColumnMaskByColumn's), not the shared word test. */
+	bool ReferenceColumns(const TArray<FVoxelData>& Data, int32 CS, TArray<bool>& OutMask)
+	{
+		OutMask.Init(false, CS * CS);
+		bool bAny = false;
+		for (int32 Y = 0; Y < CS; ++Y)
+		{
+			for (int32 X = 0; X < CS; ++X)
+			{
+				for (int32 Z = 0; Z < CS; ++Z)
+				{
+					const FVoxelData& V = Data[X + Y * CS + Z * CS * CS];
+					if (V.IsAir() && V.HasWaterFlag() && !V.HasUndergroundFlag())
+					{
+						OutMask[X + Y * CS] = true;
+						bAny = true;
+						break;
+					}
+				}
+			}
+		}
+		return bAny;
+	}
+
+	/** A summary's column mask (all false and false when it holds none). */
+	bool SummaryColumns(const FVoxelChunkFaceSummary& S, int32 CS, TArray<bool>& OutMask)
+	{
+		OutMask.Init(false, CS * CS);
+		return S.CopyWetColumns(OutMask);
+	}
+
+	/** Two masks element for element; the first differences logged. */
+	int32 CountDiffering(FAutomationTestBase& Test, const FString& What, const TArray<bool>& A, const TArray<bool>& B)
+	{
+		if (A.Num() != B.Num())
+		{
+			Test.AddError(FString::Printf(TEXT("%s: %d entries against %d"), *What, A.Num(), B.Num()));
+			return FMath::Max(A.Num(), B.Num());
+		}
+		int32 Differ = 0;
+		for (int32 I = 0; I < A.Num(); ++I)
+		{
+			if (A[I] != B[I] && ++Differ <= 3)
+			{
+				Test.AddError(FString::Printf(TEXT("%s: column %d is %d against %d"), *What, I, A[I] ? 1 : 0, B[I] ? 1 : 0));
+			}
+		}
+		return Differ;
+	}
+
+	/** Build(..., true)'s columns against the shared scan and the column-by-column reference, the same return value from each. */
+	void CheckBuilt(FAutomationTestBase& Test, const FString& What, const TArray<FVoxelData>& Data, int32 CS, const FVoxelChunkFaceSummary* Uniform = nullptr)
+	{
+		const TSharedPtr<const FVoxelChunkFaceSummary> S = FVoxelChunkFaceSummary::Build(Data, CS, true);
+		if (!Test.TestNotNull(*FString::Printf(TEXT("%s: built"), *What), S.Get()))
+		{
+			return;
+		}
+		TArray<bool> Reference, Scan, FromSummary;
+		const bool bReference = ReferenceColumns(Data, CS, Reference);
+		Scan.Init(false, CS * CS);
+		const bool bScan = FVoxelChunkFaceSummary::BuildWetColumns(Data, CS, Scan);
+		const bool bSummary = SummaryColumns(*S, CS, FromSummary);
+		Test.TestTrue(*FString::Printf(TEXT("%s: holds the column mask"), *What), S->HasWetColumns());
+		Test.TestEqual(*FString::Printf(TEXT("%s: the shared scan equals the reference"), *What), CountDiffering(Test, What + TEXT(" scan"), Scan, Reference), 0);
+		Test.TestEqual(*FString::Printf(TEXT("%s: the summary's columns equal the scan's"), *What), CountDiffering(Test, What + TEXT(" summary"), FromSummary, Scan), 0);
+		Test.TestEqual(*FString::Printf(TEXT("%s: the scan's return value"), *What), bScan, bReference);
+		Test.TestEqual(*FString::Printf(TEXT("%s: the summary's return value"), *What), bSummary, bScan);
+		Test.TestEqual(*FString::Printf(TEXT("%s: bAnyWetColumn"), *What), S->bAnyWetColumn, bScan);
+		if (Uniform)
+		{
+			TArray<bool> FromUniform;
+			const bool bUniform = SummaryColumns(*Uniform, CS, FromUniform);
+			Test.TestTrue(*FString::Printf(TEXT("%s: the uniform summary holds the column mask"), *What), Uniform->HasWetColumns());
+			Test.TestEqual(*FString::Printf(TEXT("%s: the uniform summary's columns equal the scan's"), *What), CountDiffering(Test, What + TEXT(" uniform"), FromUniform, Scan), 0);
+			Test.TestEqual(*FString::Printf(TEXT("%s: the uniform summary's return value"), *What), bUniform, bScan);
+		}
+	}
+}
+
+/**
+ * F3: the water tile's column mask built with the face summary (off the game thread) must be the scan's at the submit,
+ * and the flood's update of it the mask of the flooded voxels.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelChunkFaceSummaryWetColumnsTest,
+	"VoxelWorlds.Core.FaceSummary.WetColumns",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelChunkFaceSummaryWetColumnsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelChunkFaceSummaryTestUtils;
+	FVoxelData Sea = FVoxelData::Air();
+	Sea.SetWaterFlag(true);
+	int32 WetSeen = 0;
+	int32 DrySeen = 0;
+	for (const int32 CS : { 32, 64 })
+	{
+		const int32 Volume = CS * CS * CS;
+		const int32 Slice = CS * CS;
+		// Random voxels: sea water, a cave's water, solid.
+		for (int32 Round = 0; Round < 3; ++Round)
+		{
+			const TArray<FVoxelData> Data = MakeColumnVoxels(CS, 31 * CS + Round);
+			CheckBuilt(*this, FString::Printf(TEXT("size %d random %d"), CS, Round), Data, CS);
+			TArray<bool> Reference;
+			ReferenceColumns(Data, CS, Reference);
+			for (const bool B : Reference)
+			{
+				(B ? WetSeen : DrySeen) += 1;
+			}
+		}
+		// Uniform chunks: water, rock, and a cave's water (flagged, underground: no column).
+		FVoxelData CaveWater = Sea;
+		CaveWater.SetUndergroundFlag(true);
+		const struct { const TCHAR* Name; FVoxelData Value; } Uniforms[] = {
+			{ TEXT("uniform water"), Sea }, { TEXT("uniform rock"), FVoxelData::Solid(2) }, { TEXT("uniform cave water"), CaveWater } };
+		for (const auto& U : Uniforms)
+		{
+			TArray<FVoxelData> Data;
+			Data.Init(U.Value, Volume);
+			const TSharedPtr<const FVoxelChunkFaceSummary> FromValue = FVoxelChunkFaceSummary::BuildUniform(U.Value, CS, true);
+			CheckBuilt(*this, FString::Printf(TEXT("size %d %s"), CS, U.Name), Data, CS, FromValue.Get());
+		}
+		// Water only in the top slice, and only at Z 0, each over a few columns.
+		for (const int32 Z : { CS - 1, 0 })
+		{
+			TArray<FVoxelData> Data;
+			Data.Init(FVoxelData::Solid(3), Volume);
+			for (int32 I = 0; I < Slice; I += 7)
+			{
+				Data[I + Z * Slice] = Sea;
+			}
+			CheckBuilt(*this, FString::Printf(TEXT("size %d water at Z %d only"), CS, Z), Data, CS);
+		}
+
+		// After a flood: air voxels flagged, some of them underground-flagged (a cave the pull floods: no column).
+		{
+			TArray<FVoxelData> Data = MakeColumnVoxels(CS, 77 * CS);
+			const TSharedPtr<const FVoxelChunkFaceSummary> Before = FVoxelChunkFaceSummary::Build(Data, CS, true);
+			FRandomStream Random(CS + 5);
+			TArray<int32> Flagged;
+			for (int32 Tries = 0; Tries < 40 * CS; ++Tries)
+			{
+				const int32 Index = Random.RandRange(0, Volume - 1);
+				if (Data[Index].IsAir() && !Data[Index].HasWaterFlag())
+				{
+					Data[Index].SetWaterFlag(true);
+					Flagged.Add(Index);
+				}
+			}
+			int32 Underground = 0;
+			for (const int32 Index : Flagged)
+			{
+				Underground += Data[Index].HasUndergroundFlag() ? 1 : 0;
+			}
+			const TSharedPtr<const FVoxelChunkFaceSummary> Rebuilt = FVoxelChunkFaceSummary::Build(Data, CS, true);
+			const TSharedPtr<const FVoxelChunkFaceSummary> Added = Before->WithWaterAdded(Flagged, Data);
+			const TSharedPtr<const FVoxelChunkFaceSummary> FacesOnly = Before->WithWaterAdded(Flagged);
+			TArray<bool> AddedColumns, RebuiltColumns, BeforeColumns;
+			const bool bAdded = SummaryColumns(*Added, CS, AddedColumns);
+			const bool bRebuilt = SummaryColumns(*Rebuilt, CS, RebuiltColumns);
+			SummaryColumns(*Before, CS, BeforeColumns);
+			const FString At = FString::Printf(TEXT("size %d flood (%d voxels, %d of them underground)"), CS, Flagged.Num(), Underground);
+			TestTrue(*(At + TEXT(": the update holds the column mask")), Added->HasWetColumns());
+			TestEqual(*(At + TEXT(": its columns equal the ones built after the flood")), CountDiffering(*this, At, AddedColumns, RebuiltColumns), 0);
+			TestEqual(*(At + TEXT(": its return value")), bAdded, bRebuilt);
+			TestTrue(*(At + TEXT(": its faces equal the faces-only update's")), Added->SameBits(*FacesOnly));
+			TestTrue(*(At + TEXT(": its faces equal the ones built after the flood")), Added->SameBits(*Rebuilt));
+			TestTrue(*(At + TEXT(": the faces-only update holds no column mask")), !FacesOnly->HasWetColumns());
+			TestTrue(*(At + TEXT(": some flagged voxels are underground (non-vacuous)")), Underground > 0 && Underground < Flagged.Num());
+			int32 Changed = 0;
+			for (int32 I = 0; I < Slice; ++I)
+			{
+				Changed += BeforeColumns[I] != RebuiltColumns[I] ? 1 : 0;
+			}
+			TestTrue(*(At + TEXT(": the flood wets columns (non-vacuous)")), Changed > 0);
+			// A summary without the mask stays without it, and a short array drops it.
+			const TSharedPtr<const FVoxelChunkFaceSummary> NoMask = FVoxelChunkFaceSummary::Build(Data, CS)->WithWaterAdded(Flagged, Data);
+			TestTrue(*(At + TEXT(": an update of a summary without the mask holds none")), !NoMask->HasWetColumns());
+			const TSharedPtr<const FVoxelChunkFaceSummary> Short = Before->WithWaterAdded(Flagged, TArray<FVoxelData>());
+			TestTrue(*(At + TEXT(": an update with the wrong voxels drops the mask")), !Short->HasWetColumns());
+		}
+
+		// The default builds no column mask (the game thread's builds never pay its pass).
+		{
+			const TArray<FVoxelData> Data = MakeColumnVoxels(CS, 9 * CS);
+			TestTrue(*FString::Printf(TEXT("size %d: Build without the flag holds no column mask"), CS), !FVoxelChunkFaceSummary::Build(Data, CS)->HasWetColumns());
+			TestTrue(*FString::Printf(TEXT("size %d: Build(..., false) holds no column mask"), CS), !FVoxelChunkFaceSummary::Build(Data, CS, false)->HasWetColumns());
+			TestTrue(*FString::Printf(TEXT("size %d: BuildUniform without the flag holds no column mask"), CS), !FVoxelChunkFaceSummary::BuildUniform(Sea, CS)->HasWetColumns());
+			TArray<bool> Mask;
+			Mask.Init(false, CS * CS);
+			TestFalse(*FString::Printf(TEXT("size %d: CopyWetColumns of a summary without one says no water"), CS), FVoxelChunkFaceSummary::Build(Data, CS)->CopyWetColumns(Mask));
+			TestEqual(*FString::Printf(TEXT("size %d: and writes nothing"), CS), Mask.Find(true), static_cast<int32>(INDEX_NONE));
+		}
+	}
+	// The random arrays hold both kinds of column, so the comparisons are not vacuous.
+	TestTrue(TEXT("random voxels: wet columns (non-vacuous)"), WetSeen > 100);
+	TestTrue(TEXT("random voxels: dry columns (non-vacuous)"), DrySeen > 100);
+	AddInfo(FString::Printf(TEXT("random voxels: %d wet columns, %d dry"), WetSeen, DrySeen));
 	return true;
 }
 

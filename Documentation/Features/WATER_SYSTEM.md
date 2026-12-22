@@ -241,6 +241,27 @@ a block world's sea, the planet's sea and a lake on it), and the summaries' seed
 (`Streaming.Water.PullFaces.SummaryMatchesScan`: no water across, all water, a waterline, a body above the sea, random
 voxels; `Core.FaceSummary.*`: the bits against the voxels, the flood's update, every write of the descriptor).
 
+**The tile's mask with the summary (F3, 2026-12-22).** The tile's column mask still read a chunk's voxels on the game
+thread at each submit (`VoxelWater_TileMask`): on the terrain variety plan's regions world (B, roads on) 0.12 to 0.14 ms
+a frame of a minute's traverse, 0.35 to 0.46 ms in its slowest 5 % of frames. The face summary now holds the mask too:
+its build on the generation's worker runs the same scan (`FVoxelChunkFaceSummary::BuildWetColumns`, the one copy of the
+column's test, which `FVoxelWaterMesher::BuildColumnMask` calls), for a chunk not wholly above its tile's level on a
+world with water tiles; the pull's flood brings it up to date (`WithWaterAdded` with the voxels after the flood), and
+`UpdateWaterTileContribution` copies it (`CopyWetColumns`) for a chunk without edits, whose voxels are the summary's.
+A chunk with edits, or whose summary holds no mask (none yet, or built on the game thread), scans as before. On B 1,475
+of 1,483 masks a traverse came from the summaries, 8 scanned; the summaries 2.79 MB for 1,286 chunks against 2.49 (2,274
+B a chunk against 2,033: 512 B a mask on a 64-voxel chunk); the worker's pass 373 µs a chunk, 336 of them and 125 ms in
+a traverse. Alternated in one editor, four counted rounds a side (the first of five discarded): the scope 0.0019 to
+0.0024 ms a frame against 0.119 to 0.139, 0.003 to 0.009 ms in the slowest 5 % against 0.35 to 0.46, the submits' water
+0.010 to 0.013 ms a frame against 0.129 to 0.151. The frame's P95 25.7 to 30.3 ms against 27.6 to 29.7 and P99 28.5 to
+35.6 against 33.3 to 34.0: the pairs' P95 differences (-0.6 to 2.7 ms) are larger than the scope's share of the slow
+frames and within the spread, so the frame shows no gain of its own beyond the scope's. `voxel.Water.TileMaskFromSummary 0`
+scans as before; with `voxel.Water.FaceSummaryVerify 1` each mask read from a summary is scanned too and compared (0 of
+1,475 on B, 0 of 260 on a dedicated server and 0 of 896 on its client differed), the counts in `voxel.Water.Stats`. The
+masks are the scan's (`Core.FaceSummary.WetColumns`: random voxels, uniform chunks, water at the top and bottom slices,
+the flood's update; `Streaming.Water.TileMaskFromSummary`: a sea over caves streamed with the switch off and on, the same
+masks and the same tile meshes, and a shaft dug through the seabed whose re-meshes scan).
+
 ### Edit-Triggered Propagation
 
 **File**: `VoxelStreaming/Public/VoxelWaterPropagation.h`
@@ -1259,7 +1280,8 @@ class FVoxelWaterTiles
 1. Build partial mask from chunk voxel data via `BuildColumnMask()`: the edit-merged snapshot when the chunk has edits
    (`GetVoxelSnapshot`; an edit-driven flood's water is in the edit layer, G59), else the generated voxels. It reads the
    voxels in the array's order (G294, "What the water costs a mesh submit" above; `BuildColumnMaskByColumn` is the walk
-   before, for `voxel.Water.StridedScans`)
+   before, for `voxel.Water.StridedScans`). A chunk without edits whose face summary holds its column mask (built on the
+   generation's worker, `voxel.Water.TileMaskFromSummary`, F3) copies the mask from it instead and reads no voxel
 2. `FVoxelWaterTiles::Contribute` stores it as the tile's `PartialMasks[Z]`, marks the tile dirty and queues it
 
 **Chunk unloads** → `RemoveWaterTileContribution(ChunkCoord)` (`FVoxelWaterTiles::Remove`):
