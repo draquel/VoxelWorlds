@@ -159,8 +159,9 @@ GPU against the CPU:
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's T6b `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-21_t6b.txt` in the parent
-   repository (492 lines: T5f part 2's 486 with the 3 lines of `Entrances wall` at three LODs moved in the GPU's CRC, the
+   variety plan's T6c `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-22_before_save.txt` in the parent
+   repository (492 lines: T6b's with the 3 lines of `Ravine brook down the wall` at three LODs moved in the GPU's CRC,
+   G390's banks on a wall; T6b's record, `gpu_parity_lines_2026-12-21_t6b.txt`, 492 lines: T5f part 2's 486 with the 3 lines of `Entrances wall` at three LODs moved in the GPU's CRC, the
    ores being drawn over the entrance tube's wall rule, and `GPUvsCPUDeepRockParity`'s `DeepRock entrances` and
    `DeepRock relief` at three LODs added; T5f part 2's record, `gpu_parity_lines_2026-12-19_t5f2.txt`, had 486 lines: D235's with the 9 lines of the cave entrance cases `Entrances border_a`, `Entrances border_b`
    and `Entrances floor` at three LODs moved, the fixture's sites having moved with the entrance rule's version 3;

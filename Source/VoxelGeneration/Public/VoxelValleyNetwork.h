@@ -379,9 +379,10 @@ public:
 	/**
 	 * The ravines' version, in their fingerprint term: it moves when the same ravine settings would make other ravines or
 	 * other things of them (2: the readers at a ravine, D238 to D240: a brook follows a ravine's floor, no generated POI
-	 * stands on one, a wall shows the ground's layers)
+	 * stands on one, a wall shows the ground's layers; 3: G390's, a brook on a wall reads its banks there, so its surface
+	 * and bed on the wall lie lower)
 	 */
-	static constexpr int32 RavineVersion = 2;
+	static constexpr int32 RavineVersion = 3;
 
 	FVoxelValleyNetwork(const FVoxelValleySettings& InSettings, FVoxelValleyGround InGround);
 

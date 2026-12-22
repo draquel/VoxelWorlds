@@ -1,6 +1,7 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelHydrology.h"
+#include "VoxelGeneration.h"
 #include "IVoxelWorldMode.h"
 #include "VoxelBlockSurface.h"
 #include "VoxelHash.h"
@@ -2340,6 +2341,8 @@ namespace VoxelHydrologyPrivate
 		FVoxelConditioningLineShape::FRiverProfile FirstProfile;
 		/** The level this chain starts at when other chains end at its first cell: the lowest they arrive with */
 		double StartLevel = std::numeric_limits<double>::quiet_NaN();
+		/** The rules its banks on a ravine are read by (G390's tiers, Mended first) */
+		FVoxelRiverCourse::ERavineBankRules BankRules = FVoxelRiverCourse::ERavineBankRules::Mended;
 	};
 }
 
@@ -3030,8 +3033,10 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		TArray<double> BankGround;
 		if (Chain.Zones.Num() > 0)
 		{
-			// On a ravine: no bank on a wall, and off one no bank read inside one (D238)
-			FVoxelRiverCourse::ReadBanks(Chain.Points, Chain.Ups, Floors, BankWidth, Voxel, BankMargin, Chain.Zones, OnRavineAt, GroundAt, BodyLevelAt, BankGround);
+			// On a ravine: off one no bank read inside one (D238); on a wall the banks across the water there, and the
+			// rim's vertex reading the ravine (G390), by the tier of rules the chain is made with
+			FVoxelRiverCourse::ReadBanks(Chain.Points, Chain.Ups, Floors, BankWidth, Voxel, BankMargin, Chain.Zones, OnRavineAt,
+				Chain.BankRules, GroundAt, BodyLevelAt, BankGround);
 		}
 		else
 		{
@@ -3040,8 +3045,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		return FShape::MakeRiverProfile(Chain.Points, Chain.Ground, BankGround, TConstArrayView<double>(), BodyLevels, ChainParams);
 	};
 
-	// First the surfaces the chains arrive with, from the springs down: a chain's start is the lowest of the chains
-	// that end at it, so the surface never rises from one reach to the next.
+	// The order the chains are made in: from the springs down.
 	TArray<int32> Order;
 	{
 		TArray<int32> Pending;
@@ -3080,6 +3084,50 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			}
 		}
 	}
+	// The tiers of bank rules on a ravine, in the order they are tried (G390): mended, the walls alone mended, version 2's.
+	using ERules = FVoxelRiverCourse::ERavineBankRules;
+	const auto RulesName = [](ERules Rules) { return Rules == ERules::Mended ? TEXT("the mended") : Rules == ERules::WallsOnly ? TEXT("the walls-only") : TEXT("version 2's"); };
+	const auto NextRules = [](ERules Rules) { return Rules == ERules::Mended ? ERules::WallsOnly : ERules::Version2; };
+	// A chain's profile on a ravine is made with its tier of rules; one whose bed that tier would cut past the cap is
+	// made again with each later tier, and kept with the first that passes (the chain falls back). The levels handed on
+	// down the chains are the profile kept.
+	const auto FallBack = [&](FChain& Chain, FShape::FRiverProfile& Profile, double EndLevel)
+	{
+		if (Chain.Zones.Num() == 0 || Profile.DeepestCut <= MaxCut)
+		{
+			return;
+		}
+		const ERules Made = Chain.BankRules;
+		const double MadeCut = Profile.DeepestCut;
+		while (Chain.BankRules != ERules::Version2)
+		{
+			Chain.BankRules = NextRules(Chain.BankRules);
+			FShape::FRiverProfile Later = MakeProfile(Chain, EndLevel);
+			if (Later.DeepestCut <= MaxCut)
+			{
+				Profile = MoveTemp(Later);
+				UE_LOG(LogVoxelGeneration, Log, TEXT("Hydrology: the river reach from cell (%d, %d) of the system at mouth (%d, %d) is made with %s banks: %s read would cut its bed %.0f uu under the ground (the cap is %.0f) (G390)"),
+					Chain.Cells[0].X, Chain.Cells[0].Y, System->Mouth.X, System->Mouth.Y, RulesName(Chain.BankRules), RulesName(Made), MadeCut, MaxCut);
+				return;
+			}
+		}
+		Chain.BankRules = Made;
+	};
+	// One pass over the chains: the profiles, then the reaches. Every chain on a ravine starts at the tier From.
+	const auto MakeReaches = [&](ERules From)
+	{
+	System->Reaches.Reset();
+	System->Refused.Reset();
+	System->DeepestCut = 0.0;
+	BendFault.Reset();
+	for (FChain& Chain : Chains)
+	{
+		Chain.Arrival = NoLevel;
+		Chain.StartLevel = NoLevel;
+		Chain.BankRules = From;
+	}
+	// First the surfaces the chains arrive with, from the springs down: a chain's start is the lowest of the chains
+	// that end at it, so the surface never rises from one reach to the next.
 	for (const int32 Index : Order)
 	{
 		FChain& Chain = Chains[Index];
@@ -3094,6 +3142,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		if (Chain.Points.Num() >= 2)
 		{
 			Chain.FirstProfile = MakeProfile(Chain, NoLevel);
+			FallBack(Chain, Chain.FirstProfile, NoLevel);
 			if (Chain.FirstProfile.Surface.Num() > 0)
 			{
 				Chain.Arrival = Chain.FirstProfile.Surface.Last();
@@ -3104,7 +3153,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 	// Then each chain's river reach and bed.
 	for (const int32 Index : Order)
 	{
-		const FChain& Chain = Chains[Index];
+		FChain& Chain = Chains[Index];
 		if (!Chain.RavineFault.IsEmpty())
 		{
 			BendFault = FString::Printf(TEXT("the river reach from cell (%d, %d) %s"), Chain.Cells[0].X, Chain.Cells[0].Y, *Chain.RavineFault);
@@ -3129,6 +3178,14 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		// A chain that ends in the sea or a lake was given its whole profile above; one that ends at a join is made
 		// again with its last vertices in the reach it joins.
 		Reach.Profile = FMath::IsNaN(EndLevel) ? Chain.FirstProfile : MakeProfile(Chain, EndLevel);
+		if (!FMath::IsNaN(EndLevel))
+		{
+			// The arrival handed down was this chain's first profile's; the reach is made by the chain's rules too, and
+			// falls back here when only its end in the reach it joins takes the bed past the cap.
+			FallBack(Chain, Reach.Profile, EndLevel);
+		}
+		Reach.BankRules = Chain.BankRules;
+		Reach.Zones = Chain.Zones;
 		const FShape::FRiverProfile& Profile = Reach.Profile;
 		if (Profile.Num < 2)
 		{
@@ -3164,7 +3221,10 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			// height, a river reach's levels are water levels.
 			const FVector Place = PlaceOfPoint(Chain.Points[Vertex]);
 			Bed.Vertices.Add(FVoxelConditioningLineVertex(Place, static_cast<float>(Profile.Bed[Vertex]), static_cast<float>(FMath::Max(Half, 1.0))));
-			Vertices.Add(FVoxelWaterReachVertex(Place, Profile.Bed[Vertex] + LevelBase, Profile.Surface[Vertex] + LevelBase, Half + BankWidth));
+			// On a wall the water is the core's width, where its banks were read (G390's mended rules); elsewhere, and
+			// on a chain made with version 2's rules, the core and the bank.
+			const bool bWallCore = Chain.BankRules != ERules::Version2 && Chain.Zones.IsValidIndex(Vertex) && Chain.Zones[Vertex] == FVoxelConditioningLineShape::ERiverProfileZone::Wall;
+			Vertices.Add(FVoxelWaterReachVertex(Place, Profile.Bed[Vertex] + LevelBase, Profile.Surface[Vertex] + LevelBase, bWallCore ? Half : Half + BankWidth));
 			if (Vertex > Profile.First)
 			{
 				Reach.Length += FVector::Dist(Chain.Points[Vertex], Chain.Points[Vertex - 1]);
@@ -3200,6 +3260,31 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		}
 		Reach.Body = FVoxelWaterBody::MakeReach(MakeReachId(Ground.Seed, Reach.StartCell), Shape, Frame);
 		System->Reaches.Add(MoveTemp(Reach));
+	}
+	};
+	// The tiers in order, each whole (G390): a tier that does not make the system on this attempt (a bed past the cap
+	// with its chains' own fall-backs too, or any other fault) gives way to the next. The last, version 2's, makes it as
+	// the ravine network's version 2 made it on this attempt, so no system that version kept is refused now.
+	const bool bOnRavine = Chains.ContainsByPredicate([](const FChain& Chain) { return Chain.Zones.Num() > 0; });
+	FString FirstFault;
+	for (ERules From = ERules::Mended;; From = NextRules(From))
+	{
+		MakeReaches(From);
+		System->BankRules = From;
+		const bool bMade = System->Refused.IsEmpty() && BendFault.IsEmpty();
+		if (bMade && From != ERules::Mended)
+		{
+			UE_LOG(LogVoxelGeneration, Log, TEXT("Hydrology: the system at mouth (%d, %d) is made with %s banks on attempt %d: with the mended ones %s (G390)"),
+				System->Mouth.X, System->Mouth.Y, RulesName(From), Attempt + 1, *FirstFault);
+		}
+		if (bMade || !bOnRavine || From == ERules::Version2)
+		{
+			break;
+		}
+		if (FirstFault.IsEmpty())
+		{
+			FirstFault = !System->Refused.IsEmpty() ? System->Refused : BendFault;
+		}
 	}
 	System->NumAttempts = Attempt + 1;
 	if (BendFault.IsEmpty())

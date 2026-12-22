@@ -849,7 +849,10 @@ its walls show the ground's layers (below).
   `FVoxelValleyNetwork::Version` do not move, so a world with ravines off keeps its fingerprint, and `GenerationVersion`
   does not move. `RavineVersion` is 2 since the terrain variety plan's T4c (1 at T4b): the same ravine settings make
   other brooks, POIs and wall materials (below), so a ravine world's saves made before it no longer match its fingerprint; the hydrology's
-  own term does not move.
+  own term does not move. It is 3 since the plan's T6c (G390): a brook that comes down a wall reads its banks there over
+  its water's width, and the vertex at the rim reads the ravine (`WATER_SYSTEM.md`, "Brooks at a ravine"), so its
+  surface and bed on the wall lie lower; a chain or a system those rules do not make falls back to the walls
+  mended alone, then to version 2's rules.
 - **On a planet** `HasRavines` is false: no ravine tile, row or fingerprint term, and the settings check warns that
   the planet ignores them (`UVoxelWorldConfiguration::CollectSettingsWarnings`). **On a block world** the ravines are the
   smooth world's, as the valleys are (generation does not know the meshing mode), and so is the wall's material (below):

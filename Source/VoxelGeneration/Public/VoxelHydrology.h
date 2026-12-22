@@ -7,6 +7,7 @@
 #include "VoxelConditioningLineShape.h"
 #include "VoxelCubeSphere.h"
 #include "VoxelHydrologyConfiguration.h"
+#include "VoxelRiverCourse.h"
 #include "VoxelSeaSurface.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelWaterLevels.h"
@@ -518,6 +519,19 @@ struct VOXELGENERATION_API FVoxelHydrologyReach
 
 	/** What ends it: a join into another reach of the system, a lake, the sea */
 	bool bEndsAtJoin = false;
+
+	/**
+	 * The rules its banks on a ravine were read by (G390): Mended unless a tier failed it, WallsOnly or Version2 where its
+	 * chain fell back (the bed past the cap) or its whole system was made from that tier. Unread off the ravines (Zones
+	 * empty).
+	 */
+	FVoxelRiverCourse::ERavineBankRules BankRules = FVoxelRiverCourse::ERavineBankRules::Mended;
+
+	/**
+	 * What each of its chain's vertices lies on (the profile's vertex indices: Profile.First on), as the banks were read
+	 * by; empty off the ravines
+	 */
+	TArray<FVoxelConditioningLineShape::ERiverProfileZone> Zones;
 };
 
 /**
@@ -547,6 +561,13 @@ struct VOXELGENERATION_API FVoxelHydrologySystem
 
 	/** How many times the system was made: again, with its corners spread wider, while a bed broke the bend bound */
 	int32 NumAttempts = 1;
+
+	/**
+	 * The bank rules its last attempt was made from (G390): Mended, or the tier it fell back to whole when the tiers before
+	 * did not make it on that attempt (Version2 is the system as the ravine network's version 2 made it). Every reach on a
+	 * ravine was read by this tier or a later one.
+	 */
+	FVoxelRiverCourse::ERavineBankRules BankRules = FVoxelRiverCourse::ERavineBankRules::Mended;
 
 	/**
 	 * How many stretches of its reaches lie on a ravine (D238): runs of two cells or more of a chain on one ravine's line,

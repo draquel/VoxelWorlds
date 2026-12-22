@@ -1039,9 +1039,42 @@ the brooks it did, to the bit.
   off a ravine, Wall between the floor's half width and the outer half width, Floor on the floor;
   `FRiverProfileParams::Zones`). A river that follows the ground averages the ground at a vertex over the vertices of
   its own zone alone, and not at all at a Wall vertex, so neither the rim nor the floor pulls the surface across the
-  wall. The banks are read by zone (`FVoxelRiverCourse::ReadBanks`, its zoned form): no bank on a wall (the bank is the
-  vertex's own ground), and off a ravine a bank sample that lies on one is left out, so a ravine beside a brook is not
-  its low bank. So the water falls down the wall as a sheet and runs on the floor at its depth.
+  wall. The banks are read by zone (`FVoxelRiverCourse::ReadBanks`, its zoned form, `ERavineBankRules::Mended`): on
+  the floor across the whole footprint, as on any reach; off a ravine with a bank sample that lies on one left out, so
+  a ravine beside a brook is not its low bank, except at the vertex directly next to a Wall vertex (the rim, where the
+  line goes over the edge), which reads them; on a wall across the core alone, and the water there is the core's
+  width, not the core and the bank. So the water falls down the wall as a sheet and runs on the floor at its depth. A
+  stretch comes down the wall square to the centre line or on its approach's heading, not on the wall's fall line, so
+  the face falls away across the footprint; with the bank read over the water's width the surface lies its margin
+  under the lower side's ground at the water's edge, rather than the sheet standing proud of the rock at its downhill
+  edge (G390; until the plan's T6c a Wall vertex read no bank, its bank its own ground, and the rim left the ravine
+  out). The bed's line is unchanged: its core and its bank falloff.
+- **The tiers and the fall-back (G390).** The mended read lowers a surface on a wall, and a bed under it may then be
+  cut past the cap; the rim's read may bend a bed past the bend bound. So the rules come in three tiers, tried in
+  order (`FVoxelRiverCourse::ERavineBankRules`): `Mended` (the wall and the rim, above), `WallsOnly` (the wall mended,
+  the rim leaving the ravine out as every other Open vertex does), and `Version2`, the rules of `RavineVersion` 2 (a
+  Wall vertex's bank its own ground, its water the full width, the rim leaving the ravine out). A chain whose profile
+  cuts past the cap is made again with each later tier and kept with the first that passes (the levels handed down
+  the chains are the profile kept). A system a tier does not make on an attempt, for the cap or any other fault, is
+  made again on that attempt, whole, from the next tier, every chain on a ravine starting there; the last is version
+  2's. So every system version 2 kept is kept: on each attempt the system is made, or made as version 2 made it. A
+  reach records the tier it was made with and its chain's zones (`FVoxelHydrologyReach::BankRules`, `::Zones`), a
+  system the tier it was made from (`FVoxelHydrologySystem::BankRules`); the survey gives the tier per reach and per
+  edge point and the counts per tier. A fall-back logs a line naming the system's mouth, the chain's first cell and
+  the tiers (`LogVoxelGeneration`). Off the ravines (no zones) nothing of this runs, and a world without ravines does
+  not move by a bit.
+- **What is left (G390's residue).** The zones are the chain's (`MakeChainLine`), by its distance from the ravine's
+  centre line; where a vertex lies on the wall by place (`FVoxelValleyNetwork::FindRavineAt`) but its chain does not
+  call it Wall (at the wall's foot, where the line comes onto the floor), its water keeps the full width and its edge
+  can stand proud of the wall: on the test fixture (`Ravines.Reaches`, three seeds) 20 such vertices on the
+  reaches of a mended tier, the worst edge 1342.5 uu over the ground (the rim vertex of a reach made with the walls
+  alone, Open by its chain and on the wall by place), both under the test's ceilings. A reach that fell back to `WallsOnly` keeps a proud
+  rim vertex, one to `Version2` the sheet of version 2. On the fixture 674 kept reaches on a ravine are made with the
+  mended tier, 33 with the walls alone (8 systems made whole from that tier) and 7 with version 2's (no system made
+  whole from it). The candidate's survey (`T6_Regions`, centre (-1, -20)) lists its steep points with their tier and
+  zones: in its 2 and 8 km windows one, the rim vertex of the brook whose system fell back to the walls alone (194.1
+  uu, reach 4080311269); in its 16 km window that one and an Open vertex of a mended reach, off the ravine by place and
+  by its chain and next to no Wall vertex (365.1 uu, reach 3676797009, vertex 30), out of the rules' reach.
 - **The steep mark.** A reach with a vertex on a wall is made with the mark (`FVoxelWaterReach::Make`'s
   `bInSteepMarked`), and its stretches steeper than `SteepSlope` read as `bSteep` in a sample (above): the sheet down
   the wall is no water to the swimmer, the current or a floating item. A swimmer carried down a ravine brook stops
@@ -1070,7 +1103,8 @@ the brooks it did, to the bit.
   angle; 12 in 3 km and 203 in 8 km (21 steep). VoxelDemo as it is: 7, 502 and 1549, none steep, the worst 158.2,
   190.9 and 225.0 uu; the 20 worst of each window are valley river pieces near the coast whose surface stands over
   the sea beside them.
-- **The fingerprint** is the ravines' term (`RavineVersion` 2): the same ravine settings make other brooks.
+- **The fingerprint** is the ravines' term (`RavineVersion` 3 since G390's banks on a wall and at the rim; 2 at T4c):
+  the same ravine settings make other brooks.
 
 Tests: `Generation.Hydrology.Ravines.Stretch` (the stretch on made lines, straight and curved: from the side square
 to the line and on its own heading, from outside and inside a curve, at the head, against the line, at the mouth
@@ -1079,7 +1113,11 @@ plan's set B: every descent that comes onto a ravine follows its line, none twic
 each run ending at the ravine's last cell unless the descent ended first), `.Reaches` (the same hills at three seeds:
 each lined run's range on the centre line, the approach and the exit within their bounds, the steep mark on the
 reaches with a vertex on a wall alone, the fallback leaving a run, the systems refused with a ravine run at most the
-ceiling of G388), `.Regions` (four quarters give the whole's systems and lakes), `.Off` (ravines off: no descent
+ceiling of G388 and each one that version 2 refused, the reaches and systems of each later tier under their
+ceilings, and, by the chains' own zones, on the reaches made with a mended tier no footprint edge at a Wall vertex,
+nor at a rim vertex of the full tier, more than 10 uu over the ground and other water there, none at the midpoint of a
+Wall or Floor segment more than 112.5 uu, none at the midpoint of the lip at the rim more than 187.5 uu, and the
+residue under its ceilings), `.Regions` (four quarters give the whole's systems and lakes), `.Off` (ravines off: no descent
 carries a ravine record); `Generation.RiverProfile.Zones`, `.ZonedBanks`; `Core.WaterLevels.ReachSteep`;
 `Streaming.Hydrology.RavineSurvey` (the survey's counts on descents made by hand); in the editor
 `Generation.GPUvsCPURavineBrookParity` (a brook down a wall and on the floor, generated on the GPU and the CPU at three

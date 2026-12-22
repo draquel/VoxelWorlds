@@ -91,7 +91,22 @@ namespace VoxelHydrologyConsole
 		double Excess = 0.0;
 		/** On a stretch the game layer takes for a sheet on a wall: a steep-marked reach whose segment beside the vertex falls more than FVoxelWaterReach::SteepSlope */
 		bool bSteep = false;
+		/** On a world with ravines, what the vertex lies on by its place: O off a ravine, W on a wall, F on a floor (G390); O elsewhere */
+		TCHAR Zone = TEXT('O');
+		/** What the vertex lies on by its chain's zones (FVoxelHydrologyReach::Zones): O, W or F; - off the ravines */
+		TCHAR ChainZone = TEXT('-');
+		/** An Open vertex of its chain directly next to a Wall vertex (the rim, G390) */
+		bool bRim = false;
+		/** The tier of bank rules the reach was made with (FVoxelHydrologyReach::BankRules): mended, walls, v2; none off the ravines */
+		const TCHAR* Tier = TEXT("none");
 	};
+
+	/** The survey's name of a reach's tier of bank rules (G390): none off the ravines */
+	static const TCHAR* TierName(const FVoxelHydrologyReach& Reach)
+	{
+		using ERules = FVoxelRiverCourse::ERavineBankRules;
+		return Reach.Zones.Num() == 0 ? TEXT("none") : Reach.BankRules == ERules::Mended ? TEXT("mended") : Reach.BankRules == ERules::WallsOnly ? TEXT("walls") : TEXT("v2");
+	}
 
 	void Survey(UVoxelChunkManager& Manager, FVoxelHydrologyNetwork& Network, const FVector& CentrePlace, double InHalf, const FString& Tag, double EdgeThreshold)
 	{
@@ -333,6 +348,21 @@ namespace VoxelHydrologyConsole
 								Point.Other = OtherLevel;
 								Point.Excess = Excess;
 								Point.bSteep = bSteep;
+								Point.Tier = TierName(Reach);
+								const int32 ChainVertex = Reach.Profile.First + Index;
+								if (Reach.Zones.IsValidIndex(ChainVertex))
+								{
+									using EZone = FVoxelConditioningLineShape::ERiverProfileZone;
+									const auto ZoneLetter = [](EZone Zone) { return Zone == EZone::Wall ? TEXT('W') : Zone == EZone::Floor ? TEXT('F') : TEXT('O'); };
+									const auto IsWall = [&Reach](int32 At) { return Reach.Zones.IsValidIndex(At) && Reach.Zones[At] == EZone::Wall; };
+									Point.ChainZone = ZoneLetter(Reach.Zones[ChainVertex]);
+									Point.bRim = Reach.Zones[ChainVertex] == EZone::Open && (IsWall(ChainVertex - 1) || IsWall(ChainVertex + 1));
+								}
+								if (!Ground.bRadial && Ground.Valleys.IsValid() && Ground.Valleys->HasRavines())
+								{
+									FVoxelRavineAt RavineAt;
+									Point.Zone = Ground.Valleys->FindRavineAt(Vertex.Position, RavineAt) ? (RavineAt.Place == EVoxelRavinePlace::Wall ? TEXT('W') : TEXT('F')) : TEXT('O');
+								}
 							}
 						}
 					}
@@ -366,8 +396,8 @@ namespace VoxelHydrologyConsole
 			Mix(Values, sizeof(Values));
 		}
 		const int32 Violations = Rises + EndsOnLand + EndsOverBody + BadHeads + LineWarnings + Conflicts;
-		// The worst edge points first, the first 20 kept for the numbers.
-		EdgeList.Sort([](const FEdgePoint& A, const FEdgePoint& B) { return A.Excess > B.Excess; });
+		// The steep points first (the ones a ravine's wall leaves), then the worst; the first 20 kept for the numbers.
+		EdgeList.Sort([](const FEdgePoint& A, const FEdgePoint& B) { return A.bSteep != B.bSteep ? A.bSteep : A.Excess > B.Excess; });
 		if (EdgeList.Num() > 20)
 		{
 			EdgeList.SetNum(20);
@@ -380,6 +410,9 @@ namespace VoxelHydrologyConsole
 		const bool bRavines = !Ground.bRadial && Ground.Valleys.IsValid() && Ground.Valleys->HasRavines();
 		VoxelHydrologyRavineSurvey::FRavineDescentCounts RavineDescents;
 		int32 RavineSystems = 0, RavineRefused = 0, RavineRuns = 0, RavineRunsUnlined = 0;
+		// G390's tiers: kept reaches on a ravine by the tier of bank rules each was made with (mended, walls only,
+		// version 2's), and kept systems by the tier they were made from whole
+		int32 TierReaches[3] = { 0, 0, 0 }, TierSystems[3] = { 0, 0, 0 };
 		FString RavineNote;
 		FString RavineJson;
 		if (bRavines)
@@ -430,7 +463,15 @@ namespace VoxelHydrologyConsole
 					return;
 				}
 				++RavineSystems;
-				if (!System.Refused.IsEmpty())
+				if (System.Refused.IsEmpty())
+				{
+					++TierSystems[static_cast<int32>(System.BankRules)];
+					for (const FVoxelHydrologyReach& Reach : System.Reaches)
+					{
+						TierReaches[static_cast<int32>(Reach.BankRules)] += Reach.Zones.Num() > 0 ? 1 : 0;
+					}
+				}
+				else
 				{
 					++RavineRefused;
 					const FString Text = System.Refused.Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\""));
@@ -447,13 +488,13 @@ namespace VoxelHydrologyConsole
 				AddSystem(*System);
 			}
 			const VoxelHydrologyRavineSurvey::FRavineDescentCounts& R = RavineDescents;
-			RavineNote = FString::Printf(TEXT("; ravines: %d descent(s) came onto one (runs: %d at the head, %d from the side, %d at the mouth; ended %d at the ravine's end, %d in the sea, %d in a valley river, %d at the cap or a cell met before, %d onto a lower ravine, %d otherwise), %d system(s) with a run on one (%d refused), %d run(s) of them, %d laid without the line"),
+			RavineNote = FString::Printf(TEXT("; ravines: %d descent(s) came onto one (runs: %d at the head, %d from the side, %d at the mouth; ended %d at the ravine's end, %d in the sea, %d in a valley river, %d at the cap or a cell met before, %d onto a lower ravine, %d otherwise), %d system(s) with a run on one (%d refused), %d run(s) of them, %d laid without the line; kept reaches on one by their banks' tier: %d mended, %d walls only, %d version 2's (systems made whole from a tier: %d mended, %d walls only, %d version 2's)"),
 				R.Descents, R.Head, R.Side, R.Mouth, R.EndedAtEnd, R.EndedInSea, R.EndedInValleyRiver, R.EndedAtCap, R.EndedOntoRavine, R.EndedOtherwise,
-				RavineSystems, RavineRefused, RavineRuns, RavineRunsUnlined);
+				RavineSystems, RavineRefused, RavineRuns, RavineRunsUnlined, TierReaches[0], TierReaches[1], TierReaches[2], TierSystems[0], TierSystems[1], TierSystems[2]);
 			RavineJson = FString::Printf(TEXT(" \"ravine_descents\": %d, \"ravine_head\": %d, \"ravine_side\": %d, \"ravine_mouth\": %d, \"ravine_ended_at_end\": %d, \"ravine_ended_sea\": %d, \"ravine_ended_valley_river\": %d, \"ravine_ended_cap\": %d, \"ravine_ended_onto_ravine\": %d, \"ravine_ended_otherwise\": %d,\n"),
 				R.Descents, R.Head, R.Side, R.Mouth, R.EndedAtEnd, R.EndedInSea, R.EndedInValleyRiver, R.EndedAtCap, R.EndedOntoRavine, R.EndedOtherwise);
-			RavineJson += FString::Printf(TEXT(" \"ravine_systems\": %d, \"ravine_refused\": %d, \"ravine_runs\": %d, \"ravine_runs_unlined\": %d, \"ravine_refused_list\": [%s%s],\n"),
-				RavineSystems, RavineRefused, RavineRuns, RavineRunsUnlined, *RefusedList, RefusedList.IsEmpty() ? TEXT("") : TEXT("\n "));
+			RavineJson += FString::Printf(TEXT(" \"ravine_systems\": %d, \"ravine_refused\": %d, \"ravine_runs\": %d, \"ravine_runs_unlined\": %d, \"ravine_tier_reaches\": [%d, %d, %d], \"ravine_tier_systems\": [%d, %d, %d], \"ravine_refused_list\": [%s%s],\n"),
+				RavineSystems, RavineRefused, RavineRuns, RavineRunsUnlined, TierReaches[0], TierReaches[1], TierReaches[2], TierSystems[0], TierSystems[1], TierSystems[2], *RefusedList, RefusedList.IsEmpty() ? TEXT("") : TEXT("\n "));
 		}
 
 		// The picture and the land's share: the natural ground on a grid over the window.
@@ -588,9 +629,10 @@ namespace VoxelHydrologyConsole
 		{
 			const FEdgePoint& Point = EdgeList[Index];
 			const FString Other = Point.Other <= NoWater ? FString(TEXT("null")) : FString::Printf(TEXT("%.1f"), Point.Other);
-			Json += FString::Printf(TEXT("%s\n  {\"reach\": %u, \"vertex\": %d, \"side\": \"%s\", \"at\": [%.0f, %.0f], \"world\": [%.1f, %.1f, %.1f], \"surface\": %.1f, \"ground\": %.1f, \"other\": %s, \"excess\": %.1f, \"steep\": %s}"),
+			Json += FString::Printf(TEXT("%s\n  {\"reach\": %u, \"vertex\": %d, \"side\": \"%s\", \"at\": [%.0f, %.0f], \"world\": [%.1f, %.1f, %.1f], \"surface\": %.1f, \"ground\": %.1f, \"other\": %s, \"excess\": %.1f, \"steep\": %s, \"zone\": \"%c\", \"chain_zone\": \"%c\", \"rim\": %s, \"tier\": \"%s\"}"),
 				Index ? TEXT(",") : TEXT(""), Point.ReachId, Point.Vertex, Point.Side > 0 ? TEXT("right") : TEXT("left"), Point.At.X, Point.At.Y,
-				Point.World.X, Point.World.Y, Point.World.Z, Point.Surface, Point.GroundHeight, *Other, Point.Excess, Point.bSteep ? TEXT("true") : TEXT("false"));
+				Point.World.X, Point.World.Y, Point.World.Z, Point.Surface, Point.GroundHeight, *Other, Point.Excess, Point.bSteep ? TEXT("true") : TEXT("false"),
+				Point.Zone, Point.ChainZone, Point.bRim ? TEXT("true") : TEXT("false"), Point.Tier);
 		}
 		Json += EdgeList.IsEmpty() ? TEXT("],\n") : TEXT("\n ],\n");
 		Json += TEXT(" \"lake_list\": [");
@@ -627,10 +669,10 @@ namespace VoxelHydrologyConsole
 				const FVoxelWaterReachVertex& Last = Vertices.Last();
 				const FVector2D FirstAt = Window.ToWindow(First.Position), MiddleAt = Window.ToWindow(Middle.Position), LastAt = Window.ToWindow(Last.Position);
 				const FVector FirstWorld = WorldAt(First.Position, First.SurfaceLevel), MiddleWorld = WorldAt(Middle.Position, Middle.SurfaceLevel), LastWorld = WorldAt(Last.Position, Last.SurfaceLevel);
-				Json += FString::Printf(TEXT("%s\n  {\"id\": %u, \"mouth\": [%d, %d], \"flow\": %d, \"length\": %.0f, \"fall\": %.1f, \"cut\": %.1f, \"grade_holds\": %d, \"join\": %s, \"head\": %s, \"valley\": %s, \"half_width\": %.1f, \"first\": [%.0f, %.0f, %.1f], \"middle\": [%.0f, %.0f, %.1f], \"last\": [%.0f, %.0f, %.1f], \"first_world\": [%.1f, %.1f, %.1f], \"middle_world\": [%.1f, %.1f, %.1f], \"last_world\": [%.1f, %.1f, %.1f]}"),
+				Json += FString::Printf(TEXT("%s\n  {\"id\": %u, \"mouth\": [%d, %d], \"flow\": %d, \"length\": %.0f, \"fall\": %.1f, \"cut\": %.1f, \"grade_holds\": %d, \"join\": %s, \"head\": %s, \"valley\": %s, \"half_width\": %.1f, \"tier\": \"%s\", \"first\": [%.0f, %.0f, %.1f], \"middle\": [%.0f, %.0f, %.1f], \"last\": [%.0f, %.0f, %.1f], \"first_world\": [%.1f, %.1f, %.1f], \"middle_world\": [%.1f, %.1f, %.1f], \"last_world\": [%.1f, %.1f, %.1f]}"),
 					bFirst ? TEXT("") : TEXT(","), Reach.Body.Id, System->Mouth.X, System->Mouth.Y, Reach.Flow, Reach.Length, Reach.Profile.Fall, Reach.Profile.DeepestCut,
 					Reach.Profile.NumGradeHolds, Reach.bEndsAtJoin ? TEXT("true") : TEXT("false"), Reach.Profile.bStartsInBody ? TEXT("false") : TEXT("true"),
-					System->bValleyRiver ? TEXT("true") : TEXT("false"), Middle.HalfWidth,
+					System->bValleyRiver ? TEXT("true") : TEXT("false"), Middle.HalfWidth, TierName(Reach),
 					FirstAt.X, FirstAt.Y, First.SurfaceLevel - LevelBase, MiddleAt.X, MiddleAt.Y, Middle.SurfaceLevel - LevelBase, LastAt.X, LastAt.Y, Last.SurfaceLevel - LevelBase,
 					FirstWorld.X, FirstWorld.Y, FirstWorld.Z, MiddleWorld.X, MiddleWorld.Y, MiddleWorld.Z, LastWorld.X, LastWorld.Y, LastWorld.Z);
 				bFirst = false;
