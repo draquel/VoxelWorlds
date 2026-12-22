@@ -410,6 +410,12 @@ double FVoxelHydrology::GetBlockBedGrade()
 	return FVoxelConditioningLineShape::BoundMargin * UE_DOUBLE_INV_SQRT_2;
 }
 
+double FVoxelHydrology::EdgeOverGround(double SurfaceLevel, double GroundAtEdge, double OtherWaterLevelAtEdge)
+{
+	// What holds the water at the edge is the bank or other water standing there, whichever is higher.
+	return FMath::Max(0.0, SurfaceLevel - FMath::Max(GroundAtEdge, OtherWaterLevelAtEdge));
+}
+
 uint32 FVoxelHydrology::MakeReachId(int32 Seed, const FIntPoint& StartCell)
 {
 	const uint32 Id = VoxelHash::Lattice(static_cast<uint32>(StartCell.X), static_cast<uint32>(StartCell.Y), 0x52495645u, Seed);

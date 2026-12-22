@@ -777,6 +777,19 @@ struct VOXELGENERATION_API FVoxelHydrology
 	/** The steepest a bed's segment may be on a block world: a block a column along a diagonal, with the shape functions' margin */
 	static double GetBlockBedGrade();
 
+	/**
+	 * How far a river reach's surface stands over what holds it at one point of its footprint's edge (G390; the river
+	 * survey's edge count): the surface less the higher of the natural ground there and any other water there, never
+	 * under 0. A bank that holds the reach, or other water the edge lies in at or over the surface, gives 0. All three in
+	 * one frame: a line's heights (world Z; on a planet an altitude over the datum).
+	 * @param SurfaceLevel The reach's surface at the vertex the edge point is beside
+	 * @param GroundAtEdge The natural ground at the edge point
+	 * @param OtherWaterLevelAtEdge The level of the sea or of another body whose footprint covers the edge point there, or
+	 *        a very low number where none does
+	 * @return The surface's height over the ground and the other water (0 or more)
+	 */
+	static double EdgeOverGround(double SurfaceLevel, double GroundAtEdge, double OtherWaterLevelAtEdge);
+
 	// ---- Valley rivers (Documentation/VALLEYS_PLAN.md, section 6.4; D179) ----
 
 	/**

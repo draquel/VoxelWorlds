@@ -76,7 +76,24 @@ namespace VoxelHydrologyConsole
 		}
 	};
 
-	void Survey(UVoxelChunkManager& Manager, FVoxelHydrologyNetwork& Network, const FVector& CentrePlace, double InHalf, const FString& Tag)
+	/** One point of a reach's footprint edge whose surface stands over the ground and any other water there (G390). */
+	struct FEdgePoint
+	{
+		uint32 ReachId = 0;
+		int32 Vertex = 0;
+		/** Which edge, looking downstream: +1 the right (up crossed with the line's direction), -1 the left */
+		int32 Side = 0;
+		FVector2D At = FVector2D::ZeroVector;
+		FVector World = FVector::ZeroVector;
+		double Surface = 0.0;
+		double GroundHeight = 0.0;
+		double Other = 0.0;
+		double Excess = 0.0;
+		/** On a stretch the game layer takes for a sheet on a wall: a steep-marked reach whose segment beside the vertex falls more than FVoxelWaterReach::SteepSlope */
+		bool bSteep = false;
+	};
+
+	void Survey(UVoxelChunkManager& Manager, FVoxelHydrologyNetwork& Network, const FVector& CentrePlace, double InHalf, const FString& Tag, double EdgeThreshold)
 	{
 		const UWorld* World = Manager.GetWorld();
 		const UVoxelWorldConfiguration* Config = Manager.GetConfiguration();
@@ -154,6 +171,15 @@ namespace VoxelHydrologyConsole
 		uint32 Digest = 0;
 		const auto Mix = [&Digest](const void* Data, int32 Size) { Digest = FCrc::MemCrc32(Data, Size, Digest); };
 		const double Tuck = 10.0;
+		// The footprints' edges (G390), none of it in the violations or the digest: at every vertex of every reach the
+		// two points HalfWidth across the line (on a planet in the tangent plane), the natural ground there (the world
+		// mode's height: the valleys' and the ravines' carve in it, no conditioning line, no bed, no cave, no edit), the
+		// other water there (the sea, another body whose footprint covers the point), and how far the surface stands over
+		// the higher of the two. A point inside the window counts when that is over EdgeThreshold.
+		int32 EdgeOver = 0, EdgeOverSteep = 0, EdgePoints = 0;
+		double EdgeWorst = 0.0;
+		TArray<FEdgePoint> EdgeList;
+		const double NoWater = -1.0e30;
 		for (const TSharedRef<const FVoxelHydrologySystem>& System : Region.Systems)
 		{
 			DeepestCut = FMath::Max(DeepestCut, System->DeepestCut);
@@ -242,6 +268,75 @@ namespace VoxelHydrologyConsole
 						FirstWarning += FString::Printf(TEXT("; the lakes whose footprints cover the end:%s"), Covering.IsEmpty() ? TEXT(" none") : *Covering);
 					}
 				}
+				{
+					// The other water an edge may lie in: the sea and the bodies whose bounds meet the reach's (on a planet
+					// the boxes are the water's in 3D: grown by a margin).
+					TArray<FVoxelWaterBody> Near;
+					const FBox Own = Reach.Body.Bounds.ExpandBy(Ground.bRadial ? 4.0 * Reach.Body.Reach->GetReach() + 10.0 * Voxel : 2.0 * Voxel);
+					for (const FVoxelWaterBody& Body : Bodies)
+					{
+						const bool bMeets = Ground.bRadial ? Own.Intersect(Body.Bounds)
+							: (Own.Min.X <= Body.Bounds.Max.X && Own.Max.X >= Body.Bounds.Min.X && Own.Min.Y <= Body.Bounds.Max.Y && Own.Max.Y >= Body.Bounds.Min.Y);
+						if (Body.Id != Reach.Body.Id && bMeets)
+						{
+							Near.Add(Body);
+						}
+					}
+					const FVoxelWaterLevels EdgeWater = FVoxelWaterLevels::Make(Sea, Frame, FVoxelWaterLevels::WholeWorld(), MoveTemp(Near));
+					for (int32 Index = 0; Index < Vertices.Num(); ++Index)
+					{
+						const FVoxelWaterReachVertex& Vertex = Vertices[Index];
+						const FVector Up = Ground.bRadial ? Vertex.Position : FVector::UpVector;
+						FVector Along = Vertices[FMath::Min(Index + 1, Vertices.Num() - 1)].Position - Vertices[FMath::Max(Index - 1, 0)].Position;
+						Along -= Up * FVector::DotProduct(Along, Up);
+						const FVector Right = FVector::CrossProduct(Up, Along).GetSafeNormal();
+						if (Right.IsNearlyZero())
+						{
+							continue;
+						}
+						const double Surface = Vertex.SurfaceLevel - LevelBase;
+						// The steepest segment beside the vertex, as the steep mark reads a segment (a fall over its length).
+						bool bSteep = false;
+						for (int32 Segment = FMath::Max(Index - 1, 0); Reach.Body.Reach->IsSteepMarked() && Segment < FMath::Min(Index + 1, Vertices.Num() - 1); ++Segment)
+						{
+							const FVector& A = Vertices[Segment].Position;
+							const FVector& B = Vertices[Segment + 1].Position;
+							const double Length = Ground.bRadial ? Ground.PlanetRadius * FMath::Acos(FMath::Clamp(FVector::DotProduct(A, B), -1.0, 1.0)) : FVector2D::Distance(FVector2D(A), FVector2D(B));
+							bSteep |= Length > UE_DOUBLE_KINDA_SMALL_NUMBER && FMath::Abs(Vertices[Segment].SurfaceLevel - Vertices[Segment + 1].SurfaceLevel) > FVoxelWaterReach::SteepSlope * Length;
+						}
+						for (const int32 Side : { 1, -1 })
+						{
+							const FVector Place = Ground.bRadial ? (Vertex.Position + Right * (Side * Vertex.HalfWidth / FMath::Max(Ground.PlanetRadius, 1.0))).GetSafeNormal()
+								: Vertex.Position + Right * (Side * Vertex.HalfWidth);
+							if (!Window.IsInside(Place))
+							{
+								continue;
+							}
+							const double EdgeGround = Ground.StandingHeightAt(Place);
+							const double Other = FVoxelRiverCourse::GetBodyLevelAt(EdgeWater, Place, EdgeGround);
+							const double OtherLevel = FMath::IsNaN(Other) ? NoWater : Other;
+							const double Excess = FVoxelHydrology::EdgeOverGround(Surface, EdgeGround, OtherLevel);
+							++EdgePoints;
+							EdgeWorst = FMath::Max(EdgeWorst, Excess);
+							if (Excess > EdgeThreshold)
+							{
+								++EdgeOver;
+								EdgeOverSteep += bSteep ? 1 : 0;
+								FEdgePoint& Point = EdgeList.AddDefaulted_GetRef();
+								Point.ReachId = Reach.Body.Id;
+								Point.Vertex = Index;
+								Point.Side = Side;
+								Point.At = Window.ToWindow(Place);
+								Point.World = WorldAt(Place, Vertex.SurfaceLevel);
+								Point.Surface = Surface;
+								Point.GroundHeight = EdgeGround;
+								Point.Other = OtherLevel;
+								Point.Excess = Excess;
+								Point.bSteep = bSteep;
+							}
+						}
+					}
+				}
 				// Rule 8: the bed is a line and keeps a line's limits (the narrow core and band of a head are meant).
 				for (const FString& Warning : Manager.GetConditioningLineWarnings(*Reach.Bed))
 				{
@@ -271,6 +366,12 @@ namespace VoxelHydrologyConsole
 			Mix(Values, sizeof(Values));
 		}
 		const int32 Violations = Rises + EndsOnLand + EndsOverBody + BadHeads + LineWarnings + Conflicts;
+		// The worst edge points first, the first 20 kept for the numbers.
+		EdgeList.Sort([](const FEdgePoint& A, const FEdgePoint& B) { return A.Excess > B.Excess; });
+		if (EdgeList.Num() > 20)
+		{
+			EdgeList.SetNum(20);
+		}
 
 		// The ravines (D238), on a world with ravines alone, none of it in the digest: the descents of the region's springs
 		// that came onto a ravine's line (as the survey above made or found them), by where each run came onto its line and
@@ -480,7 +581,18 @@ namespace VoxelHydrologyConsole
 		Json += FString::Printf(TEXT(" \"lakes\": %d, \"lake_ha\": %.3f, \"largest_lake_ha\": %.3f, \"deepest_lake_m\": %.2f,\n"), Region.Lakes.Num(), LakeArea / 1.0e8, LargestLake / 1.0e8, DeepestLake / 100.0);
 		Json += FString::Printf(TEXT(" \"violations\": %d, \"rises\": %d, \"ends_on_land\": %d, \"ends_over_body\": %d, \"bad_heads\": %d, \"line_warnings\": %d, \"conflicts\": %d, \"digest\": \"%08X\",\n"),
 			Violations, Rises, EndsOnLand, EndsOverBody, BadHeads, LineWarnings, Conflicts, Digest);
+		Json += FString::Printf(TEXT(" \"edge\": %.1f, \"edge_points\": %d, \"edge_over\": %d, \"edge_over_steep\": %d, \"edge_worst_uu\": %.1f,\n"), EdgeThreshold, EdgePoints, EdgeOver, EdgeOverSteep, EdgeWorst);
 		Json += RavineJson;
+		Json += TEXT(" \"edge_list\": [");
+		for (int32 Index = 0; Index < EdgeList.Num(); ++Index)
+		{
+			const FEdgePoint& Point = EdgeList[Index];
+			const FString Other = Point.Other <= NoWater ? FString(TEXT("null")) : FString::Printf(TEXT("%.1f"), Point.Other);
+			Json += FString::Printf(TEXT("%s\n  {\"reach\": %u, \"vertex\": %d, \"side\": \"%s\", \"at\": [%.0f, %.0f], \"world\": [%.1f, %.1f, %.1f], \"surface\": %.1f, \"ground\": %.1f, \"other\": %s, \"excess\": %.1f, \"steep\": %s}"),
+				Index ? TEXT(",") : TEXT(""), Point.ReachId, Point.Vertex, Point.Side > 0 ? TEXT("right") : TEXT("left"), Point.At.X, Point.At.Y,
+				Point.World.X, Point.World.Y, Point.World.Z, Point.Surface, Point.GroundHeight, *Other, Point.Excess, Point.bSteep ? TEXT("true") : TEXT("false"));
+		}
+		Json += EdgeList.IsEmpty() ? TEXT("],\n") : TEXT("\n ],\n");
 		Json += TEXT(" \"lake_list\": [");
 		for (int32 Index = 0; Index < Region.Lakes.Num(); ++Index)
 		{
@@ -535,10 +647,11 @@ namespace VoxelHydrologyConsole
 		FFileHelper::SaveStringToFile(Json, *(Base + TEXT(".json")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 
 		UE_LOG(LogVoxelStreaming, Warning,
-			TEXT("voxel.Water.Hydrology.Survey [%s]: net=%s: (%.0f, %.0f) +- %.0f uu, %.2f km2 of land: %d spring(s), %d river(s), %d system(s) (%d refused), %d river reach(es) of %.2f km (the longest river %.0f m, most springs through one %d, deepest cut %.1f voxels), %d lake(s) of %.2f ha (the largest %.2f ha, the deepest %.1f m), %d valley river piece(s) of %.2f km; violations=%d (%d rise(s), %d end(s) on land, %d end(s) over the body, %d head(s), %d line warning(s), %d cell(s) with two ways on)%s; digest=%08X; %.0f ms -> %s.json"),
+			TEXT("voxel.Water.Hydrology.Survey [%s]: net=%s: (%.0f, %.0f) +- %.0f uu, %.2f km2 of land: %d spring(s), %d river(s), %d system(s) (%d refused), %d river reach(es) of %.2f km (the longest river %.0f m, most springs through one %d, deepest cut %.1f voxels), %d lake(s) of %.2f ha (the largest %.2f ha, the deepest %.1f m), %d valley river piece(s) of %.2f km; violations=%d (%d rise(s), %d end(s) on land, %d end(s) over the body, %d head(s), %d line warning(s), %d cell(s) with two ways on) edge_over=%d edge_worst=%.1f (of %d edge point(s), over %.0f uu)%s; digest=%08X; %.0f ms -> %s.json"),
 			*World->GetName(), NetName(World), Centre.X, Centre.Y, Half, LandKm2, Region.NumSprings, Region.NumRivers, Region.Systems.Num(), Region.NumRefused, NumReaches,
 			ReachLength / 1.0e5, LongestRiver / 100.0, MostFlow, DeepestCut / Voxel, Region.Lakes.Num(), LakeArea / 1.0e8, LargestLake / 1.0e8, DeepestLake / 100.0,
-			NumValleyRivers, ValleyRiverLength / 1.0e5, Violations, Rises, EndsOnLand, EndsOverBody, BadHeads, LineWarnings, Conflicts, *RavineNote, Digest, SurveyMs, *Base);
+			NumValleyRivers, ValleyRiverLength / 1.0e5, Violations, Rises, EndsOnLand, EndsOverBody, BadHeads, LineWarnings, Conflicts, EdgeOver, EdgeWorst, EdgePoints,
+			EdgeThreshold, *RavineNote, Digest, SurveyMs, *Base);
 		if (!FirstWarning.IsEmpty())
 		{
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Hydrology.Survey [%s]: the first fault: %s"), *World->GetName(), *FirstWarning);
@@ -554,15 +667,27 @@ namespace VoxelHydrologyConsole
 	}
 }
 
-// Console: voxel.Water.Hydrology.Survey [x y | pawn] [half] [tag]
+// Console: voxel.Water.Hydrology.Survey [x y | pawn] [half] [tag] [edge=10]
 static FAutoConsoleCommandWithWorldAndArgs GVoxelHydrologySurveyCmd(
 	TEXT("voxel.Water.Hydrology.Survey"),
-	TEXT("The generated hydrology over a window of every play world that has it (the hydrology plan's H7 and H8): voxel.Water.Hydrology.Survey [x y | pawn] [half=300000] [tag]. ")
+	TEXT("The generated hydrology over a window of every play world that has it (the hydrology plan's H7 and H8): voxel.Water.Hydrology.Survey [x y | pawn] [half=300000] [tag] [edge=10]. ")
 	TEXT("On a planet x and y are a latitude and a longitude in degrees and the window is a square on the plane tangent there. ")
 	TEXT("Works the window's ponds and brooks out (whatever is streamed), checks each river reach against the rules that keep a river watertight, and logs the counts, ")
-	TEXT("the violations and a digest of the bodies (the same on a server and its clients); a picture and the numbers go to Saved/Hydro/<configuration>_<tag>_<net>.png and .json."),
-	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	TEXT("the violations and a digest of the bodies (the same on a server and its clients), and apart from them the points of the reaches' footprint edges where the surface stands more than edge= uu over the natural ground and any other water there (G390); a picture and the numbers go to Saved/Hydro/<configuration>_<tag>_<net>.png and .json."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& InArgs, UWorld* World)
 	{
+		// The keyed option first (edge=<uu>, anywhere), then the places in order.
+		double Edge = 10.0;
+		TArray<FString> Args;
+		for (const FString& Arg : InArgs)
+		{
+			if (Arg.StartsWith(TEXT("edge="), ESearchCase::IgnoreCase))
+			{
+				Edge = FMath::Max(FCString::Atod(*Arg.Mid(5)), 0.0);
+				continue;
+			}
+			Args.Add(Arg);
+		}
 		UWorld* TargetWorld = VoxelEditAuditHelpers::FindGameWorld(World);
 		if (!TargetWorld)
 		{
@@ -603,7 +728,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelHydrologySurveyCmd(
 			{
 				const FVector Place = bPawn ? Network->GetPlaceOf(PawnAt)
 					: (Network->GetGround().bRadial ? FVoxelCubeSphere::LatLonToDirection(Centre.X, Centre.Y) : FVector(Centre.X, Centre.Y, 0.0));
-				VoxelHydrologyConsole::Survey(**It, *Network, Place, Half, Tag);
+				VoxelHydrologyConsole::Survey(**It, *Network, Place, Half, Tag, Edge);
 				++Surveyed;
 			}
 		}

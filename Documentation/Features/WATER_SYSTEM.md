@@ -907,7 +907,7 @@ Tests: `Generation.Hydrology.Lakes` (made ground: a hollow on a slope, two pits 
 into a lower one, the depth, width and span caps, a dip too shallow; no column of water against a footprint's edge),
 `.Regions` (rolling ground with a sea: two regions that overlap, a region round both and a run with a cache another
 region filled give each body with the same record; every river reach against the rules; a cap no bed keeps refuses
-every system whole), `.Fingerprint`; `Streaming.Hydrology.Network` (the gathers by need, the worker, the
+every system whole), `.Fingerprint`, `.EdgeOverGround` (the survey's edge rule on four made cases); `Streaming.Hydrology.Network` (the gathers by need, the worker, the
 announcements, the warm-up, the counters), `.BuildOnce` (G312: a build that waits makes the same network whatever its
 batching, its threads and its switches, on a plane, a plane with valleys and a planet, and prepared regions the same;
 once-only works nothing out twice), `.World` (a streamed plane: the network there at the registration, a
@@ -1057,6 +1057,19 @@ the brooks it did, to the bit.
   plan's T4 candidate over its 8 km window: 18 descents came onto a ravine (2 at the head, 16 from the side), 17 ended
   at the ravine's end and 1 in the sea, 5 systems had a run (7 runs, none unlined) and none was refused, of 52 (the
   plan's section 9 has the other windows and seeds).
+- **A footprint's edges (G390).** The survey also reads every reach's surface against what holds it at its footprint's
+  edges: at each vertex the two points `HalfWidth` across the line (on a planet in the tangent plane) inside the window,
+  the natural ground there (`FVoxelHydrologyGround::StandingHeightAt`: the world mode's height with the valleys' and the
+  ravines' carve, without the bed or any other conditioning line, cave or edit) and the other water there (the sea, or
+  another body whose footprint covers the point, read as the end rule reads it: `FVoxelRiverCourse::GetBodyLevelAt`),
+  and `FVoxelHydrology::EdgeOverGround`: the surface less the higher of the two, never under 0. The points over the
+  command's `edge=` (10 uu by default) are `edge_over=`, the most any point stands over `edge_worst=`, both after
+  `violations=` and in neither it nor the digest; the `.json` has `edge_over_steep` (those on a steep-marked stretch,
+  a sheet on a ravine's wall) and the 20 worst. On the T6 regions candidate about its spawn (2026-12-21): 9 points
+  over in the 2 km window (the worst 581.2 uu), all on steep stretches where a brook comes down a ravine's wall at an
+  angle; 12 in 3 km and 203 in 8 km (21 steep). VoxelDemo as it is: 7, 502 and 1549, none steep, the worst 158.2,
+  190.9 and 225.0 uu; the 20 worst of each window are valley river pieces near the coast whose surface stands over
+  the sea beside them.
 - **The fingerprint** is the ravines' term (`RavineVersion` 2): the same ravine settings make other brooks.
 
 Tests: `Generation.Hydrology.Ravines.Stretch` (the stretch on made lines, straight and curved: from the side square
