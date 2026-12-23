@@ -3261,7 +3261,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		Reach.Body = FVoxelWaterBody::MakeReach(MakeReachId(Ground.Seed, Reach.StartCell), Shape, Frame);
 		System->Reaches.Add(MoveTemp(Reach));
 	}
-	};
+	}; // MakeReaches
 	// The tiers in order, each whole (G390): a tier that does not make the system on this attempt (a bed past the cap
 	// with its chains' own fall-backs too, or any other fault) gives way to the next. The last, version 2's, makes it as
 	// the ravine network's version 2 made it on this attempt, so no system that version kept is refused now.

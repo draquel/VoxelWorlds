@@ -25,17 +25,20 @@
 // the submit on the game thread (0, before G294). The chunk manager streams a small plane into the real renderer twice,
 // once each way, and a player digs at the surface (an edit's re-mesh goes through the same mesh jobs): every chunk ends
 // with the same vertices, indices and bounds handed to its region (the renderer's record of each submit,
-// FVoxelMeshRenderer::SetRecordSubmittedVertexHashes), the same bounds in the renderer, the same triangles drawn by the
-// proxy, the same loaded chunks, and the renderer took the worker's vertices on the default path and converted every mesh
-// on the other (FVoxelSubmitCounters). Dual Contouring and cubic. The proxy's draw checks need a render scene (the editor);
-// the rest runs headless too.
+// FVoxelMeshRenderer::SetRecordSubmittedVertexHashes), the same bounds in the renderer, the same triangles drawn, the
+// same loaded chunks, and the renderer took the worker's vertices on the default path and converted every mesh on the
+// other (FVoxelSubmitCounters). In each run every chunk draws, from its own region's primitive, exactly the triangles it
+// was submitted with (its recorded index count over 3): a plane is split into render regions of RenderRegionChunks (16)
+// chunks as every world mode is (WM-MP5), and this fixture's surface spans chunk layers 0 and -1, which are two regions,
+// so each owner's draw is read from the component of its own region. Dual Contouring and cubic. The draw checks need a
+// render scene (the editor); the rest runs headless too.
 //
 // F1: a seam's render vertices and box are made on its seam worker and the bucket's merge concatenates them
 // (voxel.Seam.PrepareRenderVertices 1, the default), or the merged bucket is converted at the submit (0, before F1). The
 // same rig streams the Dual Contouring plane and digs once each way: every seam owner ends with the same bucket's
 // vertices, indices and box handed to its region (FVoxelMeshRenderer::GetSubmittedSeamHashes), the same triangles drawn
-// by its primitive, the chunks as before, and the renderer took the seam workers' vertices for every bucket on the
-// default path and none on the other.
+// by its primitive, every bucket drawing in each run exactly the triangles it was submitted with, the chunks as before,
+// and the renderer took the seam workers' vertices for every bucket on the default path and none on the other.
 // ---------------------------------------------------------------------------
 
 namespace VoxelPreparedVerticesProxyTest
@@ -44,6 +47,9 @@ namespace VoxelPreparedVerticesProxyTest
 	{
 		uint64 Hash = 0;
 		FBox Bounds = FBox(ForceInit);
+		/** The indices its last submit handed its region (the renderer's record) */
+		int32 IndexCount = 0;
+		/** The triangles its own region's primitive draws (0 under -nullrhi: no scene proxy) */
 		uint32 Triangles = 0;
 	};
 
@@ -59,7 +65,88 @@ namespace VoxelPreparedVerticesProxyTest
 		int64 Converted = 0;
 		int64 SeamPreparedTaken = 0;
 		int64 SeamConverted = 0;
+		/** The region components the run ended with */
+		int32 Regions = 0;
+		/** The owners whose primitive did not draw their submitted triangles after the bounded wait, named (real renderer only) */
+		TArray<FString> Undrawn;
 	};
+
+	/** @return The component of the render region holding a chunk, or null if that region has none */
+	UVoxelRegionComponent* RegionComponentOf(const FVoxelMeshRenderer& Renderer, const FIntVector& ChunkCoord)
+	{
+		const FIntVector Region = Renderer.GetRenderRegions().GetRegion(ChunkCoord);
+		TArray<TPair<FIntVector, UVoxelRegionComponent*>> Components;
+		Renderer.GetRegionComponents(Components);
+		for (const TPair<FIntVector, UVoxelRegionComponent*>& Pair : Components)
+		{
+			if (Pair.Key == Region)
+			{
+				return Pair.Value;
+			}
+		}
+		return nullptr;
+	}
+
+	/** @return The triangles a chunk's (or a seam owner's bucket's) primitive draws, read from its own region's component */
+	uint32 DrawnTriangles(const FVoxelMeshRenderer& Renderer, const FIntVector& Owner, bool bSeam)
+	{
+		FVoxelChunkDrawInfo Info;
+		if (const UVoxelRegionComponent* Component = RegionComponentOf(Renderer, Owner))
+		{
+			if (bSeam)
+			{
+				Component->GetSeamDrawInfo(Owner, Info);
+			}
+			else
+			{
+				Component->GetChunkDrawInfo(Owner, Info);
+			}
+		}
+		return Info.CurrentTriangles;
+	}
+
+	/** @return The fades still running in every region's component (the settle waits for all of them) */
+	int32 ActiveFades(const FVoxelMeshRenderer& Renderer)
+	{
+		TArray<TPair<FIntVector, UVoxelRegionComponent*>> Components;
+		Renderer.GetRegionComponents(Components);
+		int32 Fades = 0;
+		for (const TPair<FIntVector, UVoxelRegionComponent*>& Pair : Components)
+		{
+			Fades += Pair.Value ? Pair.Value->GetActiveFadeCount() : 0;
+		}
+		return Fades;
+	}
+
+	/**
+	 * The recorded owners whose own region's primitive does not draw the triangles they were submitted with
+	 * @param bNamed Name each such owner in OutNamed
+	 * @return How many there are
+	 */
+	int32 CountUndrawn(const FVoxelMeshRenderer& Renderer, bool bNamed, TArray<FString>& OutNamed)
+	{
+		int32 Count = 0;
+		const auto Each = [&](const TMap<FIntVector, FVoxelSubmittedRenderRecord>& Records, bool bSeam)
+		{
+			for (const TPair<FIntVector, FVoxelSubmittedRenderRecord>& Pair : Records)
+			{
+				const uint32 Submitted = static_cast<uint32>(Pair.Value.IndexCount / 3);
+				const uint32 Drawn = DrawnTriangles(Renderer, Pair.Key, bSeam);
+				if (Drawn != Submitted)
+				{
+					++Count;
+					if (bNamed)
+					{
+						OutNamed.Add(FString::Printf(TEXT("%s %s (region %s) draws %u triangles, submitted with %u"), bSeam ? TEXT("seam owner") : TEXT("chunk"),
+							*Pair.Key.ToString(), *Renderer.GetRenderRegions().GetRegion(Pair.Key).ToString(), Drawn, Submitted));
+					}
+				}
+			}
+		};
+		Each(Renderer.GetSubmittedVertexHashes(), /*bSeam*/ false);
+		Each(Renderer.GetSubmittedSeamHashes(), /*bSeam*/ true);
+		return Count;
+	}
 
 	void TickFrame(VoxelTesting::FTestChunkWorld& W, FVoxelMeshRenderer& Renderer)
 	{
@@ -90,7 +177,7 @@ namespace VoxelPreparedVerticesProxyTest
 				&& W.Manager->GetAsyncGenerationInProgressCount() == 0 && W.Manager->GetAsyncMeshingInProgressCount() == 0
 				&& W.Manager->GetPendingMeshUploadCount() == 0 && W.Manager->GetSeamJobsInFlightCount() == 0
 				&& (!Seams || Seams->GetStats().JobQueueDepth == 0)
-				&& (!Renderer.GetOriginRegionComponent() || Renderer.GetOriginRegionComponent()->GetActiveFadeCount() == 0);
+				&& ActiveFades(Renderer) == 0;
 			IdleFrames = bIdle ? IdleFrames + 1 : 0;
 			FPlatformProcess::Sleep(0.002f);
 		}
@@ -142,30 +229,43 @@ namespace VoxelPreparedVerticesProxyTest
 			Edits->SetEditSource(Previous);
 			R.bSettled = Settle(W, Renderer) && R.bSettled;
 
-			for (const TPair<FIntVector, uint64>& Pair : Renderer.GetSubmittedVertexHashes())
+			if (!GUsingNullRHI)
+			{
+				// Every owner should draw what it was submitted with once the streaming is idle. One that does not yet gets a
+				// bounded number of frames, and is named in the failure if it still does not: the check is never lowered
+				TArray<FString> Unnamed;
+				for (int32 Frame = 0; Frame < 120 && CountUndrawn(Renderer, /*bNamed*/ false, Unnamed) > 0; ++Frame)
+				{
+					TickFrame(W, Renderer);
+					FPlatformProcess::Sleep(0.002f);
+				}
+				CountUndrawn(Renderer, /*bNamed*/ true, R.Undrawn);
+			}
+			for (const TPair<FIntVector, FVoxelSubmittedRenderRecord>& Pair : Renderer.GetSubmittedVertexHashes())
 			{
 				FChunkRecord& Record = R.Chunks.Add(Pair.Key);
-				Record.Hash = Pair.Value;
+				Record.Hash = Pair.Value.Hash;
+				Record.IndexCount = Pair.Value.IndexCount;
 				Renderer.GetChunkBounds(Pair.Key, Record.Bounds);
 				if (!GUsingNullRHI)
 				{
-					FVoxelChunkDrawInfo Info;
-					Component->GetChunkDrawInfo(Pair.Key, Info);
-					Record.Triangles = Info.CurrentTriangles;
+					Record.Triangles = DrawnTriangles(Renderer, Pair.Key, /*bSeam*/ false);
 				}
 			}
-			for (const TPair<FIntVector, uint64>& Pair : Renderer.GetSubmittedSeamHashes())
+			for (const TPair<FIntVector, FVoxelSubmittedRenderRecord>& Pair : Renderer.GetSubmittedSeamHashes())
 			{
 				FChunkRecord& Record = R.Seams.Add(Pair.Key);
-				Record.Hash = Pair.Value;
+				Record.Hash = Pair.Value.Hash;
+				Record.IndexCount = Pair.Value.IndexCount;
 				if (!GUsingNullRHI)
 				{
-					// The bucket lives with its owner's region (one region on this plane: the origin's)
-					FVoxelChunkDrawInfo Info;
-					Component->GetSeamDrawInfo(Pair.Key, Info);
-					Record.Triangles = Info.CurrentTriangles;
+					// The bucket lives with its owner chunk's region
+					Record.Triangles = DrawnTriangles(Renderer, Pair.Key, /*bSeam*/ true);
 				}
 			}
+			TArray<TPair<FIntVector, UVoxelRegionComponent*>> Components;
+			Renderer.GetRegionComponents(Components);
+			R.Regions = Components.Num();
 		}
 		const FVoxelSubmitCounters::FCounts After = FVoxelSubmitCounters::Get();
 		R.PreparedTaken = After.PreparedTaken - Before.PreparedTaken;
@@ -178,6 +278,41 @@ namespace VoxelPreparedVerticesProxyTest
 		Renderer.Shutdown();
 		W.Stop();
 		return R;
+	}
+
+	/**
+	 * Under the real renderer, that every recorded chunk and seam owner of a run draws, from its own region's primitive,
+	 * exactly the triangles it was submitted with (so a 0 drawn cannot pass as equal between the runs), each owner that
+	 * does not named; logs the drawn counts. Under -nullrhi it says the check is not made (no scene proxy).
+	 * @param Label The run's name in the messages
+	 */
+	void CheckDrawn(FAutomationTestBase& Test, const FString& Label, const FRun& R)
+	{
+		if (GUsingNullRHI)
+		{
+			Test.AddInfo(FString::Printf(TEXT("%s: the drawn triangles are not checked under -nullrhi (no scene proxy): the in-editor gate checks them"), *Label));
+			return;
+		}
+		int32 ChunksWithIndices = 0, ChunksDrawn = 0, SeamsWithIndices = 0, SeamsDrawn = 0;
+		for (const TPair<FIntVector, FChunkRecord>& Pair : R.Chunks)
+		{
+			ChunksWithIndices += Pair.Value.IndexCount > 0 ? 1 : 0;
+			ChunksDrawn += (Pair.Value.IndexCount > 0 && Pair.Value.Triangles == static_cast<uint32>(Pair.Value.IndexCount / 3)) ? 1 : 0;
+		}
+		for (const TPair<FIntVector, FChunkRecord>& Pair : R.Seams)
+		{
+			SeamsWithIndices += Pair.Value.IndexCount > 0 ? 1 : 0;
+			SeamsDrawn += (Pair.Value.IndexCount > 0 && Pair.Value.Triangles == static_cast<uint32>(Pair.Value.IndexCount / 3)) ? 1 : 0;
+		}
+		Test.AddInfo(FString::Printf(TEXT("%s: drawn by their own regions' primitives with their submitted triangles: %d of %d chunks with indices, %d of %d seam buckets with indices (%d region components)"),
+			*Label, ChunksDrawn, ChunksWithIndices, SeamsDrawn, SeamsWithIndices, R.Regions));
+		for (int32 i = 0; i < FMath::Min(R.Undrawn.Num(), 4); ++i)
+		{
+			Test.AddError(FString::Printf(TEXT("%s: %s after the streaming settled and 120 frames more"), *Label, *R.Undrawn[i]));
+		}
+		Test.TestEqual(*FString::Printf(TEXT("%s: every recorded owner draws exactly its submitted triangles"), *Label), R.Undrawn.Num(), 0);
+		Test.TestEqual(*FString::Printf(TEXT("%s: every chunk with indices drawn"), *Label), ChunksDrawn, ChunksWithIndices);
+		Test.TestEqual(*FString::Printf(TEXT("%s: every seam bucket with indices drawn"), *Label), SeamsDrawn, SeamsWithIndices);
 	}
 
 	void Check(FAutomationTestBase& Test, EMeshingMode Mode)
@@ -211,6 +346,8 @@ namespace VoxelPreparedVerticesProxyTest
 		Test.TestTrue(FString::Printf(TEXT("%s: the default path took the workers' vertices"), Name), OnWorker.PreparedTaken > 0);
 		Test.TestEqual(FString::Printf(TEXT("%s: with voxel.Mesh.PrepareRenderVertices 0 every mesh is converted at the submit"), Name), AtSubmit.PreparedTaken, int64(0));
 		Test.TestTrue(FString::Printf(TEXT("%s: with voxel.Mesh.PrepareRenderVertices 0 meshes were converted"), Name), AtSubmit.Converted > 0);
+		CheckDrawn(Test, FString::Printf(TEXT("%s, on the worker"), Name), OnWorker);
+		CheckDrawn(Test, FString::Printf(TEXT("%s, at the submit"), Name), AtSubmit);
 		Test.AddInfo(FString::Printf(TEXT("%s: %d chunks with meshes, %d voxels dug; on the worker %lld taken, %lld converted; at the submit %lld taken, %lld converted"),
 			Name, OnWorker.Chunks.Num(), OnWorker.EditedVoxels, OnWorker.PreparedTaken, OnWorker.Converted, AtSubmit.PreparedTaken, AtSubmit.Converted));
 	}
@@ -259,25 +396,8 @@ namespace VoxelPreparedVerticesProxyTest
 		Test.TestEqual(TEXT("the default path converted no seam bucket at the submit"), OnWorker.SeamConverted, int64(0));
 		Test.TestEqual(TEXT("with voxel.Seam.PrepareRenderVertices 0 no seam bucket took prepared vertices"), AtSubmit.SeamPreparedTaken, int64(0));
 		Test.TestTrue(TEXT("with voxel.Seam.PrepareRenderVertices 0 seam buckets were converted"), AtSubmit.SeamConverted > 0);
-		if (GUsingNullRHI)
-		{
-			Test.AddInfo(TEXT("The buckets' drawn triangles are not compared under -nullrhi (no scene proxy): the in-editor gate compares them"));
-		}
-		else
-		{
-			int32 SeamsDrawn = 0, ChunksDrawn = 0;
-			for (const TPair<FIntVector, FChunkRecord>& Pair : OnWorker.Seams)
-			{
-				SeamsDrawn += Pair.Value.Triangles > 0 ? 1 : 0;
-			}
-			for (const TPair<FIntVector, FChunkRecord>& Pair : OnWorker.Chunks)
-			{
-				ChunksDrawn += Pair.Value.Triangles > 0 ? 1 : 0;
-			}
-			Test.AddInfo(FString::Printf(TEXT("drawn by their primitives: %d of %d seam buckets, %d of %d chunks"),
-				SeamsDrawn, OnWorker.Seams.Num(), ChunksDrawn, OnWorker.Chunks.Num()));
-			Test.TestTrue(TEXT("seam buckets drawn (non-vacuous)"), SeamsDrawn > 0);
-		}
+		CheckDrawn(Test, TEXT("seam buckets on the worker"), OnWorker);
+		CheckDrawn(Test, TEXT("seam buckets at the submit"), AtSubmit);
 		Test.AddInfo(FString::Printf(TEXT("%d seam owners, %d chunks, %d voxels dug; seam buckets on the worker %lld taken, %lld converted; at the submit %lld taken, %lld converted"),
 			OnWorker.Seams.Num(), OnWorker.Chunks.Num(), OnWorker.EditedVoxels, OnWorker.SeamPreparedTaken, OnWorker.SeamConverted,
 			AtSubmit.SeamPreparedTaken, AtSubmit.SeamConverted));

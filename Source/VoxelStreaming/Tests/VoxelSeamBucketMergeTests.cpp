@@ -16,8 +16,10 @@
 // mixed (min equals max on that axis) and a slot of one vertex; and a bucket whose every x is 0.0 or -0.0, so the sign
 // of a tie decides the box's bytes across the slots' union. Each set is merged as today (bUsePrepared false: the
 // attributes, then the renderer's conversion and the region's box loop) and with its slots prepared (bUsePrepared
-// true): the vertices, the indices and the six doubles of the box must be the same bytes. A set where one slot lacks
-// UVs must not take the prepared path, and gives the converted result.
+// true): the vertices, the indices and the six doubles of the box must be the same bytes. Three sets must not take the
+// prepared path and give today's attribute merge byte for byte: one slot lacking UVs; one slot left without its render
+// vertices beside prepared ones (voxel.Seam.PrepareRenderVertices flipped to 1 in a live play, a slot meshed before it);
+// and one slot whose colours cover only part of its vertices (an attribute neither full-size nor absent).
 // The indices are checked on both paths: their count, and every slot's indices rebased by the vertices before it (the
 // slot at 2 by the 40 of slot 0). Each comparison runs on the result as the renderer takes it (the prepared vertices
 // and box when the path was taken, else the conversion of the merged attributes and the region's box). Pure CPU;
@@ -37,7 +39,18 @@ namespace VoxelSeamBucketMergeTests
 		Mixed,           // DC with blends, MC-like without, a signed-zero slot, a one-vertex slot
 		SignedZeroBucket, // every slot's x is 0.0 or -0.0: the bucket's box ties on x across slots
 		OneLacksUVs,     // Mixed with the MC-like slot's UVs absent: not every slot alike
+		OneUnprepared,   // Mixed with the MC-like slot left without render vertices beside prepared ones (the cvar flipped mid-play)
+		PartColors,      // Mixed with the MC-like slot's colours on 20 of its 27 vertices: an attribute of part length
 	};
+
+	/** The slot a fall-back set changes: the Marching Cubes-like one */
+	static constexpr int32 ChangedSlot = 2;
+
+	/** Whether a set must fall back to the attribute merge on the prepared path */
+	static bool FallsBack(ESetKind Kind)
+	{
+		return Kind == ESetKind::OneLacksUVs || Kind == ESetKind::OneUnprepared || Kind == ESetKind::PartColors;
+	}
 
 	/** A synthetic seam mesh: NumVerts vertices, every attribute full-size but the blends (a DC slot's) and UVs if asked */
 	static FChunkMeshData MakeSlot(int32 Seed, int32 NumVerts, bool bBlends, bool bUVs, EXMode XMode)
@@ -90,6 +103,10 @@ namespace VoxelSeamBucketMergeTests
 		Slots[2] = MakeSlot(Seed + 2, 27, /*bBlends*/ false, /*bUVs*/ Kind != ESetKind::OneLacksUVs, Free);    // Marching Cubes-like
 		Slots[4] = MakeSlot(Seed + 3, 18, /*bBlends*/ true, /*bUVs*/ true, EXMode::SignedZeros);
 		Slots[5] = MakeSlot(Seed + 4, 1, /*bBlends*/ false, /*bUVs*/ true, Free);
+		if (Kind == ESetKind::PartColors)
+		{
+			Slots[ChangedSlot].Colors.SetNum(20);
+		}
 		return Slots;
 	}
 
@@ -170,6 +187,19 @@ namespace VoxelSeamBucketMergeTests
 		return A.Num() == B.Num() && FMemory::Memcmp(A.GetData(), B.GetData(), sizeof(FVoxelVertex) * A.Num()) == 0;
 	}
 
+	template <typename T>
+	static bool SameBytes(const TArray<T>& A, const TArray<T>& B)
+	{
+		return A.Num() == B.Num() && (A.Num() == 0 || FMemory::Memcmp(A.GetData(), B.GetData(), sizeof(T) * A.Num()) == 0);
+	}
+
+	/** Whether two merges hold the same attribute arrays byte for byte (the positions, normals, UVs, UV1s, colours, blends) */
+	static bool SameAttributeBytes(const FChunkMeshData& A, const FChunkMeshData& B)
+	{
+		return SameBytes(A.Positions, B.Positions) && SameBytes(A.Normals, B.Normals) && SameBytes(A.UVs, B.UVs)
+			&& SameBytes(A.UV1s, B.UV1s) && SameBytes(A.Colors, B.Colors) && SameBytes(A.MaterialBlends, B.MaterialBlends);
+	}
+
 	/** What the renderer would take from a merge: the prepared vertices and box, else the merged attributes converted */
 	static void TakenResult(const FChunkMeshData& Merged, bool bPrepared, TArray<FVoxelVertex>& OutVertices, FBox& OutBox)
 	{
@@ -187,7 +217,8 @@ namespace VoxelSeamBucketMergeTests
 
 /**
  * The seam bucket's merge of prepared slots gives today's vertices, indices and box byte for byte; a slot set with one
- * slot lacking UVs falls back to the converted result.
+ * slot lacking UVs, one slot without its render vertices or one slot with colours of part length falls back to today's
+ * attribute merge.
  */
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelSeamBucketPreparedMergeTest,
 	"VoxelWorlds.Streaming.SeamBucket.PreparedMerge",
@@ -201,6 +232,8 @@ bool FVoxelSeamBucketPreparedMergeTest::RunTest(const FString& Parameters)
 		{ ESetKind::Mixed, TEXT("mixed") },
 		{ ESetKind::SignedZeroBucket, TEXT("signed-zero bucket") },
 		{ ESetKind::OneLacksUVs, TEXT("one slot without UVs") },
+		{ ESetKind::OneUnprepared, TEXT("one slot without render vertices") },
+		{ ESetKind::PartColors, TEXT("one slot with colours of part length") },
 	};
 	for (const TPair<ESetKind, const TCHAR*>& Kind : Kinds)
 	{
@@ -212,8 +245,7 @@ bool FVoxelSeamBucketPreparedMergeTest::RunTest(const FString& Parameters)
 			// conversion and the region's box
 			TArray<FChunkMeshData> PlainSlots = MakeSlotSet(Seed, Kind.Key);
 			FChunkMeshData TodayMerged;
-			bool bTodayPrepared = true;
-			MergeVoxelSeamSlots(Pointers(PlainSlots), /*bUsePrepared*/ false, TodayMerged, bTodayPrepared);
+			const bool bTodayPrepared = MergeVoxelSeamSlots(Pointers(PlainSlots), /*bUsePrepared*/ false, TodayMerged);
 			TestFalse(*FString::Printf(TEXT("%s: bUsePrepared false never takes the prepared path"), *Set), bTodayPrepared);
 			TArray<FVoxelVertex> TodayVertices;
 			FBox TodayBox(ForceInit);
@@ -234,20 +266,30 @@ bool FVoxelSeamBucketPreparedMergeTest::RunTest(const FString& Parameters)
 
 			// The same slots, each with its render vertices and box made as a seam worker would make them
 			TArray<FChunkMeshData> PreparedSlots = MakeSlotSet(Seed, Kind.Key);
-			for (FChunkMeshData& Slot : PreparedSlots)
+			int32 PreparedCount = 0;
+			for (int32 s = 0; s < PreparedSlots.Num(); ++s)
 			{
-				if (Slot.IsValid())
+				FChunkMeshData& Slot = PreparedSlots[s];
+				if (Slot.IsValid() && !(Kind.Key == ESetKind::OneUnprepared && s == ChangedSlot))
 				{
 					Slot.PrepareRenderVertices(/*bDropConverted*/ false);
+					PreparedCount += Slot.HasRenderVertices() ? 1 : 0;
 				}
 			}
 			FChunkMeshData PreparedMerged;
-			bool bPrepared = false;
-			MergeVoxelSeamSlots(Pointers(PreparedSlots), /*bUsePrepared*/ true, PreparedMerged, bPrepared);
-			if (Kind.Key == ESetKind::OneLacksUVs)
+			const bool bPrepared = MergeVoxelSeamSlots(Pointers(PreparedSlots), /*bUsePrepared*/ true, PreparedMerged);
+			if (FallsBack(Kind.Key))
 			{
+				// The set is what the case says: the other slots prepared, the changed one as described
+				TestEqual(*FString::Printf(TEXT("%s: the other slots prepared"), *Set), PreparedCount, Kind.Key == ESetKind::OneUnprepared ? 3 : 4);
+				if (Kind.Key == ESetKind::PartColors)
+				{
+					TestTrue(*FString::Printf(TEXT("%s: the slot's colours are of part length (the case is present)"), *Set),
+						PreparedSlots[ChangedSlot].Colors.Num() > 0 && PreparedSlots[ChangedSlot].Colors.Num() < PreparedSlots[ChangedSlot].Positions.Num());
+				}
 				TestFalse(*FString::Printf(TEXT("%s: no prepared path"), *Set), bPrepared);
 				TestFalse(*FString::Printf(TEXT("%s: no render vertices merged"), *Set), PreparedMerged.HasRenderVertices());
+				TestTrue(*FString::Printf(TEXT("%s: the attribute merge's bytes, the same as today's"), *Set), SameAttributeBytes(PreparedMerged, TodayMerged));
 			}
 			else
 			{

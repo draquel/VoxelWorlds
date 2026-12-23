@@ -302,7 +302,8 @@ never on a dedicated server, which converts at the submit as before. Tests: `Str
 prepared merge against the conversion of today's merge, byte for byte, the box with signed zeros, the index rebase) and
 `Streaming.PreparedVertices.SeamBucketsSameData` (a plane streamed and dug with the switch at 1 and at 0: every seam
 bucket's submitted vertices, indices and box the same by the renderer's recorded hashes,
-`FVoxelMeshRenderer::GetSubmittedSeamHashes`, and drawn).
+`FVoxelMeshRenderer::GetSubmittedSeamHashes`, and in each run every bucket and chunk drawing, from its own render
+region's primitive, exactly the triangles it was submitted with; the fixture's plane spans two regions).
 
 Measured on the T6 regions candidate (VoxelDemo's world with relief by region, the chord bench traced, the switch
 alternated over five rounds in one editor, the first discarded; the machine was shared and five of the ten runs were
@@ -315,7 +316,7 @@ conversion took 0.36 to 0.90 ms of the slow frames and the box's pass 0.05 to 0.
 to 0.16 ms. The frame's P95 moved by 1.4 ms in the median
 paired difference but its range (-4.2 to +14.6) spans zero, so no frame gain is claimed. What it costs: the slots keep
 each seam vertex's render vertex beside the mesher's arrays, 13.1 MiB more on that window (35.3 to 48.4 MiB in
-`AVoxelWorldActor::PrintDebugStats`' new "Seam slots" line, which prints MiB as "MB"; 490,789 vertices); UV1s, which
+`AVoxelWorldActor::PrintDebugStats`' new "Seam slots" line; 490,789 vertices); UV1s, which
 no renderer reads, are about 3.7 MiB of the 35.3 (8 bytes a vertex, 3.9 million bytes, computed, not counted). With the switch at 1, `voxel.Seam.MaxSubmitsPerTick`
 64 (the default) against 16 alternated the same way: the frame's P95 2.3 ms in the median paired difference, range -3.0
 to +10.3, so no difference is claimed; at 16 the seam scopes of the slow frames were 0.59 to 0.71 ms against 0.69 to

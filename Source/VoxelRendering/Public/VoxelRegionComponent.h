@@ -218,7 +218,8 @@ public:
 	 *        when the owner lies beyond voxel.MeshFade.AppearMinDistance (R24 P3).
 	 * @param PrebuiltCards The Lumen cards its seams' workers fitted (G116, MergeVoxelPrebuiltChunkMeshCards); null = fit them here
 	 * @param PreparedLocalBounds The vertices' owner-local box as the seam workers made it with them (F1, the union of the
-	 *        slots' boxes: the same bytes as a pass over the vertices); null = the box from a pass over the vertices here
+	 *        slots' boxes: the same bytes as a pass over the vertices); null = the box from a pass over the vertices here.
+	 *        Read by the chunk primitives only: the older region-proxy mode (no chunk primitives) ignores it
 	 */
 	void UpdateSeamMeshFromCPUData(
 		const FIntVector& OwnerChunkCoord,

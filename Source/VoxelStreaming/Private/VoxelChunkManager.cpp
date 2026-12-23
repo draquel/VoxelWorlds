@@ -346,7 +346,8 @@ static TAutoConsoleVariable<int32> CVarMeshPrepareRenderVertices(
 static TAutoConsoleVariable<int32> CVarWaterStridedScans(
 	TEXT("voxel.Water.StridedScans"),
 	0,
-	TEXT("A/B (G294): 1 walks a chunk's voxels for its water as before G294: the water tile's column mask up each column and ")
+	TEXT("A/B (G294): 1 walks a chunk's voxels for its water as before G294: the water tile's column mask up each column (with ")
+	TEXT("voxel.Water.TileMaskFromSummary 0; at 1 a mask the summary holds is not walked at all) and ")
 	TEXT("the water pull's faces along each face's columns, a slice (16 KB on a 64-voxel chunk) apart per step. 0 (the default) ")
 	TEXT("walks them in the array's order: the same masks and the same flood, at a fraction of the cost on the game thread at ")
 	TEXT("each mesh submit under the sea's level."),
@@ -8313,9 +8314,9 @@ void UVoxelChunkManager::ProcessCompletedSeamMeshes()
 	}
 }
 
-void MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepared, FChunkMeshData& OutMerged, bool& bOutPrepared)
+bool MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepared, FChunkMeshData& OutMerged)
 {
-	bOutPrepared = false;
+	bool bPrepared = false;
 
 	// The prepared path (F1): only when concatenating the slots' own conversions gives the conversion of their
 	// concatenation byte for byte. The conversion decides each attribute once for the whole mesh (present when its array
@@ -8350,10 +8351,10 @@ void MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepar
 			bAllPrepared = bAllPrepared && (SlotMesh.MaterialBlends.Num() == NumVerts || SlotMesh.MaterialBlends.Num() == 0);
 		}
 		const auto Alike = [ValidSlots](int32 Full) { return Full == 0 || Full == ValidSlots; };
-		bOutPrepared = ValidSlots > 0 && bAllPrepared && Alike(WithNormals) && Alike(WithUVs) && Alike(WithColors);
+		bPrepared = ValidSlots > 0 && bAllPrepared && Alike(WithNormals) && Alike(WithUVs) && Alike(WithColors);
 	}
 
-	if (bOutPrepared)
+	if (bPrepared)
 	{
 		// The positions (the merged mesh's validity and counts read them) and the render vertices, one copy each a slot;
 		// the box the union of the slots' boxes in slot order, which equals the region's box over the merged vertices
@@ -8399,7 +8400,7 @@ void MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepar
 				}
 			}
 		}
-		return;
+		return true;
 	}
 
 	// The attribute merge, the code SubmitSeamOwnerBucket ran inline until F1's step 0: the renderer converts its result
@@ -8437,6 +8438,7 @@ void MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepar
 			}
 		}
 	}
+	return false;
 }
 
 void UVoxelChunkManager::SubmitSeamOwnerBucket(const FIntVector& Owner)
@@ -8474,10 +8476,10 @@ void UVoxelChunkManager::SubmitSeamOwnerBucket(const FIntVector& Owner)
 			MinLOD = FMath::Min(MinLOD, FMath::Max(OwnerSlots->SlotLOD[s], 0));
 		}
 		// The slots' prepared vertices concatenated when every slot has them alike (F1, voxel.Seam.PrepareRenderVertices),
-		// else the attribute merge, which the renderer converts at the submit (FVoxelSubmitCounters' seam counts say which)
-		bool bMergedPrepared = false;
+		// else the attribute merge, which the renderer converts at the submit (FVoxelSubmitCounters' seam counts say which;
+		// the renderer tells the two apart by the merged mesh's render vertices, so the path's return is not needed here)
 		MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*>(SlotMeshes), CVarSeamPrepareRenderVertices.GetValueOnGameThread() != 0,
-			Merged, bMergedPrepared);
+			Merged);
 		if (MinLOD == TNumericLimits<int32>::Max())
 		{
 			MinLOD = 0; // all slots empty: the submit removes the bucket, the LOD is unused

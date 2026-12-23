@@ -806,7 +806,8 @@ came another way, and `FVoxelSubmitCounters` counts both. The job prepares only 
 at the submit; `voxel.Mesh.PrepareRenderVertices 0` converts at the submit as before. The same bytes reach the region:
 the conversion now starts each vertex's two packed words from zero (bits 28-31 of the material word, which nothing reads,
 held whatever the allocation held), and `Streaming.PreparedVertices.SmoothSameData` and `.CubicSameData` stream a plane both ways, dig,
-and find every chunk's vertices, indices, bounds and drawn triangles the same (`Meshing.PreparedRenderVertices`: each
+and find every chunk's vertices, indices, bounds and drawn triangles the same, each chunk drawing from its own render
+region's primitive exactly the triangles it was submitted with (`Meshing.PreparedRenderVertices`: each
 mesher's prepared vertices byte for byte against the conversion). A queued mesh holds its positions and its render
 vertices (40 bytes a vertex) where it held the mesher's arrays (36 to 48), and a result superseded, discarded or
 deduplicated before its submit frees them with its mesh.

@@ -150,9 +150,9 @@ GPU against the CPU:
    `Rendering.ChunkPrimitives.FittedCards` that also run headless, and the game module's two replication tests (a
    dedicated server and a client in PIE: `Replication.Framework`, the framework plugins' flows, and
    `Replication.TerrainBase`, a pawn on voxel terrain on `VoxelDemo`, G215), **30 results** at the hydrology plan's
-   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **50**
-   since the terrain variety plan's T6b added `Generation.GPUvsCPUDeepRockParity` (51 with `editor_gate.py`'s `--extra`
-   filter, `VoxelEngine.Debug.RouteWalk.Close`; 49 since its T5b added `Generation.GPUvsCPUCaveEntranceParity`, 48 since its T4c added
+   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **51**
+   since the terrain variety plan's T6c added `Streaming.PreparedVertices.SeamBucketsSameData` (52 with `editor_gate.py`'s
+   `--extra` filter, `VoxelEngine.Debug.RouteWalk.Close`; 50 since its T6b added `Generation.GPUvsCPUDeepRockParity`, 49 since its T5b added `Generation.GPUvsCPUCaveEntranceParity`, 48 since its T4c added
    `Generation.GPUvsCPURavineBrookParity`, 47 since its T4b added
    `Generation.GPUvsCPURavineParity`, 46 since its T3 added `Generation.GPUvsCPUTerrainRegionsParity`)
    (29 before the water bodies' parity test, 28 before `Replication.TerrainBase`, 27 before the conditioning lines' parity test, 19 before F3.3's `Rendering.RayTracing.ChunkGeometry`, 20 before G121's `Rendering.RayTracing.FarFieldGeometry`, 21 before G116's three `Rendering.ChunkPrimitives` tests, 24 before step 4's, 25 before the fitted cards', 26 before the climate shaping's),

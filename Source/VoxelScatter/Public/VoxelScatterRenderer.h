@@ -144,8 +144,9 @@ public:
 	UVoxelScatterRenderer();
 
 	/**
-	 * The component tag every collision-bearing component of the scatter carries (the HISMs, the skinned instances, the
-	 * collision capsules and the trunk capsules): a query that wants the ground alone, not what stands on it (a tree,
+	 * The component tag every component of the scatter that a trace could meet carries (the HISMs, the collision capsules
+	 * and the trunk capsules; the skinned instances' own component carries it too, though it is made with no collision, its
+	 * capsules being the collision component's): a query that wants the ground alone, not what stands on it (a tree,
 	 * a rock), skips a component with this tag (FVCTerrainQueryHelper::IsSpawnGround, G480). A structure's instanced
 	 * floor (a dungeon's tiles, a POI's pad) does not carry it.
 	 *

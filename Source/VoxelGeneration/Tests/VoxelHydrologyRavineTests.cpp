@@ -1794,6 +1794,10 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 		AddInfo(FirstFault);
 	}
 	TestTrue(TEXT("10 fully mended reaches or more with a Wall or rim vertex (else the edges' check is vacuous)"), EdgeReaches >= 10);
+	// The rim rule's only streamed coverage is in the two classes below: a floor on their points, so an over count of 0
+	// cannot pass with nothing checked (1,655 and 1,658 points when the floors were set)
+	TestTrue(TEXT("10 rim vertices or more checked (else the rim's check is vacuous)"), EdgeRim.Points >= 10);
+	TestTrue(TEXT("10 midpoints of the lip at the rim or more checked (else the lip's check is vacuous)"), EdgeMidLip.Points >= 10);
 	TestEqual(TEXT("no footprint edge at a Wall vertex of a mended tier stands more than 10 uu over the ground and other water there (G390)"), EdgeWall.Over, 0);
 	TestEqual(TEXT("no footprint edge at a rim vertex of the mended tier stands more than 10 uu over the ground and other water there (G390)"), EdgeRim.Over, 0);
 	TestEqual(TEXT("no footprint edge at the midpoint of a Wall or Floor segment stands more than 112.5 uu over the ground and other water there (G390)"), EdgeMidRavine.Over, 0);

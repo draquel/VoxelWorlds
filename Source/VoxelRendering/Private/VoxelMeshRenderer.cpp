@@ -75,7 +75,7 @@ void FVoxelMeshRenderer::Initialize(UWorld* World, const UVoxelWorldConfiguratio
 	// Cache configuration values
 	VoxelSize = WorldConfig->VoxelSize;
 	ChunkWorldSize = WorldConfig->GetChunkWorldSize();
-	// Render regions (WM-BP7): a planet splits into regions of voxel.Render.RegionChunks^3 chunks, heightmaps keep one
+	// Render regions (WM-BP7, WM-MP5): every world mode splits into regions of RenderRegionChunks^3 chunks (0 keeps one)
 	Regions = FVoxelRenderRegions::FromConfig(*WorldConfig);
 
 	// The biome lookup the materials read for the weather's snow and wetness (P3): one per world, from the configuration's biomes
@@ -448,7 +448,7 @@ void FVoxelMeshRenderer::SubmitChunkMeshInternal(
 
 	if (bRecordSubmittedVertexHashes)
 	{
-		SubmittedVertexHashes.Add(ChunkCoord, HashSubmittedRenderData(Vertices, Indices, LocalBounds));
+		SubmittedVertexHashes.Add(ChunkCoord, { HashSubmittedRenderData(Vertices, Indices, LocalBounds), Indices.Num() });
 	}
 
 	// Use DIRECT CPU PATH - no GPU buffer roundtrip!
@@ -775,7 +775,7 @@ void FVoxelMeshRenderer::UpdateSeamMeshFromCPU(
 				RecordBounds += FVector(Vertex.Position);
 			}
 		}
-		SubmittedSeamHashes.Add(OwnerChunkCoord, HashSubmittedRenderData(Vertices, MeshData.Indices, RecordBounds));
+		SubmittedSeamHashes.Add(OwnerChunkCoord, { HashSubmittedRenderData(Vertices, MeshData.Indices, RecordBounds), MeshData.Indices.Num() });
 	}
 
 	// Owner chunk world position — same layout the chunk path uses (WorldOrigin + coord * chunk size)

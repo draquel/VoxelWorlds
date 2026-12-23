@@ -105,7 +105,7 @@ FString UVoxelChunkManager::GetDebugStats() const
 				}
 			}
 		}
-		Stats += FString::Printf(TEXT("Seam slots: %d owners, %d valid slots (%d prepared), %lld vertices, %.2f MB (render vertices %.2f MB)\n"),
+		Stats += FString::Printf(TEXT("Seam slots: %d owners, %d valid slots (%d prepared), %lld vertices, %.2f MiB (render vertices %.2f MiB)\n"),
 			SeamOwnerSlots.Num(), ValidSlots, PreparedSlots, SlotVertices, SlotBytes / (1024.0 * 1024.0), RenderVertexBytes / (1024.0 * 1024.0));
 	}
 

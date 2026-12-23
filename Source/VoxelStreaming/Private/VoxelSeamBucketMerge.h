@@ -26,6 +26,6 @@
  * @param bUsePrepared Whether the prepared path may be taken (voxel.Seam.PrepareRenderVertices)
  * @param OutMerged Receives the merged mesh: its positions, render vertices, box and indices on the prepared path, its
  *        attributes and indices otherwise (expected empty on entry)
- * @param bOutPrepared Receives whether the prepared path was taken
+ * @return Whether the prepared path was taken (OutMerged then holds render vertices)
  */
-void MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepared, FChunkMeshData& OutMerged, bool& bOutPrepared);
+bool MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepared, FChunkMeshData& OutMerged);
