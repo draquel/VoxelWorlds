@@ -249,7 +249,7 @@ column's test, which `FVoxelWaterMesher::BuildColumnMask` calls), for a chunk no
 world with water tiles; the pull's flood brings it up to date (`WithWaterAdded` with the voxels after the flood), and
 `UpdateWaterTileContribution` copies it (`CopyWetColumns`) for a chunk without edits, whose voxels are the summary's.
 A chunk with edits, or whose summary holds no mask (none yet, or built on the game thread), scans as before. On B 1,475
-of 1,483 masks a traverse came from the summaries, 8 scanned; the summaries 2.79 MB for 1,286 chunks against 2.49 (2,274
+of 1,483 masks a traverse came from the summaries, 8 scanned; the summaries 2.79 MiB for 1,286 chunks against 2.49 (2,274
 B a chunk against 2,033: 512 B a mask on a 64-voxel chunk); the worker's pass 373 µs a chunk, 336 of them and 125 ms in
 a traverse. Alternated in one editor, four counted rounds a side (the first of five discarded): the scope 0.0019 to
 0.0024 ms a frame against 0.119 to 0.139, 0.003 to 0.009 ms in the slowest 5 % against 0.35 to 0.46, the submits' water
