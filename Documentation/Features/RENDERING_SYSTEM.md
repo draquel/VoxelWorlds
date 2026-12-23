@@ -811,6 +811,16 @@ mesher's prepared vertices byte for byte against the conversion). A queued mesh 
 vertices (40 bytes a vertex) where it held the mesher's arrays (36 to 48), and a result superseded, discarded or
 deduplicated before its submit frees them with its mesh.
 
+**A seam bucket's render vertices on its seam worker (T6c, F1, 2026-12-22).** A seam job converts its mesh the same way after
+its cards (`voxel.Seam.PrepareRenderVertices`, 1; the same conditions as the chunk's) but keeps the mesher's arrays,
+and the bucket's merge appends the slots' render vertices and unites their boxes in slot order
+(`MergeVoxelSeamSlots`); `UpdateSeamMeshFromCPU` moves them in and hands the box to the region
+(`UVoxelRegionComponent::UpdateSeamMeshFromCPUData`'s prepared bounds), so neither the conversion nor the box's pass
+runs on the game thread. A bucket that came another way is converted as before; `FVoxelSubmitCounters` counts both
+(`SeamPreparedTaken`, `SeamConverted`), and the renderer's stats print them. `GetSubmittedSeamHashes` and
+`UVoxelRegionComponent::GetSeamDrawInfo` give the tests each bucket's submitted bytes and what its primitive draws. The
+scheduling side and the measured result are in [STREAMING_AND_SEAMS.md](STREAMING_AND_SEAMS.md) ("Scheduling and the job").
+
 ---
 
 ## Debugging

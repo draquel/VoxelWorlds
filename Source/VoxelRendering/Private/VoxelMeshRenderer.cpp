@@ -26,6 +26,19 @@ namespace
 	/** The chunk meshes the renderer took with their mesh worker's vertices, and the ones it converted (G294) */
 	std::atomic<int64> GVoxelSubmitPreparedTaken{ 0 };
 	std::atomic<int64> GVoxelSubmitConverted{ 0 };
+	/** The seam buckets the renderer took with their slots' prepared vertices, and the ones it converted (F1) */
+	std::atomic<int64> GVoxelSubmitSeamPreparedTaken{ 0 };
+	std::atomic<int64> GVoxelSubmitSeamConverted{ 0 };
+
+	/** One hash of what a submit hands its region: the vertices, the indices and the six doubles of the box (the tests' record) */
+	uint64 HashSubmittedRenderData(const TArray<FVoxelVertex>& Vertices, const TArray<uint32>& Indices, const FBox& LocalBounds)
+	{
+		const double Box[6] = { LocalBounds.Min.X, LocalBounds.Min.Y, LocalBounds.Min.Z, LocalBounds.Max.X, LocalBounds.Max.Y, LocalBounds.Max.Z };
+		const uint64 VertexHash = CityHash64(reinterpret_cast<const char*>(Vertices.GetData()), Vertices.Num() * sizeof(FVoxelVertex));
+		const uint64 IndexHash = CityHash64(reinterpret_cast<const char*>(Indices.GetData()), Indices.Num() * sizeof(uint32));
+		const uint64 BoundsHash = CityHash64(reinterpret_cast<const char*>(Box), sizeof(Box));
+		return CityHash128to64(Uint128_64(CityHash128to64(Uint128_64(VertexHash, IndexHash)), BoundsHash));
+	}
 }
 
 // ==================== FVoxelMeshRenderer ====================
@@ -394,6 +407,8 @@ FVoxelSubmitCounters::FCounts FVoxelSubmitCounters::Get()
 	FCounts Counts;
 	Counts.PreparedTaken = GVoxelSubmitPreparedTaken.load(std::memory_order_relaxed);
 	Counts.Converted = GVoxelSubmitConverted.load(std::memory_order_relaxed);
+	Counts.SeamPreparedTaken = GVoxelSubmitSeamPreparedTaken.load(std::memory_order_relaxed);
+	Counts.SeamConverted = GVoxelSubmitSeamConverted.load(std::memory_order_relaxed);
 	return Counts;
 }
 
@@ -433,11 +448,7 @@ void FVoxelMeshRenderer::SubmitChunkMeshInternal(
 
 	if (bRecordSubmittedVertexHashes)
 	{
-		const double Box[6] = { LocalBounds.Min.X, LocalBounds.Min.Y, LocalBounds.Min.Z, LocalBounds.Max.X, LocalBounds.Max.Y, LocalBounds.Max.Z };
-		const uint64 VertexHash = CityHash64(reinterpret_cast<const char*>(Vertices.GetData()), Vertices.Num() * sizeof(FVoxelVertex));
-		const uint64 IndexHash = CityHash64(reinterpret_cast<const char*>(Indices.GetData()), Indices.Num() * sizeof(uint32));
-		const uint64 BoundsHash = CityHash64(reinterpret_cast<const char*>(Box), sizeof(Box));
-		SubmittedVertexHashes.Add(ChunkCoord, CityHash128to64(Uint128_64(CityHash128to64(Uint128_64(VertexHash, IndexHash)), BoundsHash)));
+		SubmittedVertexHashes.Add(ChunkCoord, HashSubmittedRenderData(Vertices, Indices, LocalBounds));
 	}
 
 	// Use DIRECT CPU PATH - no GPU buffer roundtrip!
@@ -472,6 +483,7 @@ void FVoxelMeshRenderer::SetRecordSubmittedVertexHashes(bool bRecord)
 	if (!bRecord)
 	{
 		SubmittedVertexHashes.Empty();
+		SubmittedSeamHashes.Empty();
 	}
 }
 
@@ -722,6 +734,7 @@ void FVoxelMeshRenderer::UpdateSeamMeshFromCPU(
 	{
 		// Seam dissolved (no surface crosses the face anymore) — drop the bucket (fading it out
 		// with the surface it belonged to when the caller asked for a crossfade).
+		SubmittedSeamHashes.Remove(OwnerChunkCoord);
 		if (UVoxelRegionComponent* Component = FindRegionComponent(OwnerChunkCoord))
 		{
 			Component->RemoveSeamMesh(OwnerChunkCoord, Axis, /*bFadeOut*/ bCrossfade);
@@ -729,13 +742,40 @@ void FVoxelMeshRenderer::UpdateSeamMeshFromCPU(
 		return;
 	}
 
-	// Convert CPU mesh data to FVoxelVertex array (bounds computed in the proxy for seams)
+	// The bucket's vertices and box as its slots' seam workers made them, concatenated by the merge (F1,
+	// voxel.Seam.PrepareRenderVertices); else the merged bucket converted here, and its box made by the region from the
+	// converted vertices as before (the conversion's own box is not the one the region takes: dropped)
 	TArray<FVoxelVertex> Vertices;
-	FBox UnusedBounds(ForceInit);
+	FBox PreparedBounds(ForceInit);
+	const bool bPrepared = MeshData.HasRenderVertices();
+	if (bPrepared)
 	{
-		// The merged bucket's conversion on the game thread (F1 step 0 measures what a worker would take off it)
+		Vertices = MoveTemp(MeshData.RenderVertices);
+		PreparedBounds = MeshData.RenderBounds;
+		GVoxelSubmitSeamPreparedTaken.fetch_add(1, std::memory_order_relaxed);
+	}
+	else
+	{
+		// The merged bucket's conversion on the game thread (F1 step 0's scope: what the seam workers take off it)
 		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Convert);
+		FBox UnusedBounds(ForceInit);
 		ConvertToVoxelVertices(MeshData, Vertices, UnusedBounds);
+		GVoxelSubmitSeamConverted.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	if (bRecordSubmittedVertexHashes)
+	{
+		// The box the region takes: the prepared one, else the region's own pass over the vertices, made here the same way
+		// (point by point in double, UVoxelRegionComponent::UpdateSeamMeshFromCPUData) for the record alone
+		FBox RecordBounds = PreparedBounds;
+		if (!bPrepared)
+		{
+			for (const FVoxelVertex& Vertex : Vertices)
+			{
+				RecordBounds += FVector(Vertex.Position);
+			}
+		}
+		SubmittedSeamHashes.Add(OwnerChunkCoord, HashSubmittedRenderData(Vertices, MeshData.Indices, RecordBounds));
 	}
 
 	// Owner chunk world position — same layout the chunk path uses (WorldOrigin + coord * chunk size)
@@ -747,7 +787,8 @@ void FVoxelMeshRenderer::UpdateSeamMeshFromCPU(
 	{
 		Component->UpdateSeamMeshFromCPUData(
 			OwnerChunkCoord, Axis, LODLevel,
-			MoveTemp(Vertices), MoveTemp(MeshData.Indices), OwnerWorldPos, bCrossfade, MeshData.PrebuiltLumenCards);
+			MoveTemp(Vertices), MoveTemp(MeshData.Indices), OwnerWorldPos, bCrossfade, MeshData.PrebuiltLumenCards,
+			bPrepared ? &PreparedBounds : nullptr);
 	}
 
 	UE_LOG(LogVoxelRendering, Verbose, TEXT("FVoxelMeshRenderer: Updated seam mesh %s axis=%d - %d verts"),
@@ -757,6 +798,7 @@ void FVoxelMeshRenderer::UpdateSeamMeshFromCPU(
 void FVoxelMeshRenderer::RemoveSeamMesh(const FIntVector& OwnerChunkCoord, uint8 Axis)
 {
 	check(IsInGameThread());
+	SubmittedSeamHashes.Remove(OwnerChunkCoord);
 
 	if (UVoxelRegionComponent* Component = FindRegionComponent(OwnerChunkCoord))
 	{
@@ -821,6 +863,7 @@ bool FVoxelMeshRenderer::WillFadeInChunk(const FIntVector& ChunkCoord) const
 void FVoxelMeshRenderer::ClearAllSeamMeshes()
 {
 	check(IsInGameThread());
+	SubmittedSeamHashes.Empty();
 
 	for (const TPair<FIntVector, TObjectPtr<UVoxelRegionComponent>>& Pair : RegionComponents)
 	{
@@ -995,6 +1038,7 @@ FString FVoxelMeshRenderer::GetDebugStats() const
 		SeamAppears += Component->GetFadeAppearCount(/*bSeams*/ true);
 		ActiveFades += Component->GetActiveFadeCount();
 	}
+	const FVoxelSubmitCounters::FCounts Submits = FVoxelSubmitCounters::Get();
 	return FString::Printf(
 		TEXT("Custom VF Renderer Stats:\n")
 		TEXT("  Chunks: %d\n")
@@ -1005,7 +1049,8 @@ FString FVoxelMeshRenderer::GetDebugStats() const
 		TEXT("  Chunk Size: %.1f\n")
 		TEXT("  Crossfades: interior %lld (mid-fade restarts %lld), seam bucket %lld (mid-fade restarts %lld)\n")
 		TEXT("  Appearance fades: interior %lld, seam bucket %lld (active fades %d)\n")
-		TEXT("  Render regions: %s, %d primitive(s)"),
+		TEXT("  Render regions: %s, %d primitive(s)\n")
+		TEXT("  Submits with prepared vertices (the process's totals): chunk meshes %lld taken, %lld converted; seam buckets %lld taken, %lld converted"),
 		ChunkStatsMap.Num(),
 		TotalVertexCount,
 		TotalTriangleCount,
@@ -1014,7 +1059,8 @@ FString FVoxelMeshRenderer::GetDebugStats() const
 		ChunkWorldSize,
 		InteriorStarts, InteriorRestarts, SeamStarts, SeamRestarts,
 		InteriorAppears, SeamAppears, ActiveFades,
-		Regions.IsSplit() ? *FString::Printf(TEXT("%d^3 chunks"), Regions.RegionChunks) : TEXT("off"), RegionComponents.Num()
+		Regions.IsSplit() ? *FString::Printf(TEXT("%d^3 chunks"), Regions.RegionChunks) : TEXT("off"), RegionComponents.Num(),
+		Submits.PreparedTaken, Submits.Converted, Submits.SeamPreparedTaken, Submits.SeamConverted
 	);
 }
 

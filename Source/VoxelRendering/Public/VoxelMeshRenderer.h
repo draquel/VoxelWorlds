@@ -17,7 +17,9 @@ struct FVoxelPrebuiltChunkMeshCards;
 
 /**
  * The chunk meshes FVoxelMeshRenderer took with the vertices their mesh worker prepared and the ones it converted at the
- * submit (G294: the streaming tests' and the A/B's evidence of the path a submit took). Totals since the process started.
+ * submit (G294), and the same for the seam buckets (F1: the slots' vertices prepared on their seam workers and
+ * concatenated by the bucket's merge): the streaming tests' and the A/B's evidence of the path a submit took. Totals
+ * since the process started, every renderer together.
  */
 struct VOXELRENDERING_API FVoxelSubmitCounters
 {
@@ -27,6 +29,10 @@ struct VOXELRENDERING_API FVoxelSubmitCounters
 		int64 PreparedTaken = 0;
 		/** Chunk meshes converted at the submit */
 		int64 Converted = 0;
+		/** Seam buckets submitted with their slots' prepared vertices and box (voxel.Seam.PrepareRenderVertices) */
+		int64 SeamPreparedTaken = 0;
+		/** Seam buckets converted at the submit (the cvar 0, a dedicated server, or slots not prepared alike) */
+		int64 SeamConverted = 0;
 	};
 
 	/** @return The totals (any thread) */
@@ -176,6 +182,15 @@ public:
 	/** @return The recorded hashes, per chunk with a mesh (SetRecordSubmittedVertexHashes) */
 	const TMap<FIntVector, uint64>& GetSubmittedVertexHashes() const { return SubmittedVertexHashes; }
 
+	/**
+	 * The seam buckets' record beside the chunks' (SetRecordSubmittedVertexHashes): per owner chunk, a hash of the
+	 * vertices, the indices and the box its last bucket submit handed its region, the box as the region takes it (the
+	 * slots' prepared box, else the region's own pass over the vertices). A bucket removed takes its owner's entry.
+	 *
+	 * @return The recorded hashes, per seam owner with a bucket
+	 */
+	const TMap<FIntVector, uint64>& GetSubmittedSeamHashes() const { return SubmittedSeamHashes; }
+
 private:
 	// ==================== Internal Helpers ====================
 
@@ -281,6 +296,9 @@ private:
 	/** Tests' record of what each chunk's last submit handed its region (SetRecordSubmittedVertexHashes) */
 	bool bRecordSubmittedVertexHashes = false;
 	TMap<FIntVector, uint64> SubmittedVertexHashes;
+
+	/** The seam buckets' record by owner chunk (GetSubmittedSeamHashes), kept with the chunks' */
+	TMap<FIntVector, uint64> SubmittedSeamHashes;
 
 	/** Total statistics */
 	int64 TotalVertexCount = 0;

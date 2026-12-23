@@ -551,6 +551,16 @@ static TAutoConsoleVariable<int32> CVarSeamMaxSubmitsPerTick(
 	     "convert + render command, ~0.01 ms). Leftovers keep their in-flight slot, backpressuring dispatch."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarSeamPrepareRenderVertices(
+	TEXT("voxel.Seam.PrepareRenderVertices"),
+	1,
+	TEXT("A/B (F1): 1 (the default) converts a seam's mesh to the renderer's vertices and their box on its seam worker, ")
+	TEXT("and the bucket's merge on the game thread concatenates the slots' vertices and unites their boxes; 0 converts the ")
+	TEXT("merged bucket at the submit, as before. The same vertices, indices and box either way; a bucket whose slots are ")
+	TEXT("not all prepared alike is converted at the submit. Never on a dedicated server, nor for a renderer that does not ")
+	TEXT("take prepared vertices. Read when a seam job launches and at each bucket merge."),
+	ECVF_Default);
+
 // Coordinated LOD transitions (R24): an LOD change swaps the interior with a crossfade, but its
 // rebuilt seams land later (a few frames for one chunk, up to ~0.6 s while an LOD ring sweeps and
 // its transitions merge) and, until then, the seams shown match the OLD interior while the fade is
@@ -8016,6 +8026,13 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 	const FVoxelSeamKey Key = Job.Key;
 	++MeshWorkStats.SeamJobs;
 	const double DispatchedAt = SeamRegistry->NowSeconds(); // same clock as the job's schedule stamp
+	// The seam's render vertices and box made on its worker (F1), by the chunk mesh jobs' rule (G294): where the renderer
+	// takes them, never on a dedicated server (it draws nothing; its renderer converts the bucket at the submit as before).
+	// The attributes stay: the bucket's stale-card refit reads the normals, and a bucket whose slots are not all prepared
+	// alike is merged from them and converted at the submit (MergeVoxelSeamSlots)
+	const UWorld* SeamWorld = GetWorld();
+	const bool bPrepareSeamVertices = CVarSeamPrepareRenderVertices.GetValueOnGameThread() != 0 && MeshRenderer
+		&& MeshRenderer->TakesPreparedVertices() && !IsRunningDedicatedServer() && !(SeamWorld && SeamWorld->GetNetMode() == NM_DedicatedServer);
 
 	if (Job.Key.Type == EVoxelSeamType::Face)
 	{
@@ -8034,7 +8051,7 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 		const int32 FaceLODLevel = FMath::Min(States[0]->MeshedLODLevel, States[1]->MeshedLODLevel);
 		SeamJobsInFlight.Add(Job.Key);
 		SeamInFlightPeak = FMath::Max(SeamInFlightPeak, SeamJobsInFlight.Num());
-		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = FaceLODLevel, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes]() mutable
+		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = FaceLODLevel, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes, bPrepareSeamVertices]() mutable
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SeamFace);
 			WaitForSnapshotDecodes(SnapshotDecodes);
@@ -8045,6 +8062,13 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 			if (bSuccess)
 			{
 				MeshData.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(MeshData); // G116: the seam's fitted cards, merged per bucket
+				// The renderer's vertices and box, here rather than at the bucket's submit on the game thread (F1); kept with the
+				// attributes, which a refit and a fallback merge read. A result dropped before its submit frees them with its mesh
+				if (bPrepareSeamVertices && MeshData.IsValid())
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_PrepareSeamVertices);
+					MeshData.PrepareRenderVertices(/*bDropConverted*/ false);
+				}
 			}
 			if (UVoxelChunkManager* This = WeakThis.Get())
 			{
@@ -8086,7 +8110,7 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 
 		SeamJobsInFlight.Add(Job.Key);
 		SeamInFlightPeak = FMath::Max(SeamInFlightPeak, SeamJobsInFlight.Num());
-		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes]() mutable
+		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes, bPrepareSeamVertices]() mutable
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SeamEdge);
 			WaitForSnapshotDecodes(SnapshotDecodes);
@@ -8097,6 +8121,13 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 			if (bSuccess)
 			{
 				MeshData.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(MeshData); // G116: the seam's fitted cards, merged per bucket
+				// The renderer's vertices and box, here rather than at the bucket's submit on the game thread (F1); kept with the
+				// attributes, which a refit and a fallback merge read. A result dropped before its submit frees them with its mesh
+				if (bPrepareSeamVertices && MeshData.IsValid())
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_PrepareSeamVertices);
+					MeshData.PrepareRenderVertices(/*bDropConverted*/ false);
+				}
 			}
 			if (UVoxelChunkManager* This = WeakThis.Get())
 			{
@@ -8137,7 +8168,7 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 
 		SeamJobsInFlight.Add(Job.Key);
 		SeamInFlightPeak = FMath::Max(SeamInFlightPeak, SeamJobsInFlight.Num());
-		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes]() mutable
+		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes, bPrepareSeamVertices]() mutable
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SeamCorner);
 			WaitForSnapshotDecodes(SnapshotDecodes);
@@ -8148,6 +8179,13 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 			if (bSuccess)
 			{
 				MeshData.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(MeshData); // G116: the seam's fitted cards, merged per bucket
+				// The renderer's vertices and box, here rather than at the bucket's submit on the game thread (F1); kept with the
+				// attributes, which a refit and a fallback merge read. A result dropped before its submit frees them with its mesh
+				if (bPrepareSeamVertices && MeshData.IsValid())
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_PrepareSeamVertices);
+					MeshData.PrepareRenderVertices(/*bDropConverted*/ false);
+				}
 			}
 			if (UVoxelChunkManager* This = WeakThis.Get())
 			{
@@ -8277,9 +8315,94 @@ void UVoxelChunkManager::ProcessCompletedSeamMeshes()
 
 void MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepared, FChunkMeshData& OutMerged, bool& bOutPrepared)
 {
-	// The prepared path (F1, the next step) is not built: every input takes the attribute merge, the code
-	// SubmitSeamOwnerBucket ran inline until F1's step 0, moved here unchanged
 	bOutPrepared = false;
+
+	// The prepared path (F1): only when concatenating the slots' own conversions gives the conversion of their
+	// concatenation byte for byte. The conversion decides each attribute once for the whole mesh (present when its array
+	// is at least one a vertex), so a merged mesh with an attribute on some slots and not on others would convert those
+	// slots differently from their own conversion: every valid slot must have it full-size or every one lack it. The
+	// blends need only each slot full-size or empty: the merge pads a slot without them with zeros, and a slot converted
+	// without them writes 0 (a slot with a part of them would keep that part merged but not in its own conversion)
+	if (bUsePrepared)
+	{
+		bool bAllPrepared = true;
+		int32 ValidSlots = 0;
+		int32 WithNormals = 0, WithUVs = 0, WithColors = 0;
+		for (const FChunkMeshData* SlotPtr : Slots)
+		{
+			if (!SlotPtr || !SlotPtr->IsValid())
+			{
+				continue;
+			}
+			const FChunkMeshData& SlotMesh = *SlotPtr;
+			const int32 NumVerts = SlotMesh.Positions.Num();
+			++ValidSlots;
+			bAllPrepared = bAllPrepared && SlotMesh.HasRenderVertices() && SlotMesh.RenderBounds.IsValid;
+			// An array that is neither full-size nor empty has no alike counterpart: it fails both counts below
+			const auto Count = [NumVerts](int32 Num, int32& Full) -> bool
+			{
+				Full += (Num == NumVerts) ? 1 : 0;
+				return Num == NumVerts || Num == 0;
+			};
+			bAllPrepared = Count(SlotMesh.Normals.Num(), WithNormals) && bAllPrepared;
+			bAllPrepared = Count(SlotMesh.UVs.Num(), WithUVs) && bAllPrepared;
+			bAllPrepared = Count(SlotMesh.Colors.Num(), WithColors) && bAllPrepared;
+			bAllPrepared = bAllPrepared && (SlotMesh.MaterialBlends.Num() == NumVerts || SlotMesh.MaterialBlends.Num() == 0);
+		}
+		const auto Alike = [ValidSlots](int32 Full) { return Full == 0 || Full == ValidSlots; };
+		bOutPrepared = ValidSlots > 0 && bAllPrepared && Alike(WithNormals) && Alike(WithUVs) && Alike(WithColors);
+	}
+
+	if (bOutPrepared)
+	{
+		// The positions (the merged mesh's validity and counts read them) and the render vertices, one copy each a slot;
+		// the box the union of the slots' boxes in slot order, which equals the region's box over the merged vertices
+		// point by point, signed zeros included (FBox's min and max keep the later of two equal values both ways)
+		int32 TotalVerts = 0, TotalIndices = 0;
+		for (const FChunkMeshData* SlotPtr : Slots)
+		{
+			if (SlotPtr && SlotPtr->IsValid())
+			{
+				TotalVerts += SlotPtr->Positions.Num();
+				TotalIndices += SlotPtr->Indices.Num();
+			}
+		}
+		OutMerged.Positions.Reserve(OutMerged.Positions.Num() + TotalVerts);
+		OutMerged.RenderVertices.Reserve(OutMerged.RenderVertices.Num() + TotalVerts);
+		OutMerged.Indices.Reserve(OutMerged.Indices.Num() + TotalIndices);
+		OutMerged.RenderBounds = FBox(ForceInit);
+		for (const FChunkMeshData* SlotPtr : Slots)
+		{
+			if (!SlotPtr || !SlotPtr->IsValid())
+			{
+				continue;
+			}
+			const FChunkMeshData& SlotMesh = *SlotPtr;
+			const uint32 Base = static_cast<uint32>(OutMerged.Positions.Num());
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_MergeAttributes);
+				OutMerged.Positions.Append(SlotMesh.Positions);
+				OutMerged.RenderVertices.Append(SlotMesh.RenderVertices);
+				OutMerged.RenderBounds += SlotMesh.RenderBounds;
+			}
+			{
+				// The same values in the same order as the attribute merge's rebase, written without a capacity check each
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_MergeIndices);
+				const int32 First = OutMerged.Indices.Num();
+				const int32 Count = SlotMesh.Indices.Num();
+				OutMerged.Indices.SetNumUninitialized(First + Count, EAllowShrinking::No);
+				uint32* Out = OutMerged.Indices.GetData() + First;
+				const uint32* In = SlotMesh.Indices.GetData();
+				for (int32 i = 0; i < Count; ++i)
+				{
+					Out[i] = Base + In[i];
+				}
+			}
+		}
+		return;
+	}
+
+	// The attribute merge, the code SubmitSeamOwnerBucket ran inline until F1's step 0: the renderer converts its result
 	for (const FChunkMeshData* SlotPtr : Slots)
 	{
 		if (!SlotPtr || !SlotPtr->IsValid())
@@ -8350,9 +8473,11 @@ void UVoxelChunkManager::SubmitSeamOwnerBucket(const FIntVector& Owner)
 			SlotCards.Add(SlotMesh.PrebuiltLumenCards);
 			MinLOD = FMath::Min(MinLOD, FMath::Max(OwnerSlots->SlotLOD[s], 0));
 		}
-		// The prepared path is not built yet (voxel.Seam.PrepareRenderVertices does not exist): the attribute merge
+		// The slots' prepared vertices concatenated when every slot has them alike (F1, voxel.Seam.PrepareRenderVertices),
+		// else the attribute merge, which the renderer converts at the submit (FVoxelSubmitCounters' seam counts say which)
 		bool bMergedPrepared = false;
-		MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*>(SlotMeshes), /*bUsePrepared*/ false, Merged, bMergedPrepared);
+		MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*>(SlotMeshes), CVarSeamPrepareRenderVertices.GetValueOnGameThread() != 0,
+			Merged, bMergedPrepared);
 		if (MinLOD == TNumericLimits<int32>::Max())
 		{
 			MinLOD = 0; // all slots empty: the submit removes the bucket, the LOD is unused

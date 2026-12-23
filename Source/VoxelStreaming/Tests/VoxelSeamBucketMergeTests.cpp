@@ -18,19 +18,14 @@
 // attributes, then the renderer's conversion and the region's box loop) and with its slots prepared (bUsePrepared
 // true): the vertices, the indices and the six doubles of the box must be the same bytes. A set where one slot lacks
 // UVs must not take the prepared path, and gives the converted result.
-//
-// The prepared path is the next step's (F1.2, Task 5e). Until it is built MergeVoxelSeamSlots always falls back and
-// bOutPrepared is false, so the one assertion that needs it (bOutPrepared true) is held behind bPreparedBranchBuilt,
-// which that step sets true; the test says so in its output and asserts the fallback meanwhile. Every other assertion
-// runs now, on the result as the renderer would take it (the prepared vertices and box when the path was taken, else
-// the conversion of the merged attributes and the region's box). Pure CPU; headless.
+// The indices are checked on both paths: their count, and every slot's indices rebased by the vertices before it (the
+// slot at 2 by the 40 of slot 0). Each comparison runs on the result as the renderer takes it (the prepared vertices
+// and box when the path was taken, else the conversion of the merged attributes and the region's box). Pure CPU;
+// headless.
 // ---------------------------------------------------------------------------
 
 namespace VoxelSeamBucketMergeTests
 {
-	/** Set true by the step that builds the prepared branch (F1.2): then bOutPrepared is asserted true */
-	constexpr bool bPreparedBranchBuilt = false;
-
 	enum class EXMode : uint8
 	{
 		Random,
@@ -100,6 +95,47 @@ namespace VoxelSeamBucketMergeTests
 
 	static constexpr int32 SetVertices = 40 + 27 + 18 + 1;
 	static constexpr int32 SignedZeroSlotFirst = 40 + 27; // the slot at 4, after slots 0 and 2
+	static constexpr uint32 SlotTwoBase = 40;             // the slot at 2 follows slot 0's 40 vertices
+
+	/**
+	 * Whether a merge's indices are the slots' indices in slot order, each rebased by the vertices of the valid slots before
+	 * it, and their count the slots' total; the slot at 2's base asserted literally as well
+	 */
+	static void CheckIndices(FAutomationTestBase& Test, const FString& What, const TArray<FChunkMeshData>& Slots, const FChunkMeshData& Merged)
+	{
+		int32 TotalIndices = 0;
+		for (const FChunkMeshData& Slot : Slots)
+		{
+			TotalIndices += Slot.IsValid() ? Slot.Indices.Num() : 0;
+		}
+		if (!Test.TestEqual(*FString::Printf(TEXT("%s: the index count is the slots' total"), *What), Merged.Indices.Num(), TotalIndices))
+		{
+			return;
+		}
+		uint32 Base = 0;
+		int32 At = 0;
+		int32 Wrong = 0;
+		for (int32 s = 0; s < Slots.Num(); ++s)
+		{
+			const FChunkMeshData& Slot = Slots[s];
+			if (!Slot.IsValid())
+			{
+				continue;
+			}
+			if (s == 2)
+			{
+				Test.TestEqual(*FString::Printf(TEXT("%s: the slot at 2's base"), *What), Base, SlotTwoBase);
+				Test.TestEqual(*FString::Printf(TEXT("%s: the slot at 2's first index offset by 40"), *What),
+					Merged.Indices[At], Slot.Indices[0] + SlotTwoBase);
+			}
+			for (const uint32 Idx : Slot.Indices)
+			{
+				Wrong += (Merged.Indices[At++] != Base + Idx) ? 1 : 0;
+			}
+			Base += static_cast<uint32>(Slot.Positions.Num());
+		}
+		Test.TestEqual(*FString::Printf(TEXT("%s: every slot's indices rebased by the vertices before it"), *What), Wrong, 0);
+	}
 
 	static TArray<FChunkMeshData*> Pointers(TArray<FChunkMeshData>& Slots)
 	{
@@ -161,12 +197,6 @@ bool FVoxelSeamBucketPreparedMergeTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelSeamBucketMergeTests;
 
-	if (!bPreparedBranchBuilt)
-	{
-		AddInfo(TEXT("Not asserted yet: bOutPrepared true. MergeVoxelSeamSlots' prepared branch is F1.2's next step (Task 5e), "
-			"which sets bPreparedBranchBuilt; until then the merge falls back, and the fallback is asserted instead"));
-	}
-
 	const TPair<ESetKind, const TCHAR*> Kinds[] = {
 		{ ESetKind::Mixed, TEXT("mixed") },
 		{ ESetKind::SignedZeroBucket, TEXT("signed-zero bucket") },
@@ -193,6 +223,7 @@ bool FVoxelSeamBucketPreparedMergeTest::RunTest(const FString& Parameters)
 				continue;
 			}
 			TestEqual(*FString::Printf(TEXT("%s: the blends padded to one a vertex"), *Set), TodayMerged.MaterialBlends.Num(), SetVertices);
+			CheckIndices(*this, Set + TEXT(", the attribute merge"), PlainSlots, TodayMerged);
 			const FBox SignedZeroSlotBox = RegionBox(TConstArrayView<FVoxelVertex>(TodayVertices.GetData() + SignedZeroSlotFirst, 18));
 			TestTrue(*FString::Printf(TEXT("%s: the signed-zero slot's x has min equal to max (the case is present)"), *Set),
 				SignedZeroSlotBox.IsValid && SignedZeroSlotBox.Min.X == 0.0 && SignedZeroSlotBox.Max.X == 0.0);
@@ -218,14 +249,14 @@ bool FVoxelSeamBucketPreparedMergeTest::RunTest(const FString& Parameters)
 				TestFalse(*FString::Printf(TEXT("%s: no prepared path"), *Set), bPrepared);
 				TestFalse(*FString::Printf(TEXT("%s: no render vertices merged"), *Set), PreparedMerged.HasRenderVertices());
 			}
-			else if (bPreparedBranchBuilt)
-			{
-				TestTrue(*FString::Printf(TEXT("%s: the prepared path is taken"), *Set), bPrepared);
-			}
 			else
 			{
-				TestFalse(*FString::Printf(TEXT("%s: the prepared branch is not built yet, the merge falls back"), *Set), bPrepared);
+				TestTrue(*FString::Printf(TEXT("%s: the prepared path is taken"), *Set), bPrepared);
+				TestTrue(*FString::Printf(TEXT("%s: the prepared path appends no attribute the conversion read"), *Set),
+					PreparedMerged.Normals.Num() == 0 && PreparedMerged.UVs.Num() == 0 && PreparedMerged.Colors.Num() == 0
+					&& PreparedMerged.MaterialBlends.Num() == 0 && PreparedMerged.Positions.Num() == SetVertices);
 			}
+			CheckIndices(*this, Set + (bPrepared ? TEXT(", the prepared merge") : TEXT(", the fallback merge")), PreparedSlots, PreparedMerged);
 
 			TArray<FVoxelVertex> PreparedVertices;
 			FBox PreparedBox(ForceInit);

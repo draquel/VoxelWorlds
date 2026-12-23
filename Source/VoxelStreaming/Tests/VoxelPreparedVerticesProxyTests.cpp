@@ -29,6 +29,13 @@
 // proxy, the same loaded chunks, and the renderer took the worker's vertices on the default path and converted every mesh
 // on the other (FVoxelSubmitCounters). Dual Contouring and cubic. The proxy's draw checks need a render scene (the editor);
 // the rest runs headless too.
+//
+// F1: a seam's render vertices and box are made on its seam worker and the bucket's merge concatenates them
+// (voxel.Seam.PrepareRenderVertices 1, the default), or the merged bucket is converted at the submit (0, before F1). The
+// same rig streams the Dual Contouring plane and digs once each way: every seam owner ends with the same bucket's
+// vertices, indices and box handed to its region (FVoxelMeshRenderer::GetSubmittedSeamHashes), the same triangles drawn
+// by its primitive, the chunks as before, and the renderer took the seam workers' vertices for every bucket on the
+// default path and none on the other.
 // ---------------------------------------------------------------------------
 
 namespace VoxelPreparedVerticesProxyTest
@@ -46,8 +53,12 @@ namespace VoxelPreparedVerticesProxyTest
 		bool bSettled = false;
 		int32 EditedVoxels = 0;
 		TMap<FIntVector, FChunkRecord> Chunks;
+		/** Each seam owner's bucket: its record's hash and the triangles its primitive draws (bounds unused) */
+		TMap<FIntVector, FChunkRecord> Seams;
 		int64 PreparedTaken = 0;
 		int64 Converted = 0;
+		int64 SeamPreparedTaken = 0;
+		int64 SeamConverted = 0;
 	};
 
 	void TickFrame(VoxelTesting::FTestChunkWorld& W, FVoxelMeshRenderer& Renderer)
@@ -86,10 +97,11 @@ namespace VoxelPreparedVerticesProxyTest
 		return IdleFrames >= 90;
 	}
 
-	FRun Run(EMeshingMode Mode, int32 Prepare)
+	FRun Run(EMeshingMode Mode, int32 Prepare, int32 SeamPrepare = 1)
 	{
 		FRun R;
 		const VoxelTesting::FScopedCVar PrepareCVar(TEXT("voxel.Mesh.PrepareRenderVertices"), Prepare);
+		const VoxelTesting::FScopedCVar SeamPrepareCVar(TEXT("voxel.Seam.PrepareRenderVertices"), SeamPrepare);
 		UMaterialInterface* Master = LoadObject<UMaterialInterface>(nullptr, TEXT("/VoxelWorlds/Materials/M_VoxelMaster.M_VoxelMaster"));
 
 		VoxelTesting::FTestChunkWorld W;
@@ -142,10 +154,24 @@ namespace VoxelPreparedVerticesProxyTest
 					Record.Triangles = Info.CurrentTriangles;
 				}
 			}
+			for (const TPair<FIntVector, uint64>& Pair : Renderer.GetSubmittedSeamHashes())
+			{
+				FChunkRecord& Record = R.Seams.Add(Pair.Key);
+				Record.Hash = Pair.Value;
+				if (!GUsingNullRHI)
+				{
+					// The bucket lives with its owner's region (one region on this plane: the origin's)
+					FVoxelChunkDrawInfo Info;
+					Component->GetSeamDrawInfo(Pair.Key, Info);
+					Record.Triangles = Info.CurrentTriangles;
+				}
+			}
 		}
 		const FVoxelSubmitCounters::FCounts After = FVoxelSubmitCounters::Get();
 		R.PreparedTaken = After.PreparedTaken - Before.PreparedTaken;
 		R.Converted = After.Converted - Before.Converted;
+		R.SeamPreparedTaken = After.SeamPreparedTaken - Before.SeamPreparedTaken;
+		R.SeamConverted = After.SeamConverted - Before.SeamConverted;
 
 		W.Manager->SetBenchmarkView(false, FVector::ZeroVector);
 		W.Manager->Shutdown();
@@ -190,6 +216,74 @@ namespace VoxelPreparedVerticesProxyTest
 	}
 }
 
+namespace VoxelPreparedVerticesProxyTest
+{
+	/** Records equal key for key: how many of A's keys B lacks or holds another hash or triangle count for */
+	int32 CountDiffering(FAutomationTestBase& Test, const TCHAR* What, const TMap<FIntVector, FChunkRecord>& A, const TMap<FIntVector, FChunkRecord>& B)
+	{
+		int32 Differ = 0;
+		for (const TPair<FIntVector, FChunkRecord>& Pair : A)
+		{
+			const FChunkRecord* Other = B.Find(Pair.Key);
+			if (!Other || Other->Hash != Pair.Value.Hash || !Other->Bounds.Equals(Pair.Value.Bounds, 0.0) || Other->Triangles != Pair.Value.Triangles)
+			{
+				++Differ;
+				if (Differ <= 4)
+				{
+					Test.AddError(FString::Printf(TEXT("%s %s differs between the paths (%s)"), What, *Pair.Key.ToString(),
+						Other ? TEXT("its render data") : TEXT("missing in the other run")));
+				}
+			}
+		}
+		return Differ;
+	}
+
+	void CheckSeams(FAutomationTestBase& Test)
+	{
+		const FRun OnWorker = Run(EMeshingMode::DualContouring, 1, /*SeamPrepare*/ 1);
+		const FRun AtSubmit = Run(EMeshingMode::DualContouring, 1, /*SeamPrepare*/ 0);
+		if (!Test.TestTrue(TEXT("a renderer and its material"), OnWorker.bStarted && AtSubmit.bStarted))
+		{
+			return;
+		}
+		Test.TestTrue(TEXT("both runs settle"), OnWorker.bSettled && AtSubmit.bSettled);
+		Test.TestTrue(TEXT("the dig changed voxels, the same in both"), OnWorker.EditedVoxels > 0 && OnWorker.EditedVoxels == AtSubmit.EditedVoxels);
+		Test.TestTrue(TEXT("seam owners with buckets (non-vacuous)"), OnWorker.Seams.Num() > 8);
+		Test.TestEqual(TEXT("the same seam owners have buckets"), OnWorker.Seams.Num(), AtSubmit.Seams.Num());
+		Test.TestEqual(TEXT("every seam bucket's vertices, indices, box and drawn triangles the same"),
+			CountDiffering(Test, TEXT("seam owner"), OnWorker.Seams, AtSubmit.Seams), 0);
+		Test.TestEqual(TEXT("the same chunks have meshes"), OnWorker.Chunks.Num(), AtSubmit.Chunks.Num());
+		Test.TestEqual(TEXT("every chunk's vertices, indices, bounds and drawn triangles the same"),
+			CountDiffering(Test, TEXT("chunk"), OnWorker.Chunks, AtSubmit.Chunks), 0);
+		Test.TestTrue(TEXT("the default path took the seam workers' vertices"), OnWorker.SeamPreparedTaken > 0);
+		Test.TestEqual(TEXT("the default path converted no seam bucket at the submit"), OnWorker.SeamConverted, int64(0));
+		Test.TestEqual(TEXT("with voxel.Seam.PrepareRenderVertices 0 no seam bucket took prepared vertices"), AtSubmit.SeamPreparedTaken, int64(0));
+		Test.TestTrue(TEXT("with voxel.Seam.PrepareRenderVertices 0 seam buckets were converted"), AtSubmit.SeamConverted > 0);
+		if (GUsingNullRHI)
+		{
+			Test.AddInfo(TEXT("The buckets' drawn triangles are not compared under -nullrhi (no scene proxy): the in-editor gate compares them"));
+		}
+		else
+		{
+			int32 SeamsDrawn = 0, ChunksDrawn = 0;
+			for (const TPair<FIntVector, FChunkRecord>& Pair : OnWorker.Seams)
+			{
+				SeamsDrawn += Pair.Value.Triangles > 0 ? 1 : 0;
+			}
+			for (const TPair<FIntVector, FChunkRecord>& Pair : OnWorker.Chunks)
+			{
+				ChunksDrawn += Pair.Value.Triangles > 0 ? 1 : 0;
+			}
+			Test.AddInfo(FString::Printf(TEXT("drawn by their primitives: %d of %d seam buckets, %d of %d chunks"),
+				SeamsDrawn, OnWorker.Seams.Num(), ChunksDrawn, OnWorker.Chunks.Num()));
+			Test.TestTrue(TEXT("seam buckets drawn (non-vacuous)"), SeamsDrawn > 0);
+		}
+		Test.AddInfo(FString::Printf(TEXT("%d seam owners, %d chunks, %d voxels dug; seam buckets on the worker %lld taken, %lld converted; at the submit %lld taken, %lld converted"),
+			OnWorker.Seams.Num(), OnWorker.Chunks.Num(), OnWorker.EditedVoxels, OnWorker.SeamPreparedTaken, OnWorker.SeamConverted,
+			AtSubmit.SeamPreparedTaken, AtSubmit.SeamConverted));
+	}
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelPreparedVerticesProxySmoothTest, "VoxelWorlds.Streaming.PreparedVertices.SmoothSameData",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -205,6 +299,15 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelPreparedVerticesProxyCubicTest, "VoxelWor
 bool FVoxelPreparedVerticesProxyCubicTest::RunTest(const FString& Parameters)
 {
 	VoxelPreparedVerticesProxyTest::Check(*this, EMeshingMode::Cubic);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelPreparedVerticesProxySeamTest, "VoxelWorlds.Streaming.PreparedVertices.SeamBucketsSameData",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelPreparedVerticesProxySeamTest::RunTest(const FString& Parameters)
+{
+	VoxelPreparedVerticesProxyTest::CheckSeams(*this);
 	return true;
 }
 

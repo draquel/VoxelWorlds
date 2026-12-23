@@ -290,6 +290,37 @@ Seam jobs always run on the CPU through the seam mesher matching the meshing mod
 A seam re-dirtied while its job is on a worker stays scheduled and is rebuilt once the job finishes
 (`NotifySeamJobFinished`), so the newest content is always built (R24).
 
+**The bucket's render vertices on the seam worker (T6c, F1, 2026-12-22).** After its Lumen cards a seam job converts
+its mesh to the renderer's vertices and their box (`FChunkMeshData::PrepareRenderVertices`, keeping the mesher's
+arrays: the bucket's stale-card refit reads the normals and a mixed bucket's fallback reads the rest). The bucket's
+merge on the game thread (`MergeVoxelSeamSlots`) then appends each slot's positions and render vertices, rebases its
+indices and unites the slots' boxes in slot order, which gives the box the converted bucket's vertices give, bit for bit
+and signed zeros included; the submit moves them in with no conversion and no pass for the box. A bucket whose slots do
+not all carry their render vertices and the same attributes is merged as before and converted at the submit. The job
+prepares only as the chunk's mesh job does: `voxel.Seam.PrepareRenderVertices` (1), a renderer that takes them, and
+never on a dedicated server, which converts at the submit as before. Tests: `Streaming.SeamBucket.PreparedMerge` (the
+prepared merge against the conversion of today's merge, byte for byte, the box with signed zeros, the index rebase) and
+`Streaming.PreparedVertices.SeamBucketsSameData` (a plane streamed and dug with the switch at 1 and at 0: every seam
+bucket's submitted vertices, indices and box the same by the renderer's recorded hashes,
+`FVoxelMeshRenderer::GetSubmittedSeamHashes`, and drawn).
+
+Measured on the T6 regions candidate (VoxelDemo's world with relief by region, the chord bench traced, the switch
+alternated over five rounds in one editor, the first discarded; the machine was shared and five of the ten runs were
+flagged busy): every bucket of a run at 1 was taken prepared (18,828 to 19,185 a run) and none converted, so the
+fallback's share was 0. The seam submit's own scopes on the game thread (`VoxelSeam_ProcessCompleted`,
+`VoxelSeam_FlushBuckets`, the merge's three, the conversion and the box), exclusive, over the slowest 5 % of frames:
+2.31 ms (1.35 to 3.34) at 0 and 0.79 ms (0.74 to 1.08) at 1, 1.40 ms less (0.53 to 2.58) paired by round; over all
+frames 0.34 ms less (0.20 to 0.92). The conversion and the box's pass are gone from the game thread (0.36 to 0.90 ms of
+the slow frames at 0); the merge's appends went from 0.52 to 0.16 ms. The frame's P95 moved by 1.4 ms in the median
+paired difference but its range (-4.2 to +14.6) spans zero, so no frame gain is claimed. What it costs: the slots keep
+each seam vertex's render vertex beside the mesher's arrays, 13.1 MB more on that window (35.3 to 48.4 MB in
+`AVoxelWorldActor::PrintDebugStats`' new "Seam slots" line, 490,789 vertices); UV1s, which no renderer reads, are
+about 3.9 MB of the 35 (8 bytes a vertex, computed, not counted). With the switch at 1, `voxel.Seam.MaxSubmitsPerTick`
+64 (the default) against 16 alternated the same way: the frame's P95 2.3 ms in the median paired difference, range -3.0
+to +10.3, so no difference is claimed; at 16 the seam scopes of the slow frames were 0.59 to 0.71 ms against 0.69 to
+1.67 at 64, `VoxelSeam_ProcessCompleted`'s own time being most of what is left (0.35 to 1.08 ms) with the proxy's
+creation (0.21 to 0.37).
+
 Tests: `Streaming.SeamRegistry.*` (ownership, coverage, dirty propagation, scheduling, the residency epoch, in-flight
 re-dirty), `Streaming.{Plane,Planet}.ClosedSurface` (a streamed world is closed at every boundary and LOD), the
 mesher suites' `SeamClosure.*`, `Streaming.Cubic.SeamPath`.
