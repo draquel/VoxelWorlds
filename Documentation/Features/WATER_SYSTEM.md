@@ -1118,7 +1118,8 @@ the brooks it did, to the bit.
 - **A footprint's edges (G390).** The survey also reads every reach's surface against what holds it at its footprint's
   edges: at each vertex the two points `HalfWidth` across the line (on a planet in the tangent plane) inside the window,
   the natural ground there (`FVoxelHydrologyGround::StandingHeightAt`: the world mode's height with the valleys' and the
-  ravines' carve, without the bed or any other conditioning line, cave or edit) and the other water there (the sea, or
+  ravines' carve, without the 3D relief (the hydrology reads the height, not the relief's top, D233), the bed or any
+  other conditioning line, cave or edit; on a block world the top of the column's topmost block) and the other water there (the sea, or
   another body whose footprint covers the point, read as the end rule reads it: `FVoxelRiverCourse::GetBodyLevelAt`),
   and `FVoxelHydrology::EdgeOverGround`: the surface less the higher of the two, never under 0. The points over the
   command's `edge=` (10 uu by default) are `edge_over=`, the most any point stands over `edge_worst=`, both after
@@ -1127,9 +1128,11 @@ the brooks it did, to the bit.
   spawn (2026-12-21, `RavineVersion` 2): 9 points over in the 2 km window (the worst 581.2 uu), all on steep stretches
   where a brook comes down a ravine's wall at an angle; 12 in 3 km and 203 in 8 km (21 steep). With the banks read at a
   wall (version 3, 2026-12-22): 1 in 2 km (steep), 179 in 8 km (1 steep) and 3,409 in 16 km (2 steep), the same
-  systems kept and refused (the steep ones are "What is left" above). VoxelDemo as it is: 7, 502 and 1549, none steep, the worst 158.2,
-  190.9 and 225.0 uu; the 20 worst of each window are valley river pieces near the coast whose surface stands over
-  the sea beside them.
+  systems kept and refused (the steep ones are "What is left" above). VoxelDemo's world before T6c's save: 7, 502 and 1549, none steep,
+  the worst 158.2, 190.9 and 225.0 uu; the 20 worst of each window are valley river pieces near the coast whose surface
+  stands over the sea beside them. VoxelDemo saved at T6c (the regions candidate, 2026-12-23; the record
+  `Documentation/CodeReview/Baselines/terrain_demo_2026-12-23/README.md`): 1 point over 10 uu in the 2 km window and
+  4 in the 3 km window, the worst 194.1 uu in both.
 - **The fingerprint** is the ravines' term (`RavineVersion` 3 since G390's banks on a wall and at the rim; 2 at T4c):
   the same ravine settings make other brooks.
 
