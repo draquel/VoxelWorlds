@@ -801,8 +801,8 @@ ceilings 1,350 uu under the ground were its roof, not an artefact (G34).
 
 ### The demo configuration
 
-`DemoCaveConfig` (`VoxelDemo`, and every review, planet, cubic and seam test configuration that references it) holds
-tunnels and caverns:
+`DemoCaveConfig` (`VoxelDemo`'s until the terrain variety plan's T6c, and every review, planet, cubic and seam test
+configuration that references it) holds tunnels and caverns:
 
 | Layer | Enabled | Threshold | Frequency | Depth (voxels) | Fade | Vertical scale |
 |-------|---------|-----------|-----------|----------------|------|----------------|
@@ -821,8 +821,10 @@ History: `WORLD_MODES_REVIEW_PLAN.md` §19.15.
 
 The terrain variety plan's T5d tuned a deeper configuration for the demo terrain at an underground depth of 200 m: a
 walkable way from a mouth to 150 m down, and no dark specks seen from the air that the demo's own caves do not make.
-It is not applied to `VoxelDemo` yet (the plan's T6); `Scripts/setup_demo_world.py` takes it as a control file's
-`caves.layers`. The values (depths in voxels of 0.75 m):
+Since the plan's T6c (D262) it is `VoxelDemo`'s: `VoxelDemoCaveConfig`, a copy of `DemoCaveConfig` that
+`Scripts/setup_demo_world.py` writes from its `VALUES` with these four layers, `bOverridesOnlyDeepen`, the cave mouths
+and the wall's own rock (material 2 from 10 voxels down), in a world at an underground depth of 200 m; the script also
+takes a control file's `caves.layers` for a candidate. The values (depths in voxels of 0.75 m):
 
 | Layer | Type | Threshold | Falloff | Frequency | Depth (voxels) | Fade | Vertical scale |
 |---|---|---|---|---|---|---|---|

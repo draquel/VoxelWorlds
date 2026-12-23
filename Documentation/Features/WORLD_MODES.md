@@ -1189,11 +1189,12 @@ writes them from a control file's `terrain_shape.relief3d`.
 
   On VoxelDemo's two candidates (the plan's section 9, T6a): the relief candidate has 4 cliffs of 30 m within 2 km and
   no walk at the default definition, one at `under=1`; the candidate with relief per region has a walk under cliff 5,
-  443 m from the spawn; today's VoxelDemo has no cliff of 30 m. Under the hold set (the plan's T6a route search) the
+  443 m from the spawn; VoxelDemo before the plan's T6c had no cliff of 30 m. Under the hold set (the plan's T6a route search) the
   regions candidate's 22 starts within 2 km at 30 m give no walk (12 of them with their feet under the sea); at
   `cliff=20` one, under cliff 70 (a drop of 20.97 m, 409 m from the spawn, walked there and back with no fall, the rock
   3 m over the pawn's head), which the plan's D256 takes as the cliff target there; within 4 km 27 walks at 30 m, all
-  3.7 to 4.0 km from the spawn.
+  3.7 to 4.0 km from the spawn. Since the plan's T6c (D262) the regions candidate is VoxelDemo's own world
+  (`VoxelDemoTerrainShapeConfig`), and `Scripts/qa/demo_targets.py` reads the same walk under cliff 70 there.
 
 ---
 
