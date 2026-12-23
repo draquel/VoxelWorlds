@@ -255,7 +255,8 @@ a traverse. Alternated in one editor, four counted rounds a side (the first of f
 0.0024 ms a frame against 0.119 to 0.139, 0.003 to 0.009 ms in the slowest 5 % against 0.35 to 0.46, the submits' water
 0.010 to 0.013 ms a frame against 0.129 to 0.151. The frame's P95 25.7 to 30.3 ms against 27.6 to 29.7 and P99 28.5 to
 35.6 against 33.3 to 34.0: the pairs' P95 differences (-0.6 to 2.7 ms) are larger than the scope's share of the slow
-frames and within the spread, so the frame shows no gain of its own beyond the scope's. `voxel.Water.TileMaskFromSummary 0`
+frames and within the spread, so the frame's differences are not attributed to the fix (neither a gain nor a loss of
+the frame is shown). `voxel.Water.TileMaskFromSummary 0`
 scans as before; with `voxel.Water.FaceSummaryVerify 1` each mask read from a summary is scanned too and compared (0 of
 1,475 on B, 0 of 260 on a dedicated server and 0 of 896 on its client differed), the counts in `voxel.Water.Stats`. The
 masks are the scan's (`Core.FaceSummary.WetColumns`: random voxels, uniform chunks, water at the top and bottom slices,
@@ -1075,8 +1076,11 @@ the brooks it did, to the bit.
   order (`FVoxelRiverCourse::ERavineBankRules`): `Mended` (the wall and the rim, above), `WallsOnly` (the wall mended,
   the rim leaving the ravine out as every other Open vertex does), and `Version2`, the rules of `RavineVersion` 2 (a
   Wall vertex's bank its own ground, its water the full width, the rim leaving the ravine out). A chain whose profile
-  cuts past the cap is made again with each later tier and kept with the first that passes (the levels handed down
-  the chains are the profile kept). A system a tier does not make on an attempt, for the cap or any other fault, is
+  cuts past the cap is made again with each later tier and kept with the first that passes. The level a chain hands
+  down is its first profile's, kept after that profile's own fall-back; a chain that ends at a join is made again to the
+  level of the reach it joins and may fall back only then, so its reach records the later tier while the level it
+  handed down came from the earlier tier's first profile (the reach below still starts at the lowest level that
+  arrives, and this reach is made to that level). A system a tier does not make on an attempt, for the cap or any other fault, is
   made again on that attempt, whole, from the next tier, every chain on a ravine starting there; the last is version
   2's. So every system version 2 kept is kept: on each attempt the system is made, or made as version 2 made it. A
   reach records the tier it was made with and its chain's zones (`FVoxelHydrologyReach::BankRules`, `::Zones`), a
@@ -1119,9 +1123,11 @@ the brooks it did, to the bit.
   and `FVoxelHydrology::EdgeOverGround`: the surface less the higher of the two, never under 0. The points over the
   command's `edge=` (10 uu by default) are `edge_over=`, the most any point stands over `edge_worst=`, both after
   `violations=` and in neither it nor the digest; the `.json` has `edge_over_steep` (those on a steep-marked stretch,
-  a sheet on a ravine's wall) and the 20 worst. On the T6 regions candidate about its spawn (2026-12-21): 9 points
-  over in the 2 km window (the worst 581.2 uu), all on steep stretches where a brook comes down a ravine's wall at an
-  angle; 12 in 3 km and 203 in 8 km (21 steep). VoxelDemo as it is: 7, 502 and 1549, none steep, the worst 158.2,
+  a sheet on a ravine's wall) and 20 points, the steep ones first, then the worst. On the T6 regions candidate about its
+  spawn (2026-12-21, `RavineVersion` 2): 9 points over in the 2 km window (the worst 581.2 uu), all on steep stretches
+  where a brook comes down a ravine's wall at an angle; 12 in 3 km and 203 in 8 km (21 steep). With the banks read at a
+  wall (version 3, 2026-12-22): 1 in 2 km (steep), 179 in 8 km (1 steep) and 3,409 in 16 km (2 steep), the same
+  systems kept and refused (the steep ones are "What is left" above). VoxelDemo as it is: 7, 502 and 1549, none steep, the worst 158.2,
   190.9 and 225.0 uu; the 20 worst of each window are valley river pieces near the coast whose surface stands over
   the sea beside them.
 - **The fingerprint** is the ravines' term (`RavineVersion` 3 since G390's banks on a wall and at the rim; 2 at T4c):
