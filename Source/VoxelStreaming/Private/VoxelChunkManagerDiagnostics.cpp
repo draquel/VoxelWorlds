@@ -87,6 +87,26 @@ FString UVoxelChunkManager::GetDebugStats() const
 		Stats += FString::Printf(TEXT("LOD transition holds: open %d (seams pending %d) | lifetime %lld, timeouts %lld, max %.0f ms | deferred buckets %d\n"),
 			SeamHolds.NumGroups(), SeamHolds.NumPendingSeams(), TotalSeamHoldGroups, TotalSeamHoldTimeouts, SeamHoldSecondsMaxLifetime * 1000.0,
 			SeamHolds.NumDeferredBuckets());
+		// The slots the manager keeps for every owner's next merge (F1: a prepared slot holds its render vertices beside
+		// the mesher's arrays, 28 bytes a vertex more)
+		int32 ValidSlots = 0, PreparedSlots = 0;
+		int64 SlotVertices = 0, SlotBytes = 0, RenderVertexBytes = 0;
+		for (const TPair<FIntVector, FSeamOwnerSlots>& Pair : SeamOwnerSlots)
+		{
+			for (const FChunkMeshData& Slot : Pair.Value.Slots)
+			{
+				SlotBytes += static_cast<int64>(Slot.GetMemoryUsage());
+				RenderVertexBytes += static_cast<int64>(Slot.RenderVertices.GetAllocatedSize());
+				if (Slot.IsValid())
+				{
+					++ValidSlots;
+					SlotVertices += Slot.Positions.Num();
+					PreparedSlots += Slot.HasRenderVertices() ? 1 : 0;
+				}
+			}
+		}
+		Stats += FString::Printf(TEXT("Seam slots: %d owners, %d valid slots (%d prepared), %lld vertices, %.2f MiB (render vertices %.2f MiB)\n"),
+			SeamOwnerSlots.Num(), ValidSlots, PreparedSlots, SlotVertices, SlotBytes / (1024.0 * 1024.0), RenderVertexBytes / (1024.0 * 1024.0));
 	}
 
 	// Async pipeline health (R23c): in-flight counts, worst dispatch->complete, watchdog re-queues.

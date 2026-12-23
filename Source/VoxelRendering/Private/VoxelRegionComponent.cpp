@@ -795,7 +795,8 @@ void UVoxelRegionComponent::UpdateSeamMeshFromCPUData(
 	TArray<uint32>&& Indices,
 	const FVector& OwnerWorldPosition,
 	bool bCrossfade,
-	const TSharedPtr<const FVoxelPrebuiltChunkMeshCards, ESPMode::ThreadSafe>& PrebuiltCards)
+	const TSharedPtr<const FVoxelPrebuiltChunkMeshCards, ESPMode::ThreadSafe>& PrebuiltCards,
+	const FBox* PreparedLocalBounds)
 {
 	check(IsInGameThread());
 	EnsureChunkPrimitiveMode();
@@ -843,11 +844,21 @@ void UVoxelRegionComponent::UpdateSeamMeshFromCPUData(
 
 	if (bUseChunkPrimitives)
 	{
-		// The bucket's own primitive (G116) at its owner chunk's origin; its box from the vertices (owner-local)
+		// The bucket's own primitive (G116) at its owner chunk's origin; its box from the vertices (owner-local): the one
+		// its seam workers made with them (F1), else a second pass over the converted vertices
 		FBox SeamBounds(ForceInit);
-		for (const FVoxelVertex& Vertex : Vertices)
+		if (PreparedLocalBounds)
 		{
-			SeamBounds += FVector(Vertex.Position);
+			SeamBounds = *PreparedLocalBounds;
+		}
+		else
+		{
+			// F1 step 0's scope: the pass the prepared box replaces
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Bounds);
+			for (const FVoxelVertex& Vertex : Vertices)
+			{
+				SeamBounds += FVector(Vertex.Position);
+			}
 		}
 		SubmitChunkPrimitive(FadeKey, MoveTemp(Vertices), MoveTemp(Indices), LODLevel, SeamBounds, OwnerWorldPosition, bFade, PrebuiltCards);
 		return;
@@ -1320,6 +1331,43 @@ bool UVoxelRegionComponent::GetChunkDrawInfo(const FIntVector& ChunkCoord, FVoxe
 		[Proxy, ChunkCoord, &Info](FRHICommandListImmediate& RHICmdList)
 		{
 			Proxy->GetChunkDrawInfo_RenderThread(ChunkCoord, Info);
+		}
+	);
+	FlushRenderingCommands();
+	OutInfo = Info;
+	return OutInfo.CurrentTriangles > 0;
+}
+
+bool UVoxelRegionComponent::GetSeamDrawInfo(const FIntVector& OwnerChunkCoord, FVoxelChunkDrawInfo& OutInfo) const
+{
+	check(IsInGameThread());
+
+	OutInfo = FVoxelChunkDrawInfo();
+	if (!bUseChunkPrimitives)
+	{
+		return false;
+	}
+	// The chunk manager submits an owner's merged bucket on slot 0 (UVoxelChunkManager::SubmitSeamOwnerBucket)
+	const FChunkPrimitive* Primitive = ChunkPrimitives.Find(FVoxelFadeScheduler::SeamKey(OwnerChunkCoord, 0));
+	const FVoxelChunkSceneProxy* ChunkProxy = Primitive ? Primitive->GetChunkProxy() : nullptr;
+	const FVoxelChunkNaniteSceneProxy* NaniteProxy = Primitive && Primitive->bNanite && Primitive->Proxy
+		? static_cast<const FVoxelChunkNaniteSceneProxy*>(Primitive->Proxy) : nullptr;
+	if (!ChunkProxy && !NaniteProxy)
+	{
+		return false;
+	}
+	FVoxelChunkDrawInfo Info;
+	ENQUEUE_RENDER_COMMAND(VoxelSeamPrimitiveDrawInfo)(
+		[ChunkProxy, NaniteProxy, &Info](FRHICommandListImmediate& RHICmdList)
+		{
+			if (ChunkProxy)
+			{
+				ChunkProxy->GetDrawInfo_RenderThread(Info);
+			}
+			else
+			{
+				NaniteProxy->GetDrawInfo_RenderThread(Info);
+			}
 		}
 	);
 	FlushRenderingCommands();

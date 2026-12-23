@@ -29,10 +29,14 @@
 //   zones the surface over the plain is not pulled down by the floor, the surface on the wall lies its margin under the
 //   wall's own ground, and the deepest cut is the margin and the depth; with no zones the same input cuts far deeper (the
 //   average across the wall); with every zone Open the profile is the one with no zones, array for array.
-// - Generation.RiverProfile.ZonedBanks: FVoxelRiverCourse::ReadBanks by zone beside a trench on a ravine: an Open vertex
-//   leaves the trench out, a Wall vertex's bank is its own ground, a Floor vertex reads as the first overload; with every
-//   zone Open and nothing on a ravine the result is the first overload's, element for element; with every sample on a
-//   ravine an Open vertex's bank is its own ground.
+// - Generation.RiverProfile.ZonedBanks: FVoxelRiverCourse::ReadBanks by zone beside a trench on a ravine, by G390's
+//   mended rules: an Open vertex two or more from a wall leaves the trench out, the Open vertex next to a Wall vertex (on
+//   either end of the wall's run) reads it, a Wall vertex's bank is the lowest ground over its core (a line across a
+//   wall's face takes the lower side's ground there), a Floor vertex reads as the first overload; by version 2's rules a
+//   Wall vertex's bank is its own ground and every Open vertex leaves the trench out; by the walls-only rules a Wall
+//   vertex reads as mended and every Open vertex, the rim's too, leaves the trench out; with every zone Open and nothing
+//   on a ravine the result is the first overload's, element for element, under any of the rules; with every sample on a ravine
+//   an Open vertex's bank is its own ground.
 // ---------------------------------------------------------------------------
 
 namespace VoxelRiverProfileTest
@@ -466,7 +470,7 @@ bool FVoxelRiverProfileZonedBanksTest::RunTest(const FString& Parameters)
 
 	// A line of 40 vertices along +X at Y 0; the plain falls away from the line (1000 less a fifth of the distance from it)
 	// but for a trench on a ravine 300 uu to its +Y side (Y 250 to 350), at 200. Vertices 0 to 14 Open, 15 to 19 on a
-	// wall, 20 to 39 on a floor. The banks are read from 100 uu out to 400, every 50.
+	// wall, 20 to 39 on a floor. The banks are read from 100 uu out to 400, every 50; a wall's core from 0 to 100, every 50.
 	constexpr int32 Count = 40;
 	TArray<FVector> Points;
 	TArray<double> Floors;
@@ -481,47 +485,100 @@ bool FVoxelRiverProfileZonedBanksTest::RunTest(const FString& Parameters)
 	const auto GroundAt = [&InTrench](const FVector& Place) { return InTrench(Place) ? 200.0 : 1000.0 - 0.2 * FMath::Abs(Place.Y); };
 	const auto NoBody = [](const FVector&, double) { return NaN; };
 	constexpr double BankWidth = 300.0, Voxel = 50.0, Margin = 37.5;
+	using ERules = FVoxelRiverCourse::ERavineBankRules;
 
 	TArray<double> First;
 	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, GroundAt, NoBody, First);
-	TArray<double> ByZone;
-	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, Zones, InTrench, GroundAt, NoBody, ByZone);
-	if (!TestEqual(TEXT("ZonedBanks: a bank per vertex"), ByZone.Num(), Count) || !TestEqual(TEXT("ZonedBanks: the first overload's, a bank per vertex"), First.Num(), Count))
+	TArray<double> Mended, WallsOnly, Version2;
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, Zones, InTrench, ERules::Mended, GroundAt, NoBody, Mended);
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, Zones, InTrench, ERules::WallsOnly, GroundAt, NoBody, WallsOnly);
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, Zones, InTrench, ERules::Version2, GroundAt, NoBody, Version2);
+	if (!TestEqual(TEXT("ZonedBanks: a bank per vertex"), Mended.Num(), Count) || !TestEqual(TEXT("ZonedBanks: version 2, a bank per vertex"), Version2.Num(), Count)
+		|| !TestEqual(TEXT("ZonedBanks: walls only, a bank per vertex"), WallsOnly.Num(), Count)
+		|| !TestEqual(TEXT("ZonedBanks: the first overload's, a bank per vertex"), First.Num(), Count))
 	{
 		return false;
 	}
 	TestTrue(TEXT("ZonedBanks: the first overload takes the trench for the bank (non-vacuous)"), FMath::IsNearlyEqual(First[5], 200.0, 1.0e-6));
-	int32 OpenOff = 0, WallOff = 0, FloorOff = 0;
+	// The plain's bank off the ravine: the lowest sample off the trench, 400 uu out (1000 - 80). A wall's core: the
+	// lowest ground from the line out to 100 uu (1000 - 20). The trench: 200.
+	constexpr double Plain = 1000.0 - 0.2 * 400.0, Core = 1000.0 - 0.2 * 100.0, Trench = 200.0;
+	int32 OpenOff = 0, RimOff = 0, WallOff = 0, FloorOff = 0, OldWallOff = 0, OldOpenOff = 0, WallsOnlyOff = 0;
 	for (int32 Index = 0; Index < Count; ++Index)
 	{
 		if (Zones[Index] == EZone::Open)
 		{
-			// The lowest sample off the ravine: 400 uu out, on either side.
-			OpenOff += FMath::IsNearlyEqual(ByZone[Index], 1000.0 - 0.2 * 400.0, 1.0e-6) ? 0 : 1;
+			// Vertex 14 lies next to the wall's first vertex: the rim
+			(Index == 14 ? RimOff : OpenOff) += FMath::IsNearlyEqual(Mended[Index], Index == 14 ? Trench : Plain, 1.0e-6) ? 0 : 1;
+			OldOpenOff += FMath::IsNearlyEqual(Version2[Index], Plain, 1.0e-6) ? 0 : 1;
+			// Walls only: every Open vertex, the rim's too, leaves the trench out
+			WallsOnlyOff += FMath::IsNearlyEqual(WallsOnly[Index], Plain, 1.0e-6) ? 0 : 1;
 		}
 		else if (Zones[Index] == EZone::Wall)
 		{
-			WallOff += FMath::IsNearlyEqual(ByZone[Index], GroundAt(Points[Index]), 1.0e-6) ? 0 : 1;
+			WallOff += FMath::IsNearlyEqual(Mended[Index], Core, 1.0e-6) ? 0 : 1;
+			OldWallOff += FMath::IsNearlyEqual(Version2[Index], GroundAt(Points[Index]), 1.0e-6) ? 0 : 1;
+			// Walls only: a Wall vertex as Mended
+			WallsOnlyOff += WallsOnly[Index] == Mended[Index] ? 0 : 1;
 		}
 		else
 		{
-			FloorOff += ByZone[Index] == First[Index] ? 0 : 1;
+			FloorOff += Mended[Index] == First[Index] && WallsOnly[Index] == First[Index] && Version2[Index] == First[Index] ? 0 : 1;
 		}
 	}
-	TestEqual(TEXT("ZonedBanks: at an Open vertex the trench on the ravine is left out: the bank is the plain's"), OpenOff, 0);
-	TestEqual(TEXT("ZonedBanks: at a Wall vertex the bank is the vertex's own ground"), WallOff, 0);
-	TestEqual(TEXT("ZonedBanks: at a Floor vertex the banks are read as the first overload reads them"), FloorOff, 0);
+	TestEqual(TEXT("ZonedBanks: at an Open vertex two or more from a wall the trench on the ravine is left out: the bank is the plain's"), OpenOff, 0);
+	TestEqual(TEXT("ZonedBanks: at the Open vertex next to a Wall vertex the trench is read (the rim, G390)"), RimOff, 0);
+	TestEqual(TEXT("ZonedBanks: at a Wall vertex the bank is the lowest ground over its core (G390)"), WallOff, 0);
+	TestEqual(TEXT("ZonedBanks: at a Floor vertex the banks are read as the first overload reads them, under any of the rules"), FloorOff, 0);
+	TestEqual(TEXT("ZonedBanks: walls only, a Wall vertex is read as mended and every Open vertex, the rim's too, leaves the trench out"), WallsOnlyOff, 0);
+	TestEqual(TEXT("ZonedBanks: version 2, at a Wall vertex the bank is its own ground"), OldWallOff, 0);
+	TestEqual(TEXT("ZonedBanks: version 2, at every Open vertex the trench is left out"), OldOpenOff, 0);
 
-	// Every zone Open and nothing on a ravine: the first overload's, element for element.
+	// The rim on both ends of a wall's run: Open 0 to 9, Wall 10 to 14, Open 15 to 39. Vertices 9 and 15 read the trench;
+	// 8 and 16, two from the wall, leave it out.
+	{
+		TArray<EZone> Between;
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			Between.Add(Index >= 10 && Index < 15 ? EZone::Wall : EZone::Open);
+		}
+		TArray<double> Banks;
+		FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, Between, InTrench, ERules::Mended, GroundAt, NoBody, Banks);
+		const bool bBoth = Banks.Num() == Count && FMath::IsNearlyEqual(Banks[9], Trench, 1.0e-6) && FMath::IsNearlyEqual(Banks[15], Trench, 1.0e-6)
+			&& FMath::IsNearlyEqual(Banks[8], Plain, 1.0e-6) && FMath::IsNearlyEqual(Banks[16], Plain, 1.0e-6);
+		TestTrue(TEXT("ZonedBanks: the Open vertex on either end of a wall's run reads the trench, the next one out leaves it out (G390)"), bBoth);
+	}
+
+	// A line across a wall's face (G390): every vertex Wall, the ground level on the -Y side and falling 2 uu a uu on the
+	// +Y side. Mended, the bank is the lower side's ground at the core's edge (100 uu out: 1000 - 200 = 800), not the
+	// vertex's own ground (1000), so the surface is held under the wall's face where the water lies. Version 2: 1000.
+	{
+		const auto FaceAt = [](const FVector& Place) { return Place.Y > 0.0 ? 1000.0 - 2.0 * Place.Y : 1000.0; };
+		TArray<EZone> AllWall;
+		AllWall.Init(EZone::Wall, Count);
+		TArray<double> Face, OldFace;
+		FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllWall, [](const FVector&) { return true; }, ERules::Mended, FaceAt, NoBody, Face);
+		FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllWall, [](const FVector&) { return true; }, ERules::Version2, FaceAt, NoBody, OldFace);
+		int32 NotLowerSide = Face.Num() == Count && OldFace.Num() == Count ? 0 : Count;
+		for (int32 Index = 0; Index < Face.Num() && Index < OldFace.Num(); ++Index)
+		{
+			NotLowerSide += FMath::IsNearlyEqual(Face[Index], 1000.0 - 2.0 * 100.0, 1.0e-6) && FMath::IsNearlyEqual(OldFace[Index], 1000.0, 1.0e-6) ? 0 : 1;
+		}
+		TestEqual(TEXT("ZonedBanks: at a Wall vertex whose one side falls away the bank is that side's ground at the core's edge (G390); version 2, its own ground"), NotLowerSide, 0);
+	}
+
+	// Every zone Open and nothing on a ravine: the first overload's, element for element, under any of the rules.
 	TArray<EZone> AllOpen;
 	AllOpen.Init(EZone::Open, Count);
-	TArray<double> Same;
-	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return false; }, GroundAt, NoBody, Same);
-	TestTrue(TEXT("ZonedBanks: every zone Open and nothing on a ravine: the first overload's, element for element"), Same == First);
+	TArray<double> Same, WallsSame, OldSame;
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return false; }, ERules::Mended, GroundAt, NoBody, Same);
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return false; }, ERules::WallsOnly, GroundAt, NoBody, WallsSame);
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return false; }, ERules::Version2, GroundAt, NoBody, OldSame);
+	TestTrue(TEXT("ZonedBanks: every zone Open and nothing on a ravine: the first overload's, element for element, under any of the rules"), Same == First && WallsSame == First && OldSame == First);
 
 	// Every zone Open and every sample on a ravine: each vertex's bank is its own ground.
 	TArray<double> AllOn;
-	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return true; }, GroundAt, NoBody, AllOn);
+	FVoxelRiverCourse::ReadBanks(Points, TConstArrayView<FVector>(), Floors, BankWidth, Voxel, Margin, AllOpen, [](const FVector&) { return true; }, ERules::Mended, GroundAt, NoBody, AllOn);
 	int32 NotOwn = AllOn.Num() == Count ? 0 : Count;
 	for (int32 Index = 0; Index < AllOn.Num(); ++Index)
 	{

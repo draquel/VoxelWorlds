@@ -7,6 +7,7 @@
 #include "VoxelConditioningLineShape.h"
 #include "VoxelCubeSphere.h"
 #include "VoxelHydrologyConfiguration.h"
+#include "VoxelRiverCourse.h"
 #include "VoxelSeaSurface.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelWaterLevels.h"
@@ -518,6 +519,19 @@ struct VOXELGENERATION_API FVoxelHydrologyReach
 
 	/** What ends it: a join into another reach of the system, a lake, the sea */
 	bool bEndsAtJoin = false;
+
+	/**
+	 * The rules its banks on a ravine were read by (G390): Mended unless a tier failed it, WallsOnly or Version2 where its
+	 * chain fell back (the bed past the cap) or its whole system was made from that tier. Unread off the ravines (Zones
+	 * empty).
+	 */
+	FVoxelRiverCourse::ERavineBankRules BankRules = FVoxelRiverCourse::ERavineBankRules::Mended;
+
+	/**
+	 * What each of its chain's vertices lies on (the profile's vertex indices: Profile.First on), as the banks were read
+	 * by; empty off the ravines
+	 */
+	TArray<FVoxelConditioningLineShape::ERiverProfileZone> Zones;
 };
 
 /**
@@ -547,6 +561,13 @@ struct VOXELGENERATION_API FVoxelHydrologySystem
 
 	/** How many times the system was made: again, with its corners spread wider, while a bed broke the bend bound */
 	int32 NumAttempts = 1;
+
+	/**
+	 * The bank rules its last attempt was made from (G390): Mended, or the tier it fell back to whole when the tiers before
+	 * did not make it on that attempt (Version2 is the system as the ravine network's version 2 made it). Every reach on a
+	 * ravine was read by this tier or a later one.
+	 */
+	FVoxelRiverCourse::ERavineBankRules BankRules = FVoxelRiverCourse::ERavineBankRules::Mended;
 
 	/**
 	 * How many stretches of its reaches lie on a ravine (D238): runs of two cells or more of a chain on one ravine's line,
@@ -776,6 +797,19 @@ struct VOXELGENERATION_API FVoxelHydrology
 
 	/** The steepest a bed's segment may be on a block world: a block a column along a diagonal, with the shape functions' margin */
 	static double GetBlockBedGrade();
+
+	/**
+	 * How far a river reach's surface stands over what holds it at one point of its footprint's edge (G390; the river
+	 * survey's edge count): the surface less the higher of the natural ground there and any other water there, never
+	 * under 0. A bank that holds the reach, or other water the edge lies in at or over the surface, gives 0. All three in
+	 * one frame: a line's heights (world Z; on a planet an altitude over the datum).
+	 * @param SurfaceLevel The reach's surface at the vertex the edge point is beside
+	 * @param GroundAtEdge The natural ground at the edge point
+	 * @param OtherWaterLevelAtEdge The level of the sea or of another body whose footprint covers the edge point there, or
+	 *        a very low number where none does
+	 * @return The surface's height over the ground and the other water (0 or more)
+	 */
+	static double EdgeOverGround(double SurfaceLevel, double GroundAtEdge, double OtherWaterLevelAtEdge);
 
 	// ---- Valley rivers (Documentation/VALLEYS_PLAN.md, section 6.4; D179) ----
 

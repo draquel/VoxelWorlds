@@ -60,7 +60,18 @@
 //   answer for one place). The steep mark (FVoxelWaterReach::IsSteepMarked, D238's fallback): a reach with a vertex of
 //   a run's stretch on a ravine's wall (more than 2 uu past its floor's half width, more than 2 uu within its outer half
 //   width) has it; a reach no vertex of which lies near a ravine's wall (FindRavineAt) and a valley river's reach do
-//   not (10 reaches or more of each of the first two kinds, else the check is vacuous).
+//   not (10 reaches or more of each of the first two kinds, else the check is vacuous). The footprint's edges on a wall
+//   (G390), by the chain's own zones (FVoxelHydrologyReach::Zones) on every reach of a system on a ravine made with a
+//   mended tier of bank rules (FVoxelHydrologyReach::BankRules not Version2): both footprint edges inside the window
+//   stand no more than 10 uu over the ground and any other water there (FVoxelHydrology::EdgeOverGround, the survey's
+//   construction) at a Wall vertex, and at a rim vertex (an Open vertex next to a Wall one) of the full Mended tier; no
+//   more than 112.5 uu at the midpoint of a segment whose ends are Wall or Floor (a voxel and a half: a chord between
+//   two wall vertices cuts a curved face, and the survey does not sample it); no more than 187.5 uu at the midpoint of
+//   the lip at the rim (a segment with an Open end) of the full Mended tier; 10 fully mended reaches with a Wall or rim
+//   vertex or more, else vacuous. The known residue, the vertices on a wall by place (FindRavineAt) their chain does not
+//   call Wall, stays under its ceilings (count and worst excess). G390's tiers: the reaches and the systems made with the
+//   walls-only banks and with version 2's stay under their ceilings (the measured counts), and every system refused
+//   with a ravine run is one version 2 refused (the seven WasRefusedByVersion2 names): no system version 2 kept is lost.
 // - Generation.Hydrology.Ravines.Regions: the window as one region, as four quarters and traced in reverse order gives
 //   the same systems, reaches and lakes.
 // - Generation.Hydrology.Ravines.Off: with ravines off no descent carries a ravine record and the systems are those of
@@ -425,6 +436,8 @@ bool FVoxelHydrologyRavinesStretchTest::RunTest(const FString& Parameters)
 namespace VoxelHydrologyRavineWorldTest
 {
 	using FShape = FVoxelConditioningLineShape;
+	using EZone = FShape::ERiverProfileZone;
+	using ERules = FVoxelRiverCourse::ERavineBankRules;
 
 	/** The made hills of the valley tests: ground falling 1 % toward the sea on both sides of X = 0 */
 	double Hills(double X, double Y)
@@ -441,6 +454,61 @@ namespace VoxelHydrologyRavineWorldTest
 	 * and overlapping ravines than a world made for them, each refusal printed with its cause
 	 */
 	constexpr int32 RefusalCeiling = 7;
+
+	/**
+	 * The footprint's edges on a wall (G390): over the ground at a Wall or rim vertex (10 uu, the survey's threshold), at
+	 * the midpoint of a Wall or Floor segment (a voxel and a half: a chord between two wall vertices cuts a curved face),
+	 * and at the midpoint of the lip at the rim (two and a half voxels: the chord from the open ground over the edge)
+	 */
+	constexpr double EdgeVertexBound = 10.0;
+	constexpr double EdgeMidBound = 112.5;
+	constexpr double EdgeLipBound = 187.5;
+
+	/**
+	 * G390's known residue, at the counts measured when it was made: the vertices on a ravine's wall by place
+	 * (FindRavineAt) that their chain's zones do not call Wall (the wall's foot), 20 on reaches of a mended tier, and the
+	 * worst edge over the ground there, 1342.5 uu
+	 */
+	constexpr int32 EdgeResidueCeiling = 20;
+	constexpr double EdgeResidueWorstCeiling = 1350.0;
+
+	/**
+	 * G390's tiers over the three seeds, at the counts measured when they were made: kept reaches made with the
+	 * walls-only banks and with version 2's (a chain's own fall-back or a whole system's): 33 and 7; kept systems made
+	 * whole from the walls-only banks and from version 2's: 8 and 0
+	 */
+	constexpr int32 WallsOnlyReachCeiling = 33;
+	constexpr int32 Version2ReachCeiling = 7;
+	constexpr int32 WallsOnlySystemCeiling = 8;
+	constexpr int32 Version2SystemCeiling = 0;
+
+	/** One class of the edges' checked points (G390): how many were read, how many over their bound, the worst excess */
+	struct FEdgeClass
+	{
+		int32 Points = 0;
+		int32 Over = 0;
+		double Worst = 0.0;
+	};
+
+	/**
+	 * Whether the ravine network's version 2 refused a system with a ravine run of the fixture (G390): the seven of the
+	 * test's run at version 2 (code before G390), by seed and mouth
+	 * @param Seed The fixture's seed
+	 * @param Mouth The system's mouth
+	 * @return Whether version 2 refused it
+	 */
+	bool WasRefusedByVersion2(int32 Seed, const FIntPoint& Mouth)
+	{
+		static const int32 Refused[][3] = { { 1, 676, -520 }, { 2, 412, -142 }, { 2, 477, 879 }, { 3, -566, 506 }, { 3, 105, -793 }, { 3, 474, -408 }, { 3, 77, 466 } };
+		for (const int32 (&Each)[3] : Refused)
+		{
+			if (Each[0] == Seed && Each[1] == Mouth.X && Each[2] == Mouth.Y)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 
 	/**
 	 * FVoxelHydrology::BuildSystem's construction, for the bounds on a run's entry and exit: its widest corner (in cells)
@@ -952,6 +1020,15 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 	// reaches between (printed, not asserted); valley rivers' reaches marked
 	int32 WallMarked = 0, WallUnmarked = 0, OffMarked = 0, OffUnmarked = 0, BetweenMarked = 0, BetweenUnmarked = 0, ValleyMarked = 0;
 	TMap<FString, int32> RefusalsByCause;
+	// The footprint's edges on a wall (G390), on reaches made with a mended tier, by the chain's zones: the fully mended
+	// reaches with a Wall or rim vertex; each class of points (Wall vertices, rim vertices, the midpoints of Wall or Floor
+	// segments, the lips' midpoints, those under WallsOnly, the residue's vertices on a wall by place only)
+	int32 EdgeReaches = 0, EdgeNotes = 0, EdgeResidueVertices = 0;
+	FEdgeClass EdgeWall, EdgeRim, EdgeMidRavine, EdgeMidLip, EdgeMidLipWallsOnly, EdgeResidue;
+	FString FirstEdge, ResidueWorstNote;
+	// G390's tiers on systems with a ravine run: kept reaches on a ravine by the tier they were made with, kept systems by
+	// the tier they were made from whole; refused systems with a ravine run version 2 did not refuse
+	int32 TierReaches[3] = { 0, 0, 0 }, TierSystems[3] = { 0, 0, 0 }, NewlyRefused = 0;
 	FString FirstFault;
 	const auto Fault = [&FirstFault](const FString& Text) { if (FirstFault.IsEmpty()) { FirstFault = Text; } };
 
@@ -1259,6 +1336,11 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 				++SeedRefused;
 				++SeedWithRun;
 				++RefusalsByCause.FindOrAdd(GetRefusalCause(System->Refused));
+				if (!WasRefusedByVersion2(Seed, System->Mouth))
+				{
+					++NewlyRefused;
+					Fault(FString::Printf(TEXT("seed %d: the system of mouth (%d, %d) is refused, which version 2 kept (G390)"), Seed, System->Mouth.X, System->Mouth.Y));
+				}
 				AddInfo(FString::Printf(TEXT("seed %d: the system of mouth (%d, %d) with %d run(s) on a ravine (%d unlined) is refused: %s"), Seed, System->Mouth.X, System->Mouth.Y,
 					System->NumRavineRuns, System->NumRavineRunsUnlined, *System->Refused));
 			}
@@ -1291,6 +1373,11 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 				SeedRuns += System->NumRavineRuns;
 				SeedUnlined += System->NumRavineRunsUnlined;
 				SeedRetried += System->NumAttempts > 1 ? 1 : 0;
+				++TierSystems[static_cast<int32>(System->BankRules)];
+				for (const FVoxelHydrologyReach& Reach : System->Reaches)
+				{
+					TierReaches[static_cast<int32>(Reach.BankRules)] += Reach.Zones.Num() > 0 ? 1 : 0;
+				}
 			}
 			for (const FVoxelHydrologyReach& Reach : System->Reaches)
 			{
@@ -1375,6 +1462,156 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 				{
 					continue;
 				}
+
+				// The footprint's edges on a wall (G390), on a reach made with a mended tier of rules: the survey's construction
+				// (voxel.Water.Hydrology.Survey's edge points), by the chain's own zones (FVoxelHydrologyReach::Zones, what the
+				// banks were read by). The water is level across the footprint; where the ground at an edge lies under it and
+				// no other water stands there, the sheet stands proud. Asserted: a Wall vertex (either mended tier), a rim
+				// vertex (an Open vertex next to a Wall one, the full Mended tier), the midpoint of a segment whose ends are
+				// Wall or Floor (either mended tier), and the midpoint of a segment with one Open end and the other Wall or
+				// Floor, the lip at the rim (the full Mended tier; counted, not asserted, under WallsOnly). Counted with a
+				// ceiling: vertices on a wall by place (FindRavineAt) that the chain's zones do not call Wall, the known residue.
+				if (Reach.Zones.Num() > 0 && Reach.BankRules != ERules::Version2)
+				{
+					const bool bFullMended = Reach.BankRules == ERules::Mended;
+					const int32 First = Reach.Profile.First;
+					const auto ChainZone = [&](int32 K) { return Reach.Zones.IsValidIndex(First + K) ? Reach.Zones[First + K] : EZone::Open; };
+					const auto ZoneLetter = [](EZone Zone) { return Zone == EZone::Wall ? TEXT('W') : Zone == EZone::Floor ? TEXT('F') : TEXT('O'); };
+					TArray<TCHAR> PlaceZone;
+					PlaceZone.Init(TEXT('O'), Vertices.Num());
+					for (int32 K = 0; K < Vertices.Num(); ++K)
+					{
+						FVoxelRavineAt At;
+						if (World.Valleys->FindRavineAt(Vertices[K].Position, At))
+						{
+							PlaceZone[K] = At.Place == EVoxelRavinePlace::Wall ? TEXT('W') : TEXT('F');
+						}
+					}
+					const auto IsRim = [&](int32 K)
+					{
+						return ChainZone(K) == EZone::Open && ((K > 0 && ChainZone(K - 1) == EZone::Wall) || (K + 1 < Vertices.Num() && ChainZone(K + 1) == EZone::Wall));
+					};
+					// The worst excess of both edges of a vertex or a midpoint inside the window, or a negative number where none is
+					const auto ReadEdges = [&](const FVector& Position, const FVector& Along, double Surface, double HalfWidth, int32& OutPoints, double& OutEdgeGround, FVector& OutPlace, double& OutSide)
+					{
+						double Worst = -TNumericLimits<double>::Max();
+						const FVector Right = FVector::CrossProduct(FVector::UpVector, FVector(Along.X, Along.Y, 0.0)).GetSafeNormal();
+						if (Right.IsNearlyZero())
+						{
+							return Worst;
+						}
+						for (const double Side : { 1.0, -1.0 })
+						{
+							const FVector Place = Position + Right * (Side * HalfWidth);
+							if (!Window().IsInside(FVector2D(Place)))
+							{
+								continue;
+							}
+							const double EdgeGround = World.Ground.HeightAt(Place);
+							const double Other = FVoxelRiverCourse::GetBodyLevelAt(Water, Place, EdgeGround);
+							const double Excess = FVoxelHydrology::EdgeOverGround(Surface, EdgeGround, FMath::IsNaN(Other) ? -1.0e30 : Other);
+							++OutPoints;
+							if (Excess > Worst)
+							{
+								Worst = Excess;
+								OutEdgeGround = EdgeGround;
+								OutPlace = Place;
+								OutSide = Side;
+							}
+						}
+						return Worst;
+					};
+					// One class of checked points: its points, those over the bound, the worst
+					const auto Check = [&](FEdgeClass& Class, double Bound, const TCHAR* What, int32 K, const FVector& Position, const FVector& Along, double Surface, double HalfWidth)
+					{
+						double EdgeGround = 0.0, Side = 0.0;
+						FVector Place = FVector::ZeroVector;
+						const double Excess = ReadEdges(Position, Along, Surface, HalfWidth, Class.Points, EdgeGround, Place, Side);
+						if (Excess == -TNumericLimits<double>::Max())
+						{
+							return;
+						}
+						if (&Class == &EdgeResidue && Excess > Class.Worst)
+						{
+							// The residue's worst, where it is: the vertices about it by the chain's zones and by place
+							FString Around;
+							for (int32 J = FMath::Max(K - 2, 0); J <= FMath::Min(K + 2, Vertices.Num() - 1); ++J)
+							{
+								Around += FString::Printf(TEXT(" %d:%c%c/%.0f/%.0f"), J, ZoneLetter(ChainZone(J)), PlaceZone[J], Vertices[J].HalfWidth, Vertices[J].SurfaceLevel);
+							}
+							ResidueWorstNote = FString::Printf(TEXT("seed %d: the residue's worst: the reach from cell (%d, %d) (%s) stands %.1f uu over the ground at its %s edge at vertex %d (%.0f, %.0f): surface %.1f, ground %.1f; about it (vertex:chain zone, zone by place/half width/surface)%s"),
+								Seed, Reach.StartCell.X, Reach.StartCell.Y, bFullMended ? TEXT("mended") : TEXT("walls only"), Excess, Side > 0.0 ? TEXT("right") : TEXT("left"), K, Place.X, Place.Y, Surface, EdgeGround, *Around);
+						}
+						Class.Worst = FMath::Max(Class.Worst, Excess);
+						if (Excess <= Bound)
+						{
+							return;
+						}
+						++Class.Over;
+						// The first ten points over their bounds, with the zones (the chain's, then by place), the half widths and
+						// the surfaces of the vertices about each
+						if (++EdgeNotes > 10)
+						{
+							return;
+						}
+						FString Around;
+						for (int32 J = FMath::Max(K - 2, 0); J <= FMath::Min(K + 3, Vertices.Num() - 1); ++J)
+						{
+							Around += FString::Printf(TEXT(" %d:%c%c/%.0f/%.0f"), J, ZoneLetter(ChainZone(J)), PlaceZone[J], Vertices[J].HalfWidth, Vertices[J].SurfaceLevel);
+						}
+						FirstEdge += FString::Printf(TEXT("%sseed %d: %s: the reach from cell (%d, %d) (%s) stands %.1f uu over the ground at its %s edge at %d (%.0f, %.0f): surface %.1f, ground %.1f; about it (vertex:chain zone, zone by place/half width/surface)%s"),
+							FirstEdge.IsEmpty() ? TEXT("") : TEXT("\n"), Seed, What, Reach.StartCell.X, Reach.StartCell.Y, bFullMended ? TEXT("mended") : TEXT("walls only"), Excess,
+							Side > 0.0 ? TEXT("right") : TEXT("left"), K, Place.X, Place.Y, Surface, EdgeGround, *Around);
+					};
+					bool bAny = false;
+					for (int32 K = 0; K < Vertices.Num(); ++K)
+					{
+						const FVoxelWaterReachVertex& Vertex = Vertices[K];
+						const FVector Along = Vertices[FMath::Min(K + 1, Vertices.Num() - 1)].Position - Vertices[FMath::Max(K - 1, 0)].Position;
+						if (ChainZone(K) == EZone::Wall)
+						{
+							bAny = true;
+							Check(EdgeWall, EdgeVertexBound, TEXT("a Wall vertex"), K, Vertex.Position, Along, Vertex.SurfaceLevel, Vertex.HalfWidth);
+						}
+						else if (bFullMended && IsRim(K))
+						{
+							bAny = true;
+							Check(EdgeRim, EdgeVertexBound, TEXT("a rim vertex"), K, Vertex.Position, Along, Vertex.SurfaceLevel, Vertex.HalfWidth);
+						}
+						else if (PlaceZone[K] == TEXT('W'))
+						{
+							++EdgeResidueVertices;
+							Check(EdgeResidue, TNumericLimits<double>::Max(), TEXT("a vertex on a wall by place"), K, Vertex.Position, Along, Vertex.SurfaceLevel, Vertex.HalfWidth);
+						}
+					}
+					for (int32 K = 0; K + 1 < Vertices.Num(); ++K)
+					{
+						const EZone ZoneA = ChainZone(K), ZoneB = ChainZone(K + 1);
+						const bool bARavine = ZoneA != EZone::Open, bBRavine = ZoneB != EZone::Open;
+						if (!bARavine && !bBRavine)
+						{
+							continue;
+						}
+						const FVoxelWaterReachVertex& A = Vertices[K];
+						const FVoxelWaterReachVertex& B = Vertices[K + 1];
+						const FVector Mid = 0.5 * (A.Position + B.Position);
+						const double Surface = 0.5 * (A.SurfaceLevel + B.SurfaceLevel), HalfWidth = 0.5 * (A.HalfWidth + B.HalfWidth);
+						if (bARavine && bBRavine)
+						{
+							Check(EdgeMidRavine, EdgeMidBound, TEXT("the midpoint of a Wall or Floor segment after vertex"), K, Mid, B.Position - A.Position, Surface, HalfWidth);
+						}
+						else if (bFullMended)
+						{
+							Check(EdgeMidLip, EdgeLipBound, TEXT("the midpoint of the lip after vertex"), K, Mid, B.Position - A.Position, Surface, HalfWidth);
+						}
+						else
+						{
+							Check(EdgeMidLipWallsOnly, TNumericLimits<double>::Max(), TEXT("the midpoint of the lip (walls only) after vertex"), K, Mid, B.Position - A.Position, Surface, HalfWidth);
+						}
+					}
+					EdgeReaches += bAny && bFullMended ? 1 : 0;
+				}
+
 				// The worst turn against the bound of a reach this wide
 				const double HalfWidth = Voxel * FMath::Min(static_cast<double>(World.Settings.MaxHalfWidthVoxels),
 					World.Settings.HalfWidthVoxels * (1.0 + World.Settings.HalfWidthGrowth * FMath::Log2(static_cast<double>(FMath::Max(Reach.Flow, 1)))));
@@ -1538,10 +1775,40 @@ bool FVoxelHydrologyRavineReachesTest::RunTest(const FString& Parameters)
 	AddInfo(FString::Printf(TEXT("cells with two ways on: %d in all (the region keeps a count per system, not which descents met there)"), Conflicts));
 	AddInfo(FString::Printf(TEXT("the steep mark: %d reaches with a run's vertex on a wall marked, %d not; %d near no wall marked, %d not; between: %d marked, %d not; %d valley rivers' reaches marked"),
 		WallMarked, WallUnmarked, OffMarked, OffUnmarked, BetweenMarked, BetweenUnmarked, ValleyMarked));
+	const auto ClassText = [](const FEdgeClass& Class, double Bound) { return FString::Printf(TEXT("%d points, %d over %.1f uu (the worst %.1f)"), Class.Points, Class.Over, Bound, Class.Worst); };
+	AddInfo(FString::Printf(TEXT("the footprint's edges on a wall (G390), by the chains' zones: %d fully mended reaches with a Wall or rim vertex; Wall vertices %s; rim vertices %s; Wall or Floor midpoints %s; the lips' midpoints %s; under walls only, the lips' midpoints (not asserted) %d points, the worst %.1f; the residue: %d vertices on a wall by place the chain does not call Wall, %d points, the worst %.1f (ceilings %d and %.1f)"),
+		EdgeReaches, *ClassText(EdgeWall, EdgeVertexBound), *ClassText(EdgeRim, EdgeVertexBound), *ClassText(EdgeMidRavine, EdgeMidBound), *ClassText(EdgeMidLip, EdgeLipBound),
+		EdgeMidLipWallsOnly.Points, EdgeMidLipWallsOnly.Worst, EdgeResidueVertices, EdgeResidue.Points, EdgeResidue.Worst, EdgeResidueCeiling, EdgeResidueWorstCeiling));
+	if (!FirstEdge.IsEmpty())
+	{
+		AddInfo(FirstEdge);
+	}
+	if (!ResidueWorstNote.IsEmpty())
+	{
+		AddInfo(ResidueWorstNote);
+	}
+	AddInfo(FString::Printf(TEXT("G390's tiers: kept reaches on a ravine %d mended, %d walls only (the ceiling %d), %d version 2's (the ceiling %d); kept systems made whole from %d mended, %d walls only (the ceiling %d), %d version 2's (the ceiling %d); %d refused systems version 2 kept"),
+		TierReaches[0], TierReaches[1], WallsOnlyReachCeiling, TierReaches[2], Version2ReachCeiling, TierSystems[0], TierSystems[1], WallsOnlySystemCeiling, TierSystems[2], Version2SystemCeiling, NewlyRefused));
 	if (!FirstFault.IsEmpty())
 	{
 		AddInfo(FirstFault);
 	}
+	TestTrue(TEXT("10 fully mended reaches or more with a Wall or rim vertex (else the edges' check is vacuous)"), EdgeReaches >= 10);
+	// The rim rule's only streamed coverage is in the two classes below: a floor on their points, so an over count of 0
+	// cannot pass with nothing checked (1,655 and 1,658 points when the floors were set)
+	TestTrue(TEXT("10 rim vertices or more checked (else the rim's check is vacuous)"), EdgeRim.Points >= 10);
+	TestTrue(TEXT("10 midpoints of the lip at the rim or more checked (else the lip's check is vacuous)"), EdgeMidLip.Points >= 10);
+	TestEqual(TEXT("no footprint edge at a Wall vertex of a mended tier stands more than 10 uu over the ground and other water there (G390)"), EdgeWall.Over, 0);
+	TestEqual(TEXT("no footprint edge at a rim vertex of the mended tier stands more than 10 uu over the ground and other water there (G390)"), EdgeRim.Over, 0);
+	TestEqual(TEXT("no footprint edge at the midpoint of a Wall or Floor segment stands more than 112.5 uu over the ground and other water there (G390)"), EdgeMidRavine.Over, 0);
+	TestEqual(TEXT("no footprint edge at the midpoint of the lip at the rim stands more than 187.5 uu over the ground and other water there (G390)"), EdgeMidLip.Over, 0);
+	TestTrue(*FString::Printf(TEXT("at most %d vertices on a wall by place that their chain does not call Wall (G390's residue)"), EdgeResidueCeiling), EdgeResidueVertices <= EdgeResidueCeiling);
+	TestTrue(*FString::Printf(TEXT("the residue's worst edge stands at most %.1f uu over the ground (G390)"), EdgeResidueWorstCeiling), EdgeResidue.Worst <= EdgeResidueWorstCeiling);
+	TestTrue(*FString::Printf(TEXT("at most %d kept reaches made with the walls-only banks (G390's tiers)"), WallsOnlyReachCeiling), TierReaches[1] <= WallsOnlyReachCeiling);
+	TestTrue(*FString::Printf(TEXT("at most %d kept reaches made with version 2's banks (G390's tiers)"), Version2ReachCeiling), TierReaches[2] <= Version2ReachCeiling);
+	TestTrue(*FString::Printf(TEXT("at most %d kept systems made whole from the walls-only banks (G390's tiers)"), WallsOnlySystemCeiling), TierSystems[1] <= WallsOnlySystemCeiling);
+	TestTrue(*FString::Printf(TEXT("at most %d kept systems made whole from version 2's banks (G390's tiers)"), Version2SystemCeiling), TierSystems[2] <= Version2SystemCeiling);
+	TestEqual(TEXT("every system refused with a ravine run is one version 2 refused: none version 2 kept is lost (G390)"), NewlyRefused, 0);
 	TestTrue(TEXT("10 systems with a ravine run or more over the three seeds (else the test is vacuous)"), WithRun >= 10);
 	TestTrue(TEXT("10 lined runs or more checked on the centre line (else the test is vacuous)"), RunsChecked >= 10);
 	TestTrue(TEXT("10 ranges on the line or more checked (else the test is vacuous)"), RangesChecked >= 10);

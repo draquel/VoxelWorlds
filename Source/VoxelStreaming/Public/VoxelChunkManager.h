@@ -1885,6 +1885,16 @@ public:
 		int64 CensusDryUnderFaces = 0;
 		int64 CensusWaterFaces = 0;
 		int64 CensusBothFaces = 0;
+		/**
+		 * The water tile's column masks at a mesh submit or a second pull, of a chunk not wholly above its tile's level (F3):
+		 * read from the face summary (voxel.Water.TileMaskFromSummary 1, built with it on a worker), and scanned from the
+		 * voxels on the game thread (the cvar 0, a chunk with edits, a summary without the mask or none).
+		 */
+		int64 TileMasksFromSummary = 0;
+		int64 TileMasksScanned = 0;
+		/** voxel.Water.FaceSummaryVerify: masks from the summary also scanned and compared, and how many differed. */
+		int64 TileMasksVerified = 0;
+		int64 TileMaskVerifyMismatches = 0;
 	};
 
 	/** @return The water pull's face scans since Initialize (see FWaterPullStats) */
@@ -3611,8 +3621,28 @@ private:
 	 *
 	 * @param ChunkCoord The chunk
 	 * @param State Its state, its voxels just stored
+	 * @param bWithWetColumns Also build the water tile's column mask with it (F3: WantsWetColumns)
 	 */
-	void LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State);
+	void LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State, bool bWithWetColumns = false);
+
+	/**
+	 * Whether a chunk lies wholly above its water tile's level (UpdateWaterTileContribution's skip: no water tile column
+	 * of it can be wet). World Z, as generation floods (G19).
+	 *
+	 * @param ChunkCoord The chunk
+	 * @return True when the chunk's bottom is over the level (false without a configuration)
+	 */
+	bool IsChunkAboveWaterTileLevel(const FIntVector& ChunkCoord) const;
+
+	/**
+	 * Whether a chunk's face summary should hold its water tile's column mask (F3): voxel.Water.TileMaskFromSummary on, the
+	 * world draws water tiles, and the chunk is not wholly above its tile's level. Read on the game thread when a
+	 * generation or a summary build launches, and handed to the worker by value.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @return True when the worker should build the mask
+	 */
+	bool WantsWetColumns(const FIntVector& ChunkCoord) const;
 
 	/** Install the summaries the workers built, each only on the array it was built from (G307). */
 	void ProcessCompletedFaceSummaries();

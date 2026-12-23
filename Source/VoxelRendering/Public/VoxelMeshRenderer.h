@@ -17,7 +17,9 @@ struct FVoxelPrebuiltChunkMeshCards;
 
 /**
  * The chunk meshes FVoxelMeshRenderer took with the vertices their mesh worker prepared and the ones it converted at the
- * submit (G294: the streaming tests' and the A/B's evidence of the path a submit took). Totals since the process started.
+ * submit (G294), and the same for the seam buckets (F1: the slots' vertices prepared on their seam workers and
+ * concatenated by the bucket's merge): the streaming tests' and the A/B's evidence of the path a submit took. Totals
+ * since the process started, every renderer together.
  */
 struct VOXELRENDERING_API FVoxelSubmitCounters
 {
@@ -27,10 +29,23 @@ struct VOXELRENDERING_API FVoxelSubmitCounters
 		int64 PreparedTaken = 0;
 		/** Chunk meshes converted at the submit */
 		int64 Converted = 0;
+		/** Seam buckets submitted with their slots' prepared vertices and box (voxel.Seam.PrepareRenderVertices) */
+		int64 SeamPreparedTaken = 0;
+		/** Seam buckets converted at the submit (the cvar 0, a dedicated server, or slots not prepared alike) */
+		int64 SeamConverted = 0;
 	};
 
 	/** @return The totals (any thread) */
 	static FCounts Get();
+};
+
+/** What one submit handed a region, as the tests' record keeps it (FVoxelMeshRenderer::SetRecordSubmittedVertexHashes) */
+struct FVoxelSubmittedRenderRecord
+{
+	/** A hash of the vertices, the indices and the six doubles of the box */
+	uint64 Hash = 0;
+	/** The indices handed over, three a triangle: what the region's primitive must then draw */
+	int32 IndexCount = 0;
 };
 
 /**
@@ -48,7 +63,8 @@ struct VOXELRENDERING_API FVoxelSubmitCounters
  *   voxel.Render.RegionChunks^3 chunks, located at the region's origin, so vertices are stored in float relative to it
  *   and keep their precision at any distance from the world origin (FVoxelRenderRegions). Chunks, seams (by their
  *   owner) and water tiles go to their region's component; settings go to every component and are replayed on a new
- *   one; a region's component is retired once it holds nothing. Heightmap worlds keep one component at the origin.
+ *   one; a region's component is retired once it holds nothing. Every world mode splits so (WM-MP5); a world's
+ *   RenderRegionChunks 0 keeps one component at the origin.
  *
  * Thread Safety: All public methods must be called from game thread
  *
@@ -149,13 +165,14 @@ public:
 	// ==================== Custom VF Specific ====================
 
 	/**
-	 * Get the world component used for rendering: the only one on a heightmap world; on a planet the primary one (region
-	 * (0, 0, 0), kept for the renderer's lifetime; the others come and go with their regions, GetRegionComponents).
+	 * Get the primary world component: region (0, 0, 0)'s, kept for the renderer's lifetime; the other regions' come and go
+	 * with what they hold (GetRegionComponents). Every world mode splits into regions (WM-MP5) unless the world's
+	 * RenderRegionChunks (voxel.Render.RegionChunks) is 0, which keeps this one component alone.
 	 * May return nullptr if not initialized.
 	 */
 	UVoxelRegionComponent* GetOriginRegionComponent() const { return OriginRegionComponent; }
 
-	/** The render regions this renderer splits the world into (one at the origin on heightmap worlds). */
+	/** The render regions this renderer splits the world into (one at the origin only with RenderRegionChunks 0). */
 	const FVoxelRenderRegions& GetRenderRegions() const { return Regions; }
 
 	/**
@@ -166,15 +183,26 @@ public:
 	void GetRegionComponents(TArray<TPair<FIntVector, UVoxelRegionComponent*>>& OutComponents) const;
 
 	/**
-	 * Record, per chunk, a hash of what each submit hands its region (the vertices, the indices and the bounds), for tests
-	 * that compare two ways of making a mesh's render data (G294: voxel.Mesh.PrepareRenderVertices). Off by default.
+	 * Record, per chunk, a hash of what each submit hands its region (the vertices, the indices and the bounds) and its index
+	 * count, for tests that compare two ways of making a mesh's render data (G294: voxel.Mesh.PrepareRenderVertices) and
+	 * check that the region's primitive draws what was submitted. Off by default.
 	 *
 	 * @param bRecord Record from now on (true) or stop and forget (false)
 	 */
 	void SetRecordSubmittedVertexHashes(bool bRecord);
 
-	/** @return The recorded hashes, per chunk with a mesh (SetRecordSubmittedVertexHashes) */
-	const TMap<FIntVector, uint64>& GetSubmittedVertexHashes() const { return SubmittedVertexHashes; }
+	/** @return The recorded hashes and index counts, per chunk with a mesh (SetRecordSubmittedVertexHashes) */
+	const TMap<FIntVector, FVoxelSubmittedRenderRecord>& GetSubmittedVertexHashes() const { return SubmittedVertexHashes; }
+
+	/**
+	 * The seam buckets' record beside the chunks' (SetRecordSubmittedVertexHashes): per owner chunk, a hash of the
+	 * vertices, the indices and the box its last bucket submit handed its region, the box as the region takes it (the
+	 * slots' prepared box, else the region's own pass over the vertices), and its index count. A bucket removed takes its
+	 * owner's entry.
+	 *
+	 * @return The recorded hashes and index counts, per seam owner with a bucket
+	 */
+	const TMap<FIntVector, FVoxelSubmittedRenderRecord>& GetSubmittedSeamHashes() const { return SubmittedSeamHashes; }
 
 private:
 	// ==================== Internal Helpers ====================
@@ -280,7 +308,10 @@ private:
 
 	/** Tests' record of what each chunk's last submit handed its region (SetRecordSubmittedVertexHashes) */
 	bool bRecordSubmittedVertexHashes = false;
-	TMap<FIntVector, uint64> SubmittedVertexHashes;
+	TMap<FIntVector, FVoxelSubmittedRenderRecord> SubmittedVertexHashes;
+
+	/** The seam buckets' record by owner chunk (GetSubmittedSeamHashes), kept with the chunks' */
+	TMap<FIntVector, FVoxelSubmittedRenderRecord> SubmittedSeamHashes;
 
 	/** Total statistics */
 	int64 TotalVertexCount = 0;

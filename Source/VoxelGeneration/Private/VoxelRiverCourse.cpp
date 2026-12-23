@@ -48,37 +48,51 @@ namespace VoxelRiverCoursePrivate
 	 * operations in their order: every vertex read on both sides, no sample left out.
 	 * @param Zones Each vertex's zone, or null for the unzoned read
 	 * @param OnRavine Whether a place lies on a ravine, or null for the unzoned read (given with Zones)
+	 * @param Rules Which rules a zoned read takes at a wall and at the rim (unread unzoned)
 	 */
 	static void ReadBanks(TConstArrayView<FVector> Points, TConstArrayView<FVector> Ups, TConstArrayView<double> Floors, double BankWidth, double VoxelSize,
-		double BankMargin, const TConstArrayView<EZone>* Zones, const TFunctionRef<bool(const FVector& Place)>* OnRavine,
+		double BankMargin, const TConstArrayView<EZone>* Zones, const TFunctionRef<bool(const FVector& Place)>* OnRavine, FVoxelRiverCourse::ERavineBankRules Rules,
 		TFunctionRef<double(const FVector& Place)> Ground, TFunctionRef<double(const FVector& Place, double GroundHeight)> BodyLevel,
 		TArray<double>& OutBankGround)
 	{
 		const bool bZoned = Zones && OnRavine;
+		const bool bMended = Rules != FVoxelRiverCourse::ERavineBankRules::Version2;
+		const bool bMendedRim = Rules == FVoxelRiverCourse::ERavineBankRules::Mended;
 		const int32 Num = Points.Num();
 		const bool bPlanet = Ups.Num() >= Num && Num > 0;
 		OutBankGround.Reset(Num);
 		const int32 Steps = FMath::Max(1, FMath::CeilToInt32(BankWidth / FMath::Max(VoxelSize, 1.0)));
+		const auto ZoneOf = [&](int32 Index) { return bZoned && Zones->IsValidIndex(Index) ? (*Zones)[Index] : EZone::Open; };
 		for (int32 Index = 0; Index < Num; ++Index)
 		{
-			const EZone Zone = bZoned && Zones->IsValidIndex(Index) ? (*Zones)[Index] : EZone::Open;
+			const EZone Zone = ZoneOf(Index);
 			const FVector Up = bPlanet ? Ups[Index] : FVector::UpVector;
 			const auto OwnGround = [&]() { return Ground(bPlanet ? Points[Index].GetSafeNormal(UE_DOUBLE_SMALL_NUMBER, Up) : Points[Index]); };
-			if (Zone == EZone::Wall)
+			if (Zone == EZone::Wall && !bMended)
 			{
-				// On a wall no bank is read: across a line that does not run straight down the wall one bank is the wall further down.
+				// Version 2: on a wall no bank is read, the vertex's own ground is its bank.
 				OutBankGround.Add(OwnGround());
 				continue;
 			}
+			// Mended, on a wall: the banks are the ground across the core, where the water lies there. A line that does
+			// not run on the wall's fall line crosses the face, so one side is the wall further down, and the surface is
+			// held under that lower side's ground rather than standing proud of the rock at the water's edge (G390).
+			const bool bWallCore = Zone == EZone::Wall;
+			// Mended, the rim: the Open vertex directly next to a Wall vertex reads the samples on the ravine, as the
+			// vertex where the line goes over the edge (G390). Every other Open vertex leaves them out (D238), and under
+			// WallsOnly the rim's too.
+			const bool bRim = bMendedRim && Zone == EZone::Open && (ZoneOf(Index - 1) == EZone::Wall || ZoneOf(Index + 1) == EZone::Wall);
 			// The way across the river here, along the surface.
 			FVector AlongLine = Points[FMath::Min(Index + 1, Num - 1)] - Points[FMath::Max(Index - 1, 0)];
 			AlongLine -= Up * FVector::DotProduct(AlongLine, Up);
 			const FVector Across = FVector::CrossProduct(Up, AlongLine.GetSafeNormal(UE_DOUBLE_SMALL_NUMBER, FVector::ForwardVector));
 			const double Floor = Floors.IsValidIndex(Index) ? Floors[Index] : 0.0;
+			const int32 CoreSteps = FMath::Max(1, FMath::CeilToInt32(Floor / FMath::Max(VoxelSize, 1.0)));
+			const int32 NumSteps = bWallCore ? CoreSteps : Steps;
 			double Lowest = TNumericLimits<double>::Max();
-			for (int32 Step = 0; Step <= Steps; ++Step)
+			for (int32 Step = 0; Step <= NumSteps; ++Step)
 			{
-				const double Distance = Floor + BankWidth * Step / Steps;
+				const double Distance = bWallCore ? Floor * Step / CoreSteps : Floor + BankWidth * Step / Steps;
 				for (const double Side : { -1.0, 1.0 })
 				{
 					FVector Place = Points[Index] + Across * (Side * Distance);
@@ -86,7 +100,7 @@ namespace VoxelRiverCoursePrivate
 					{
 						Place = Place.GetSafeNormal(UE_DOUBLE_SMALL_NUMBER, Up);
 					}
-					if (bZoned && Zone == EZone::Open && (*OnRavine)(Place))
+					if (bZoned && Zone == EZone::Open && !bRim && (*OnRavine)(Place))
 					{
 						// Off a ravine the ground inside one (its wall, its floor) is not this reach's bank.
 						continue;
@@ -110,13 +124,13 @@ void FVoxelRiverCourse::ReadBanks(TConstArrayView<FVector> Points, TConstArrayVi
 	double BankMargin, TFunctionRef<double(const FVector& Place)> Ground, TFunctionRef<double(const FVector& Place, double GroundHeight)> BodyLevel,
 	TArray<double>& OutBankGround)
 {
-	VoxelRiverCoursePrivate::ReadBanks(Points, Ups, Floors, BankWidth, VoxelSize, BankMargin, nullptr, nullptr, Ground, BodyLevel, OutBankGround);
+	VoxelRiverCoursePrivate::ReadBanks(Points, Ups, Floors, BankWidth, VoxelSize, BankMargin, nullptr, nullptr, FVoxelRiverCourse::ERavineBankRules::Mended, Ground, BodyLevel, OutBankGround);
 }
 
 void FVoxelRiverCourse::ReadBanks(TConstArrayView<FVector> Points, TConstArrayView<FVector> Ups, TConstArrayView<double> Floors, double BankWidth, double VoxelSize,
 	double BankMargin, TConstArrayView<FVoxelConditioningLineShape::ERiverProfileZone> Zones, TFunctionRef<bool(const FVector& Place)> OnRavine,
-	TFunctionRef<double(const FVector& Place)> Ground, TFunctionRef<double(const FVector& Place, double GroundHeight)> BodyLevel,
+	ERavineBankRules Rules, TFunctionRef<double(const FVector& Place)> Ground, TFunctionRef<double(const FVector& Place, double GroundHeight)> BodyLevel,
 	TArray<double>& OutBankGround)
 {
-	VoxelRiverCoursePrivate::ReadBanks(Points, Ups, Floors, BankWidth, VoxelSize, BankMargin, &Zones, &OnRavine, Ground, BodyLevel, OutBankGround);
+	VoxelRiverCoursePrivate::ReadBanks(Points, Ups, Floors, BankWidth, VoxelSize, BankMargin, &Zones, &OnRavine, Rules, Ground, BodyLevel, OutBankGround);
 }
