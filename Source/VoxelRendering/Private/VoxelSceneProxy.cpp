@@ -6,6 +6,7 @@
 #include "VoxelLocalVertexFactory.h"
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Materials/MaterialRenderProxy.h"  // For FColoredMaterialRenderProxy
 #include "Engine/Engine.h"
 #include "SceneManagement.h"
@@ -2509,6 +2510,10 @@ uint64 InitVoxelRayTracingGeometry(FRHICommandListBase& RHICmdList, const FVoxel
 	FRayTracingGeometryInitializer Initializer;
 	Initializer.DebugName = FName(DebugName);
 	Initializer.IndexBuffer = RenderData.IndexBufferRHI;
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	// 5.9 wants the stride stated (it ensures and falls back to the buffer's own when it is not)
+	Initializer.IndexBufferStride = RenderData.IndexBufferRHI.IsValid() ? RenderData.IndexBufferRHI->GetStride() : 0;
+#endif
 	Initializer.TotalPrimitiveCount = RenderData.IndexCount / 3;
 	Initializer.GeometryType = RTGT_Triangles;
 	Initializer.bFastBuild = true;

@@ -9,7 +9,7 @@ authoring guide. For internals see [ARCHITECTURE.md](../ARCHITECTURE.md) and the
 
 ## Prerequisites
 
-- **Unreal Engine 5.8**
+- **Unreal Engine 5.9**
 - Visual Studio 2022 or JetBrains Rider (C++ toolchain)
 - The plugin enabled in your `.uproject` (`"Name": "VoxelWorlds", "Enabled": true`), with the PCG and
   ProceduralMeshComponent plugins it lists
@@ -19,7 +19,7 @@ authoring guide. For internals see [ARCHITECTURE.md](../ARCHITECTURE.md) and the
 1. Right-click the `.uproject` → **Generate Visual Studio project files** (or use Rider's UE support).
 2. Build the editor target (Rider/VS: build the `Editor` configuration), or from a shell:
    ```
-   <UE_5.8>/Engine/Build/BatchFiles/Build.bat <Project>Editor Win64 Development -project="<path>/<Project>.uproject"
+   <UE_5.9>/Engine/Build/BatchFiles/Build.bat <Project>Editor Win64 Development -project="<path>/<Project>.uproject"
    ```
 3. Open the project in the editor.
 
@@ -72,7 +72,7 @@ meshers and their seam suites, streaming, scatter, water, the far field, GPU/CPU
 editor's **Session Frontend → Automation** tab (filter on `VoxelWorlds`), or headless:
 
 ```
-<UE_5.8>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe <Project>.uproject ^
+<UE_5.9>/Engine/Binaries/Win64/UnrealEditor-Cmd.exe <Project>.uproject ^
   -ExecCmds="Automation RunTests VoxelWorlds; Quit" -unattended -nullrhi
 ```
 

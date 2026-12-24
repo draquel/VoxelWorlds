@@ -17,6 +17,7 @@
 #include "LocalVertexFactory.h"
 #include "RenderUtils.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/EngineVersionComparison.h"
 #include "RayTracingInstance.h"
 
 namespace VoxelFarFieldPatchPrivate
@@ -107,6 +108,10 @@ public:
 					FRayTracingGeometryInitializer Initializer;
 					Initializer.DebugName = DebugName;
 					Initializer.IndexBuffer = Section->IndexBuffer.IndexBufferRHI;
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+					// 5.9 wants the stride stated (it ensures and falls back to the buffer's own when it is not)
+					Initializer.IndexBufferStride = sizeof(uint32);
+#endif
 					Initializer.TotalPrimitiveCount = Section->IndexBuffer.Indices.Num() / 3;
 					Initializer.GeometryType = RTGT_Triangles;
 					Initializer.bFastBuild = true;
