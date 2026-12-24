@@ -4,8 +4,10 @@
 #include "VoxelCore.h"
 #include "VoxelMaterialRegistry.h"
 #include "VoxelBiomeConfiguration.h"
+#include "VoxelCaveConfiguration.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelTreeTypes.h"
+#include "VoxelValleyConfiguration.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/CommandLine.h"
@@ -258,6 +260,31 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 				TEXT("planet terrain reaches %.0f uu below WorldRadius (PlanetHeightScale / 2 x %.2f - BaseHeight %.0f - continentalness offset down to %.0f) but PlanetMaxTerrainDepth is %.0f: valleys below the shell are cut off"),
 				Deepest, MaxScaleMult, BaseHeight, MinOffset, PlanetMaxTerrainDepth));
 		}
+		// The erosion field and the noise shape reshape heightmap worlds only (D225, D234): a planet's surface reads
+		// neither, so one warning names what is on
+		if (BiomeConfiguration && (BiomeConfiguration->bEnableErosion || BiomeConfiguration->bEnableNoiseShape))
+		{
+			TArray<FString> Ignored;
+			if (BiomeConfiguration->bEnableErosion)
+			{
+				Ignored.Add(TEXT("the erosion field (bEnableErosion)"));
+			}
+			if (BiomeConfiguration->bEnableNoiseShape)
+			{
+				Ignored.Add(TEXT("the noise shape (bEnableNoiseShape)"));
+			}
+			Warnings.Add(FString::Printf(
+				TEXT("the biome configuration %s turns on %s, but a planet ignores %s: the terrain generates without %s"),
+				*BiomeConfiguration->GetName(), *FString::Join(Ignored, TEXT(" and ")),
+				Ignored.Num() > 1 ? TEXT("them") : TEXT("it"), Ignored.Num() > 1 ? TEXT("them") : TEXT("it")));
+		}
+		// Ravines cut the heightmap worlds' valley network only (D237): a planet's valleys are carved without them
+		if (ValleyConfiguration && ValleyConfiguration->Settings.bEnableRavines)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the valley configuration %s turns on ravines, but a planet ignores ravines: the terrain generates without them"),
+				*ValleyConfiguration->GetName()));
+		}
 	}
 
 	// The far ocean (WM-E1) is a flat sea at WaterLevel around an island whose edge lies under it. An edge above the
@@ -267,6 +294,91 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 		Warnings.Add(FString::Printf(
 			TEXT("the island's edge (IslandEdgeHeight %.0f) is not under the water (WaterLevel %.0f): the far ocean meets a dry rim at the world's edge"),
 			IslandEdgeHeight, WaterLevel));
+	}
+
+	// Cave entrances (D227, D241) tunnel from the surface of a heightmap world meshed smooth: a planet and a block world
+	// ignore them (the same test as FVoxelCaveEntrances::AppliesToWorld, which VoxelCore cannot call), and with caves off
+	// or no enabled layer no tunnel can reach a cave
+	if (CaveConfiguration && CaveConfiguration->Entrances.bEnableEntrances)
+	{
+		const TCHAR* Ignores = WorldMode == EWorldMode::SphericalPlanet ? TEXT("a planet")
+			: MeshingMode == EMeshingMode::Cubic ? TEXT("a block world (cubic meshing)") : nullptr;
+		if (Ignores)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the cave configuration %s turns on cave entrances, but %s ignores them: the caves generate without entrances"),
+				*CaveConfiguration->GetName(), Ignores));
+		}
+		else if (!bEnableCaves || !CaveConfiguration->bEnableCaves || !CaveConfiguration->HasEnabledLayers())
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the cave configuration %s turns on cave entrances, but the world has no enabled cave layer: no tunnel can reach a cave"),
+				*CaveConfiguration->GetName()));
+		}
+	}
+
+	// An underground depth (D228) lowers the bounds of the plane and the island meshed smooth: a planet and a block world
+	// ignore it. The same test as FVoxelWorldModeFactory::GetUndergroundDepth, which VoxelCore cannot call: a block world is
+	// FVoxelBlockSurface::UsesBlockSurface's (cubic meshing, not a planet, a voxel size over 0), written out here.
+	if (UndergroundDepth > 0.0f)
+	{
+		const TCHAR* Ignores = WorldMode == EWorldMode::SphericalPlanet ? TEXT("a planet")
+			: (MeshingMode == EMeshingMode::Cubic && VoxelSize > 0.0f) ? TEXT("a block world (cubic meshing)") : nullptr;
+		if (Ignores)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the world names an underground depth (UndergroundDepth %s m), but %s ignores it: the world's bounds stay at its lowest ground"),
+				*FString::SanitizeFloat(UndergroundDepth), Ignores));
+		}
+	}
+
+	// Caves and the underground depth (G399, G400). Caves are on where the world's flag, the cave configuration's flag and
+	// an enabled layer all hold: the three tests the cave entrances' warning above and the generators read. The effective
+	// depth is FVoxelWorldModeFactory::GetUndergroundDepth's, which VoxelCore cannot call: finite and over 0, and not on a
+	// planet or a block world (FVoxelBlockSurface::UsesBlockSurface, written out as above).
+	if (bEnableCaves && CaveConfiguration && CaveConfiguration->bEnableCaves && CaveConfiguration->HasEnabledLayers())
+	{
+		const bool bIgnoresDepth = WorldMode == EWorldMode::SphericalPlanet
+			|| (MeshingMode == EMeshingMode::Cubic && VoxelSize > 0.0f);
+		const bool bHasDepth = !bIgnoresDepth && FMath::IsFinite(UndergroundDepth) && UndergroundDepth > 0.0f;
+
+		// An island's boundary wall keeps the surface's bound while the floor lies deeper, so its caves run under the wall.
+		// The depth named is the one the world takes: held to 1000 m, as FVoxelWorldModeFactory::GetUndergroundDepth holds it
+		if (bHasDepth && WorldMode == EWorldMode::IslandBowl)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the island sets an underground depth (UndergroundDepth %s m): its boundary wall stops a chunk under the lowest ground, and its caves run under the wall"),
+				*FString::SanitizeFloat(FMath::Min(UndergroundDepth, 1000.0f), 0)));
+		}
+
+		// With no floor a layer with no greatest depth carves to the world's bound; a planet has no such bound to name
+		if (!bHasDepth && WorldMode != EWorldMode::SphericalPlanet)
+		{
+			// Only the layers the world takes (GetGeneratedLayers, D243): a layer left out of the limit carves nothing
+			TArray<int32, TInlineAllocator<4>> Generated;
+			CaveConfiguration->GetGeneratedLayers(Generated);
+			for (const int32 LayerIndex : Generated)
+			{
+				const FCaveLayerConfig& Layer = CaveConfiguration->CaveLayers[LayerIndex];
+				if (Layer.MaxDepth <= 0.0f)
+				{
+					Warnings.Add(FString::Printf(
+						TEXT("cave layer %d of %s has no greatest depth (MaxDepth 0) and the world has no underground depth: the layer carves down to the world's bound, where a cave can open onto the space under it"),
+						LayerIndex, *CaveConfiguration->GetName()));
+				}
+			}
+		}
+	}
+
+	// A world generates the first VOXELGEN_MAX_GPU_CAVE_LAYERS enabled cave layers on the CPU and the GPU alike: an enabled
+	// layer after them is left out (D243). The chunk manager also logs this sentence as an error at the world's start.
+	if (CaveConfiguration)
+	{
+		const FString OverLimit = CaveConfiguration->DescribeLayersOverLimit();
+		if (!OverLimit.IsEmpty())
+		{
+			Warnings.Add(OverLimit);
+		}
 	}
 
 	return Warnings;

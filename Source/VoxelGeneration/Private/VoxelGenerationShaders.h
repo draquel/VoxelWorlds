@@ -36,6 +36,28 @@ public:
 	DECLARE_GLOBAL_SHADER(FGenerateVoxelDensityCS);
 	SHADER_USE_PARAMETER_STRUCT(FGenerateVoxelDensityCS, FGlobalShader);
 
+	// The region terms (the erosion field and the shape curve) as a variant of the shader: true compiles them, false compiles
+	// the height step and the biome gate as they stood before them (VOXELGEN_TERRAIN_REGIONS 0). A world that uses neither
+	// gets the false variant, so its GPU output is the same as before the terms existed: their code in the shader, even
+	// skipped at run time, moved the height by a rounding in a few voxels (the terrain variety plan's T3).
+	class FTerrainRegions : SHADER_PERMUTATION_BOOL("VOXELGEN_TERRAIN_REGIONS");
+	// The ravines' cut (D237; Ravines.ush) as a variant of its own: true compiles the ravine globals and the cut after the
+	// valleys, false compiles neither (VOXELGEN_RAVINES 0). Chosen per world, not per chunk (the network's HasRavines), so
+	// a world without ravines keeps its GPU output (code skipped at run time can still move it through a rounding, G379)
+	// and two chunks of a world with ravines never differ by a variant's rounding.
+	class FRavines : SHADER_PERMUTATION_BOOL("VOXELGEN_RAVINES");
+	// The cave entrances' tubes (D241; CaveEntrances.ush) as a variant of their own: true compiles the tube globals and the
+	// carve after the caves and the material, false compiles neither (VOXELGEN_CAVE_ENTRANCES 0). Chosen per world, not
+	// per chunk (the request has the world's store), so a world without entrances keeps its GPU output (G379) and two
+	// chunks of a world with them never differ by a variant's rounding.
+	class FCaveEntrances : SHADER_PERMUTATION_BOOL("VOXELGEN_CAVE_ENTRANCES");
+	// The deep rock (G407; GpuDeepRockApplies) as a variant of its own: true compiles its four globals, the rule and its
+	// two call sites (the material step and the tube's wall), false compiles none of them (VOXELGEN_DEEP_ROCK 0). Chosen
+	// where the biome configuration's setting is on and the chunk takes the biome path on a heightmap world, so a world
+	// with it off keeps its GPU output (code skipped at run time moved 207 parity lines by a rounding, G379).
+	class FDeepRock : SHADER_PERMUTATION_BOOL("VOXELGEN_DEEP_ROCK");
+	using FPermutationDomain = TShaderPermutationDomain<FTerrainRegions, FRavines, FCaveEntrances, FDeepRock>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER(FVector3f, ChunkWorldPosition)
 		SHADER_PARAMETER(uint32, ChunkSize)
@@ -75,9 +97,24 @@ public:
 		SHADER_PARAMETER(int32, ContinentalnessSeed)
 		SHADER_PARAMETER(float, ContinentalnessFrequency)
 		SHADER_PARAMETER(int32, ContinentalnessEqualize)
+		// The baked curves' sample count: 32 reads the two arrays below, VOXELGEN_FINE_CURVE_SAMPLES the curve tables' first two
 		SHADER_PARAMETER(int32, ContinentalnessCurveSamples)
 		SHADER_PARAMETER_SCALAR_ARRAY(float, ContinentalnessHeightCurve, [32])
 		SHADER_PARAMETER_SCALAR_ARRAY(float, ContinentalnessHeightScaleCurve, [32])
+		// The curve tables (UVoxelBiomeConfiguration::BakedGpuCurveTables; TerrainRegions.ush): VOXELGEN_CURVE_TABLE_COUNT tables
+		// of VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4; a stand-in when no fine or region curve is on
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, TerrainCurveTables)
+		// The erosion field (UVoxelBiomeConfiguration's Erosion category; TerrainRegions.ush): 1 on a heightmap world whose
+		// configuration turns it on, 0 on a planet and otherwise; its seed (the world's plus the offset), frequency, whether
+		// it is equalised, and its slot in NoiseOrigins (BuildNoiseOrigins: the last, present only with the field on)
+		SHADER_PARAMETER(int32, ErosionEnabled)
+		SHADER_PARAMETER(int32, ErosionSeed)
+		SHADER_PARAMETER(float, ErosionFrequency)
+		SHADER_PARAMETER(int32, ErosionEqualize)
+		SHADER_PARAMETER(int32, ErosionNoiseOrigin)
+		// The shape curve on the hill noise (D234): 1 on a heightmap world whose configuration turns it on, 0 on a planet and
+		// otherwise
+		SHADER_PARAMETER(int32, NoiseShapeEnabled)
 		// Water level parameters
 		SHADER_PARAMETER(int32, WaterLevelEnabled)
 		SHADER_PARAMETER(float, WaterLevelHeight)
@@ -117,6 +154,12 @@ public:
 		SHADER_PARAMETER(int32, CaveWallOverrideEnabled)
 		SHADER_PARAMETER(uint32, CaveWallMaterialID)
 		SHADER_PARAMETER(float, CaveWallMaterialMinDepth)
+		// The deep rock (G407): on with the biome configuration's setting on its biome path; the material, the depth
+		// and the band in voxels. Declared and read only by the variant with the deep rock (FDeepRock)
+		SHADER_PARAMETER(int32, DeepRockEnabled)
+		SHADER_PARAMETER(uint32, DeepRockMaterialID)
+		SHADER_PARAMETER(float, DeepRockMinDepth)
+		SHADER_PARAMETER(float, DeepRockBlendDepth)
 		// Terrain conditioning zones (Phase B) — 2 float4s each:
 		// [CenterX,CenterY,InnerRadius,FalloffWidth][TargetHeight,Strength,0,0]
 		SHADER_PARAMETER(int32, ConditioningZoneCount)
@@ -129,10 +172,49 @@ public:
 		SHADER_PARAMETER(int32, ValleySegmentCount)
 		SHADER_PARAMETER(float, ValleySeaLevel)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, ValleyData)
+		// The chunk's ravine pieces (FVoxelChunkValleySegments::RavineData): 3 float4s a piece in the valleys' frame, their z
+		// slots the predecessor's direction (VoxelValleyCarve::AppendRavineRows); a count of 0 and one zero row for a chunk
+		// none reaches. Declared and read only by the variant with ravines (FRavines): null in the variant without
+		SHADER_PARAMETER(int32, RavineSegmentCount)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, RavineData)
+		// The chunk's tube rows (FVoxelChunkEntranceSegments): 2 float4s a segment of a tunnel's axis relative to the chunk's
+		// origin, [A, radius] [B, 0]; a count of 0 and one zero row for a chunk no tunnel reaches. Declared and read only by
+		// the variant with cave entrances (FCaveEntrances): null in the variant without
+		SHADER_PARAMETER(int32, CaveEntranceSegmentCount)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, CaveEntranceData)
 		// The steep-face density (FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity), 1 or 0: on a heightmap world,
 		// within VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's
 		// four neighbours' heights (SlopeDensityDivisor); 0 leaves the density the vertical distance
 		SHADER_PARAMETER(uint32, SlopeCorrectedDensity)
+		// The 3D relief (FVoxelRelief3DParams, Relief3D.ush): one parameter per member the shader reads. Relief3DEnabled 1
+		// on a heightmap world with the relief and the steep-face density (as the CPU generator reads it), else 0 and the
+		// others unread.
+		SHADER_PARAMETER(uint32, Relief3DEnabled)
+		SHADER_PARAMETER(float, ReliefAmplitude)
+		SHADER_PARAMETER(float, ReliefFrequency)
+		SHADER_PARAMETER(float, ReliefVerticalScale)
+		SHADER_PARAMETER(float, ReliefBias)
+		SHADER_PARAMETER(float, ReliefAboveHeightPull)
+		SHADER_PARAMETER(int32, ReliefOctaves)
+		SHADER_PARAMETER(int32, ReliefSeed)
+		SHADER_PARAMETER(int32, ReliefMaskSeed)
+		SHADER_PARAMETER(uint32, ReliefRegionMaskEnabled)
+		SHADER_PARAMETER(float, ReliefMaskFrequency)
+		SHADER_PARAMETER(float, ReliefMaskThreshold)
+		SHADER_PARAMETER(float, ReliefMaskFade)
+		SHADER_PARAMETER(uint32, ReliefSlopeWeightEnabled)
+		SHADER_PARAMETER(float, ReliefSlopeWeightStart)
+		SHADER_PARAMETER(float, ReliefSlopeWeightFull)
+		SHADER_PARAMETER(float, ReliefMinSlopeWeight)
+		SHADER_PARAMETER(float, ReliefWaterMargin)
+		SHADER_PARAMETER(uint32, ReliefSuppressUnderSea)
+		// The relief's and the region mask's noise origins: slots in NoiseOrigins (BuildNoiseOrigins)
+		SHADER_PARAMETER(int32, ReliefNoiseOrigin)
+		SHADER_PARAMETER(int32, ReliefMaskNoiseOrigin)
+		// The chunk's keep weights (FVoxelChunkReliefColumns), ChunkSize x ChunkSize; 0: the table is empty (every column
+		// keeps 1) and the buffer a stand-in
+		SHADER_PARAMETER(int32, ReliefKeepEnabled)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, ReliefKeepData)
 		// IslandBowl world-mode params (Phase C) — applied when WorldMode == ISLAND_BOWL (2): edge falloff
 		// on the continentalness-modulated height. IslandShape 0=circular/1=rectangle;
 		// IslandFalloffType 0=Linear/1=Smooth/2=Squared/3=Exponential.
@@ -172,6 +254,12 @@ public:
 		// The cave configuration's underwater minimum depth and biome overrides (GpuCaveCarve), 1 float4 each:
 		// [BiomeID, CaveScale, MinDepthOverride, 0].
 		SHADER_PARAMETER(float, CaveUnderwaterMinDepth)
+		// The cave configuration's bOverridesOnlyDeepen, 0 or 1 (D244): an override only raises a layer's minimum depth.
+		SHADER_PARAMETER(int32, CaveOverridesOnlyDeepen)
+		// The world's floor (D228): 1 where the request has one (bCaveFloor), 0 otherwise; and the floor's Z less the
+		// chunk origin's Z, in single precision. The caves and the cave entrance tubes fade out above it.
+		SHADER_PARAMETER(int32, CaveFloorEnabled)
+		SHADER_PARAMETER(float, CaveFloorOffsetZ)
 		SHADER_PARAMETER(int32, CaveBiomeOverrideCount)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, CaveBiomeOverrideData)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutputVoxelData)

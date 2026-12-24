@@ -13,6 +13,49 @@ struct FSphericalPlanetParams;
 struct FVoxelChunkWaterColumns;
 class UVoxelCaveConfiguration;
 struct FCaveLayerConfig;
+struct FVoxelColumnHeights;
+
+/**
+ * The cave layers a heightmap chunk skips (the chunk skip): the generated layers (UVoxelCaveConfiguration::GetGeneratedLayers)
+ * that cannot add anything to any voxel of the chunk, worked out once before the CPU generator's voxel loop from the
+ * chunk's column heights, its voxels' Z range and its columns' relief amplitudes. A layer L of fade F is skipped when
+ * DepthMax < Elow - F - 1, or L.MaxDepth > 0 and DepthMin > L.MaxDepth + F + 1, where Elow is the least minimum depth the
+ * layer can take at any voxel (UVoxelCaveConfiguration::GetLowestMinDepth): one voxel of margin either side. On a request
+ * with a floor (bCaveFloor) a chunk whose highest voxel is at or under the floor skips every layer: the caves' floor fade is
+ * 0 there (D228). A chunk that skips every generated layer makes no cave call. The skip changes no byte
+ * (voxel.Gen.CaveLayerSkip 0 turns it off).
+ */
+struct VOXELGENERATION_API FVoxelCaveLayerSkip
+{
+	/** Bit k: the k-th generated layer cannot reach any voxel of the chunk */
+	uint8 SkippedLayers = 0;
+
+	/** The number of generated layers (at most VOXELGEN_MAX_GPU_CAVE_LAYERS) */
+	int32 GeneratedLayers = 0;
+
+	/** A bound under the least depth (voxels) the caves read at a voxel of the chunk: the least column height less the
+	 *  chunk's highest voxel Z, over the voxel size, less the greatest relief shift of a column (FVoxelRelief3D::CaveDepthVoxels) */
+	float DepthMin = 0.0f;
+
+	/** A bound over the greatest depth (voxels) the caves read at a voxel of the chunk: the greatest column height less the
+	 *  chunk's lowest voxel Z, over the voxel size (less the least relief shift where that is under 0) */
+	float DepthMax = 0.0f;
+
+	/** @return Whether every generated layer is skipped (true with no generated layer): the chunk makes no cave call */
+	bool SkipsEveryLayer() const
+	{
+		return SkippedLayers == static_cast<uint8>((1u << GeneratedLayers) - 1u);
+	}
+
+	/**
+	 * The chunk skip of a heightmap chunk from its columns.
+	 * @param Request The chunk's request (its cave configuration, its Z range, its voxel size, its relief)
+	 * @param Columns The chunk's columns (FVoxelColumnHeights::Build): their heights and relief amplitudes
+	 * @return The bounds and the mask: GeneratedLayers 0 without a cave configuration, no layer skipped without the
+	 *         chunk's heights
+	 */
+	static FVoxelCaveLayerSkip Compute(const FVoxelNoiseGenerationRequest& Request, const FVoxelColumnHeights& Columns);
+};
 
 /**
  * CPU-based noise generator for voxel terrain.
@@ -140,7 +183,8 @@ private:
 
 public:
 	/**
-	 * Calculate total cave carve density at a position from all enabled layers.
+	 * Calculate total cave carve density at a position from the generated layers: the first VOXELGEN_MAX_GPU_CAVE_LAYERS
+	 * enabled ones, as the GPU takes them (UVoxelCaveConfiguration::GetGeneratedLayers, D243).
 	 * Applies depth constraints, biome scaling, and union composition (max).
 	 *
 	 * Public + static + state-free so FVoxelCaveQuery (the chunk-independent cave sampling facade)
@@ -157,6 +201,11 @@ public:
 	 * @param MinDepthUnderLines The shallowest depth (voxels) the conditioning lines over the column let a cave open at
 	 *        (FVoxelChunkLineSurface::MinCaveDepth, FVoxelConditioning::GetMinCaveDepthAt): each layer's minimum depth is
 	 *        at least this. 0: the layers' own
+	 * @param SkippedLayers Bit k set: the k-th generated layer is not sampled (the chunk skip, FVoxelCaveLayerSkip: the
+	 *        caller has shown it adds nothing at this voxel). 0: every generated layer is sampled
+	 * @param VoxelsAboveFloor The voxel's height over the world's floor in voxels, (Z - FloorZ) / V with V the voxel size
+	 *        the depth is measured with (D228): the carve, after the biome's scale and before the clamp, is multiplied by
+	 *        GetCaveFloorFade of it, so it is 0 at and under the floor. The default is a world without a floor
 	 * @return Carve density in range [0, 1]
 	 */
 	static float CalculateCaveDensity(
@@ -167,7 +216,30 @@ public:
 		int32 WorldSeed,
 		bool bIsUnderwater = false,
 		const FSphericalPlanetParams* Planet = nullptr,
-		float MinDepthUnderLines = 0.0f);
+		float MinDepthUnderLines = 0.0f,
+		uint8 SkippedLayers = 0,
+		float VoxelsAboveFloor = TNumericLimits<float>::Max());
+
+	/**
+	 * The caves' factor over a world's floor (D228): SmoothStep(0, 1, VoxelsAboveFloor / VOXELGEN_CAVE_FLOOR_FADE_VOXELS),
+	 * 0 at and under the floor and exactly 1 from VOXELGEN_CAVE_FLOOR_FADE_VOXELS voxels up. The cave carve and a cave
+	 * entrance tube's carve (VoxelCaveEntranceCarve::Apply) are scaled by it; its shader twin is GpuCaveFloorFade.
+	 *
+	 * @param VoxelsAboveFloor The voxel's height over the floor, in voxels
+	 * @return The factor in [0, 1]
+	 */
+	static float GetCaveFloorFade(float VoxelsAboveFloor);
+
+	/**
+	 * The chunk skip of a heightmap request (InfinitePlane, IslandBowl), as GenerateChunkHeightmap computes it before its
+	 * voxel loop with voxel.Gen.CaveLayerSkip on (the cvar is not read here): the chunk's column heights worked out as the
+	 * generator works them out, then the bound of FVoxelCaveLayerSkip. For the tests and diagnostics; the generator
+	 * computes it from the columns it already has.
+	 * @param Request The chunk's request
+	 * @return The chunk's bounds and mask: no layer skipped (SkippedLayers 0) on a planet and for a chunk whose column
+	 *         heights cannot be worked out; GeneratedLayers 0 without a cave configuration
+	 */
+	static FVoxelCaveLayerSkip ComputeCaveLayerSkip(const FVoxelNoiseGenerationRequest& Request);
 
 private:
 	// ==================== Ore Vein Helpers ====================

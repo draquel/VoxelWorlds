@@ -241,6 +241,28 @@ a block world's sea, the planet's sea and a lake on it), and the summaries' seed
 (`Streaming.Water.PullFaces.SummaryMatchesScan`: no water across, all water, a waterline, a body above the sea, random
 voxels; `Core.FaceSummary.*`: the bits against the voxels, the flood's update, every write of the descriptor).
 
+**The tile's mask with the summary (F3, 2026-12-22).** The tile's column mask still read a chunk's voxels on the game
+thread at each submit (`VoxelWater_TileMask`): on the terrain variety plan's regions world (B, roads on) 0.12 to 0.14 ms
+a frame of a minute's traverse, 0.35 to 0.46 ms in its slowest 5 % of frames. The face summary now holds the mask too:
+its build on the generation's worker runs the same scan (`FVoxelChunkFaceSummary::BuildWetColumns`, the one copy of the
+column's test, which `FVoxelWaterMesher::BuildColumnMask` calls), for a chunk not wholly above its tile's level on a
+world with water tiles; the pull's flood brings it up to date (`WithWaterAdded` with the voxels after the flood), and
+`UpdateWaterTileContribution` copies it (`CopyWetColumns`) for a chunk without edits, whose voxels are the summary's.
+A chunk with edits, or whose summary holds no mask (none yet, or built on the game thread), scans as before. On B 1,475
+of 1,483 masks a traverse came from the summaries, 8 scanned; the summaries 2.79 MiB for 1,286 chunks against 2.49 (2,274
+B a chunk against 2,033: 512 B a mask on a 64-voxel chunk); the worker's pass 373 µs a chunk, 336 of them and 125 ms in
+a traverse. Alternated in one editor, four counted rounds a side (the first of five discarded): the scope 0.0019 to
+0.0024 ms a frame against 0.119 to 0.139, 0.003 to 0.009 ms in the slowest 5 % against 0.35 to 0.46, the submits' water
+0.010 to 0.013 ms a frame against 0.129 to 0.151. The frame's P95 25.7 to 30.3 ms against 27.6 to 29.7 and P99 28.5 to
+35.6 against 33.3 to 34.0: the pairs' P95 differences (-0.6 to 2.7 ms) are larger than the scope's share of the slow
+frames and within the spread, so the frame's differences are not attributed to the fix (neither a gain nor a loss of
+the frame is shown). `voxel.Water.TileMaskFromSummary 0`
+scans as before; with `voxel.Water.FaceSummaryVerify 1` each mask read from a summary is scanned too and compared (0 of
+1,475 on B, 0 of 260 on a dedicated server and 0 of 896 on its client differed), the counts in `voxel.Water.Stats`. The
+masks are the scan's (`Core.FaceSummary.WetColumns`: random voxels, uniform chunks, water at the top and bottom slices,
+the flood's update; `Streaming.Water.TileMaskFromSummary`: a sea over caves streamed with the switch off and on, the same
+masks and the same tile meshes, and a shaft dug through the seabed whose re-meshes scan).
+
 ### Edit-Triggered Propagation
 
 **File**: `VoxelStreaming/Public/VoxelWaterPropagation.h`
@@ -393,11 +415,27 @@ lies under the level; the footprint does not draw the shore, it keeps the body's
   until it comes down to that body's level. The sea's level stands until a body is strictly higher, and of two bodies
   at one level the lower id answers. Over a river reach the normal is the local up tilted against the slope and the
   flow is the direction downstream, along the surface, times the reach's speed (`GetFlowSpeed`; nothing reads the
-  flow until the plan's H6).
+  flow until the plan's H6). A sample on a reach made with the steep mark (`FVoxelWaterReach::IsSteepMarked`: a brook
+  down a ravine's wall, "Brooks at a ravine" below) whose surface falls there more steeply than
+  `FVoxelWaterReach::SteepSlope` (1, a rise over a run) is `FVoxelWaterSample::bSteep`: the game layer takes it for no
+  water (no swim, no current, no lift; `CHARACTER_SYSTEM.md`, "The current"); the mesh, the map and generation's water
+  columns do not read it.
 - **The range** over a box holds the levels of the sea and of every body whose footprint may reach the box's columns
   (a lake by its cells, a river reach by the blocks of its segments), and is uniform only when no such body does.
 - **The cheap forms** are the sea's own arithmetic while the snapshot holds the sea alone (`IsSeaAlone`), and with a
   body the sample's depth and its sign (`IsAbove` and `Crosses` conservatively, by the bodies' levels over the box).
+- **The distance to a body's footprint** (`GetDistanceToBodies(Position, MaxDistance)`), on a heightmap world: the
+  horizontal distance from a point to the nearest lake, pond or river reach (not the sea), 0 inside one and
+  `MaxDistance` where none is nearer; a lake's footprint is its cells, a river reach's its polyline with its half width
+  at the nearest place, and only the bodies whose bounds grown by `MaxDistance` hold the point are measured. The 3D
+  relief reads it for its keep weight: the relief returns from 0 at a body's edge over the relief's `WaterMargin`
+  (`WORLD_MODES.md`, "The 3D relief"), so a lake's or a river's bed is left as the height makes it. On a world with the relief a
+  chunk's generation request gathers the bodies over its box grown by that margin, so a chunk near a body carries the
+  body though its own water is one level, and a reader of the chunk's voxels gathers as wide
+  (`FVoxelRelief3D::GrowWaterGatherBox`; scatter's `UVoxelChunkManager::GatherWaterLevelsForChunkReader`, the chunk's box
+  grown by two voxels and the margin); `UVoxelChunkManager::FindChunkWaterReader` still makes a reader only where one
+  level does not hold over the chunk's own box, which gives each of its own columns the same level as the request's
+  rows.
 
 **Gathering by bounds.** The chunk manager holds the bodies added to it (`AddWaterBody`: a hand-placed river or
 lake) and a list of sources (`AddWaterBodySource`, `IVoxelWaterBodySource`: `GatherWaterBodies(Bounds, Need,
@@ -891,7 +929,7 @@ Tests: `Generation.Hydrology.Lakes` (made ground: a hollow on a slope, two pits 
 into a lower one, the depth, width and span caps, a dip too shallow; no column of water against a footprint's edge),
 `.Regions` (rolling ground with a sea: two regions that overlap, a region round both and a run with a cache another
 region filled give each body with the same record; every river reach against the rules; a cap no bed keeps refuses
-every system whole), `.Fingerprint`; `Streaming.Hydrology.Network` (the gathers by need, the worker, the
+every system whole), `.Fingerprint`, `.EdgeOverGround` (the survey's edge rule on four made cases); `Streaming.Hydrology.Network` (the gathers by need, the worker, the
 announcements, the warm-up, the counters), `.BuildOnce` (G312: a build that waits makes the same network whatever its
 batching, its threads and its switches, on a plane, a plane with valleys and a planet, and prepared regions the same;
 once-only works nothing out twice), `.World` (a streamed plane: the network there at the registration, a
@@ -988,6 +1026,132 @@ overlap give the pieces they share the same. On a block world (`.Blocks`): no be
 engine's check finds nothing, and the pieces are the smooth world's but for a bed lowered. The survey (`voxel.Water.Hydrology.Survey`) counts the pieces and reads
 them back against the same rules as any reach; `hydrology_gate.py --valleys [--swim=river]` plays a world with
 valleys given in memory, and VoxelDemo has them since V4.
+
+**Brooks at a ravine (the terrain variety plan's T4c, 2026-12-13 to 12-14; D238).** On a world with ravines
+(`WORLD_MODES.md`, "Ravines") a brook that meets one runs down its floor, as water would; a world without ravines makes
+the brooks it did, to the bit.
+
+- **The descent** (`TraceSpring`). A descent that comes to a cell on a ravine (`FVoxelValleyNetwork::FindRavineAt` at
+  the cell's place) that it has not followed yet follows the ravine's line to its lower end: from the cell it came to,
+  to the ravine's cell at or past that cell's arc (`VoxelHydrologyRavines::FindRavineEntry`), then cell by cell down
+  the line (`FRavineCells`, `MakeRavineCells`: the cells the centre line passes, sampled a quarter cell apart, each a
+  neighbour of the one before, a cell the line comes back to ending the loop there, so the way on from a cell is the
+  cell's alone whichever descent comes to it), its length the line's. It ends on the way where any descent ends (the
+  sea, a valley river, the longest river, a cell it has been on); else it goes on from the ravine's last cell by the
+  usual rules. Where a lower ravine lies across the line, the run ends at the cell before and the descent comes onto
+  that ravine there, as onto any; a ravine is never followed twice. The trace keeps each cell's ravine and arc
+  (`FVoxelHydrologyTrace::RavineOf`, `RavineArc`, and the ravines followed, `Ravines`).
+- **The reach's line** (`VoxelHydrologyRavines::MakeChainLine`). A chain's cells off a ravine are rounded as any
+  chain's; a run of two cells or more on one ravine's line is laid on that line, the ravine's centre line
+  (`FVoxelValleyNetwork::GetRavineLine`), from its first cell's arc to its last's (on to the ravine's end when the
+  chain goes on past it). It is reached from the rounded line before it by a stretch (`MakeStretch`): straight down
+  the wall from the rim to the wall's foot, a straight lead over the floor of up to two spacings, a circular arc onto
+  the centre line's direction (of the bend bound's radius over 0.95, `GetStretchRadius`, or a wider one from
+  `StretchRadiusLadder` on a floor that falls steeply, taken only with a lead of a spacing at least), and an ease of
+  the offset left onto the line (`GetEaseLength`). A spring on a ravine starts on the line itself. Leaving a run, the
+  line goes on in the run's last direction for a lead (`ExitLead`), and the places after it are rounded holding that
+  direction, so the turn off the run is made past its end. A chain that joins another on a ravine comes over the rim,
+  runs straight down the wall and ends in the joined reach's water.
+- **The attempts.** A system is made up to three times (`BuildSystem`), the rounding's corner and the exit's lead one,
+  two and four cells: on the first, every stretch comes down the wall square to the centre line; on the others on the
+  approach's own heading. A stretch refused, or a run after which the places cannot be rounded holding its heading, is
+  laid on the last attempt as the run's rounded cells instead, once per run ("unlined": `FVoxelHydrologyRavineRun`,
+  the system's `NumRavineRuns` and `NumRavineRunsUnlined`); on the others the attempt fails and the next is taken.
+- **The profile and the banks.** Each vertex carries its zone (`FVoxelConditioningLineShape::ERiverProfileZone`: Open
+  off a ravine, Wall between the floor's half width and the outer half width, Floor on the floor;
+  `FRiverProfileParams::Zones`). A river that follows the ground averages the ground at a vertex over the vertices of
+  its own zone alone, and not at all at a Wall vertex, so neither the rim nor the floor pulls the surface across the
+  wall. The banks are read by zone (`FVoxelRiverCourse::ReadBanks`, its zoned form, `ERavineBankRules::Mended`): on
+  the floor across the whole footprint, as on any reach; off a ravine with a bank sample that lies on one left out, so
+  a ravine beside a brook is not its low bank, except at the vertex directly next to a Wall vertex (the rim, where the
+  line goes over the edge), which reads them; on a wall across the core alone, and the water there is the core's
+  width, not the core and the bank. So the water falls down the wall as a sheet and runs on the floor at its depth. A
+  stretch comes down the wall square to the centre line or on its approach's heading, not on the wall's fall line, so
+  the face falls away across the footprint; with the bank read over the water's width the surface lies its margin
+  under the lower side's ground at the water's edge, rather than the sheet standing proud of the rock at its downhill
+  edge (G390; until the plan's T6c a Wall vertex read no bank, its bank its own ground, and the rim left the ravine
+  out). The bed's line is unchanged: its core and its bank falloff.
+- **The tiers and the fall-back (G390).** The mended read lowers a surface on a wall, and a bed under it may then be
+  cut past the cap; the rim's read may bend a bed past the bend bound. So the rules come in three tiers, tried in
+  order (`FVoxelRiverCourse::ERavineBankRules`): `Mended` (the wall and the rim, above), `WallsOnly` (the wall mended,
+  the rim leaving the ravine out as every other Open vertex does), and `Version2`, the rules of `RavineVersion` 2 (a
+  Wall vertex's bank its own ground, its water the full width, the rim leaving the ravine out). A chain whose profile
+  cuts past the cap is made again with each later tier and kept with the first that passes. The level a chain hands
+  down is its first profile's, kept after that profile's own fall-back; a chain that ends at a join is made again to the
+  level of the reach it joins and may fall back only then, so its reach records the later tier while the level it
+  handed down came from the earlier tier's first profile (the reach below still starts at the lowest level that
+  arrives, and this reach is made to that level). A system a tier does not make on an attempt, for the cap or any other fault, is
+  made again on that attempt, whole, from the next tier, every chain on a ravine starting there; the last is version
+  2's. So every system version 2 kept is kept: on each attempt the system is made, or made as version 2 made it. A
+  reach records the tier it was made with and its chain's zones (`FVoxelHydrologyReach::BankRules`, `::Zones`), a
+  system the tier it was made from (`FVoxelHydrologySystem::BankRules`); the survey gives the tier per reach and per
+  edge point and the counts per tier. A fall-back logs a line naming the system's mouth, the chain's first cell and
+  the tiers (`LogVoxelGeneration`). Off the ravines (no zones) nothing of this runs, and a world without ravines does
+  not move by a bit.
+- **What is left (G390's residue).** The zones are the chain's (`MakeChainLine`), by its distance from the ravine's
+  centre line; where a vertex lies on the wall by place (`FVoxelValleyNetwork::FindRavineAt`) but its chain does not
+  call it Wall (at the wall's foot, where the line comes onto the floor), its water keeps the full width and its edge
+  can stand proud of the wall: on the test fixture (`Ravines.Reaches`, three seeds) 20 such vertices on the
+  reaches of a mended tier, the worst edge 1342.5 uu over the ground (the rim vertex of a reach made with the walls
+  alone, Open by its chain and on the wall by place), both under the test's ceilings. A reach that fell back to `WallsOnly` keeps a proud
+  rim vertex, one to `Version2` the sheet of version 2. On the fixture 674 kept reaches on a ravine are made with the
+  mended tier, 33 with the walls alone (8 systems made whole from that tier) and 7 with version 2's (no system made
+  whole from it). The candidate's survey (`T6_Regions`, centre (-1, -20)) lists its steep points with their tier and
+  zones: in its 2 and 8 km windows one, the rim vertex of the brook whose system fell back to the walls alone (194.1
+  uu, reach 4080311269); in its 16 km window that one and an Open vertex of a mended reach, off the ravine by place and
+  by its chain and next to no Wall vertex (365.1 uu, reach 3676797009, vertex 30), out of the rules' reach.
+- **The steep mark.** A reach with a vertex on a wall is made with the mark (`FVoxelWaterReach::Make`'s
+  `bInSteepMarked`), and its stretches steeper than `SteepSlope` read as `bSteep` in a sample (above): the sheet down
+  the wall is no water to the swimmer, the current or a floating item. A swimmer carried down a ravine brook stops
+  swimming at the lip and stands there on the bed, and walks off under its input; an item over the sheet rests on the
+  rock. A valley river, a hand-placed river and every brook off a ravine never carry the mark, so a hand-placed river
+  on a world without ravines behaves as before whatever its fall.
+- **Block worlds and planets.** Smooth heightmap worlds alone: a planet has no ravines, and a block world's descents
+  never follow one, so its brooks over its ravines are made as before T4c.
+- **The survey** (`voxel.Water.Hydrology.Survey`) adds, on a world with ravines, the descents that came onto one, by
+  where each run came onto its line (at the ravine's head, from the side, at its mouth) and how it ended (at the
+  ravine's end, in the sea, in a valley river, at the cap or a cell met before, onto a lower ravine, otherwise), the
+  systems with a run on one, refused or not, and their runs laid without the line, none of it in the digest. On the
+  plan's T4 candidate over its 8 km window: 18 descents came onto a ravine (2 at the head, 16 from the side), 17 ended
+  at the ravine's end and 1 in the sea, 5 systems had a run (7 runs, none unlined) and none was refused, of 52 (the
+  plan's section 9 has the other windows and seeds).
+- **A footprint's edges (G390).** The survey also reads every reach's surface against what holds it at its footprint's
+  edges: at each vertex the two points `HalfWidth` across the line (on a planet in the tangent plane) inside the window,
+  the natural ground there (`FVoxelHydrologyGround::StandingHeightAt`: the world mode's height with the valleys' and the
+  ravines' carve, without the 3D relief (the hydrology reads the height, not the relief's top, D233), the bed or any
+  other conditioning line, cave or edit; on a block world the top of the column's topmost block) and the other water there (the sea, or
+  another body whose footprint covers the point, read as the end rule reads it: `FVoxelRiverCourse::GetBodyLevelAt`),
+  and `FVoxelHydrology::EdgeOverGround`: the surface less the higher of the two, never under 0. The points over the
+  command's `edge=` (10 uu by default) are `edge_over=`, the most any point stands over `edge_worst=`, both after
+  `violations=` and in neither it nor the digest; the `.json` has `edge_over_steep` (those on a steep-marked stretch,
+  a sheet on a ravine's wall) and 20 points, the steep ones first, then the worst. On the T6 regions candidate about its
+  spawn (2026-12-21, `RavineVersion` 2): 9 points over in the 2 km window (the worst 581.2 uu), all on steep stretches
+  where a brook comes down a ravine's wall at an angle; 12 in 3 km and 203 in 8 km (21 steep). With the banks read at a
+  wall (version 3, 2026-12-22): 1 in 2 km (steep), 179 in 8 km (1 steep) and 3,409 in 16 km (2 steep), the same
+  systems kept and refused (the steep ones are "What is left" above). VoxelDemo's world before T6c's save: 7, 502 and 1549, none steep,
+  the worst 158.2, 190.9 and 225.0 uu; the 20 worst of each window are valley river pieces near the coast whose surface
+  stands over the sea beside them. VoxelDemo saved at T6c (the regions candidate, 2026-12-23; the record
+  `Documentation/CodeReview/Baselines/terrain_demo_2026-12-23/README.md`): 1 point over 10 uu in the 2 km window and
+  4 in the 3 km window, the worst 194.1 uu in both.
+- **The fingerprint** is the ravines' term (`RavineVersion` 3 since G390's banks on a wall and at the rim; 2 at T4c):
+  the same ravine settings make other brooks.
+
+Tests: `Generation.Hydrology.Ravines.Stretch` (the stretch on made lines, straight and curved: from the side square
+to the line and on its own heading, from outside and inside a curve, at the head, against the line, at the mouth
+refused; the zones, the turns within the bound, the line reached), `.Descent` (on made hills with ravines at the
+plan's set B: every descent that comes onto a ravine follows its line, none twice, its arcs never falling within a run,
+each run ending at the ravine's last cell unless the descent ended first), `.Reaches` (the same hills at three seeds:
+each lined run's range on the centre line, the approach and the exit within their bounds, the steep mark on the
+reaches with a vertex on a wall alone, the fallback leaving a run, the systems refused with a ravine run at most the
+ceiling of G388 and each one that version 2 refused, the reaches and systems of each later tier under their
+ceilings, and, by the chains' own zones, on the reaches made with a mended tier no footprint edge at a Wall vertex,
+nor at a rim vertex of the full tier, more than 10 uu over the ground and other water there, none at the midpoint of a
+Wall or Floor segment more than 112.5 uu, none at the midpoint of the lip at the rim more than 187.5 uu, and the
+residue under its ceilings), `.Regions` (four quarters give the whole's systems and lakes), `.Off` (ravines off: no descent
+carries a ravine record); `Generation.RiverProfile.Zones`, `.ZonedBanks`; `Core.WaterLevels.ReachSteep`;
+`Streaming.Hydrology.RavineSurvey` (the survey's counts on descents made by hand); in the editor
+`Generation.GPUvsCPURavineBrookParity` (a brook down a wall and on the floor, generated on the GPU and the CPU at three
+LODs; `GPU_PIPELINE.md`); in the character plugin `VoxelCharacter.Water.Steep.Rule` and `.Plane`.
 
 H1 changed no output: no world has a body, a gather with none is the sea's snapshot, and the gates read as the base
 (the plan's H1 result). The cost of the point gather was measured by `Streaming.Water.Bodies.Plane` and `.Planet` in a
@@ -1125,7 +1289,8 @@ class FVoxelWaterTiles
 1. Build partial mask from chunk voxel data via `BuildColumnMask()`: the edit-merged snapshot when the chunk has edits
    (`GetVoxelSnapshot`; an edit-driven flood's water is in the edit layer, G59), else the generated voxels. It reads the
    voxels in the array's order (G294, "What the water costs a mesh submit" above; `BuildColumnMaskByColumn` is the walk
-   before, for `voxel.Water.StridedScans`)
+   before, for `voxel.Water.StridedScans`). A chunk without edits whose face summary holds its column mask (built on the
+   generation's worker, `voxel.Water.TileMaskFromSummary`, F3) copies the mask from it instead and reads no voxel
 2. `FVoxelWaterTiles::Contribute` stores it as the tile's `PartialMasks[Z]`, marks the tile dirty and queues it
 
 **Chunk unloads** → `RemoveWaterTileContribution(ChunkCoord)` (`FVoxelWaterTiles::Remove`):

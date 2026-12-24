@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "VoxelCoreTypes.h"
 #include "VoxelTerrainConditioning.h"
+#include "VoxelRelief3D.h"
 #include "IslandBowlWorldMode.h"
 #include "SphericalPlanetWorldMode.h"
 #include "VoxelNoiseTypes.generated.h"
@@ -13,6 +14,7 @@ class UVoxelBiomeConfiguration;
 class UVoxelCaveConfiguration;
 class FVoxelWaterLevels;
 class FVoxelValleyNetwork;
+class FVoxelCaveEntrances;
 
 // Re-export EVoxelNoiseType and FVoxelNoiseParams from VoxelCoreTypes.h
 // These are defined in VoxelCore to avoid circular dependencies with VoxelWorldConfiguration
@@ -143,6 +145,13 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	TSharedPtr<const FVoxelValleyNetwork> Valleys;
 
 	/**
+	 * The world's store of cave entrance cells (D241; FVoxelCaveEntrances::Create), or null for a world without
+	 * entrances: the generators build the chunk's tube rows from it (FVoxelChunkEntranceSegments::Build) and carve the
+	 * tunnels after the caves. Not a UPROPERTY, like Valleys. Null by default, and a request without it generates what it did.
+	 */
+	TSharedPtr<const FVoxelCaveEntrances> CaveEntrances;
+
+	/**
 	 * The density ramps across a steep face, not straight up (the terrain variety plan, D222): the world mode's flag,
 	 * set by FVoxelWorldModeFactory::FillGenerationRequest. Not a UPROPERTY, like Valleys. With it the CPU heightmap
 	 * generator divides each voxel's signed distance by its column's slope divisor (FVoxelColumnHeights::SlopeDivisors,
@@ -152,6 +161,26 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	 * generator's lists come from too).
 	 */
 	bool bSlopeCorrectedDensity = false;
+
+	/**
+	 * The 3D relief the world mode resolved (the terrain variety plan): set by FVoxelWorldModeFactory::FillGenerationRequest,
+	 * not a UPROPERTY. bEnabled false is no relief. The CPU and GPU generators read it, and the keep table
+	 * (FVoxelChunkReliefColumns).
+	 */
+	FVoxelRelief3DParams Relief3D;
+
+	/**
+	 * The world has a floor (D228): its world mode's underground depth is over 0 (FVoxelWorldModeFactory::GetUndergroundDepth).
+	 * Set with CaveFloorZ by FVoxelWorldModeFactory::FillGenerationRequest, not a UPROPERTY. With it the caves and the cave
+	 * entrance tubes fade out over the VOXELGEN_CAVE_FLOOR_FADE_VOXELS voxels above CaveFloorZ and carve nothing at or
+	 * under it, on the CPU (FVoxelCPUNoiseGenerator::CalculateCaveDensity, GetCaveFloorFade) and the GPU (GpuCaveCarve,
+	 * CaveFloorEnabled), and a chunk whose highest voxel is at or under it skips every cave layer. False: no floor, and
+	 * the request generates what it did.
+	 */
+	bool bCaveFloor = false;
+
+	/** The world's floor, world Z (the world mode's GetWorldBounds().MinZ); read only with bCaveFloor */
+	double CaveFloorZ = 0.0;
 
 	// ==================== Terrain Conditioning (Phase 6c) ====================
 

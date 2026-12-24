@@ -217,6 +217,9 @@ public:
 	 *        nothing: when its owner is held by a transition (it stays hidden until the release), or
 	 *        when the owner lies beyond voxel.MeshFade.AppearMinDistance (R24 P3).
 	 * @param PrebuiltCards The Lumen cards its seams' workers fitted (G116, MergeVoxelPrebuiltChunkMeshCards); null = fit them here
+	 * @param PreparedLocalBounds The vertices' owner-local box as the seam workers made it with them (F1, the union of the
+	 *        slots' boxes: the same bytes as a pass over the vertices); null = the box from a pass over the vertices here.
+	 *        Read by the chunk primitives only: the older region-proxy mode (no chunk primitives) ignores it
 	 */
 	void UpdateSeamMeshFromCPUData(
 		const FIntVector& OwnerChunkCoord,
@@ -226,7 +229,8 @@ public:
 		TArray<uint32>&& Indices,
 		const FVector& OwnerWorldPosition,
 		bool bCrossfade = false,
-		const TSharedPtr<const FVoxelPrebuiltChunkMeshCards, ESPMode::ThreadSafe>& PrebuiltCards = nullptr);
+		const TSharedPtr<const FVoxelPrebuiltChunkMeshCards, ESPMode::ThreadSafe>& PrebuiltCards = nullptr,
+		const FBox* PreparedLocalBounds = nullptr);
 
 	/**
 	 * Remove one seam bucket. Enqueues render command.
@@ -356,6 +360,17 @@ public:
 	 * @return True if the proxy holds a current mesh for the chunk
 	 */
 	bool GetChunkDrawInfo(const FIntVector& ChunkCoord, FVoxelChunkDrawInfo& OutInfo) const;
+
+	/**
+	 * How the scene proxy draws one owner chunk's seam bucket now (tests: F1's prepared seam vertices against the
+	 * conversion). The bucket's own primitive (G116); nothing in the older region proxy's mode. Waits for the render thread
+	 * (FlushRenderingCommands): not for per-frame use.
+	 *
+	 * @param OwnerChunkCoord The bucket's owner chunk
+	 * @param OutInfo Receives what the bucket's primitive holds (its current and retained meshes; empty when it has none)
+	 * @return True if the bucket's primitive holds a current mesh
+	 */
+	bool GetSeamDrawInfo(const FIntVector& OwnerChunkCoord, FVoxelChunkDrawInfo& OutInfo) const;
 
 	/**
 	 * What this component and its proxy hold for a water tile and when it was last drawn (world modes review G77;

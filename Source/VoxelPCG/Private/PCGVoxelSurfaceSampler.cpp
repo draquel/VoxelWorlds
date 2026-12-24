@@ -317,6 +317,10 @@ bool FPCGVoxelSurfaceSamplerElement::ExecuteInternal(FPCGContext* Context) const
 			&& VoxelCtx.ChunkManager->QueryEditMergedSurfacePoint(Site.Query, Sample);
 		if (!bNear)
 		{
+			// The generated height, not the 3D relief's top (D233): a whole sample at the top costs 2.5 times the sample at the height
+			// (about 4.4 us against 1.8 us on the default relief world, Relief3D.Timing's [SampleSurfaceTiming]), over the 10 %
+			// the element's own work per point could hide, on the game thread this element runs on; QuerySurfacePoint's generated
+			// rung, a call at a time, does stand on the top.
 			Sample = FVoxelSurfaceQuery::SampleSurfacePoint(*VoxelCtx.WorldMode, Site.Query, VoxelCtx.VoxelSize, VoxelCtx.NoiseParams,
 				BiomeSnapshot, WaterOver, &Conditioning);
 		}

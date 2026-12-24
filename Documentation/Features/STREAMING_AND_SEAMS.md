@@ -1,6 +1,7 @@
 # Streaming and Seams
 
-> State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5), with later changes dated where they are described (a chunk held for its cave
+> entrance cells: 2026-12-15; a viewer under the ground: 2026-12-16). Terms: `Documentation/GLOSSARY.md`.
 
 How `UVoxelChunkManager` (module `VoxelStreaming`) takes a chunk from the LOD strategy's request to a drawn mesh with
 collision, and back out; how the boundaries between chunks are meshed; and how workers read voxels. The voxel window
@@ -132,10 +133,42 @@ over the chunk, `FVoxelConditioning`) and launches it within `voxel.Stream.MaxAs
   dispatch goes to the render thread with an async readback (`FVoxelGPUNoiseGenerator`), polled each tick in
   `ProcessPendingGPUReadbacks`; the CPU post-passes run after it (`LaunchPostReadbackProcessing`).
 
+**A chunk held for its cave entrance cells** (the terrain variety plan's T5b; `CAVE_SYSTEM.md`, "Entrances"). Every
+other input of a request is gathered on the game thread as the request is built, or made inside the generation job, so
+nothing else holds a chunk back. On a world with cave entrances a chunk's request also needs the cells whose tunnels can
+reach it, and those are computed on workers: before it marks a chunk `Generating`, `ProcessGenerationQueue` asks whether
+every cell in the reach of the chunk's box grown by two voxels is stored (`RequestCaveEntranceCells`, which starts the
+missing cells' jobs: their context made on the game thread, at most `voxel.World.CaveEntrances.CellsPerFrame` a tick, a
+count a tick and not a rate in time, and `voxel.World.CaveEntrances.MaxCellJobs` at once; none starts on a tick when
+generation is saturated, since the queue returns before its loop then). If one is not, the request is put back with the
+tick's other deferred requests and the chunk stays `PendingGeneration`. The loop goes on to the requests behind it but
+stops once 48 are put back in a tick (the limit shared with the requests deferred for a generation in flight), and the
+put-back requests are inserted again in sorted order, so the same front is popped first the next tick: with 48 or more
+held at the front, ready requests behind them wait until the front's cells are stored. It is latency, not starvation:
+every job started stores its cell. The tick sweeps the finished jobs (`UpdateCaveEntranceCellJobs`) before the queue
+runs. The same box at every LOD, so a request at any LOD waits for the cells its rows read. The synchronous
+`GetGenerationRequestForChunk` computes the missing cells on its own thread instead. On a world without entrances none
+of this runs (one test of a null store a frame). Its cost after a far teleport is G394: 179 to 282 requests put back a
+teleport, the landing about 0.1 s later in the median over four pairs (not significant), and one context of 25 to 50 ms
+after three of the far teleports. Tests `Streaming.CaveEntrances.Wait`, `.Order`, `.SyncRequest`, `.Teardown` and
+`.LateSource`.
+
 Either path scans the result for a uniform chunk (all air, all rock, open sea) as it is made (`bUniform`); the chunk
 is then stored collapsed (`FChunkDescriptor::CollapseToUniform`), its readers take a shared array and a point query
 reads its value, so after a teleport the window's uniform chunks hold no 1 MB arrays (G67; test
 `Streaming.{Plane,Planet}.UniformAtGeneration`).
+
+**The generation times** (the terrain variety plan's T5d; not in shipping builds). With `voxel.Stream.GenTimes` 1 each
+chunk manager records, for every generation result it stores, the time from the request's dispatch to its result, by
+generator (CPU or GPU) and by the depth class of the chunk's centre under its column's generated ground (above, 0-50,
+50-100, 100-200, 200+ m; on a heightmap world the ground asked once per chunk column, the cache emptied past 16384
+columns; on a planet once a chunk, along the centre's own up):
+`UVoxelChunkManager::GetGenerationTimeCensus` (`FGenerationTimeCensus`), recorded after the store
+(`RecordGenerationTime`), the latest 4096 times a class kept for the percentiles, emptied by
+`ResetGenerationTimeCensus` and at `Shutdown`. A generation superseded, failed or whose chunk changed state is not
+recorded. The time includes the job's wait in the pool and, on the GPU, the tick's poll that finds the readback done,
+so it is a latency, not the generator's cost. Asking the ground moves the water gather's statistics.
+`voxel.Stream.GenTimes.Report [reset]` prints it. Test `Streaming.GenTimes`.
 
 Only the dispatch that owns a chunk's in-flight slot may complete it: each dispatch is stamped with a serial
 (`FAsyncJobStamp`, `AcceptAsyncResult`), so a result for a chunk that unloaded, or that the watchdog re-queued, is
@@ -193,6 +226,16 @@ time this session. After streaming settles every count is 0 (`findings=0`); non-
 are expected. `GetResidencySnapshot` (`FVoxelResidencySnapshot`) gives the chunks per LOD and layer and the window's
 reach for `vox.World` and the bench.
 
+**A viewer under the ground** (the terrain variety plan's T5c, 2026-12-16). On a heightmap world the window clips to
+the world's bounds, which an underground depth lowers (`WORLD_MODES.md`, "The underground depth"), and in the viewer's
+column and the eight about it the near layers run up to the surface slab where the viewer is under it (`LOD_SYSTEM.md`,
+"The Vertical Window"). `GetViewerLayerCensus` (`FViewerLayerCensus`, `voxel.Stream.ViewerLayers`) counts what is
+there: the nine columns' loaded and tracked chunks by layer offset from -4 to +8 about the viewer's, their LODs, the
+loaded and tracked totals and the memory. On the plan's candidate world, the spike's point 350 m down at a depth of 200 m
+holds every layer from -1 to +8 in all nine columns (1278 chunks, 457.0 MB); before the column rule a teleport there
+held nothing at +3 and +4. The game module's landing hold, a QA tool's (armed when debug flight stops), waits under
+the ground for the chunk of the first generated ground under the pawn's feet, not for the column's surface chunk.
+
 ## Seams
 
 ### Ownership
@@ -246,6 +289,39 @@ Seam jobs always run on the CPU through the seam mesher matching the meshing mod
 
 A seam re-dirtied while its job is on a worker stays scheduled and is rebuilt once the job finishes
 (`NotifySeamJobFinished`), so the newest content is always built (R24).
+
+**The bucket's render vertices on the seam worker (T6c, F1, 2026-12-22).** After its Lumen cards a seam job converts
+its mesh to the renderer's vertices and their box (`FChunkMeshData::PrepareRenderVertices`, keeping the mesher's
+arrays: the bucket's stale-card refit reads the normals and a mixed bucket's fallback reads the rest). The bucket's
+merge on the game thread (`MergeVoxelSeamSlots`) then appends each slot's positions and render vertices, rebases its
+indices and unites the slots' boxes in slot order, which gives the box the converted bucket's vertices give, bit for bit
+and signed zeros included; the submit moves them in with no conversion and no pass for the box. A bucket whose slots do
+not all carry their render vertices and the same attributes is merged as before and converted at the submit. The job
+prepares only as the chunk's mesh job does: `voxel.Seam.PrepareRenderVertices` (1), a renderer that takes them, and
+never on a dedicated server, which converts at the submit as before. Tests: `Streaming.SeamBucket.PreparedMerge` (the
+prepared merge against the conversion of today's merge, byte for byte, the box with signed zeros, the index rebase) and
+`Streaming.PreparedVertices.SeamBucketsSameData` (a plane streamed and dug with the switch at 1 and at 0: every seam
+bucket's submitted vertices, indices and box the same by the renderer's recorded hashes,
+`FVoxelMeshRenderer::GetSubmittedSeamHashes`, and in each run every bucket and chunk drawing, from its own render
+region's primitive, exactly the triangles it was submitted with; the fixture's plane spans two regions).
+
+Measured on the T6 regions candidate (VoxelDemo's world with relief by region, the chord bench traced, the switch
+alternated over five rounds in one editor, the first discarded; the machine was shared and five of the ten runs were
+flagged busy): every bucket of a run at 1 was taken prepared (18,828 to 19,185 a run) and none converted, so the
+fallback's share was 0. The seam submit's own scopes on the game thread (`VoxelSeam_ProcessCompleted`,
+`VoxelSeam_FlushBuckets`, the merge's three, the conversion and the box), exclusive, over the slowest 5 % of frames:
+2.31 ms (1.35 to 3.34) at 0 and 0.79 ms (0.74 to 1.08) at 1, 1.40 ms less (0.53 to 2.58) paired by round; over all
+frames 0.34 ms less (0.20 to 0.92). The conversion and the box's pass are gone from the game thread (at 0 the
+conversion took 0.36 to 0.90 ms of the slow frames and the box's pass 0.05 to 0.14); the merge's appends went from 0.52
+to 0.16 ms. The frame's P95 moved by 1.4 ms in the median
+paired difference but its range (-4.2 to +14.6) spans zero, so no frame gain is claimed. What it costs: the slots keep
+each seam vertex's render vertex beside the mesher's arrays, 13.1 MiB more on that window (35.3 to 48.4 MiB in
+`AVoxelWorldActor::PrintDebugStats`' new "Seam slots" line; 490,789 vertices); UV1s, which
+no renderer reads, are about 3.7 MiB of the 35.3 (8 bytes a vertex, 3.9 million bytes, computed, not counted). With the switch at 1, `voxel.Seam.MaxSubmitsPerTick`
+64 (the default) against 16 alternated the same way: the frame's P95 2.3 ms in the median paired difference, range -3.0
+to +10.3, so no difference is claimed; at 16 the seam scopes of the slow frames were 0.59 to 0.71 ms against 0.69 to
+1.67 at 64, `VoxelSeam_ProcessCompleted`'s own time being most of what is left (0.35 to 1.08 ms) with the proxy's
+creation (0.21 to 0.37).
 
 Tests: `Streaming.SeamRegistry.*` (ownership, coverage, dirty propagation, scheduling, the residency epoch, in-flight
 re-dirty), `Streaming.{Plane,Planet}.ClosedSurface` (a streamed world is closed at every boundary and LOD), the
@@ -645,6 +721,7 @@ far compression, §3.7 collision, §3.8 editing). The ones for this system:
 | Command | Shows |
 |---|---|
 | `voxel.Stream.AuditResidency` | residency findings (0 = healthy) |
+| `voxel.Stream.ViewerLayers` | the streaming viewer's nine columns by layer: loaded, tracked, LODs; totals and memory |
 | `voxel.World.Stats`, `vox.World` | the manager's stats; the window's reach and the cut-over |
 | `voxel.World.Viewers` | every world's streaming viewer, a server's further viewers and their ground windows |
 | `voxel.Stream.GroundWindows 0\|1` | 0: the first player only, as before G217 (a comparison) |
@@ -656,3 +733,4 @@ far compression, §3.7 collision, §3.8 editing). The ones for this system:
 | `voxel.MeshFade.Stats` | fades, holds, a chunk's proxy state |
 | `voxel.Mesh.RemeshAll` | re-mesh every loaded chunk and seam in place, streaming running or paused |
 | `voxel.Stream.Enabled 0\|1` | pause or resume streaming |
+| `voxel.Stream.GenTimes 1`, `voxel.Stream.GenTimes.Report [reset]` | generation latency, dispatch to stored result, by generator and depth class |

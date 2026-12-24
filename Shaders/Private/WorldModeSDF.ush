@@ -92,21 +92,19 @@ float SlopeDensityDivisor(float HeightXMinus, float HeightXPlus, float HeightYMi
 // GenerateVoxelDensity.usf samples the noise at the chunk's origins and calls the steps below in order.
 
 /**
- * Get material ID based on depth below terrain surface.
+ * Get material ID based on a depth below the terrain surface, in uu (the 3D relief passes its depth under the relief's
+ * surface, FVoxelRelief3D::MaterialDepthVoxels times the voxel size, as the CPU passes it to GetMaterialAtDepth).
  * Material assignment for Infinite Plane mode:
  * - 0 = Grass (at surface)
  * - 1 = Dirt (1-4 voxels below)
  * - 2 = Stone (deep underground)
  *
- * @param WorldZ World Z coordinate
- * @param TerrainHeight Height of terrain surface at this X,Y
+ * @param DepthBelowSurface Depth below the surface, in uu
  * @param VoxelSize Size of voxel for depth calculation
  * @return Material ID
  */
-uint GetMaterialForInfinitePlane(float WorldZ, float TerrainHeight, float VoxelSize)
+uint GetMaterialForInfinitePlaneAtDepth(float DepthBelowSurface, float VoxelSize)
 {
-    float DepthBelowSurface = TerrainHeight - WorldZ;
-
     if (DepthBelowSurface <= 0.0f)
     {
         // At or above surface - air (no material)
@@ -127,6 +125,19 @@ uint GetMaterialForInfinitePlane(float WorldZ, float TerrainHeight, float VoxelS
         // Deep underground - stone
         return 2u;
     }
+}
+
+/**
+ * Get material ID based on depth below terrain surface (GetMaterialForInfinitePlaneAtDepth at TerrainHeight - WorldZ).
+ *
+ * @param WorldZ World Z coordinate
+ * @param TerrainHeight Height of terrain surface at this X,Y
+ * @param VoxelSize Size of voxel for depth calculation
+ * @return Material ID
+ */
+uint GetMaterialForInfinitePlane(float WorldZ, float TerrainHeight, float VoxelSize)
+{
+    return GetMaterialForInfinitePlaneAtDepth(TerrainHeight - WorldZ, VoxelSize);
 }
 
 // ==================== Future World Modes ====================

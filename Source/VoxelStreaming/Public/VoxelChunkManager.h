@@ -45,6 +45,9 @@ class FVoxelStreamingBenchmark;
 struct FVoxelBenchConfig;
 struct FVoxelSurfaceSample;
 struct FVoxelClimateSample;
+struct FVoxelReliefTop;
+struct FVoxelCaveEntranceContext;
+struct FVoxelCaveEntranceSettings;
 enum class EVoxelSurfaceLayer : uint8;
 struct FVoxelTreeInstance;
 struct FVoxelTreeVoxel;
@@ -54,6 +57,32 @@ class UProceduralMeshComponent;
 class UVoxelFarFieldPatchComponent;
 struct FIslandBowlParams;
 enum class EEditSource : uint8;
+class FVoxelCaveEntrances;
+struct FVoxelCaveEntranceSite;
+
+/**
+ * What a chunk manager's cave entrance cells have done and cost since Initialize (UVoxelChunkManager::GetCaveEntranceStats):
+ * plain counts, written and read on the game thread. All zero on a world without entrances.
+ */
+struct FVoxelCaveEntranceStats
+{
+	/** Generation requests put back in the queue because a cell in their chunk's reach was not stored yet (each put-back counts) */
+	int64 RequestsHeld = 0;
+	/** Cell jobs started: a cell's context made on the game thread and its computation queued for a worker */
+	int64 CellJobsStarted = 0;
+	/** Cell jobs seen over: the store held their cell when the game thread looked again (the job's result, or the same cell stored first by the synchronous path) */
+	int64 CellsStored = 0;
+	/** Cells computed and stored on the calling thread by EnsureCaveEntranceCells and ListCaveEntrances (the synchronous request, the listing) */
+	int64 CellsComputedHere = 0;
+	/** The longest MakeCaveEntranceContext call made for a cell job, in ms of the game thread */
+	double ContextMsMax = 0.0;
+	/** The summed ms of the game thread's MakeCaveEntranceContext calls made for cell jobs */
+	double ContextMsTotal = 0.0;
+	/** The most cell jobs in flight at once (a held job counts) */
+	int32 MaxCellJobsInFlight = 0;
+	/** The cell jobs in flight now (a held job counts) */
+	int32 CellJobsInFlight = 0;
+};
 
 /**
  * Where a chunk manager generates its chunks, and why: the first rule that keeps it off the GPU names the CPU (G289).
@@ -779,6 +808,15 @@ public:
 	bool HasChunkVoxelData(const FIntVector& ChunkCoord) const;
 
 	/**
+	 * The LOD level a tracked chunk streams at (its state's LODLevel), for diagnostics (voxel.World.VoxelAt). Game thread
+	 * only.
+	 *
+	 * @param ChunkCoord Chunk coordinate
+	 * @return The chunk's LOD level, or INDEX_NONE when the chunk is not tracked
+	 */
+	int32 GetChunkLODLevel(const FIntVector& ChunkCoord) const;
+
+	/**
 	 * Whether a chunk's voxels are held far-compressed (EVoxelDataResidency::Compressed): a settled chunk of a far band
 	 * of the streaming viewer's and, in a further viewer's ground window, of that viewer's too (G217).
 	 *
@@ -830,7 +868,12 @@ public:
 	 * on a block world the top face of the block column's topmost block, as GetGeneratedSurfacePoint gives it), or the
 	 * edit-merged surface of the loaded voxels (QueryEditMergedSurfacePoint; false where none is loaded). The natural and
 	 * generated rungs sample the conditions through FVoxelSurfaceQuery::SampleSurfacePoint (the biome pipeline, no loaded
-	 * chunk needed) and always succeed once the manager is initialized. Game thread only.
+	 * chunk needed) and always succeed once the manager is initialized. On a world whose generated rung reads the 3D relief
+	 * (HasGeneratedRelief) the generated sample is at the relief's top (GetGeneratedReliefTop's Z), its normal and slope
+	 * the field's and its material read at that Z; the natural rung stays at the height (D233). The sample reads the
+	 * column at float X and Y (SampleSurfacePoint), GetGeneratedReliefTop at doubles: the two read the same column only
+	 * to a float's step in X and Y, about 1e-4 uu near the origin but about 0.06 uu at 10 km and 1 uu at 100 km (1e7 uu).
+	 * Game thread only.
 	 *
 	 * @param WorldPos Any position on the up-line
 	 * @param Layer Which rung
@@ -854,10 +897,16 @@ public:
 	 * The generated (analytic) surface point on the local up-line through a position, without loaded chunks (spherical
 	 * SP-A3): in heightmap modes (X, Y) at the generated column's height (the continentalness-modulated base terrain with the
 	 * conditioning zones there, as generation produces it; on a block world the top of the block column's topmost block,
-	 * WM-C5), the canonical far-band placement estimate for spawn, navigation and POI seeding (the near band's edits are
-	 * QueryEditMergedSurfacePoint's); on a planet the terrain along the direction from the centre with the planet zones
-	 * there applied (SP-B10), as the planet generator conditions it. GetSurfacePointAt is the world mode's natural surface,
-	 * without zones. The one generated rung (code review CR2, CM-21).
+	 * WM-C5), the far-band estimate for a caller that stands something on the ground, such as spawn and navigation (the
+	 * near band's edits are QueryEditMergedSurfacePoint's); on a planet the terrain along the direction from the centre
+	 * with the planet zones there applied (SP-B10), as the planet generator conditions it. GetSurfacePointAt is the world
+	 * mode's natural surface, without zones. The one generated rung (code review CR2, CM-21).
+	 *
+	 * On a world whose generated rung reads the 3D relief (HasGeneratedRelief) the point is (X, Y) at the relief's top,
+	 * GetGeneratedReliefTop's Z: the highest ground generation makes on the column, rock standing over the height
+	 * included (D223). Everywhere else it is GetGeneratedHeightPoint's, bit for bit. A reader the design keeps on the
+	 * height (siting, hydrology, the map's altitude) calls GetGeneratedHeightPoint instead. Game thread (the conditioning
+	 * and the water bodies are gathered on it).
 	 *
 	 * @param WorldPos Any position on the up-line
 	 * @return World position of the surface point (WorldPos before Initialize)
@@ -865,10 +914,77 @@ public:
 	FVector GetGeneratedSurfacePoint(const FVector& WorldPos) const;
 
 	/**
+	 * The generated height on the position's up-line: GetGeneratedSurfacePoint without the 3D relief (the conditioning
+	 * applied, the block top on a block world, the planet's conditioned surface). For a reader the design keeps on the
+	 * height (the terrain variety plan: siting, roads, water, the map, the viewer's altitude). Game thread.
+	 *
+	 * @param WorldPos Any position on the up-line
+	 * @return World position of the height point (WorldPos before Initialize)
+	 */
+	FVector GetGeneratedHeightPoint(const FVector& WorldPos) const;
+
+	/**
+	 * The 3D relief's top on a heightmap column with its normal and the column's amplitude: FVoxelSurfaceQuery::GetReliefTop
+	 * with this world's conditioning over the column and the columns one voxel either way (whose heights its slope weight
+	 * and normal read), the water gathered for it as a reader of a chunk's voxels gathers it
+	 * (GatherWaterLevelsForChunkReader: every body within the relief's water margin) and the voxel grid's Z origin. Where
+	 * the generated rung does not read the relief (HasGeneratedRelief false: no relief, a block world, a planet, the
+	 * development switch voxel.Relief.ReadersOnHeight at 1) it is the height's form: Z and Height are
+	 * GetGeneratedHeightPoint's Z, the amplitude 0, the normal the height's (its central differences one voxel either way;
+	 * up on a block world, the local up on a planet). Game thread.
+	 *
+	 * @param WorldX World X of the column
+	 * @param WorldY World Y of the column
+	 * @return The top (Z 0 and Height 0 before Initialize)
+	 */
+	FVoxelReliefTop GetGeneratedReliefTop(double WorldX, double WorldY) const;
+
+	/**
+	 * Whether this world's generated rung reads the 3D relief: the world mode has the relief (a plane or an island with a
+	 * terrain shape asset whose relief is on; never a block world or a planet, D220) and, outside Shipping, the
+	 * development switch voxel.Relief.ReadersOnHeight is 0. Every reader that chooses between the relief's top and the
+	 * height asks this, never the switch. Any thread while the manager is initialised: it reads the configuration and the
+	 * world mode without a lock, and the switch with GetValueOnAnyThread.
+	 *
+	 * @return True when GetGeneratedSurfacePoint answers with the relief's top
+	 */
+	bool HasGeneratedRelief() const;
+
+	/**
+	 * The ground the descent prefetch stops over, at a camera's column (ApplyDescentPrefetch's ground function): on a
+	 * planet the distance from the centre of the terrain along the direction; on a heightmap world the generated height
+	 * at the camera's (X, Y), raised by the relief's reach above (IVoxelWorldMode::GetReliefReach) where the generated
+	 * rung reads the relief, so the prefetch never ends under the relief's top at that column and pays for no walk; then
+	 * the water's level over the camera where it lies higher (D233). Game thread.
+	 *
+	 * @param Up Local up at the camera
+	 * @param Camera The camera's position
+	 * @return The ground's height in the terms of the world (the distance from the centre on a planet, world Z otherwise)
+	 */
+	double GetDescentPrefetchGround(const FVector& Up, const FVector& Camera) const;
+
+	/**
+	 * Whether a position is inside the ground generation makes there: the single-voxel reader
+	 * (FVoxelSurfaceQuery::GenerateVoxelAt, with this world's conditioning, caves and water at the point) gives a density
+	 * at or over the surface threshold. Caves are air, and so are the cave entrances' tunnels whose cells are stored (none
+	 * is computed here: GetCaveEntrances); edits and voxel trees are not read (the loaded voxels answer for
+	 * those). Any world mode; on a block world the position reads the block holding it (the voxel at its lower corner on
+	 * the grid). Reads the voxel generation makes whatever voxel.Relief.ReadersOnHeight says. On a heightmap world the
+	 * cave carve takes biome 0, as GenerateVoxelAt does there without a hint. Game thread.
+	 *
+	 * @param WorldPos The position
+	 * @return True when the generated voxel there is solid; false before Initialize
+	 */
+	bool IsUnderGeneratedGround(const FVector& WorldPos) const;
+
+	/**
 	 * The level of the surface under a position (the generated terrain on the up-line through it, or the water over it
 	 * where that lies higher: the sea, a lake or a river reach, SampleWater), as a flight level: a distance from the
 	 * centre on a planet, world Z on a heightmap world (what debug flight holds, UVCMovementComponent::GetFlightLevel;
-	 * code review CR2, FW-20).
+	 * code review CR2, FW-20). The generated terrain is GetGeneratedSurfacePoint's: on a world whose generated rung reads
+	 * the 3D relief (HasGeneratedRelief) the relief's top (a roof or a floating rock's top over a hollow, a hollow's carved
+	 * ground under the height), so a column the relief carved under the water's level answers with the water and a column
+	 * it raised over the level answers with its top (D233).
 	 * @param WorldPos Any position on the up-line
 	 * @param bOutSea Whether water is the surface there
 	 * @return The level
@@ -941,6 +1057,10 @@ public:
 	 * The analytic terrain surface on the local up-line through a position, with its outward normal (spherical SP-A1):
 	 * the point at (X, Y) in heightmap modes, along the direction from the centre on a planet. No caves, conditioning
 	 * zones or edits (GetGeneratedSurfacePoint and QueryEditMergedSurfacePoint add those in heightmap modes).
+	 *
+	 * This is the Natural rung: the world mode's height, which the 3D relief is not in. A caller that stands something on
+	 * the ground (a spawn, a placed thing) calls GetGeneratedSurfacePoint, which answers with the relief's top on a world
+	 * that has one (D233).
 	 *
 	 * @param WorldPos Any position on the up-line
 	 * @return The surface point, its normal and its altitude
@@ -1169,6 +1289,17 @@ public:
 	FVoxelWaterLevels GatherWaterLevelsForChunk(const FIntVector& ChunkCoord) const;
 
 	/**
+	 * The water levels a reader of a chunk's generated voxels is handed (scatter's extraction, SetWaterGatherer):
+	 * complete, over the chunk's box grown by two voxels (an extraction reads points on and past the chunk's faces) and,
+	 * on a world with the 3D relief, by its water margin in X and Y (FVoxelRelief3D::GrowWaterGatherBox), so the reader's
+	 * keep weight (FVoxelRelief3D::KeepAt) sees the bodies the generation requests of the chunk and of its neighbours
+	 * were built with. A world without the relief gathers over the box grown by two voxels alone.
+	 * @param ChunkBox The chunk's world box
+	 * @return The snapshot
+	 */
+	FVoxelWaterLevels GatherWaterLevelsForChunkReader(const FBox& ChunkBox) const;
+
+	/**
 	 * The water levels around a world position: the snapshot of the place the point gather keeps (a cell a chunk
 	 * across), complete. For a reader that samples a few points close together; one point asks SampleWater.
 	 * @param WorldPos World position
@@ -1310,6 +1441,15 @@ public:
 
 	/** Turn the edge walls' collision on or off (voxel.World.Boundary). The walls stay; only their collision changes. */
 	void SetWorldBoundaryCollisionEnabled(bool bEnabled);
+
+	/**
+	 * The bounds the edge walls are built from (WM-I5): the world's bounds with MinZ at the lowest ground
+	 * (IVoxelWorldMode::GetSurfaceMinZ), so a world's underground depth (D228) does not move the walls' bottom.
+	 *
+	 * @param WorldMode The world's mode
+	 * @return The walls' bounds
+	 */
+	static FVoxelWorldBounds GetBoundaryWallBounds(const IVoxelWorldMode& WorldMode);
 
 	// ==================== Far Ocean (WM-E1) ====================
 
@@ -1533,6 +1673,89 @@ public:
 	const IVoxelWorldMode* GetWorldMode() const { return WorldMode.Get(); }
 
 	/**
+	 * The generation request the streaming sends for a chunk at LOD 0 (world mode, biomes, caves, the water bodies and the
+	 * conditioning gathered over it): a diagnostic reads the voxels the world would fill the chunk with from it. It builds
+	 * the request as the streaming does, so it counts as a request: the request counters (GetNumWaterColumnRequests and
+	 * the requests built) go up with each call. On a world with cave entrances the cells in the chunk's reach are computed
+	 * first on this thread where they are not stored (EnsureCaveEntranceCells), so the request's store holds every tunnel
+	 * that can reach the chunk. Game thread.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @param OutRequest The filled request
+	 */
+	void GetGenerationRequestForChunk(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest& OutRequest) const;
+
+	/**
+	 * @return The world's store of cave entrance cells (FVoxelCaveEntrances::Create at Initialize), or null on a world
+	 *         without entrances and after Shutdown
+	 */
+	TSharedPtr<const FVoxelCaveEntrances> GetCaveEntrances() const { return CaveEntrances; }
+
+	/**
+	 * Whether the cave entrance cells in a box's reach (FVoxelCaveEntrances::GetCellsInReach) are stored; where one is not,
+	 * a job is started for each missing cell that has none in flight: its context made here (MakeCaveEntranceContext), its
+	 * computation and its store on a worker. At most voxel.World.CaveEntrances.CellsPerFrame new jobs a tick and
+	 * voxel.World.CaveEntrances.MaxCellJobs in flight; the nearest chunks' cells start first because the generation queue
+	 * asks in its own order. Game thread.
+	 *
+	 * @param Box The box, in world units (its Z is not read)
+	 * @return True when every cell in the box's reach is stored (always on a world without entrances)
+	 */
+	bool RequestCaveEntranceCells(const FBox& Box);
+
+	/**
+	 * Computes and stores, on the calling thread, the cave entrance cells in a box's reach that are not stored: the
+	 * synchronous request's path (GetGenerationRequestForChunk). A cell with a job in flight may be computed twice; the
+	 * store keeps the first, and both are the same (FVoxelCaveEntrances::ComputeCell is pure). Nothing on a world without
+	 * entrances. Game thread.
+	 *
+	 * @param Box The box, in world units (its Z is not read)
+	 */
+	void EnsureCaveEntranceCells(const FBox& Box) const;
+
+	/**
+	 * The cave entrances' sites whose mouth lies in some bounds: the cells meeting the bounds are computed on the calling
+	 * thread where they are not stored, then the store's FVoxelCaveEntrances::ListSites. The bounds are not capped: the
+	 * caller pays for every missing cell they meet, on its own thread (about 0.1 ms a cell). Empty on a world without
+	 * entrances. Game thread.
+	 *
+	 * @param Bounds The bounds in world XY (inclusive)
+	 * @param Out Set to the sites, by cell Y then X
+	 */
+	void ListCaveEntrances(const FBox2D& Bounds, TArray<FVoxelCaveEntranceSite>& Out) const;
+
+	/**
+	 * @return What this world's cave entrance cells have done and cost since Initialize (zeros on a world without entrances)
+	 */
+	FVoxelCaveEntranceStats GetCaveEntranceStats() const;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	/**
+	 * Tests only: holds the cave entrance cell jobs. While held, a job's context is made and it counts as in flight, but
+	 * its computation is queued here instead of started; released, the queued jobs start (after a Shutdown too: they
+	 * hold everything they read and store into the store they hold, never into this manager).
+	 *
+	 * @param bHeld Whether to hold them
+	 */
+	void SetCaveEntranceJobsHeldForTest(bool bHeld);
+#endif
+
+	/**
+	 * What a cave entrance cell's computation reads (FVoxelCaveEntrances::ComputeCell), filled from this world: the world
+	 * mode, the noise, the voxel size, the biomes' switch, the caves, the settings sanitised, the voxel grid's origin Z (as
+	 * GetGeneratedReliefTop passes it), the world's floor, and the conditioning and the water gathered complete over the
+	 * cell's gather bounds (FVoxelCaveEntrances::GetCellGatherBounds) through the world's whole height, the water's box
+	 * grown as the 3D relief asks (FVoxelRelief3D::GrowWaterGatherBox). The result is a value: a worker may compute the cell
+	 * from it. Game thread. Before Initialize the context has no world mode (the cell then has no site) and its settings are
+	 * sanitised for the context's default voxel size.
+	 *
+	 * @param Cell The lattice cell
+	 * @param Settings The entrance settings (sanitised here for the world's voxel size)
+	 * @param Out The context, replaced
+	 */
+	void MakeCaveEntranceContext(const FIntPoint& Cell, const FVoxelCaveEntranceSettings& Settings, FVoxelCaveEntranceContext& Out) const;
+
+	/**
 	 * Get the scatter manager.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Voxel|ChunkManager")
@@ -1662,6 +1885,16 @@ public:
 		int64 CensusDryUnderFaces = 0;
 		int64 CensusWaterFaces = 0;
 		int64 CensusBothFaces = 0;
+		/**
+		 * The water tile's column masks at a mesh submit or a second pull, of a chunk not wholly above its tile's level (F3):
+		 * read from the face summary (voxel.Water.TileMaskFromSummary 1, built with it on a worker), and scanned from the
+		 * voxels on the game thread (the cvar 0, a chunk with edits, a summary without the mask or none).
+		 */
+		int64 TileMasksFromSummary = 0;
+		int64 TileMasksScanned = 0;
+		/** voxel.Water.FaceSummaryVerify: masks from the summary also scanned and compared, and how many differed. */
+		int64 TileMasksVerified = 0;
+		int64 TileMaskVerifyMismatches = 0;
 	};
 
 	/** @return The water pull's face scans since Initialize (see FWaterPullStats) */
@@ -2105,6 +2338,147 @@ public:
 
 	/** Get voxel-specific memory usage breakdown */
 	FVoxelMemoryStats GetVoxelMemoryStats() const;
+
+	/**
+	 * The loaded chunks about the streaming viewer by layer (voxel.Stream.ViewerLayers): for each layer offset from
+	 * MinLayerOffset to MaxLayerOffset (a chunk's Z less the viewer chunk's, positive above), the chunks loaded in the nine
+	 * columns about the viewer's (its own and the eight around it) and their LODs; the loaded total; the memory figures.
+	 * It shows whether a viewer underground has the ground at its own level and how much of the column above it is held.
+	 */
+	struct FViewerLayerCensus
+	{
+		/** The lowest layer offset counted */
+		static constexpr int32 MinLayerOffset = -4;
+		/** The highest layer offset counted */
+		static constexpr int32 MaxLayerOffset = 8;
+
+		/** One layer of the nine columns */
+		struct FLayer
+		{
+			/** The layer's offset from the viewer's chunk (positive above) */
+			int32 Offset = 0;
+			/** Of the nine chunks at this offset, those loaded */
+			int32 Loaded = 0;
+			/** Of the nine chunks at this offset, those the streaming tracks (loaded or on their way) */
+			int32 Tracked = 0;
+			/** The loaded chunks by LOD level (index = the chunk's LOD level) */
+			TArray<int32> LoadedByLOD;
+		};
+
+		/** The streaming viewer the census is about */
+		FVector Viewer = FVector::ZeroVector;
+		/** The chunk holding the viewer */
+		FIntVector ViewerChunk = FIntVector::ZeroValue;
+		/** The layers from MinLayerOffset to MaxLayerOffset, in that order */
+		TArray<FLayer> Layers;
+		/** The loaded chunks of the whole world */
+		int32 TotalLoaded = 0;
+		/** The tracked chunks of the whole world (all states) */
+		int32 TotalTracked = 0;
+		/** GetVoxelMemoryStats at the census */
+		FVoxelMemoryStats Memory;
+
+		/**
+		 * @param Offset A layer offset
+		 * @return The layer at that offset; null outside MinLayerOffset .. MaxLayerOffset
+		 */
+		const FLayer* FindLayer(int32 Offset) const
+		{
+			const int32 Index = Offset - MinLayerOffset;
+			return Layers.IsValidIndex(Index) ? &Layers[Index] : nullptr;
+		}
+	};
+
+	/**
+	 * The census of the loaded chunks about the streaming viewer (GetStreamingViewerPosition), by layer.
+	 * @return The census; empty layers before Initialize
+	 */
+	FViewerLayerCensus GetViewerLayerCensus() const;
+
+	/**
+	 * The generation times (voxel.Stream.GenTimes, 0 by default): for every chunk generation stored while the variable was
+	 * 1, the time from the request's dispatch to its result (the worker's end on the CPU, the readback's landing and the
+	 * post-passes on the GPU; the stamps the manager already takes, not the game thread's wait to apply it), by generator
+	 * and by the chunk's depth class under its column's generated ground (the chunk's centre against the generated surface
+	 * at its column, the relief's top on a relief world). Bounded: a bucket keeps its count, its least, greatest and total
+	 * and the latest SampleCap times, from which the median and the 90th percentile are read.
+	 */
+	struct FGenerationTimeCensus
+	{
+		/** The depth classes: above the ground, 0-50 m, 50-100 m, 100-200 m, 200 m and more */
+		static constexpr int32 NumDepthClasses = 5;
+		/** The generators: 0 the CPU, 1 the GPU */
+		static constexpr int32 NumGenerators = 2;
+		/** The most times a bucket keeps for its percentiles (the latest; older ones are overwritten in turn) */
+		static constexpr int32 SampleCap = 4096;
+
+		/** One generator's times in one depth class */
+		struct FBucket
+		{
+			/** Every time recorded in the bucket */
+			int64 Count = 0;
+			/** The least time, ms */
+			double MinMs = 0.0;
+			/** The greatest time, ms */
+			double MaxMs = 0.0;
+			/** The sum of the times, ms */
+			double TotalMs = 0.0;
+			/** The latest times, ms, at most SampleCap */
+			TArray<float> Samples;
+			/** Where the next time goes in Samples once it is full */
+			int32 NextSample = 0;
+
+			/**
+			 * Record one time.
+			 * @param Ms The time, ms
+			 */
+			void Add(double Ms);
+
+			/**
+			 * A percentile of the kept times.
+			 * @param Share 0.5 for the median, 0.9 for the 90th percentile
+			 * @return The time at that share of the sorted kept times by the nearest rank (the smallest kept time with at least
+			 *         that share of the kept times at or under it), ms; 0 with none
+			 */
+			double GetPercentile(double Share) const;
+		};
+
+		/** The buckets, [generator][depth class] */
+		FBucket Buckets[NumGenerators][NumDepthClasses];
+
+		/**
+		 * @param DepthMetres The chunk centre's depth under its column's ground, m (under 0: above it)
+		 * @return The depth class: 0 above, 1 to 4 the classes from 0-50 m to 200 m and more
+		 */
+		static int32 GetDepthClass(double DepthMetres);
+
+		/**
+		 * @param DepthClass A depth class
+		 * @return Its name: above, 0-50, 50-100, 100-200, 200+
+		 */
+		static const TCHAR* GetDepthClassName(int32 DepthClass);
+
+		/**
+		 * @param Generator 0 or 1
+		 * @return CPU or GPU
+		 */
+		static const TCHAR* GetGeneratorName(int32 Generator);
+
+		/** @return The times recorded over every bucket */
+		int64 GetTotalCount() const;
+
+		/** Empty every bucket */
+		void Reset();
+	};
+
+	/**
+	 * The generation times recorded with voxel.Stream.GenTimes at 1 (voxel.Stream.GenTimes.Report prints them).
+	 * @return The census; empty while the variable has stayed 0
+	 */
+	const FGenerationTimeCensus& GetGenerationTimeCensus() const { return GenerationTimeCensus; }
+
+	/** Empty the generation times' census (voxel.Stream.GenTimes.Report reset); turning the variable off keeps it. */
+	void ResetGenerationTimeCensus();
 
 	/** Get per-system timing stats from last frame */
 	const FVoxelTimingStats& GetTimingStats() const { return LastTimingStats; }
@@ -3247,8 +3621,28 @@ private:
 	 *
 	 * @param ChunkCoord The chunk
 	 * @param State Its state, its voxels just stored
+	 * @param bWithWetColumns Also build the water tile's column mask with it (F3: WantsWetColumns)
 	 */
-	void LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State);
+	void LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State, bool bWithWetColumns = false);
+
+	/**
+	 * Whether a chunk lies wholly above its water tile's level (UpdateWaterTileContribution's skip: no water tile column
+	 * of it can be wet). World Z, as generation floods (G19).
+	 *
+	 * @param ChunkCoord The chunk
+	 * @return True when the chunk's bottom is over the level (false without a configuration)
+	 */
+	bool IsChunkAboveWaterTileLevel(const FIntVector& ChunkCoord) const;
+
+	/**
+	 * Whether a chunk's face summary should hold its water tile's column mask (F3): voxel.Water.TileMaskFromSummary on, the
+	 * world draws water tiles, and the chunk is not wholly above its tile's level. Read on the game thread when a
+	 * generation or a summary build launches, and handed to the worker by value.
+	 *
+	 * @param ChunkCoord The chunk
+	 * @return True when the worker should build the mask
+	 */
+	bool WantsWetColumns(const FIntVector& ChunkCoord) const;
 
 	/** Install the summaries the workers built, each only on the array it was built from (G307). */
 	void ProcessCompletedFaceSummaries();
@@ -3335,7 +3729,10 @@ private:
 	mutable int32 LastChunkWaterReader = INDEX_NONE;
 	mutable uint32 ChunkWaterReaderClock = 0;
 
-	/** Generation requests that carried bodies (GetNumWaterColumnRequests) */
+	/**
+	 * Generation requests that carried bodies (GetNumWaterColumnRequests); on a world with the 3D relief this counts too
+	 * the chunks whose own water is uniform but which lie within the relief's water margin of a body
+	 */
 	mutable int64 WaterColumnRequests = 0;
 
 	/**
@@ -3379,6 +3776,49 @@ private:
 	/** Generation requests built since Initialize (BuildChunkGenerationRequest) */
 	mutable int64 GenerationRequestsBuilt = 0;
 
+	/**
+	 * The world's store of cave entrance cells (D241): made at Initialize (FVoxelCaveEntrances::Create, null on a world
+	 * without entrances), put on every generation request, dropped at Shutdown. A cell job holds its own reference.
+	 */
+	TSharedPtr<const FVoxelCaveEntrances> CaveEntrances;
+
+	/** The cells with a job in flight (held ones too): game thread only; a job never touches it, the tick's sweep removes a cell once the store holds it */
+	TSet<FIntPoint> CaveEntranceCellsInFlight;
+
+	/** Cell jobs started this tick (voxel.World.CaveEntrances.CellsPerFrame bounds it; the sweep resets it) */
+	int32 CaveEntranceJobsStartedThisTick = 0;
+
+	/** GetCaveEntranceStats' counts (mutable: the synchronous path counts from const callers) */
+	mutable FVoxelCaveEntranceStats CaveEntranceStats;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	/** Whether the cell jobs are held (SetCaveEntranceJobsHeldForTest) */
+	bool bCaveEntranceJobsHeldForTest = false;
+	/** The held jobs' launches, each holding its context, the store and the job counter */
+	TArray<TUniqueFunction<void()>> HeldCaveEntranceJobs;
+#endif
+
+	/** Each tick on a world with entrances, before the generation queue: the cells the store now holds leave the in-flight set, and the tick's job count starts over */
+	void UpdateCaveEntranceCellJobs();
+
+	/** Whether a cell's context can be made (a store, a configuration, a world mode); if not, a Warning once a store */
+	bool CanMakeCaveEntranceCells() const;
+
+	/** Whether CanMakeCaveEntranceCells has warned since Initialize */
+	mutable bool bWarnedCaveEntranceCells = false;
+
+	/**
+	 * Starts a cell's job: its context made here (timed) with the store's own settings, its computation and its store on a
+	 * worker. @return False when no context can be made (CanMakeCaveEntranceCells): no job started
+	 */
+	bool StartCaveEntranceCellJob(const FIntPoint& Cell);
+
+	/** Computes and stores on the calling thread the cells of a list the store does not hold */
+	void ComputeCaveEntranceCellsHere(const TArray<FIntPoint>& Cells) const;
+
+	/** The box whose cells a chunk's generation waits for: the chunk's world box grown by two voxels (the readers' margin) */
+	FBox GetCaveEntranceHoldBox(const FIntVector& ChunkCoord) const;
+
 	/** Conditioning sources registered after a generation request was built (GetNumLateConditioningSources) */
 	int32 LateConditioningSources = 0;
 
@@ -3387,7 +3827,8 @@ private:
 
 	/**
 	 * A conditioning source is being registered: warn, and count it, when generation requests were already built (the
-	 * chunks requested so far generated without it).
+	 * chunks requested so far generated without it) or, on a world with cave entrances, a cell's context was already
+	 * gathered (a cell job started or a cell computed on the calling thread: the stored cells do not know it).
 	 * @param What The source, for the warning ("a conditioning line", "the terrain conditioner")
 	 */
 	void NoteConditioningSourceRegistered(const TCHAR* What);
@@ -3433,7 +3874,7 @@ private:
 
 	/**
 	 * The generated column height (GetTerrainHeightAt plus the conditioning zones there) at a sample point, as the heightmap
-	 * generators compute it for a voxel column. GetGeneratedSurfacePoint's Z in smooth worlds.
+	 * generators compute it for a voxel column. GetGeneratedHeightPoint's Z in smooth worlds.
 	 */
 	float GetGeneratedColumnHeight(double WorldX, double WorldY) const;
 
@@ -3491,8 +3932,10 @@ private:
 	 * Accept a completed result if it belongs to the dispatch that owns ChunkCoord's in-flight slot:
 	 * removes the entry, records dispatch-to-complete time into WorstSeconds, returns true. Returns
 	 * false (entry untouched) for a superseded result.
+	 * @param OutDispatchedAtSeconds When given and the result is accepted, receives the dispatch's stamp (FPlatformTime::Seconds)
 	 */
-	bool AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InFlight, const FIntVector& ChunkCoord, uint32 Serial, double& WorstSeconds);
+	bool AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InFlight, const FIntVector& ChunkCoord, uint32 Serial, double& WorstSeconds,
+		double* OutDispatchedAtSeconds = nullptr);
 
 	/** Release ChunkCoord's in-flight generation slot (and its pending GPU readback, if any); a late result is then rejected. */
 	void CancelInFlightGeneration(const FIntVector& ChunkCoord);
@@ -3511,6 +3954,20 @@ private:
 	/** Worst dispatch-to-complete time seen this session (seconds), generation and meshing. */
 	double WorstGenerationAsyncSeconds = 0.0;
 	double WorstMeshAsyncSeconds = 0.0;
+
+	/** The generation times recorded with voxel.Stream.GenTimes at 1 (GetGenerationTimeCensus). */
+	FGenerationTimeCensus GenerationTimeCensus;
+
+	/** Each chunk column's generated ground, world Z, by the column's chunk X and Y: the depth class's ground on a heightmap
+	 *  world, worked out once a column while voxel.Stream.GenTimes is 1 (emptied past a few thousand columns and on reset). */
+	TMap<FIntPoint, double> GenerationTimeGroundByColumn;
+
+	/**
+	 * Record one stored generation in the census (voxel.Stream.GenTimes at 1; game thread).
+	 * @param ChunkCoord The chunk generated
+	 * @param Seconds The time from its dispatch to its result, s
+	 */
+	void RecordGenerationTime(const FIntVector& ChunkCoord, double Seconds);
 
 	/** Jobs the stuck watchdog re-queued this session. */
 	int64 TotalStuckGenerationRequeues = 0;

@@ -188,15 +188,42 @@ public:
 	 * takes time to happen (a cubic block's timed break, world modes review WM-C15), so a protected voxel is refused at the
 	 * start rather than once the time has passed.
 	 *
+	 * A player's edit under the world's floor (SetWorldFloor) is refused here as well, before the validator is asked.
+	 *
 	 * @param WorldPos World-space position of the voxel
 	 * @param Source   Who would edit it
-	 * @return True when no validator is installed or it allows the edit
+	 * @return True when the edit is not a player's under the world's floor, and no validator is installed or it allows the edit
 	 */
 	bool CanEditAt(const FVector& WorldPos, EEditSource Source) const;
 
 	/**
-	 * Voxels skipped by the validator during the most recent ApplyEdit/ApplyBrushEdit call.
-	 * Zero when no validator is installed. Lets callers/UI message "protected area" later.
+	 * Give the world a floor (D228): a player's edit at a position whose Z is under FloorZ is refused wherever the validator
+	 * is asked (CanEditAt, ApplyEdit, ApplyBrushEdit, ApplySetVoxelsInChunk, the prepared set), counted and logged as a
+	 * validator's veto is. System and Editor edits and the replicated path are not refused. The chunk manager sets it from
+	 * the world mode's bounds where the world's underground depth is over 0; a manager never given a floor has none.
+	 * @param FloorZ World Z of the floor (the world mode's GetWorldBounds().MinZ)
+	 */
+	void SetWorldFloor(double FloorZ);
+
+	/** Take the world's floor away: no edit is refused for its height again. */
+	void ClearWorldFloor();
+
+	/**
+	 * Whether a position is under the world's floor. The predicate asks at the position it is given: the game layer asks at
+	 * the target voxel's centre, while a smooth brush is centred on a voxel corner and the floor is in general not on a
+	 * voxel boundary, so a brush near the floor is trimmed voxel by voxel by the edit paths (the brush is the stricter of
+	 * the two; no hole opens under the floor).
+	 * @param WorldPos World-space position (an edit's voxel centre)
+	 * @return True where WorldPos.Z is less than the floor's Z; false on a manager without a floor
+	 */
+	bool IsUnderWorldFloor(const FVector& WorldPos) const;
+
+	/** @return Whether the manager has a world floor (SetWorldFloor) */
+	bool HasWorldFloor() const { return bHasWorldFloor; }
+
+	/**
+	 * Voxels skipped by the validator, or as a player's edit under the world's floor, during the most recent apply call.
+	 * Zero when no validator is installed and no floor is set. Lets callers/UI message "protected area" later.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Voxel|Edit")
 	int32 GetLastRejectedEditCount() const { return LastRejectedEditCount; }
@@ -232,7 +259,8 @@ public:
 	 * voxel takes one lookup, and the operation's bounds and chunks grow once for the call. A dungeon stamp's chunk (G280)
 	 * is the caller: four to five times faster than its voxels one at a time.
 	 *
-	 * The validator is asked at each voxel's centre with the current source, and refuses voxel by voxel
+	 * The validator (and the world's floor, for a player's edit) is asked at each voxel's centre with the current source,
+	 * and refuses voxel by voxel
 	 * (GetLastRejectedEditCount then counts the call's refusals, as a brush's). A Local operation leaves a voxel a replicated
 	 * one changed as it is (G273); a replicated one marks each voxel it writes.
 	 *
@@ -273,8 +301,9 @@ public:
 	 * the same layer, counts, bounds and broadcast. When nothing could tell the two apart, the prepared map is moved into the
 	 * chunk's layer instead of being built there: the chunk's layer absent or empty with no marked voxel, an operation
 	 * outside the history and Local whose caller drops the record (a dungeon's stamp), the prepared chunk size the world's,
-	 * and the validator letting every voxel through (asked per voxel unless IVoxelEditValidator::AcceptsEveryEdit says it
-	 * lets every edit of the source through). Otherwise, or with voxel.Edit.ChunkSetWrite below 2, the map's voxels go
+	 * and the validator and the world's floor letting every voxel through (asked per voxel unless
+	 * IVoxelEditValidator::AcceptsEveryEdit says it lets every edit of the source through and no floor applies to the
+	 * source). Otherwise, or with voxel.Edit.ChunkSetWrite below 2, the map's voxels go
 	 * through ApplySetVoxelsInChunk. Either way the map is spent (Prepared is left unprepared).
 	 *
 	 * @param ChunkCoord The chunk
@@ -290,8 +319,9 @@ public:
 	 * tick, whose moves cost a few hundredths of a millisecond and whose one-pass writes milliseconds) cannot disagree with
 	 * it. True when voxel.Edit.ChunkSetWrite is 2 or more, no record is kept, the map holds voxels of the world's chunk
 	 * size, the chunk's layer is absent or empty with no marked voxel (a chunk a player dug, or whose replicated dig reached
-	 * this machine, is written), and the validator lets every voxel through (asked per voxel unless
-	 * IVoxelEditValidator::AcceptsEveryEdit says it lets every edit of the source through). Game thread.
+	 * this machine, is written), and the validator and the world's floor let every voxel through (asked per voxel unless
+	 * IVoxelEditValidator::AcceptsEveryEdit says it lets every edit of the source through and the floor does not apply to
+	 * the source: a player's edit on a world with a floor is asked per voxel). Game thread.
 	 *
 	 * @param ChunkCoord The chunk
 	 * @param Prepared The chunk's voxels (PrepareChunkSetVoxels)
@@ -632,6 +662,21 @@ protected:
 
 	/** Pluggable per-voxel edit veto (non-owning; see SetEditValidator). */
 	const class IVoxelEditValidator* EditValidator = nullptr;
+
+	/** Whether a world floor is set (SetWorldFloor); false on a world whose underground depth is 0. */
+	bool bHasWorldFloor = false;
+
+	/** The world floor's Z (SetWorldFloor); read only while bHasWorldFloor. */
+	double WorldFloorZ = 0.0;
+
+	/**
+	 * The one rule every place an edit is let through asks: a player's edit under the world's floor is refused, then the
+	 * validator's veto. CanEditAt and the apply paths call it, so the two refusals cannot drift apart.
+	 * @param WorldPos World-space position of the voxel
+	 * @param Source   Who edits it
+	 * @return True when the edit is let through
+	 */
+	bool IsEditLetThrough(const FVector& WorldPos, EEditSource Source) const;
 
 	/** Voxels the validator skipped in the most recent apply call. */
 	int32 LastRejectedEditCount = 0;

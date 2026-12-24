@@ -669,6 +669,20 @@ float FVoxelConditioning::GetMinCaveDepthAt(double X, double Y) const
 	return Depth;
 }
 
+float FVoxelConditioning::GetLineProfileAt(double X, double Y) const
+{
+	float Profile = 0.0f;
+	FVoxelConditioningLineSample At;
+	for (const FVoxelConditioningLineRef& Line : Lines)
+	{
+		if (Line->Sample(X, Y, LeastHalfWidth, At))
+		{
+			Profile = FMath::Max(Profile, At.Profile);
+		}
+	}
+	return Profile;
+}
+
 float FVoxelConditioning::GetMinCaveDepthOnSphere(const FVector& Direction, double PlanetRadius) const
 {
 	float Depth = 0.0f;

@@ -6,6 +6,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "HAL/IConsoleManager.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelColumnHeights.h"
 #include "VoxelBiomeSnapshot.h"
@@ -15,12 +16,19 @@
 #include "VoxelSeaSurface.h"
 #include "VoxelWaterLevels.h"
 #include "VoxelBiomeConfiguration.h"
+#include "VoxelMaterialRegistry.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelValleyNetwork.h"
+#include "VoxelChunkValleySegments.h"
 #include "InfinitePlaneWorldMode.h"
 #include "IVoxelWorldMode.h"
+#include "VoxelRelief3D.h"
+#include "VoxelTerrainShapeConfiguration.h"
+#include "VoxelWorldConfiguration.h"
+#include "VoxelWorldModeFactory.h"
 
 /**
  * The generation requests that the GPU-vs-CPU parity tests (VoxelNoiseGeneratorTests.cpp) and the generation digest
@@ -257,6 +265,72 @@ namespace VoxelGenerationTestRequests
 			Tunnel.SecondNoiseSeedOffset = 7777; Tunnel.SecondNoiseFrequencyScale = 1.2f;
 			CaveConfig->CaveLayers.Add(Tunnel);
 		}
+		return CaveConfig;
+	}
+
+	/** The index in MakeCavesFiveLayersCaves' CaveLayers of its fifth enabled layer, the one over the generated layers' limit */
+	constexpr int32 FifthCaveLayer = 4;
+
+	/**
+	 * Five enabled cave layers, one over the generated layers' limit (VOXELGEN_MAX_GPU_CAVE_LAYERS, D243):
+	 * MakeCavesParityCaves()'s cheese and tunnel layers, then a noodle layer 6 to 30 voxels down, a tunnel layer 10 to 60
+	 * down, and last (FifthCaveLayer) a wide cheese layer from 4 voxels down whose threshold under 0 carves about half of the
+	 * rock, so it carves where the first four do not. Both generators take the first four and leave the fifth out
+	 * (GPUvsCPUCavesParity's "Caves five layers", Caves.LayerLimit).
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeCavesFiveLayersCaves()
+	{
+		UVoxelCaveConfiguration* CaveConfig = MakeCavesParityCaves();
+		{
+			FCaveLayerConfig Noodle;
+			Noodle.bEnabled = true;
+			Noodle.CaveType = ECaveType::Noodle;
+			Noodle.SeedOffset = 6001;
+			Noodle.Frequency = 0.015f; Noodle.Octaves = 2; Noodle.Persistence = 0.5f; Noodle.Lacunarity = 2.0f;
+			Noodle.Threshold = 0.12f; Noodle.CarveStrength = 1.0f; Noodle.CarveFalloff = 0.06f;
+			Noodle.MinDepth = 6.0f; Noodle.MaxDepth = 30.0f; Noodle.DepthFadeWidth = 3.0f; Noodle.VerticalScale = 0.45f;
+			Noodle.SecondNoiseSeedOffset = 8888; Noodle.SecondNoiseFrequencyScale = 1.5f;
+			CaveConfig->CaveLayers.Add(Noodle);
+
+			FCaveLayerConfig Tunnel;
+			Tunnel.bEnabled = true;
+			Tunnel.CaveType = ECaveType::Spaghetti;
+			Tunnel.SeedOffset = 6101;
+			Tunnel.Frequency = 0.01f; Tunnel.Octaves = 3; Tunnel.Persistence = 0.5f; Tunnel.Lacunarity = 2.0f;
+			Tunnel.Threshold = 0.15f; Tunnel.CarveStrength = 1.0f; Tunnel.CarveFalloff = 0.1f;
+			Tunnel.MinDepth = 10.0f; Tunnel.MaxDepth = 60.0f; Tunnel.DepthFadeWidth = 4.0f; Tunnel.VerticalScale = 0.5f;
+			Tunnel.SecondNoiseSeedOffset = 7777; Tunnel.SecondNoiseFrequencyScale = 1.2f;
+			CaveConfig->CaveLayers.Add(Tunnel);
+
+			FCaveLayerConfig Wide;
+			Wide.bEnabled = true;
+			Wide.CaveType = ECaveType::Cheese;
+			Wide.SeedOffset = 9101;
+			Wide.Frequency = 0.008f; Wide.Octaves = 3; Wide.Persistence = 0.5f; Wide.Lacunarity = 2.0f;
+			Wide.Threshold = -0.1f; Wide.CarveStrength = 1.0f; Wide.CarveFalloff = 0.2f;
+			Wide.MinDepth = 4.0f; Wide.MaxDepth = 0.0f; Wide.DepthFadeWidth = 4.0f; Wide.VerticalScale = 0.6f;
+			CaveConfig->CaveLayers.Add(Wide);
+		}
+		check(CaveConfig->CaveLayers.Num() == FifthCaveLayer + 1);
+		return CaveConfig;
+	}
+
+	/**
+	 * One deep cave layer for the deepen-only flag (D244, Caves.OverridesDeepen): MakeCavesParityCaves()'s cheese layer alone,
+	 * from 60 voxels down with a fade of 4 and no maximum depth, its threshold under 0 so it carves about half of the rock.
+	 * No biome override, no underwater minimum depth and the flag off: the caller sets them.
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeCavesDeepLayerCaves()
+	{
+		UVoxelCaveConfiguration* CaveConfig = MakeCavesParityCaves();
+		CaveConfig->CaveLayers.SetNum(1);
+		FCaveLayerConfig& Cheese = CaveConfig->CaveLayers[0];
+		Cheese.Threshold = -0.1f;
+		Cheese.MinDepth = 60.0f;
+		Cheese.MaxDepth = 0.0f;
+		Cheese.DepthFadeWidth = 4.0f;
 		return CaveConfig;
 	}
 
@@ -636,7 +710,8 @@ namespace VoxelGenerationTestRequests
 		const float VoxelSize = 75.0f;
 		const int32 ChunkSize = 32;
 		const double ChunkWorldSize = ChunkSize * VoxelSize;
-		const FVector PlaneOrigin = FVector(1.0e6 + 37.5, -2.0e6 + 112.5, 0.0);
+		/** The plane's grid origin: 1,000 km out unless the world is made on another */
+		const FVector PlaneOrigin;
 		/** The plane's noise. */
 		FVoxelNoiseParams Noise;
 		/** The plane's sea level, height scale and base height. */
@@ -653,7 +728,19 @@ namespace VoxelGenerationTestRequests
 		 * @param InBiomeConfig The biomes (MakeDefaultParityBiomes)
 		 */
 		explicit FValleyParityWorld(UVoxelBiomeConfiguration* InBiomeConfig)
-			: BiomeConfig(InBiomeConfig)
+			: FValleyParityWorld(InBiomeConfig, FVector(1.0e6 + 37.5, -2.0e6 + 112.5, 0.0))
+		{
+		}
+
+		/**
+		 * Builds the world on another grid origin (the natural height and the network are the same: both are functions of
+		 * the world position).
+		 * @param InBiomeConfig The biomes (MakeDefaultParityBiomes)
+		 * @param InPlaneOrigin The plane's grid origin
+		 */
+		FValleyParityWorld(UVoxelBiomeConfiguration* InBiomeConfig, const FVector& InPlaneOrigin)
+			: PlaneOrigin(InPlaneOrigin)
+			, BiomeConfig(InBiomeConfig)
 		{
 			Noise.NoiseType = EVoxelNoiseType::Simplex;
 			Noise.Seed = 248675;
@@ -761,6 +848,305 @@ namespace VoxelGenerationTestRequests
 		return false;
 	}
 
+	// ---- Ravines (the terrain variety plan's T4b) ----
+
+	/**
+	 * The ravine tests' settings on a noise world: the valleys' defaults with ravines on at D237's set B (spelt out, so
+	 * a change of the defaults does not move these worlds) and a density of 0.5.
+	 * @return The settings
+	 */
+	inline FVoxelValleySettings MakeRavineParitySettings()
+	{
+		FVoxelValleySettings Settings;
+		Settings.bEnableRavines = true;
+		Settings.RavineDensity = 0.5f;
+		Settings.RavineDepthMin = 2000.0f;
+		Settings.RavineDepthMax = 4000.0f;
+		Settings.RavineFloorHalfWidthMin = 400.0f;
+		Settings.RavineFloorHalfWidthMax = 800.0f;
+		Settings.RavineWallWidth = 500.0f;
+		Settings.RavineMaxLinks = 4;
+		Settings.RavineRunMin = 0.5f;
+		Settings.RavineRunMax = 1.5f;
+		Settings.RavineMinCut = 300.0f;
+		Settings.RavineWander = 2000.0f;
+		Settings.RavineWanderLength = 15000.0f;
+		return Settings;
+	}
+
+	/**
+	 * Gives GPUvsCPUValleyParity's world ravines: a network over the same natural height with the same valleys and
+	 * MakeRavineParitySettings' ravines, in place of its own.
+	 * @param World The world
+	 */
+	inline void AddRavines(FValleyParityWorld& World)
+	{
+		World.Network = MakeShared<FVoxelValleyNetwork>(MakeRavineParitySettings(), World.Ground);
+	}
+
+	/**
+	 * The ravine readers' check (voxel.World.Valleys.RavineReaderCheck, G380) set for the networks made while it lives
+	 * (read when a network is made), then put back.
+	 */
+	struct FScopedRavineReaderCheck
+	{
+		IConsoleVariable* Var = nullptr;
+		int32 Previous = 1;
+
+		/** @param Value The cvar's value while the scope lives */
+		explicit FScopedRavineReaderCheck(int32 Value)
+		{
+			Var = IConsoleManager::Get().FindConsoleVariable(TEXT("voxel.World.Valleys.RavineReaderCheck"));
+			if (Var)
+			{
+				Previous = Var->GetInt();
+				Var->Set(Value, ECVF_SetByConsole);
+			}
+		}
+
+		~FScopedRavineReaderCheck()
+		{
+			if (Var)
+			{
+				Var->Set(Previous, ECVF_SetByConsole);
+			}
+		}
+
+		FScopedRavineReaderCheck(const FScopedRavineReaderCheck&) = delete;
+		FScopedRavineReaderCheck& operator=(const FScopedRavineReaderCheck&) = delete;
+	};
+
+	/**
+	 * The ravine world's floor site: the first ravine piece of the ravine tiles at and after the plane origin's (two by
+	 * two, as MakeValleyParityFloorRequest walks the valley tiles) at full taper whose middle's valley-carved ground
+	 * stands 6 m or more over its floor, the chunk at its floor.
+	 * @param World The world, with ravines (AddRavines)
+	 * @param OutRequest The request
+	 * @return Whether such a piece was found
+	 */
+	inline bool MakeRavineParityFloorRequest(const FValleyParityWorld& World, FVoxelNoiseGenerationRequest& OutRequest)
+	{
+		const FIntPoint OriginTile = World.Network->TileOf(World.Network->CellOf(FVector2D(World.PlaneOrigin)));
+		for (int32 TY = 0; TY < 2; ++TY)
+		{
+			for (int32 TX = 0; TX < 2; ++TX)
+			{
+				const TSharedRef<const FVoxelRavineTile> Tile = World.Network->GetRavineTile(OriginTile + FIntPoint(TX, TY));
+				for (const FVoxelValleySegment& Segment : Tile->Segments)
+				{
+					if (Segment.TaperA < 1.0f || Segment.TaperB < 1.0f)
+					{
+						continue;
+					}
+					const FVector2D Middle = FVector2D(0.5 * (Segment.A + Segment.B));
+					const double Carved = World.Network->ApplyValleysToHeight(Middle.X, Middle.Y, World.Ground.Height(Middle.X, Middle.Y));
+					const double Floor = 0.5 * (Segment.FloorA + Segment.FloorB);
+					if (Carved - Floor < 600.0)
+					{
+						continue;
+					}
+					OutRequest = World.MakeRequest(FVector(Middle, Floor));
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// ---- A ravine's wall material (D240): the generation tests' and the readers' (the far field, the trees) ----
+
+	/** The wall material tests' biome: grass to SurfaceDepth (1 voxel), dirt to SubsurfaceDepth (4), stone under */
+	constexpr float WallSurfaceDepth = 1.0f;
+	constexpr float WallSubsurfaceDepth = 4.0f;
+
+	/**
+	 * One biome over every climate whose three layers are three materials (grass, dirt, stone: the deep layer starts at
+	 * 4 voxels under the surface), with no height rule, ore vein, continentalness or erosion, so a voxel's material is its
+	 * layer's alone.
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelBiomeConfiguration* MakeLayeredBiomes()
+	{
+		UVoxelBiomeConfiguration* Config = NewObject<UVoxelBiomeConfiguration>();
+		Config->AddToRoot();
+		Config->InitializeDefaults();
+		FBiomeDefinition Only = Config->Biomes[0];
+		Only.TemperatureRange = FVector2D(-1.0, 1.0);
+		Only.MoistureRange = FVector2D(-1.0, 1.0);
+		Only.ContinentalnessRange = FVector2D(-1.0, 1.0);
+		Only.SurfaceMaterial = EVoxelMaterial::Grass;
+		Only.SubsurfaceMaterial = EVoxelMaterial::Dirt;
+		Only.DeepMaterial = EVoxelMaterial::Stone;
+		Only.SurfaceDepth = WallSurfaceDepth;
+		Only.SubsurfaceDepth = WallSubsurfaceDepth;
+		Only.UnderwaterSurfaceMaterial = EVoxelMaterial::Sand;
+		Only.UnderwaterSubsurfaceMaterial = EVoxelMaterial::Sand;
+		Config->Biomes = { Only };
+		Config->bEnableHeightMaterials = false;
+		Config->HeightMaterialRules.Empty();
+		Config->bEnableOreVeins = false;
+		Config->GlobalOreVeins.Empty();
+		Config->bEnableContinentalness = false;
+		Config->bEnableErosion = false;
+		Config->RebuildCaches();
+		Config->BuildGpuData();
+		return Config;
+	}
+
+	/**
+	 * The noise plane's deep ravine piece: the first piece of the ravine tiles at and after the plane origin's (two by
+	 * two) at full taper whose middle's valley-carved ground stands more than a depth over its floor.
+	 * @param World The world, with ravines (AddRavines)
+	 * @param MinCut The depth
+	 * @param OutPiece The piece
+	 * @return Whether one was found
+	 */
+	inline bool FindDeepRavinePiece(const FValleyParityWorld& World, double MinCut, FVoxelValleySegment& OutPiece)
+	{
+		const FIntPoint OriginTile = World.Network->TileOf(World.Network->CellOf(FVector2D(World.PlaneOrigin)));
+		for (int32 TY = 0; TY < 2; ++TY)
+		{
+			for (int32 TX = 0; TX < 2; ++TX)
+			{
+				for (const FVoxelValleySegment& Piece : World.Network->GetRavineTile(OriginTile + FIntPoint(TX, TY))->Segments)
+				{
+					if (Piece.TaperA < 1.0f || Piece.TaperB < 1.0f)
+					{
+						continue;
+					}
+					const FVector2D Middle = FVector2D(0.5 * (Piece.A + Piece.B));
+					const double Carved = World.Network->ApplyValleysToHeight(Middle.X, Middle.Y, World.Ground.Height(Middle.X, Middle.Y));
+					if (Carved - 0.5 * (Piece.FloorA + Piece.FloorB) > MinCut)
+					{
+						OutPiece = Piece;
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	/** A column of chunks of one XY chunk, generated by the CPU generator from under its lowest height to over its highest */
+	struct FChunkStack
+	{
+		/** The request of the stack's lowest chunk */
+		FVoxelNoiseGenerationRequest Request;
+		/** The chunks' columns (FVoxelColumnHeights::Build, the request's) */
+		FVoxelColumnHeights Columns;
+		/** The chunks' valley and ravine entries per column */
+		FVoxelChunkValleyColumns Valleys;
+		/** The voxels, X + Y x N + Z x N x N, Z over every chunk of the stack from the lowest */
+		TArray<FVoxelData> Voxels;
+		/** How many voxels tall the stack is */
+		int32 Height = 0;
+
+		/** @return The voxel at a column and a height in the stack */
+		const FVoxelData& At(int32 X, int32 Y, int32 Z) const
+		{
+			const int32 N = Request.ChunkSize;
+			return Voxels[X + Y * N + Z * N * N];
+		}
+
+		/** @return Whether a voxel of the stack is air; out of the stack, false */
+		bool IsAirAt(int32 X, int32 Y, int32 Z) const
+		{
+			const int32 N = Request.ChunkSize;
+			return X >= 0 && X < N && Y >= 0 && Y < N && Z >= 0 && Z < Height && At(X, Y, Z).IsAir();
+		}
+
+		/** @return A voxel's world position */
+		FVector PositionOf(int32 X, int32 Y, int32 Z) const
+		{
+			return Request.GetChunkWorldPosition() + FVector(X, Y, Z) * static_cast<double>(Request.VoxelSize);
+		}
+
+		/** @return A column's greatest ravine weight */
+		float RavineWeight(int32 Column) const
+		{
+			float Best = 0.0f;
+			if (Valleys.RavineFirst.Num() > 0)
+			{
+				for (int32 Index = Valleys.RavineFirst[Column]; Index < Valleys.RavineFirst[Column + 1]; ++Index)
+				{
+					Best = FMath::Max(Best, Valleys.RavineEntries[Index].X);
+				}
+			}
+			return Best;
+		}
+
+		/** @return The height in the stack of a column's top solid voxel (air over it), or -1 */
+		int32 TopOf(int32 X, int32 Y) const
+		{
+			for (int32 Z = Height - 2; Z >= 0; --Z)
+			{
+				if (At(X, Y, Z).IsSolid() && At(X, Y, Z + 1).IsAir())
+				{
+					return Z;
+				}
+			}
+			return -1;
+		}
+	};
+
+	/**
+	 * Generates a stack of chunks: the XY chunk's columns, then its chunks from the one under its lowest height less two
+	 * voxels to the one over its highest plus two.
+	 * @param Generator An initialised CPU generator
+	 * @param Base The request (its chunk's X and Y are replaced)
+	 * @param Mode The request's world mode
+	 * @param Chunk The XY chunk
+	 * @param Out The stack
+	 * @return Whether every chunk generated
+	 */
+	inline bool GenerateStack(FVoxelCPUNoiseGenerator& Generator, const FVoxelNoiseGenerationRequest& Base, const IVoxelWorldMode& Mode, const FIntPoint& Chunk,
+		FChunkStack& Out)
+	{
+		const int32 N = Base.ChunkSize;
+		const double Size = N * static_cast<double>(Base.VoxelSize);
+		FVoxelNoiseGenerationRequest Request = Base;
+		Request.ChunkCoord = FIntVector(Chunk.X, Chunk.Y, 0);
+		FVoxelColumnHeights::Build(Request, Mode, FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration), Out.Columns);
+		FVoxelChunkValleySegments Segments;
+		FVoxelChunkValleySegments::Build(Request, Segments);
+		Segments.EvaluateColumns(N, Request.VoxelSize, Out.Valleys);
+		if (Out.Columns.Heights.Num() != N * N)
+		{
+			return false;
+		}
+		float Low = MAX_flt, High = -MAX_flt;
+		for (const float H : Out.Columns.Heights)
+		{
+			Low = FMath::Min(Low, H);
+			High = FMath::Max(High, H);
+		}
+		const int32 FirstZ = FMath::FloorToInt32((Low - 2.0 * Request.VoxelSize - Request.WorldOrigin.Z) / Size);
+		const int32 LastZ = FMath::FloorToInt32((High + 2.0 * Request.VoxelSize - Request.WorldOrigin.Z) / Size);
+		Request.ChunkCoord.Z = FirstZ;
+		Out.Request = Request;
+		Out.Voxels.Reset();
+		Out.Height = 0;
+		for (int32 CZ = FirstZ; CZ <= LastZ; ++CZ)
+		{
+			FVoxelNoiseGenerationRequest Layer = Request;
+			Layer.ChunkCoord.Z = CZ;
+			TArray<FVoxelData> Data;
+			if (!Generator.GenerateChunkCPU(Layer, Data) || Data.Num() != N * N * N)
+			{
+				return false;
+			}
+			Out.Voxels.Append(Data);
+			Out.Height += N;
+		}
+		return true;
+	}
+
+	/** @return The XY chunk of the noise plane that holds a point */
+	inline FIntPoint ChunkOf(const FValleyParityWorld& World, const FVector2D& P)
+	{
+		return FIntPoint(FMath::FloorToInt32((P.X - World.PlaneOrigin.X) / World.ChunkWorldSize), FMath::FloorToInt32((P.Y - World.PlaneOrigin.Y) / World.ChunkWorldSize));
+	}
+
 	// ---- The steep plane (the terrain variety plan) ----
 
 	/**
@@ -787,6 +1173,42 @@ namespace VoxelGenerationTestRequests
 		Request.BaseHeight = 0.0f;
 		Request.bEnableBiomes = false;
 		Request.bEnableCaves = false;
+		return Request;
+	}
+
+	/**
+	 * The relief plane: MakeSteepPlane() at height scale 600 with the 3D relief on (amplitude 1800, wavelength 3300, 3
+	 * octaves, the region mask off, the slope weight off with its floor at 0.25, the other settings' defaults), resolved
+	 * as a world resolves them
+	 * (FVoxelRelief3D::MakeParams), and the steep-face density's flag set, as the world factory sets it with the relief.
+	 * @return The request
+	 */
+	inline FVoxelNoiseGenerationRequest MakeReliefPlane()
+	{
+		FVoxelNoiseGenerationRequest Request = MakeSteepPlane();
+		Request.HeightScale = 600.0f;
+		UVoxelTerrainShapeConfiguration* Asset = NewObject<UVoxelTerrainShapeConfiguration>();
+		Asset->Settings.Relief3D.bEnabled = true;
+		Asset->Settings.Relief3D.Amplitude = 1800.0f;
+		Asset->Settings.Relief3D.Wavelength = 3300.0f;
+		Asset->Settings.Relief3D.Octaves = 3;
+		Asset->Settings.Relief3D.bRegionMask = false;
+		// The slope weight as the plane was recorded with (its digests and parity lines): off, its floor at 0.25 for the
+		// cases that turn it on
+		Asset->Settings.Relief3D.bSlopeWeight = false;
+		Asset->Settings.Relief3D.MinSlopeWeight = 0.25f;
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->WorldMode = EWorldMode::InfinitePlane;
+		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->TerrainShapeConfiguration = Asset;
+		Config->NoiseParams = Request.NoiseParams;
+		Config->SeaLevel = Request.SeaLevel;
+		Config->HeightScale = Request.HeightScale;
+		Config->BaseHeight = Request.BaseHeight;
+		Config->ChunkSize = Request.ChunkSize;
+		Config->VoxelSize = Request.VoxelSize;
+		Request.Relief3D = FVoxelRelief3D::MakeParams(*Config);
+		Request.bSlopeCorrectedDensity = true;
 		return Request;
 	}
 
@@ -901,6 +1323,450 @@ namespace VoxelGenerationTestRequests
 		return false;
 	}
 
+	// ---- The fine bake of the continentalness curves (GPUvsCPUTerrainRegionsParity, Biome.CurveBake) ----
+
+	/**
+	 * Sets a configuration's continentalness height curve to a step, four linear keys (-1, Low), (From, Low), (To, High),
+	 * (1, High), then bakes its curves and its GPU data. The height scale curve is left as it is.
+	 * @param BiomeConfig The configuration
+	 * @param From Where the step starts
+	 * @param To Where the step ends
+	 * @param Low The height offset below the step
+	 * @param High The height offset above the step
+	 */
+	inline void SetContinentalnessStep(UVoxelBiomeConfiguration* BiomeConfig, float From, float To, float Low, float High)
+	{
+		if (FRichCurve* Curve = BiomeConfig->ContinentalnessHeightCurve.GetRichCurve())
+		{
+			Curve->Reset();
+			Curve->AddKey(-1.0f, Low);
+			Curve->AddKey(From, Low);
+			Curve->AddKey(To, High);
+			Curve->AddKey(1.0f, High);
+			for (auto It = Curve->GetKeyHandleIterator(); It; ++It)
+			{
+				Curve->SetKeyInterpMode(*It, RCIM_Linear);
+			}
+		}
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
+	}
+
+	/**
+	 * The fine plane's biomes: the defaults with continentalness on at frequency 0.0008, equalised, and a height curve
+	 * that steps from 0 to 8,000 between 0.30 and 0.31; the fine bake off (the caller turns it on).
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelBiomeConfiguration* MakeFinePlaneBiomes()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
+		BiomeConfig->AddToRoot();
+		BiomeConfig->InitializeDefaults();
+		BiomeConfig->bEnableContinentalness = true;
+		BiomeConfig->ContinentalnessNoiseFrequency = 0.0008f;
+		BiomeConfig->bEqualizeContinentalness = true;
+		SetContinentalnessStep(BiomeConfig, 0.30f, 0.31f, 0.0f, 8000.0f);
+		return BiomeConfig;
+	}
+
+	/**
+	 * The fine plane: MakeSteepPlane()'s terrain with a biome configuration (its continentalness reshapes the height; the
+	 * biome blend stays off, as on the steep plane).
+	 * @param BiomeConfig The biomes (MakeFinePlaneBiomes)
+	 * @return The request, at chunk (0, 0, 0)
+	 */
+	inline FVoxelNoiseGenerationRequest MakeFinePlaneRequest(UVoxelBiomeConfiguration* BiomeConfig)
+	{
+		FVoxelNoiseGenerationRequest Request = MakeSteepPlane();
+		Request.BiomeConfiguration = BiomeConfig;
+		return Request;
+	}
+
+	// ---- The erosion field (Generation.TerrainRegions) ----
+
+	/**
+	 * The regions plane: MakeSteepPlane()'s terrain with a biome configuration whose erosion field is on at frequency
+	 * 0.0008, seed offset 3456, equalised, with the default erosion curves (continentalness off), its curves and GPU data
+	 * baked. The biome blend stays off, as on the steep plane.
+	 * @return The request, at chunk (0, 0, 0); its BiomeConfiguration is rooted and the caller removes it from the root
+	 */
+	inline FVoxelNoiseGenerationRequest MakeRegionsPlane()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
+		BiomeConfig->AddToRoot();
+		BiomeConfig->InitializeDefaults();
+		BiomeConfig->bEnableErosion = true;
+		BiomeConfig->ErosionNoiseFrequency = 0.0008f;
+		BiomeConfig->ErosionSeedOffset = 3456;
+		BiomeConfig->bEqualizeErosion = true;
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
+		FVoxelNoiseGenerationRequest Request = MakeSteepPlane();
+		Request.BiomeConfiguration = BiomeConfig;
+		return Request;
+	}
+
+	// ---- Relief per region on the GPU (GPUvsCPUTerrainRegionsParity, DigestExtra's "regions") ----
+
+	/**
+	 * Sets a curve to linear keys.
+	 * @param Curve The curve
+	 * @param Keys The keys (time, value), in time order
+	 */
+	inline void SetLinearCurveKeys(FRuntimeFloatCurve& Curve, std::initializer_list<FVector2f> Keys)
+	{
+		FRichCurve* Rich = Curve.GetRichCurve();
+		Rich->Reset();
+		for (const FVector2f& Key : Keys)
+		{
+			Rich->AddKey(Key.X, Key.Y);
+		}
+		for (auto It = Rich->GetKeyHandleIterator(); It; ++It)
+		{
+			Rich->SetKeyInterpMode(*It, RCIM_Linear);
+		}
+	}
+
+	/**
+	 * Sets the noise shape curve to four terraces: -1 up to -0.52, -0.33 from -0.48 to -0.02, 0.33 from 0.02 to 0.48, 1
+	 * from 0.52 (Generation.TerrainRegions.Terraces' curve).
+	 * @param Curve The noise shape curve
+	 */
+	inline void SetTerraceShape(FRuntimeFloatCurve& Curve)
+	{
+		SetLinearCurveKeys(Curve, { { -1.0f, -1.0f }, { -0.52f, -1.0f }, { -0.48f, -0.33f }, { -0.02f, -0.33f },
+			{ 0.02f, 0.33f }, { 0.48f, 0.33f }, { 0.52f, 1.0f }, { 1.0f, 1.0f } });
+	}
+
+	/**
+	 * Gives a configuration the relief-per-region settings the GPU parity cases share, without turning any of them on:
+	 * the erosion field at frequency 0.0008 (about 1,250 uu a wave, so a chunk crosses gentle and rugged regions), seed
+	 * offset 3456, equalised, with its default height scale and ridge curves; the banded shape weight (0 up to erosion
+	 * 0.2, 1 from 0.3); the noise shape's four terraces. Bakes its curves and its GPU data.
+	 * @param BiomeConfig The configuration
+	 */
+	inline void ApplyRegionsSettings(UVoxelBiomeConfiguration* BiomeConfig)
+	{
+		BiomeConfig->ErosionNoiseFrequency = 0.0008f;
+		BiomeConfig->ErosionSeedOffset = 3456;
+		BiomeConfig->bEqualizeErosion = true;
+		SetLinearCurveKeys(BiomeConfig->ErosionShapeWeightCurve, { { -1.0f, 0.0f }, { 0.2f, 0.0f }, { 0.3f, 1.0f }, { 1.0f, 1.0f } });
+		SetTerraceShape(BiomeConfig->NoiseShapeCurve);
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
+	}
+
+	/**
+	 * The regions biomes: the defaults (continentalness off) with ApplyRegionsSettings' settings, erosion and the noise
+	 * shape still off (each case turns on what it tests).
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelBiomeConfiguration* MakeRegionsBiomes()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
+		BiomeConfig->AddToRoot();
+		BiomeConfig->InitializeDefaults();
+		ApplyRegionsSettings(BiomeConfig);
+		return BiomeConfig;
+	}
+
+	/**
+	 * The "all" biomes: MakeRegionsBiomes() with every setting of the terrain regions on: continentalness at frequency
+	 * 0.0008, equalised, its default curves baked fine; the erosion field; the noise shape.
+	 * @return The configuration, rooted, baked
+	 */
+	inline UVoxelBiomeConfiguration* MakeAllRegionsBiomes()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = MakeRegionsBiomes();
+		BiomeConfig->bEnableContinentalness = true;
+		BiomeConfig->ContinentalnessNoiseFrequency = 0.0008f;
+		BiomeConfig->bEqualizeContinentalness = true;
+		BiomeConfig->bFineContinentalnessCurves = true;
+		BiomeConfig->bEnableErosion = true;
+		BiomeConfig->bEnableNoiseShape = true;
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
+		return BiomeConfig;
+	}
+
+	/**
+	 * A plane chunk where a setting of the terrain regions moves the height: the first chunk, in rings of X and Y out to 8
+	 * from the request's, with at least 64 columns whose heights with and without the setting differ by more than a voxel,
+	 * at the Z of the chunk that holds the median of those columns' heights with the setting.
+	 * @param Base A heightmap request on a plane (its terrain and noise; its WorldOrigin and ChunkCoord's X and Y)
+	 * @param On The snapshot with the setting
+	 * @param Off The snapshot without it
+	 * @param OutRequest Base at the chunk found
+	 * @return Whether a chunk was found
+	 */
+	inline bool FindRegionsChunk(const FVoxelNoiseGenerationRequest& Base, const FVoxelBiomeSnapshot& On, const FVoxelBiomeSnapshot& Off,
+		FVoxelNoiseGenerationRequest& OutRequest)
+	{
+		const FWorldModeTerrainParams Terrain(Base.SeaLevel, Base.HeightScale, Base.BaseHeight);
+		const double ChunkWorldSize = Base.ChunkSize * Base.VoxelSize;
+		for (int32 Ring = 0; Ring <= 8; ++Ring)
+		{
+			for (int32 DY = -Ring; DY <= Ring; ++DY)
+			{
+				for (int32 DX = -Ring; DX <= Ring; ++DX)
+				{
+					if (FMath::Max(FMath::Abs(DX), FMath::Abs(DY)) != Ring)
+					{
+						continue;
+					}
+					const int32 CX = Base.ChunkCoord.X + DX;
+					const int32 CY = Base.ChunkCoord.Y + DY;
+					TArray<float> Heights;
+					for (int32 VY = 0; VY < Base.ChunkSize; ++VY)
+					{
+						for (int32 VX = 0; VX < Base.ChunkSize; ++VX)
+						{
+							const float X = static_cast<float>(Base.WorldOrigin.X + (CX * Base.ChunkSize + VX) * Base.VoxelSize);
+							const float Y = static_cast<float>(Base.WorldOrigin.Y + (CY * Base.ChunkSize + VY) * Base.VoxelSize);
+							const float HeightOn = FInfinitePlaneWorldMode::SampleTerrainColumn(X, Y, Terrain, Base.NoiseParams, &On).Height;
+							const float HeightOff = FInfinitePlaneWorldMode::SampleTerrainColumn(X, Y, Terrain, Base.NoiseParams, &Off).Height;
+							if (FMath::Abs(HeightOn - HeightOff) > Base.VoxelSize)
+							{
+								Heights.Add(HeightOn);
+							}
+						}
+					}
+					if (Heights.Num() < 64)
+					{
+						continue;
+					}
+					Heights.Sort();
+					OutRequest = Base;
+					OutRequest.ChunkCoord = FIntVector(CX, CY,
+						FMath::FloorToInt32((Heights[Heights.Num() / 2] - Base.WorldOrigin.Z) / ChunkWorldSize));
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * The "all" request: MakeSteepPlane()'s terrain on a grid origin with the "all" biomes and the biome blend on, at the
+	 * chunk FindRegionsChunk finds for every setting against none. The blend is on because the legacy depth material
+	 * (biomes off) puts its bands at 100 and 400 uu on the CPU and at one and four voxels on the GPU, which differ at the
+	 * steep plane's 75 uu voxels: a material comparison of the settings needs the biome pipeline, which both share.
+	 * @param BiomeConfig The biomes (MakeAllRegionsBiomes)
+	 * @param WorldOrigin The plane's grid origin
+	 * @param bOutFound Whether a chunk was found
+	 * @return The request
+	 */
+	inline FVoxelNoiseGenerationRequest MakeAllRegionsRequest(UVoxelBiomeConfiguration* BiomeConfig, const FVector& WorldOrigin, bool& bOutFound)
+	{
+		FVoxelNoiseGenerationRequest Base = MakeSteepPlane();
+		Base.WorldOrigin = WorldOrigin;
+		Base.bEnableBiomes = true;
+		Base.BiomeConfiguration = BiomeConfig;
+		const FVoxelBiomeSnapshot On = FVoxelBiomeSnapshot::FromConfig(BiomeConfig);
+		FVoxelBiomeSnapshot Off = On;
+		Off.bEnableErosion = false;
+		Off.bEnableNoiseShape = false;
+		Off.bEnableContinentalness = false;
+		Off.RefreshTerrainNoiseGain();
+		FVoxelNoiseGenerationRequest Request = Base;
+		bOutFound = FindRegionsChunk(Base, On, Off, Request);
+		return Request;
+	}
+
+	// ---- A biome's range of the erosion field (Biome.ErosionRange, GPUvsCPUTerrainRegionsParity's "biome_range") ----
+
+	/**
+	 * The erosion range biomes: three biomes over the whole temperature, moisture and continentalness ranges, one to a
+	 * part of the erosion field, each with a surface material of its own: 0 "Gentle" on (-1, -0.2), grass; 1 "Rolling" on
+	 * (-0.2, 0.4), sandstone; 2 "Rugged" on (0.4, 1), stone. Dirt under each surface, stone deep down.
+	 * @param bWithRanges Whether the biomes name their erosion ranges (false: each keeps the default (-1, 1))
+	 * @return The biomes, in ID order
+	 */
+	inline TArray<FBiomeDefinition> MakeErosionRangeBiomeList(bool bWithRanges)
+	{
+		const FVector2D Full(-1.0, 1.0);
+		TArray<FBiomeDefinition> List;
+		List.Add(FBiomeDefinition(0, TEXT("Gentle"), Full, Full, EVoxelMaterial::Grass, EVoxelMaterial::Dirt, EVoxelMaterial::Stone));
+		List.Add(FBiomeDefinition(1, TEXT("Rolling"), Full, Full, EVoxelMaterial::Sandstone, EVoxelMaterial::Dirt, EVoxelMaterial::Stone));
+		List.Add(FBiomeDefinition(2, TEXT("Rugged"), Full, Full, EVoxelMaterial::Stone, EVoxelMaterial::Dirt, EVoxelMaterial::Stone));
+		if (bWithRanges)
+		{
+			List[0].ErosionRange = FVector2D(-1.0, -0.2);
+			List[1].ErosionRange = FVector2D(-0.2, 0.4);
+			List[2].ErosionRange = FVector2D(0.4, 1.0);
+		}
+		return List;
+	}
+
+	/**
+	 * Gives a configuration the erosion range biomes (MakeErosionRangeBiomeList) in place of its own and rebuilds its
+	 * caches, its baked curves and its GPU data. Its settings (the erosion field's flag among them) are left as they are.
+	 * @param BiomeConfig The configuration
+	 * @param bWithRanges Whether the biomes name their erosion ranges
+	 */
+	inline void SetErosionRangeBiomes(UVoxelBiomeConfiguration* BiomeConfig, bool bWithRanges = true)
+	{
+		BiomeConfig->Biomes = MakeErosionRangeBiomeList(bWithRanges);
+		BiomeConfig->RebuildCaches();
+		BiomeConfig->RebuildBakedCurves();
+		BiomeConfig->BuildGpuData();
+	}
+
+	/**
+	 * GPUvsCPUSphericalParity's biomes: the defaults with continentalness (the default curves), distinct underwater
+	 * materials, a surface height rule above 2,500 uu of altitude, an iron and a gold ore; caches and GPU data built.
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelBiomeConfiguration* MakeSphericalParityBiomes()
+	{
+		UVoxelBiomeConfiguration* BiomeConfig = NewObject<UVoxelBiomeConfiguration>();
+		BiomeConfig->AddToRoot();
+		BiomeConfig->InitializeDefaults();
+		BiomeConfig->bEnableContinentalness = true;
+		BiomeConfig->bEnableUnderwaterMaterials = true;
+		for (FBiomeDefinition& Biome : BiomeConfig->Biomes)
+		{
+			Biome.UnderwaterSurfaceMaterial = 20;
+			Biome.UnderwaterSubsurfaceMaterial = 21;
+		}
+		BiomeConfig->bEnableHeightMaterials = true;
+		BiomeConfig->HeightMaterialRules.Empty();
+		{
+			FHeightMaterialRule Rule;
+			Rule.MinHeight = 2500.0f; Rule.MaxHeight = MAX_FLT; Rule.MaterialID = 6;
+			Rule.bSurfaceOnly = true; Rule.MaxDepthBelowSurface = 2.0f; Rule.Priority = 10;
+			BiomeConfig->HeightMaterialRules.Add(Rule);
+		}
+		BiomeConfig->bEnableOreVeins = true;
+		BiomeConfig->GlobalOreVeins.Empty();
+		{
+			FOreVeinConfig Ore;
+			Ore.Name = TEXT("Iron"); Ore.MaterialID = 8; Ore.MinDepth = 12.0f; Ore.MaxDepth = 0.0f;
+			Ore.Shape = EOreVeinShape::Blob; Ore.Frequency = 0.004f; Ore.Threshold = 0.6f;
+			Ore.SeedOffset = 111; Ore.Rarity = 1.0f; Ore.Priority = 0;
+			BiomeConfig->GlobalOreVeins.Add(Ore);
+			FOreVeinConfig Gold;
+			Gold.Name = TEXT("Gold"); Gold.MaterialID = 9; Gold.MinDepth = 12.0f; Gold.MaxDepth = 0.0f;
+			Gold.Shape = EOreVeinShape::Blob; Gold.Frequency = 0.004f; Gold.Threshold = 0.55f;
+			Gold.SeedOffset = 222; Gold.Rarity = 0.5f; Gold.Priority = 1;
+			BiomeConfig->GlobalOreVeins.Add(Gold);
+		}
+		BiomeConfig->RebuildCaches();
+		return BiomeConfig;
+	}
+
+	/**
+	 * GPUvsCPUSphericalParity's planet without its caves: radius 250,000 off the world origin, height scale 6,000, voxels
+	 * of 75 in chunks of 32, its noise, the sea 500 under the datum.
+	 * @param BiomeConfig The biomes (MakeSphericalParityBiomes)
+	 * @return The world configuration, rooted
+	 */
+	inline UVoxelWorldConfiguration* MakeSphericalParityWorld(UVoxelBiomeConfiguration* BiomeConfig)
+	{
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->AddToRoot();
+		Config->WorldMode = EWorldMode::SphericalPlanet;
+		Config->WorldOrigin = FVector(12345.0, 54321.0, 0.0);
+		Config->WorldRadius = 250000.0f;
+		Config->PlanetHeightScale = 6000.0f;
+		Config->BaseHeight = 0.0f;
+		Config->PlanetMaxTerrainHeight = 6500.0f;
+		Config->PlanetMaxTerrainDepth = 6500.0f;
+		Config->VoxelSize = 75.0f;
+		Config->ChunkSize = 32;
+		Config->NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
+		Config->NoiseParams.Seed = 248675;
+		Config->NoiseParams.Octaves = 3;
+		Config->NoiseParams.Frequency = 0.000025f;
+		Config->NoiseParams.Lacunarity = 1.681f;
+		Config->NoiseParams.Persistence = 0.5f;
+		Config->BiomeConfiguration = BiomeConfig;
+		Config->bEnableBiomes = true;
+		Config->bEnableCaves = false;
+		Config->bEnableWaterLevel = true;
+		Config->WaterRadius = 250000.0f - 500.0f;
+		return Config;
+	}
+
+	/**
+	 * A request for a chunk of a world as UVoxelChunkManager builds it: the world-mode fields from the factory, the rest
+	 * from the configuration.
+	 * @param Config The world
+	 * @param ChunkCoord The chunk
+	 * @return The request
+	 */
+	inline FVoxelNoiseGenerationRequest MakeWorldRequest(const UVoxelWorldConfiguration& Config, const FIntVector& ChunkCoord)
+	{
+		FVoxelNoiseGenerationRequest Request;
+		Request.ChunkCoord = ChunkCoord;
+		Request.ChunkSize = Config.ChunkSize;
+		Request.VoxelSize = Config.VoxelSize;
+		Request.NoiseParams = Config.NoiseParams;
+		FVoxelWorldModeFactory::FillGenerationRequest(Config, Request);
+		Request.bEnableBiomes = Config.bEnableBiomes;
+		Request.BiomeConfiguration = Config.BiomeConfiguration;
+		Request.bEnableCaves = Config.bEnableCaves;
+		Request.CaveConfiguration = Config.CaveConfiguration;
+		Request.bEnableWaterLevel = Config.bEnableWaterLevel;
+		Request.WaterLevel = Config.WaterLevel;
+		Request.WaterRadius = Config.WaterRadius;
+		return Request;
+	}
+
+	/**
+	 * VoxelDemo's terrain without its assets (the values `Scripts/setup_demo_world.py` writes): InfinitePlane with dual
+	 * contouring, chunks of 64 voxels of 75, the grid origin (12345, 54321, 0), sea level -1000, height scale 8000,
+	 * Simplex seed 248675 at frequency 0.000006, 5 octaves, continentalness on at 0.0000033 (seed offset 9012, equalised)
+	 * with the demo's two curves (32-sample bake), the default biomes, the water level at -1500, caves off; the erosion
+	 * field, the shape curve and the fine bake off. Its heights are the ones a rounding change in the GPU's height step
+	 * shows in (the terrain variety plan's T3: the off path's height step). The values are a copy frozen at 2026-12-12:
+	 * when the script's values move, this stays as it is and is no longer VoxelDemo's terrain, only a fixed world whose
+	 * lines are recorded.
+	 * @param OutBiomes The biome configuration made (rooted; the caller removes it from the root)
+	 * @return The world (rooted; the caller removes it from the root)
+	 */
+	inline UVoxelWorldConfiguration* MakeDemoTerrainWorld(UVoxelBiomeConfiguration*& OutBiomes)
+	{
+		UVoxelBiomeConfiguration* Biomes = NewObject<UVoxelBiomeConfiguration>();
+		Biomes->AddToRoot();
+		Biomes->InitializeDefaults();
+		Biomes->bEnableContinentalness = true;
+		Biomes->ContinentalnessNoiseFrequency = 0.0000033f;
+		Biomes->ContinentalnessSeedOffset = 9012;
+		Biomes->bEqualizeContinentalness = true;
+		SetLinearCurveKeys(Biomes->ContinentalnessHeightCurve,
+			{ { -1.0f, -3000.0f }, { -0.45f, -800.0f }, { -0.25f, 150.0f }, { 0.3f, 1200.0f }, { 0.75f, 3500.0f }, { 1.0f, 6000.0f } });
+		SetLinearCurveKeys(Biomes->ContinentalnessHeightScaleCurve,
+			{ { -1.0f, 0.15f }, { -0.3f, 0.2f }, { 0.2f, 0.5f }, { 0.7f, 1.1f }, { 1.0f, 1.5f } });
+		Biomes->RebuildBakedCurves();
+		Biomes->BuildGpuData();
+
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->AddToRoot();
+		Config->WorldMode = EWorldMode::InfinitePlane;
+		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->WorldOrigin = FVector(12345.0, 54321.0, 0.0);
+		Config->ChunkSize = 64;
+		Config->VoxelSize = 75.0f;
+		Config->SeaLevel = -1000.0f;
+		Config->BaseHeight = 0.0f;
+		Config->HeightScale = 8000.0f;
+		Config->WorldSeed = 203652;
+		Config->NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
+		Config->NoiseParams.Seed = 248675;
+		Config->NoiseParams.Frequency = 0.000006f;
+		Config->NoiseParams.Octaves = 5;
+		Config->NoiseParams.Lacunarity = 2.0f;
+		Config->NoiseParams.Persistence = 0.5f;
+		Config->bEnableBiomes = true;
+		Config->BiomeConfiguration = Biomes;
+		Config->bEnableCaves = false;
+		Config->bEnableWaterLevel = true;
+		Config->WaterLevel = -1500.0f;
+		OutBiomes = Biomes;
+		return Config;
+	}
+
 	// ---- The digest's cases ----
 
 	/**
@@ -973,6 +1839,21 @@ namespace VoxelGenerationTestRequests
 		FHeldRequest Held;
 		const FValleyParityWorld World(Held.Hold(MakeDefaultParityBiomes()));
 		bOutFound = MakeValleyParityFloorRequest(World, Held.Request);
+		return Held;
+	}
+
+	/**
+	 * "ravines": GPUvsCPUValleyParity's world with ravines (AddRavines), the chunk at a ravine floor's middle
+	 * (MakeRavineParityFloorRequest).
+	 * @param bOutFound Whether the site was found
+	 * @return The request and its biomes, rooted; the network is held by the request
+	 */
+	inline FHeldRequest MakeRavines(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		FValleyParityWorld World(Held.Hold(MakeDefaultParityBiomes()));
+		AddRavines(World);
+		bOutFound = MakeRavineParityFloorRequest(World, Held.Request);
 		return Held;
 	}
 
@@ -1142,6 +2023,384 @@ namespace VoxelGenerationTestRequests
 		const TSharedRef<const FVoxelWaterLake> Footprint = FVoxelWaterLake::Make(FVector2D(Chunk.X + 0.1 * Size, Chunk.Y + 0.4 * Size),
 			150.0, FIntPoint(10, 10), TBitArray<>(true, 100));
 		CarryWaterLevels(Request, FVoxelSeaSurface::MakePlane(SeaLevel), FVoxelWaterFrame(), { MakeWaterBodiesParityLake(Middle, Footprint, 4.0f) });
+		return Held;
+	}
+
+	/**
+	 * "regions": GPUvsCPUTerrainRegionsParity's "all" request (MakeAllRegionsRequest on the world's origin): the fine
+	 * continentalness bake, the erosion field and the noise shape together.
+	 * @param bOutFound Whether the chunk was found
+	 * @return The request and its biomes, rooted
+	 */
+	inline FHeldRequest MakeRegions(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		Held.Request = MakeAllRegionsRequest(Held.Hold(MakeAllRegionsBiomes()), FVector::ZeroVector, bOutFound);
+		return Held;
+	}
+
+	// ---- Cave entrances (VoxelCaveEntranceTests.cpp, VoxelCaveEntranceRuleTests.cpp) ----
+
+	/**
+	 * A world configuration with the objects it points at, each rooted while the holder lives and removed from the root
+	 * when it goes. Move-only, as FHeldRequest.
+	 */
+	struct FHeldWorld
+	{
+		/** The world */
+		UVoxelWorldConfiguration* Config = nullptr;
+		/** The rooted objects: the world and the configurations it names */
+		TArray<UObject*> Rooted;
+
+		FHeldWorld() = default;
+		FHeldWorld(const FHeldWorld&) = delete;
+		FHeldWorld& operator=(const FHeldWorld&) = delete;
+		FHeldWorld(FHeldWorld&& Other)
+			: Config(Other.Config), Rooted(MoveTemp(Other.Rooted))
+		{
+			Other.Config = nullptr;
+			Other.Rooted.Reset();
+		}
+		FHeldWorld& operator=(FHeldWorld&&) = delete;
+		~FHeldWorld()
+		{
+			for (UObject* Object : Rooted)
+			{
+				if (Object)
+				{
+					Object->RemoveFromRoot();
+				}
+			}
+		}
+	};
+
+	/**
+	 * The deep draft: the four layers of the cave configuration asset T5_Deep_CaveConfig (written out from its
+	 * `caves_spec_final.json`: a noodle layer 4 to 33 voxels down, a spaghetti layer 20 to 120, a cheese layer 80 to 293
+	 * and a wide cheese layer from 240 down), no biome override, no underwater minimum depth, no wall material, the
+	 * deepen-only flag off and the entrances off.
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeCavesDeepDraftCaves()
+	{
+		UVoxelCaveConfiguration* Caves = NewObject<UVoxelCaveConfiguration>();
+		Caves->AddToRoot();
+		Caves->bEnableCaves = true;
+		Caves->BiomeOverrides.Empty();
+		Caves->UnderwaterMinDepth = 0.0f;
+		Caves->bOverrideCaveWallMaterial = false;
+		Caves->CaveLayers.Empty();
+		auto AddLayer = [Caves](ECaveType Type, int32 Seed, float Frequency, int32 Octaves, float Threshold, float Falloff, float MinDepth,
+			float MaxDepth, float Fade, float VerticalScale, int32 Seed2, float Frequency2)
+		{
+			FCaveLayerConfig Layer;
+			Layer.bEnabled = true;
+			Layer.CaveType = Type;
+			Layer.SeedOffset = Seed;
+			Layer.Frequency = Frequency;
+			Layer.Octaves = Octaves;
+			Layer.Persistence = 0.5f;
+			Layer.Lacunarity = 2.0f;
+			Layer.Threshold = Threshold;
+			Layer.CarveStrength = 1.0f;
+			Layer.CarveFalloff = Falloff;
+			Layer.MinDepth = MinDepth;
+			Layer.MaxDepth = MaxDepth;
+			Layer.DepthFadeWidth = Fade;
+			Layer.VerticalScale = VerticalScale;
+			Layer.SecondNoiseSeedOffset = Seed2;
+			Layer.SecondNoiseFrequencyScale = Frequency2;
+			Caves->CaveLayers.Add(Layer);
+		};
+		AddLayer(ECaveType::Noodle, 6001, 0.0003f, 2, 0.12f, 0.06f, 4.0f, 33.0f, 3.0f, 0.45f, 8888, 1.5f);
+		AddLayer(ECaveType::Spaghetti, 6101, 0.0002f, 3, 0.15f, 0.1f, 20.0f, 120.0f, 4.0f, 0.5f, 7777, 1.2f);
+		AddLayer(ECaveType::Cheese, 6201, 0.00025f, 3, 0.33f, 0.2f, 80.0f, 293.0f, 6.0f, 0.6f, 7777, 1.2f);
+		AddLayer(ECaveType::Cheese, 6301, 0.00008f, 3, 0.3f, 0.2f, 240.0f, 0.0f, 8.0f, 0.8f, 7777, 1.2f);
+		Caves->Entrances = FVoxelCaveEntranceSettings();
+		return Caves;
+	}
+
+	/**
+	 * The cave configuration of the entrance tests: the deep draft (MakeCavesDeepDraftCaves) with the entrances on at the
+	 * settings' defaults.
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeEntranceCaves()
+	{
+		UVoxelCaveConfiguration* Caves = MakeCavesDeepDraftCaves();
+		Caves->Entrances.bEnableEntrances = true;
+		return Caves;
+	}
+
+	/**
+	 * Today's caves of VoxelDemo, as `CAVE_SYSTEM.md` ("The demo configuration") gives DemoCaveConfig: the default
+	 * layers (UVoxelCaveConfiguration::InitializeDefaults) with the cheese layer 27 to 60 voxels down (fade 6), the
+	 * spaghetti layer 20 to 45 (threshold 0.15, fade 4, vertical scale 0.5), the noodle layer disabled, an underwater
+	 * minimum depth of 25 and biome 3's cave scale 0. Nothing carves under 66 voxels (49.5 m at a voxel of 75).
+	 * @return The configuration, rooted
+	 */
+	inline UVoxelCaveConfiguration* MakeDemoCaves()
+	{
+		UVoxelCaveConfiguration* Caves = NewObject<UVoxelCaveConfiguration>();
+		Caves->AddToRoot();
+		Caves->InitializeDefaults();
+		check(Caves->CaveLayers.Num() == 3);
+		Caves->bEnableCaves = true;
+		FCaveLayerConfig& Cheese = Caves->CaveLayers[0];
+		Cheese.MinDepth = 27.0f;
+		Cheese.MaxDepth = 60.0f;
+		Cheese.DepthFadeWidth = 6.0f;
+		FCaveLayerConfig& Spaghetti = Caves->CaveLayers[1];
+		Spaghetti.Threshold = 0.15f;
+		Spaghetti.MinDepth = 20.0f;
+		Spaghetti.MaxDepth = 45.0f;
+		Spaghetti.DepthFadeWidth = 4.0f;
+		Spaghetti.VerticalScale = 0.5f;
+		Caves->CaveLayers[2].bEnabled = false;
+		Caves->UnderwaterMinDepth = 25.0f;
+		Caves->BiomeOverrides.Empty();
+		FBiomeCaveOverride Biome3;
+		Biome3.BiomeID = 3;
+		Biome3.CaveScale = 0.0f;
+		Biome3.MinDepthOverride = -1.0f;
+		Caves->BiomeOverrides.Add(Biome3);
+		return Caves;
+	}
+
+	/**
+	 * The entrance tests' world: MakeDemoTerrainWorld()'s plane (voxel 75, chunk 64, its sea at -1500) with the caves on
+	 * (MakeEntranceCaves).
+	 * @return The world and its biomes and caves, rooted
+	 */
+	inline FHeldWorld MakeEntranceWorld()
+	{
+		FHeldWorld Held;
+		UVoxelBiomeConfiguration* Biomes = nullptr;
+		Held.Config = MakeDemoTerrainWorld(Biomes);
+		Held.Rooted.Add(Held.Config);
+		Held.Rooted.Add(Biomes);
+		UVoxelCaveConfiguration* Caves = MakeEntranceCaves();
+		Held.Rooted.Add(Caves);
+		Held.Config->bEnableCaves = true;
+		Held.Config->CaveConfiguration = Caves;
+		return Held;
+	}
+
+	/**
+	 * MakeEntranceWorld() with MakeReliefPlane()'s 3D relief (amplitude 1800, wavelength 3300, 3 octaves, the region mask
+	 * off, the slope weight off with its floor at 0.25).
+	 * @return The world and its biomes, caves and terrain shape, rooted
+	 */
+	inline FHeldWorld MakeEntranceReliefWorld()
+	{
+		FHeldWorld Held = MakeEntranceWorld();
+		UVoxelTerrainShapeConfiguration* Shape = NewObject<UVoxelTerrainShapeConfiguration>();
+		Shape->AddToRoot();
+		Held.Rooted.Add(Shape);
+		Shape->Settings.Relief3D.bEnabled = true;
+		Shape->Settings.Relief3D.Amplitude = 1800.0f;
+		Shape->Settings.Relief3D.Wavelength = 3300.0f;
+		Shape->Settings.Relief3D.Octaves = 3;
+		Shape->Settings.Relief3D.bRegionMask = false;
+		Shape->Settings.Relief3D.bSlopeWeight = false;
+		Shape->Settings.Relief3D.MinSlopeWeight = 0.25f;
+		Held.Config->TerrainShapeConfiguration = Shape;
+		return Held;
+	}
+
+	/**
+	 * A context for FVoxelCaveEntrances::ComputeCell from a world, as the chunk manager fills one: the world mode from the
+	 * factory, the world's noise, voxel size, biomes and caves, its sanitised entrance settings, its grid's origin and
+	 * its floor, with the conditioning and the water given.
+	 * @param World The world
+	 * @param Conditioning The conditioning the cells read
+	 * @param Water The water levels the cells read (FVoxelWaterLevels::FromConfig for the world's sea alone)
+	 * @return The context
+	 */
+	inline FVoxelCaveEntranceContext MakeEntranceContext(const UVoxelWorldConfiguration& World, FVoxelConditioning Conditioning, FVoxelWaterLevels Water)
+	{
+		FVoxelCaveEntranceContext Context;
+		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(World);
+		Context.WorldMode = Mode;
+		Context.Noise = World.GetNoiseParams();
+		Context.VoxelSize = World.VoxelSize;
+		Context.bEnableBiomes = World.bEnableBiomes;
+		Context.Caves = World.bEnableCaves ? World.CaveConfiguration.Get() : nullptr;
+		Context.Settings = World.CaveConfiguration ? World.CaveConfiguration->Entrances.Sanitized(World.VoxelSize) : FVoxelCaveEntranceSettings();
+		Context.Conditioning = MoveTemp(Conditioning);
+		Context.Water = MoveTemp(Water);
+		Context.GridOrigin = World.WorldOrigin;
+		Context.FloorZ = Mode->GetWorldBounds().MinZ;
+		return Context;
+	}
+
+	/**
+	 * "entrances" (VoxelWorlds.Generation.DigestExtra): MakeEntranceWorld()'s chunk at the middle point of the first tunnel
+	 * of at least 6 points among the cells (-3, -3) to (2, 2) in Y then X order, with the world's store
+	 * (FVoxelCaveEntrances::Create) on the request holding every cell in the reach of the digest's four chunks (the
+	 * request's, +1 X, +1 Z and -1 Z), each computed with the world's sea and no conditioning.
+	 * @param bOutFound Whether such a tunnel was found
+	 * @return The request and the world's objects, rooted; the store is held by the request
+	 */
+	inline FHeldRequest MakeEntrances(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		FHeldWorld World = MakeEntranceWorld();
+		Held.Rooted = MoveTemp(World.Rooted);
+		World.Rooted.Reset();
+		bOutFound = false;
+		const UVoxelWorldConfiguration& Config = *World.Config;
+		const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(Config);
+		if (!Store.IsValid())
+		{
+			return Held;
+		}
+		const FVoxelCaveEntranceContext Context = MakeEntranceContext(Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(Config));
+		FVector Middle = FVector::ZeroVector;
+		for (int32 Y = -3; Y <= 2 && !bOutFound; ++Y)
+		{
+			for (int32 X = -3; X <= 2 && !bOutFound; ++X)
+			{
+				const TSharedRef<const FVoxelCaveEntranceCell> Cell = Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, FIntPoint(X, Y)));
+				if (Cell->bHasSite && Cell->Site.Points.Num() >= 6)
+				{
+					Middle = Cell->Site.Points[Cell->Site.Points.Num() / 2];
+					bOutFound = true;
+				}
+			}
+		}
+		if (!bOutFound)
+		{
+			return Held;
+		}
+		const float ChunkWorldSize = Config.ChunkSize * Config.VoxelSize;
+		const FVector Chunk = (Middle - Config.WorldOrigin) / ChunkWorldSize;
+		Held.Request = MakeWorldRequest(Config, FIntVector(FMath::FloorToInt32(Chunk.X), FMath::FloorToInt32(Chunk.Y), FMath::FloorToInt32(Chunk.Z)));
+		Held.Request.CaveEntrances = Store;
+		const FVector Origin = Held.Request.GetChunkWorldPosition();
+		const FBox Box(Origin - FVector(0.0, 0.0, ChunkWorldSize), Origin + FVector(2.0 * ChunkWorldSize, ChunkWorldSize, 2.0 * ChunkWorldSize));
+		TArray<FIntPoint> Cells;
+		Store->GetCellsInReach(Box, Cells);
+		for (const FIntPoint& Cell : Cells)
+		{
+			if (!Store->FindCell(Cell).IsValid())
+			{
+				Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Cell));
+			}
+		}
+		return Held;
+	}
+
+	// ---- The world's floor (D228) ----
+
+	/**
+	 * A world with a floor: GPUvsCPUCavesParity's terrain (an infinite plane meshed by dual contouring, chunks of 16 voxels of
+	 * 100, Simplex seed 4325 at 0.0025, 4 octaves, height scale 4000, sea level and base height 0; its lowest ground at
+	 * -4000) with the biomes and the water off, the caves on and the given underground depth. Its floor is at
+	 * -4000 less the depth in uu.
+	 * @param DepthMetres The world's UndergroundDepth, metres
+	 * @param Caves The caves, rooted (held by the result); the deep draft (MakeCavesDeepDraftCaves, its fourth layer with no
+	 *        maximum depth) when null
+	 * @return The world and its caves, rooted
+	 */
+	inline FHeldWorld MakeFloorWorld(float DepthMetres, UVoxelCaveConfiguration* Caves = nullptr)
+	{
+		FHeldWorld Held;
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->AddToRoot();
+		Held.Config = Config;
+		Held.Rooted.Add(Config);
+		if (!Caves)
+		{
+			Caves = MakeCavesDeepDraftCaves();
+		}
+		Held.Rooted.Add(Caves);
+		Config->WorldMode = EWorldMode::InfinitePlane;
+		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->ChunkSize = 16;
+		Config->VoxelSize = 100.0f;
+		Config->SeaLevel = 0.0f;
+		Config->BaseHeight = 0.0f;
+		Config->HeightScale = 4000.0f;
+		Config->NoiseParams.NoiseType = EVoxelNoiseType::Simplex;
+		Config->NoiseParams.Seed = 4325;
+		Config->NoiseParams.Frequency = 0.0025f;
+		Config->NoiseParams.Octaves = 4;
+		Config->NoiseParams.Lacunarity = 2.0f;
+		Config->NoiseParams.Persistence = 0.5f;
+		Config->bEnableBiomes = false;
+		Config->BiomeConfiguration = nullptr;
+		Config->bEnableCaves = true;
+		Config->CaveConfiguration = Caves;
+		Config->bEnableWaterLevel = false;
+		Config->UndergroundDepth = DepthMetres;
+		return Held;
+	}
+
+	/**
+	 * The chunk layer holding a world Z, as the request's GetChunkWorldPosition places chunks.
+	 * @param World The world
+	 * @param Z World Z
+	 * @return The layer's chunk Z
+	 */
+	inline int32 GetChunkLayerAt(const UVoxelWorldConfiguration& World, double Z)
+	{
+		const double ChunkWorldSize = static_cast<double>(World.ChunkSize) * World.VoxelSize;
+		return FMath::FloorToInt32((Z - World.WorldOrigin.Z) / ChunkWorldSize);
+	}
+
+	/**
+	 * Whether the floor's fade shows in a chunk: some voxel's density with the floor lies strictly between its density
+	 * without the floor (bCaveFloor false) and solid (255), so the fade is neither 0 nor 1 there.
+	 * @param Generator The CPU generator
+	 * @param Request The chunk's request, with the floor
+	 * @return How many voxels show it
+	 */
+	inline int32 CountFloorFadeVoxels(FVoxelCPUNoiseGenerator& Generator, const FVoxelNoiseGenerationRequest& Request)
+	{
+		FVoxelNoiseGenerationRequest Without = Request;
+		Without.bCaveFloor = false;
+		TArray<FVoxelData> With;
+		TArray<FVoxelData> Plain;
+		Generator.GenerateChunkCPU(Request, With);
+		Generator.GenerateChunkCPU(Without, Plain);
+		int32 Count = 0;
+		for (int32 Index = 0; Index < With.Num() && Index < Plain.Num(); ++Index)
+		{
+			Count += (Plain[Index].Density < With[Index].Density && With[Index].Density < 255) ? 1 : 0;
+		}
+		return Count;
+	}
+
+	/**
+	 * "floor" (VoxelWorlds.Generation.DigestExtra) and "Caves floor" (GPUvsCPUCavesParity): MakeFloorWorld(196.5)'s floor at
+	 * -23650, three and a half voxels over the bottom of the chunk layer -15, so the chunk holds voxels under the floor,
+	 * the floor's fade off the voxel grid and voxels over the fade. The chunk: the first of that layer over the columns
+	 * (0, 0) to (7, 7), in Y then X order, where the fade shows in at least 20 voxels (CountFloorFadeVoxels).
+	 * @param bOutFound Whether such a chunk was found
+	 * @return The request and the world's objects, rooted
+	 */
+	inline FHeldRequest MakeCavesFloor(bool& bOutFound)
+	{
+		FHeldRequest Held;
+		FHeldWorld World = MakeFloorWorld(196.5f);
+		Held.Rooted = MoveTemp(World.Rooted);
+		World.Rooted.Reset();
+		bOutFound = false;
+		const UVoxelWorldConfiguration& Config = *World.Config;
+		const double FloorZ = static_cast<double>(FVoxelWorldModeFactory::Create(Config)->GetWorldBounds().MinZ);
+		const int32 Layer = GetChunkLayerAt(Config, FloorZ);
+		FVoxelCPUNoiseGenerator Generator;
+		Generator.Initialize();
+		for (int32 Y = 0; Y < 8 && !bOutFound; ++Y)
+		{
+			for (int32 X = 0; X < 8 && !bOutFound; ++X)
+			{
+				Held.Request = MakeWorldRequest(Config, FIntVector(X, Y, Layer));
+				bOutFound = CountFloorFadeVoxels(Generator, Held.Request) >= 20;
+			}
+		}
+		Generator.Shutdown();
 		return Held;
 	}
 }

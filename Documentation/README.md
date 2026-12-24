@@ -24,7 +24,7 @@ system you work on. The project root holds the vocabulary (`Documentation/GLOSSA
 |----------|----------|
 | [STREAMING_AND_SEAMS.md](Features/STREAMING_AND_SEAMS.md) | The chunk manager's pipeline: seam ownership, voxel snapshots and shells, collision cooking, far compression, residency and its audit |
 | [LOD_SYSTEM.md](Features/LOD_SYSTEM.md) | `IVoxelLODStrategy` and the distance bands: the voxel window per column or chunk, hysteresis and 2:1 balance, horizons, the cut-over, LOD off for cubic |
-| [WORLD_MODES.md](Features/WORLD_MODES.md) | Infinite plane, island and spherical planet: the interface, each mode's generation, edge, streaming and scale, block worlds, mode parity |
+| [WORLD_MODES.md](Features/WORLD_MODES.md) | Infinite plane, island and spherical planet: the interface, each mode's generation, edge, streaming and scale, block worlds, valleys, the terrain shape (the steep face's density, the 3D relief), mode parity |
 | [DATA_STRUCTURES.md](Features/DATA_STRUCTURES.md) | The core value types and the version fingerprints that protect saved data |
 | [GPU_PIPELINE.md](Features/GPU_PIPELINE.md) | Generation on the GPU: the density pass, the post-passes, the readback, CPU parity |
 | [NOISE_LIBRARY.md](Features/NOISE_LIBRARY.md) | `FVoxelNoise` and `NoiseFBM3D`: the hashed, split-origin noise every field of every mode uses |

@@ -26,6 +26,7 @@ lazily with no lock, and the first queries of several map tile tasks at once cra
 | `BiomeID`, `Name` | the ID written into each voxel's `BiomeID` (the blend's leading biome) |
 | `TemperatureRange`, `MoistureRange` | the biome's box in climate space, each in [-1, 1] |
 | `ContinentalnessRange` | a gate: -1 deep ocean, 0 coastline, 1 continental interior (default the full range) |
+| `ErosionRange` | a gate on the erosion field: -1 gentle ground, 1 rugged (default the full range); read only on a world whose configuration has the field (`bEnableErosion`), ignored elsewhere |
 | `SurfaceMaterial`, `SubsurfaceMaterial`, `DeepMaterial` | by depth under the terrain surface |
 | `SurfaceDepth`, `SubsurfaceDepth` | the depths, in voxels, where the surface and subsurface layers end (1 and 4) |
 | `UnderwaterSurfaceMaterial`, `UnderwaterSubsurfaceMaterial` | used where the column's terrain is under the sea |
@@ -44,6 +45,18 @@ lazily with no lock, and the first queries of several map tile tasks at once cra
 - Continentalness (`bEnableContinentalness`): two curves, `ContinentalnessHeightCurve` (a height offset) and
   `ContinentalnessHeightScaleCurve` (a multiplier on the height scale), baked to 32 samples, which turn the field into
   oceans, coasts and inland heights. `ScaleContinentalnessHeights` rescales the offsets (used for planets).
+  - **The fine bake** (`bFineContinentalnessCurves`, off by default): the two curves baked to 256 samples
+    (`VOXELGEN_FINE_CURVE_SAMPLES`) in place of 32, so a step in a curve can be an eighth as wide (the terrain variety
+    plan's T3). The 32-sample path is unchanged (`CONTINENTALNESS_CURVE_SAMPLE_COUNT`, the density shader's two
+    32-float arrays); with the fine bake the shader reads the curves from the curve tables (`GPU_PIPELINE.md`). It
+    changes the terrain a little everywhere, so it adds a term to the save fingerprint; it is a table's size and
+    applies on every world kind, a planet included.
+- The erosion field and the shape curve (the terrain variety plan's T3; `WORLD_MODES.md`, "Relief per region"), beside
+  continentalness: `bEnableErosion` with `ErosionNoiseFrequency` (0.00001), `ErosionSeedOffset` (3456),
+  `bEqualizeErosion` (on) and three curves over the field, `ErosionHeightScaleCurve`, `ErosionRidgeCurve` and
+  `ErosionShapeWeightCurve`; `bEnableNoiseShape` with `NoiseShapeCurve`. The four curves are always baked to 256 samples
+  (`RebuildBakedCurves`). Heightmap worlds only: a planet ignores them, and the world configuration's settings check
+  warns. Off by default.
 - Height rules (`bEnableHeightMaterials`, `HeightMaterialRules`): `FHeightMaterialRule` puts a material between
   `MinHeight` and `MaxHeight` (world Z on a heightmap, altitude on a planet), at the surface only or down to
   `MaxDepthBelowSurface`, by `Priority` (snow on peaks, rock at altitude).
@@ -147,7 +160,15 @@ On the planet, latitude and the lapse rate cool most of the land, so the hot bio
 (temperature, moisture, continentalness) point:
 
 1. **Continentalness gate.** A biome whose continentalness range lies further than the blend width away is excluded;
-   inside the width a smoothstep fades it in.
+   inside the width a smoothstep fades it in. On a world with the erosion field (`bEnableErosion`) the biome's
+   `ErosionRange` gates it the same way at the column's erosion, the two factors multiplied
+   (`FBiomeDefinition::GetErosionSignedDistance`); without the field the erosion is not read and the blend is the one
+   before biomes had an erosion range, bit for bit (`Biome.ErosionRange.OffIgnoresRange`, `.Gates`). The CPU's callers
+   pass the column's erosion (`GetBiomeBlend`'s fourth argument, which the snapshot's form takes with no default); a
+   planet's callers take the blend without it (`FVoxelBiomeSnapshot::GetBiomeBlendWithoutErosion`), and the shader's
+   `SampleGpuBiomeBlend` (`BiomeMaterial.ush`) reads the range from the biome's fifth float4 behind `ErosionEnabled`.
+   `SelectBiome` and `SelectBiomeID` take no erosion and do not honour a biome's erosion range: a reader that must agree
+   with generation calls `GetBiomeBlend`.
 2. **Climate weight.** The signed distance from the point to the biome's temperature-moisture box, smoothstepped over
    plus or minus the blend width.
 3. **Priority.** The product of the two is multiplied by the priority boost.
@@ -188,8 +209,42 @@ Per solid voxel, on the CPU (`FVoxelCPUNoiseGenerator`) and the GPU (`BiomeMater
    `CAVE_SYSTEM.md`).
 2. The blended material by depth: `GetMaterialAtDepth` of the picked biome, or its underwater variant where the
    column's terrain is under the sea.
-3. Height rules.
-4. The cave-wall override, then ore veins in the leading biome's list.
+3. Height rules, then a conditioning line's band to its depth.
+4. The cave-wall override.
+5. The deep rock, where it is on (below).
+6. Ore veins in the leading biome's list.
+
+After the ores, an entrance tube's wall takes the cave wall material (`CAVE_SYSTEM.md`, "Entrances"), or the deep rock
+where its rule holds there, except at an ore voxel. An ore is never replaced by a cave wall material: at a noise cave's
+wall the ores run after the override, and an ore voxel in a tube's wall band keeps its ore (on the CPU and the GPU;
+tests `VoxelWorlds.Generation.CaveEntrances.WallOres` and `Generation.Caves.WallOres`).
+
+## The deep rock
+
+A biome configuration can give the ground a rock of its own under a depth (G407): `bEnableDeepRock` (off by default),
+`DeepRockMaterialID` (2), `DeepRockMinDepth` (80 voxels) and `DeepRockBlendDepth` (4 voxels), in the category
+"Biomes|Deep rock". With it on, a solid voxel whose material depth (the depth the layers and the ores read; in the 3D
+relief's band the depth under the relief's surface) is at `DeepRockMinDepth` or deeper takes `DeepRockMaterialID` in
+place of what the steps before it gave, the cave wall override's included; the ores still win over it. It reads the
+material depth, not the layer depth a ravine's wall adds its cut to (D240): on a ravine's wall the layers show the rock
+the cut uncovered, while the deep rock follows the voxel's own material depth, so a ravine's wall takes no deep rock
+from its cut. The change is
+dithered over the band: a voxel's start depth is `DeepRockMinDepth + (h - 0.5) x DeepRockBlendDepth`, h the shared
+lattice hash of the voxel's dither key (the key the blend dither reads) with its own seed,
+`VOXELGEN_DEEP_ROCK_SALT`, as a multiple of 2^-24 in [0, 1) (`VoxelDeepRock::Applies` in `VoxelDeepRock.h`, the
+shader's `GpuDeepRockApplies` in `BiomeMaterial.ush`); a band of 0 is a sharp line. Both generators read it on
+heightmap worlds (the plane, the island, a block world); a planet ignores it. The surface readers apply it after the
+band at the depth they read (`FVoxelSurfaceQuery::QuerySurfaceConditions` and the material at a depth of
+`QuerySurfaceMaterialMix`: the far field's underside rock, the map, scatter), from the surface voxel's key; the mix's
+surface shares, read at depth 0, do not apply it (generation gives the deep rock no voxel shallower than
+`DeepRockMinDepth - DeepRockBlendDepth / 2`). Block worlds take the heightmap path and so the deep rock. On the GPU it is
+a variant of the density shader of its own (`FGenerateVoxelDensityCS::FDeepRock`, `GPU_PIPELINE.md`), so a world with it
+off runs the shader's text from before it and keeps its GPU output and the parity record. The setting off changes no
+voxel, so it takes no generation version and no term in the save fingerprint. Tests:
+`VoxelWorlds.Generation.DeepRock.Off`, `.Depth`, `.Blend`, `.Ores`, `.Walls`, `.Relief` (on the 3D relief's world, where
+the material depth, the vertical depth and the caves' depth disagree: the material follows the material depth),
+`.SurfaceQuery` (the surface readers, on and off) and, in the editor, `Generation.GPUvsCPUDeepRockParity` (the entrances'
+chunk and a chunk of the relief's world).
 
 See [MATERIAL_SYSTEM.md](MATERIAL_SYSTEM.md) for how material IDs are drawn and
 [SCATTER_SYSTEM.md](SCATTER_SYSTEM.md) for vegetation placement.

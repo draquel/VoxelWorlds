@@ -107,9 +107,17 @@ float FVoxelCPUNoiseGenerator::CalculateCaveDensity(
 	int32 WorldSeed,
 	bool bIsUnderwater,
 	const FSphericalPlanetParams* Planet,
-	float MinDepthUnderLines)
+	float MinDepthUnderLines,
+	uint8 SkippedLayers,
+	float VoxelsAboveFloor)
 {
 	if (!CaveConfig || !CaveConfig->bEnableCaves)
+	{
+		return 0.0f;
+	}
+
+	// At and under the world's floor no cave carves (D228): the floor's fade is 0 there, so no layer is sampled
+	if (VoxelsAboveFloor <= 0.0f)
 	{
 		return 0.0f;
 	}
@@ -139,15 +147,30 @@ float FVoxelCPUNoiseGenerator::CalculateCaveDensity(
 
 	float MaxCarveDensity = 0.0f;
 
+	// The generated layers are the first VOXELGEN_MAX_GPU_CAVE_LAYERS enabled ones, as the GPU packs them
+	// (UVoxelCaveConfiguration::GetGeneratedLayers, D243): counted here so no array is built a voxel
+	int32 LayersTaken = 0;
 	for (const FCaveLayerConfig& Layer : CaveConfig->CaveLayers)
 	{
 		if (!Layer.bEnabled)
 		{
 			continue;
 		}
+		if (LayersTaken >= VOXELGEN_MAX_GPU_CAVE_LAYERS)
+		{
+			break;
+		}
+		const int32 GeneratedIndex = LayersTaken++;
 
-		// Determine effective min depth (biome override or layer default)
-		float EffectiveMinDepth = (BiomeMinDepthOverride >= 0.0f) ? BiomeMinDepthOverride : Layer.MinDepth;
+		// A layer the chunk skip has shown adds nothing to this chunk (FVoxelCaveLayerSkip): its carve would be 0, and a
+		// 0 leaves the union's maximum as it is
+		if ((SkippedLayers >> GeneratedIndex) & 1u)
+		{
+			continue;
+		}
+
+		// The effective minimum depth: the layer's own, replaced by the override or (overrides only deepen) raised to it (D244)
+		float EffectiveMinDepth = UVoxelCaveConfiguration::CombineMinDepth(Layer.MinDepth, BiomeMinDepthOverride, CaveConfig->bOverridesOnlyDeepen);
 
 		// Under a conditioning line no cave opens above the line's minimum depth: it only ever deepens the layer's.
 		if (MinDepthUnderLines > 0.0f)
@@ -192,6 +215,17 @@ float FVoxelCPUNoiseGenerator::CalculateCaveDensity(
 		MaxCarveDensity = FMath::Max(MaxCarveDensity, LayerCarve);
 	}
 
-	// Apply biome scaling
-	return FMath::Clamp(MaxCarveDensity * BiomeCaveScale, 0.0f, 1.0f);
+	// Apply biome scaling, then the fade over the world's floor (D228; exactly 1 from VOXELGEN_CAVE_FLOOR_FADE_VOXELS up,
+	// where the carve is left as it is)
+	float Carve = MaxCarveDensity * BiomeCaveScale;
+	if (VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS)
+	{
+		Carve *= GetCaveFloorFade(VoxelsAboveFloor);
+	}
+	return FMath::Clamp(Carve, 0.0f, 1.0f);
+}
+
+float FVoxelCPUNoiseGenerator::GetCaveFloorFade(float VoxelsAboveFloor)
+{
+	return FMath::SmoothStep(0.0f, 1.0f, VoxelsAboveFloor / VOXELGEN_CAVE_FLOOR_FADE_VOXELS);
 }

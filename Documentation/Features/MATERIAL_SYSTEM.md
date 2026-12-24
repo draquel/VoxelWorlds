@@ -643,7 +643,9 @@ review CR2, VCP-14), so a material an atlas added, such as the demo's road and t
 Unlike the hardness, an atlas sets it: `FVoxelMaterialTextureConfig::SurfaceClass` replaces the default's class in the
 world's table (`FVoxelMaterialTable::FromAtlas`) where it names one and keeps it where it is Unset, so a material the
 atlas adds has its own ground. The demo's road (7) is Stone and its trail (8) Dirt in the three atlases with roads
-(`Scripts/setup_poi_roads.py`). A game reads the class from the world's table, `UVoxelChunkManager::GetMaterialTable`
+(`Scripts/setup_poi_roads.py`). `DemoMaterialAtlas` holds the deep rock at 15, Lava Stone (the terrain variety plan's
+T6b, D258: the `Hawaiian_Lava_Stone_Ripple_tdfkdajr` albedo and normal with the Stone entry's other fields, its class
+Unset; `Scripts/setup_demo_rocks.py`); its ore ids are 10 (Coal), 11 (Iron) and 12 (Gold), and 9 and 16 to 19 stay free. A game reads the class from the world's table, `UVoxelChunkManager::GetMaterialTable`
 (the atlas's, or the defaults without one). A dedicated server binds the world actor's atlas as a client does and holds
 the same table, so both machines read one surface (a net walk on the demo's road and trail, G247). Tests
 `VoxelWorlds.MaterialRegistry.SurfaceClasses`, `VoxelWorlds.Streaming.Cubic.TwoWorldsOwnAtlases`.

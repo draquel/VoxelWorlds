@@ -9,6 +9,7 @@ FIslandBowlWorldMode::FIslandBowlWorldMode()
 	: TerrainParams()
 	, IslandParams()
 {
+	RefreshFloorZ();
 }
 
 FIslandBowlWorldMode::FIslandBowlWorldMode(
@@ -17,6 +18,7 @@ FIslandBowlWorldMode::FIslandBowlWorldMode(
 	: TerrainParams(InTerrainParams)
 	, IslandParams(InIslandParams)
 {
+	RefreshFloorZ();
 }
 
 float FIslandBowlWorldMode::GetDensityAt(
@@ -52,19 +54,14 @@ float FIslandBowlWorldMode::GetTerrainHeightAt(
 		return GetSeabedHeight(GetDistancePastEdge(X, Y, IslandParams), IslandParams);
 	}
 
-	// Sample base terrain noise (reusing InfinitePlane method)
-	const float NoiseValue = FInfinitePlaneWorldMode::SampleTerrainNoise2D(X, Y, NoiseParams);
+	// The natural height: the terrain noise with continentalness modulation (and the erosion field's terms and the shape
+	// curve where the biome configuration turns them on), the SAME single source of truth as InfinitePlane
+	// (FInfinitePlaneWorldMode::SampleTerrainColumn: internal oceans/mountains); then the island edge falloff. The two compose: continentalness
+	// shapes the terrain inside the island, the falloff fades it toward EdgeHeight at the world edge. Matches generation.
+	const float BaseTerrainHeight =
+		FInfinitePlaneWorldMode::SampleTerrainColumn(X, Y, TerrainParams, NoiseParams, &BiomeSnapshot).Height;
 
-	// Continentalness height modulation (internal oceans/mountains) — the SAME shared source of truth as
-	// InfinitePlane; then the island edge falloff. The two compose: continentalness shapes the terrain
-	// inside the island, the falloff fades it toward EdgeHeight at the world edge. Matches generation.
-	float Continentalness = 0.0f;
-	const FWorldModeTerrainParams EffectiveParams = FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(
-		X, Y, TerrainParams, NoiseParams, &BiomeSnapshot, Continentalness);
-
-	const float BaseTerrainHeight = FInfinitePlaneWorldMode::NoiseToTerrainHeight(NoiseValue, EffectiveParams);
-
-	// Apply falloff, then the valleys (the valleys plan, section 6.2), as generation does
+	// Apply falloff, then the valleys (the valleys plan, section 6.2) and their ravines (D237), as generation does
 	const float Natural = ComposeTerrainHeight(X, Y, BaseTerrainHeight, IslandParams);
 	return Valleys.IsValid() ? static_cast<float>(Valleys->ApplyToHeight(X, Y, Natural)) : Natural;
 }
@@ -88,6 +85,17 @@ bool FIslandBowlWorldMode::IsInsideWorld(double X, double Y) const
 
 FVoxelWorldBounds FIslandBowlWorldMode::GetWorldBounds() const
 {
+	FVoxelWorldBounds Bounds = GetSurfaceWorldBounds();
+	// The world goes its underground depth under the lowest ground (D228); at 0 the bound is the lowest ground's
+	if (UndergroundDepth > 0.0)
+	{
+		Bounds.MinZ = static_cast<float>(static_cast<double>(Bounds.MinZ) - UndergroundDepth);
+	}
+	return Bounds;
+}
+
+FVoxelWorldBounds FIslandBowlWorldMode::GetSurfaceWorldBounds() const
+{
 	FVoxelWorldBounds Bounds;
 	Bounds.Center = FVector(IslandParams.CenterX, IslandParams.CenterY, TerrainParams.SeaLevel);
 	Bounds.HalfExtent = FVector2D(IslandParams.GetTotalExtentX(), IslandParams.GetTotalExtentY());
@@ -101,6 +109,12 @@ FVoxelWorldBounds FIslandBowlWorldMode::GetWorldBounds() const
 		Bounds.OuterRadius = IslandParams.GetTotalExtent();
 	}
 	GetTerrainHeightBounds(Bounds.MinZ, Bounds.MaxZ);
+	// The relief's ground lies under and over the height by up to its reach (0, 0 without one: nothing changes)
+	float ReachBelow = 0.0f;
+	float ReachAbove = 0.0f;
+	GetReliefReach(ReachBelow, ReachAbove);
+	Bounds.MinZ -= ReachBelow;
+	Bounds.MaxZ += ReachAbove;
 	return Bounds;
 }
 

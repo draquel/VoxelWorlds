@@ -20,6 +20,15 @@ struct VOXELGENERATION_API FVoxelNoiseSplit
 	FVector3f Frac = FVector3f::ZeroVector;
 };
 
+/** Which table of twelve gradients the Simplex kernel reads (D235, G378) */
+enum class EVoxelSimplexGradients : uint8
+{
+	/** The published table, the twelve edge midpoints of a cube: every field but a heightmap world's ridged sum */
+	Classic,
+	/** The same twelve turned by one fixed rotation off the lattice's edges: a heightmap world's ridged sum */
+	Turned
+};
+
 /**
  * The terrain noise of every world mode: the noise every field samples (terrain, continentalness, temperature, moisture,
  * caves and ores), on the CPU and, bit for bit in its algebra, on the GPU (VoxelNoise.ush). FVoxelCPUNoiseGenerator::FBM3D,
@@ -42,6 +51,13 @@ struct VOXELGENERATION_API FVoxelNoiseSplit
  *   a sample crossed into the next simplex (up to 136 uu along Review_Planet_L's cube face edges, where every octave's
  *   boundary lies); it is now that weight less its value and slope at d^2 = 0.5 (the classic one is the tests' control,
  *   VoxelClassicNoiseControl).
+ *
+ * - Two gradient tables for the Simplex kernel (EVoxelSimplexGradients; D235, G378): the classic twelve, six of which
+ *   (the rows of mixed sign, as (1, -1, 0)) are each orthogonal to three of the simplex lattice's edge directions, so the
+ *   ridged form, a crest where an octave crosses 0, ran in long straight creases on a flat sample plane; and those twelve
+ *   turned by one fixed rotation (VOXELGEN_SIMPLEX_GRAD3_TURNED). Only a heightmap world's ridged sum reads the turned
+ *   table (HeightmapGradients); every other field, the plain form and every planet read the classic one, with the bits
+ *   they had.
  *
  * The octave loop (frequencies multiplied in float, amplitudes, normalisation) is FVoxelCPUNoiseGenerator::FBM3D's.
  *
@@ -77,12 +93,23 @@ public:
 	 * @param Offset The sample's offset from the origin in noise units (unskewed; small: a few cells for float precision)
 	 * @param Type Noise type (Cellular: F1 mapped to [-1, 1]; Voronoi: F2 - F1 mapped to [-1, 1], as the heightmap FBM)
 	 * @param Seed The field's seed
+	 * @param Gradients The gradient table Simplex reads (the other types ignore it)
 	 * @return Noise in about [-1, 1]
 	 */
-	static float Sample(const FVoxelNoiseSplit& Origin, const FVector3f& Offset, EVoxelNoiseType Type, int32 Seed);
+	static float Sample(const FVoxelNoiseSplit& Origin, const FVector3f& Offset, EVoxelNoiseType Type, int32 Seed,
+		EVoxelSimplexGradients Gradients = EVoxelSimplexGradients::Classic);
 
-	/** Simplex noise at Origin + Offset (Origin split in the skewed lattice): about [-1, 1], continuous across simplices. */
-	static float Simplex(const FVoxelNoiseSplit& Origin, const FVector3f& Offset, int32 Seed);
+	/**
+	 * Simplex noise at Origin + Offset (Origin split in the skewed lattice): about [-1, 1], continuous across simplices.
+	 *
+	 * @param Origin The split origin
+	 * @param Offset The sample's offset from the origin in noise units
+	 * @param Seed The field's seed
+	 * @param Gradients The gradient table the corners read
+	 * @return Noise in about [-1, 1]
+	 */
+	static float Simplex(const FVoxelNoiseSplit& Origin, const FVector3f& Offset, int32 Seed,
+		EVoxelSimplexGradients Gradients = EVoxelSimplexGradients::Classic);
 
 	/** Perlin (improved gradient) noise at Origin + Offset: about [-1, 1]. */
 	static float Perlin(const FVoxelNoiseSplit& Origin, const FVector3f& Offset, int32 Seed);
@@ -138,9 +165,11 @@ public:
 	 * @param Position Sample position in uu (double): relative to the planet centre on a planet, the world position on a
 	 *                 heightmap world
 	 * @param Params Noise parameters
+	 * @param Gradients The gradient table a Simplex sum reads
 	 * @return Noise in about [-1, 1]
 	 */
-	static float FBM3D(const FVector& Position, const FVoxelNoiseParams& Params);
+	static float FBM3D(const FVector& Position, const FVoxelNoiseParams& Params,
+		EVoxelSimplexGradients Gradients = EVoxelSimplexGradients::Classic);
 
 	/**
 	 * fBm at Origin + Offset: Origin split per octave (SplitOctaves), Offset scaled by each octave's frequency in float.
@@ -149,9 +178,30 @@ public:
 	 * @param Origin Origin in uu (double)
 	 * @param Offset The sample's offset from Origin in uu (float; within a chunk or so)
 	 * @param Params Noise parameters
+	 * @param Gradients The gradient table a Simplex sum reads
 	 * @return Noise in about [-1, 1]
 	 */
-	static float FBM3D(const FVector& Origin, const FVector3f& Offset, const FVoxelNoiseParams& Params);
+	static float FBM3D(const FVector& Origin, const FVector3f& Offset, const FVoxelNoiseParams& Params,
+		EVoxelSimplexGradients Gradients = EVoxelSimplexGradients::Classic);
+
+	/**
+	 * The table a heightmap world's terrain sum reads: Turned for a ridged sum, else Classic. The one rule the CPU's
+	 * heightmap (FInfinitePlaneWorldMode::SampleTerrainNoise2D) and the GPU's upload read (D235, G378); only Simplex reads
+	 * a table, so a ridged sum of another type is unchanged by it.
+	 *
+	 * @param Params The terrain's noise parameters
+	 * @return The gradient table
+	 */
+	static EVoxelSimplexGradients HeightmapGradients(const FVoxelNoiseParams& Params);
+
+	/**
+	 * Row Index (0 to 11) of a gradient table, for tests and documents.
+	 *
+	 * @param Gradients The table
+	 * @param Index The row, 0 to 11 (taken modulo 12)
+	 * @return The gradient
+	 */
+	static FVector3f SimplexGradient(EVoxelSimplexGradients Gradients, int32 Index);
 
 	/**
 	 * The per-octave splits of an origin, what the GPU generator uploads for a chunk (2 float4s each).
@@ -175,9 +225,26 @@ public:
 
 	// ==================== Double reference (tests) ====================
 
-	/** One octave with the same lattice and hash, every step in double (Noise.SplitOrigin's reference). */
-	static double ReferenceSample(const FVector& NoisePoint, EVoxelNoiseType Type, int32 Seed);
+	/**
+	 * One octave with the same lattice and hash, every step in double (Noise.SplitOrigin's reference).
+	 *
+	 * @param NoisePoint The point in noise units
+	 * @param Type Noise type
+	 * @param Seed The field's seed
+	 * @param Gradients The gradient table Simplex reads (the other types ignore it)
+	 * @return Noise in about [-1, 1]
+	 */
+	static double ReferenceSample(const FVector& NoisePoint, EVoxelNoiseType Type, int32 Seed,
+		EVoxelSimplexGradients Gradients = EVoxelSimplexGradients::Classic);
 
-	/** fBm with ReferenceSample, the frequencies as OctaveFrequencies gives them. */
-	static double ReferenceFBM3D(const FVector& Position, const FVoxelNoiseParams& Params);
+	/**
+	 * fBm with ReferenceSample, the frequencies as OctaveFrequencies gives them.
+	 *
+	 * @param Position Sample position in uu
+	 * @param Params Noise parameters
+	 * @param Gradients The gradient table a Simplex sum reads
+	 * @return Noise in about [-1, 1]
+	 */
+	static double ReferenceFBM3D(const FVector& Position, const FVoxelNoiseParams& Params,
+		EVoxelSimplexGradients Gradients = EVoxelSimplexGradients::Classic);
 };

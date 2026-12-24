@@ -1051,6 +1051,9 @@ float UVoxelSurfaceNavigationSubsystem::HeightForCell(FRegionCache& Region, cons
 	const uint64 StartCycles = FPlatformTime::Cycles64();
 	const FVector2D Centre = CellCentre(Cell);
 	const FVector Probe = Region.Frame.ToWorld(FVector(Centre.X, Centre.Y, 0.0));
+	// The analytic fallback reads GetGeneratedSurfacePoint, the relief's top, so a path over unloaded ground meets the ground
+	// the voxels will have. Cold route medians, top against height: 13.095 ms to 13.195 over 30 routes, 14.00 to 13.92 on the
+	// 17 that hit the sample cap (D233).
 	float Height = 0.f;
 	bool bLoaded = false;
 	if (UVoxelChunkManager* ChunkMgr = ChunkManager.Get())

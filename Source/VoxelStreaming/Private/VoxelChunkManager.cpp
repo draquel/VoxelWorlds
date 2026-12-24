@@ -12,10 +12,12 @@
 #include "VoxelSeamRegistry.h"
 #include "VoxelBoundedDrain.h"
 #include "VoxelSeamTransitionHolds.h"
+#include "VoxelSeamBucketMerge.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelCubeSphere.h"
 #include "VoxelBiomeConfiguration.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveEntrances.h"
 #include "Algo/BinarySearch.h"
 #include "Async/Async.h"
 #include "Tasks/Task.h"
@@ -30,6 +32,7 @@
 #include "VoxelSurfaceQuery.h"
 #include "VoxelBlockSurface.h"
 #include "VoxelNoiseTypes.h"
+#include "VoxelRelief3D.h"
 #include "VoxelCPUCubicMesher.h"
 #include "VoxelCPUMarchingCubesMesher.h"
 #include "VoxelCPUDualContourMesher.h"
@@ -283,6 +286,20 @@ static TAutoConsoleVariable<int32> CVarGPUGenerationEnable(
 	TEXT("Master enable for GPU terrain generation. 1 = use bUseGPUGeneration from config; 0 = force CPU generation."),
 	ECVF_Default);
 
+#if !UE_BUILD_SHIPPING
+// The generation times' census (UVoxelChunkManager::GetGenerationTimeCensus): a measurement, read once where a generation's
+// result is stored; at 0 nothing is recorded and no time is read. Not in shipping builds.
+static TAutoConsoleVariable<int32> CVarStreamGenTimes(
+	TEXT("voxel.Stream.GenTimes"),
+	0,
+	TEXT("1: every chunk generation stored is recorded in its chunk manager's census: the time from its dispatch to its result,\n")
+	TEXT("the generator (CPU or GPU) and the chunk's depth class under its column's generated ground (above, 0-50, 50-100, 100-200,\n")
+	TEXT("200+ m, by the chunk's centre). Only results stored are recorded: a generation superseded, failed or whose chunk changed\n")
+	TEXT("state is not. Recording asks the generated surface once per new column, which moves the water gather's statistics.\n")
+	TEXT("voxel.Stream.GenTimes.Report [reset] prints it. 0 (default): nothing recorded; turning it off keeps what was recorded."),
+	ECVF_Default);
+#endif
+
 // ==================== High-speed traversal: stream throughput overrides ====================
 // The walk-speed fall-through is a collision-cook issue (see VoxelCollisionManager); at high speed the
 // limiter shifts UPSTREAM to chunk generation — the pawn outruns the load front, so terrain ahead isn't
@@ -329,7 +346,8 @@ static TAutoConsoleVariable<int32> CVarMeshPrepareRenderVertices(
 static TAutoConsoleVariable<int32> CVarWaterStridedScans(
 	TEXT("voxel.Water.StridedScans"),
 	0,
-	TEXT("A/B (G294): 1 walks a chunk's voxels for its water as before G294: the water tile's column mask up each column and ")
+	TEXT("A/B (G294): 1 walks a chunk's voxels for its water as before G294: the water tile's column mask up each column (with ")
+	TEXT("voxel.Water.TileMaskFromSummary 0; at 1 a mask the summary holds is not walked at all) and ")
 	TEXT("the water pull's faces along each face's columns, a slice (16 KB on a 64-voxel chunk) apart per step. 0 (the default) ")
 	TEXT("walks them in the array's order: the same masks and the same flood, at a fraction of the cost on the game thread at ")
 	TEXT("each mesh submit under the sea's level."),
@@ -348,8 +366,19 @@ static TAutoConsoleVariable<int32> CVarWaterFaceSummary(
 static TAutoConsoleVariable<int32> CVarWaterFaceSummaryVerify(
 	TEXT("voxel.Water.FaceSummaryVerify"),
 	0,
-	TEXT("Diagnostic (G307): 1 also scans the voxels at each pull the face summaries answered and compares the seeds, in order; ")
-	TEXT("a difference is a Warning, and both counts are in voxel.Water.Stats. Costs the scan it checks."),
+	TEXT("Diagnostic (G307): 1 also scans the voxels at each pull the face summaries answered and compares the seeds, in order, ")
+	TEXT("and each water tile column mask read from a face summary (F3) against the scan; a difference is a Warning, and the ")
+	TEXT("counts are in voxel.Water.Stats. Costs the scans it checks."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarWaterTileMaskFromSummary(
+	TEXT("voxel.Water.TileMaskFromSummary"),
+	1,
+	TEXT("A/B (F3): 1 (the default) builds a chunk's water-tile column mask with its face summary off the game thread (for a ")
+	TEXT("chunk not wholly above its tile's level), keeps it up to date at the pull's flood, and reads it at the mesh submit; a ")
+	TEXT("chunk with edits, or whose summary holds no mask, scans as before. 0 scans the chunk's voxels at every submit, as ")
+	TEXT("before. The same masks. Read when a generation or a summary build launches and at each submit, so it flips live. ")
+	TEXT("voxel.Water.FaceSummaryVerify 1 also scans and compares; the counts are in voxel.Water.Stats."),
 	ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarWaterPullCensus(
@@ -362,11 +391,15 @@ static TAutoConsoleVariable<int32> CVarWaterPullCensus(
 
 namespace VoxelChunkManagerFaceSummary
 {
-	/** A generated chunk's face summary (G307), built where its voxels are final (a worker, or the readbacks' ParallelFor). */
+	/**
+	 * A generated chunk's face summary (G307), built where its voxels are final (a worker, or the readbacks' ParallelFor);
+	 * with bWithWetColumns also its water tile's column mask (F3), read on the game thread at dispatch (WantsWetColumns).
+	 */
 	TSharedPtr<const FVoxelChunkFaceSummary> BuildGenerated(const TArray<FVoxelData>& Voxels, int32 ChunkSize, bool bUniform,
-		const FVoxelData& UniformValue)
+		const FVoxelData& UniformValue, bool bWithWetColumns)
 	{
-		return bUniform ? FVoxelChunkFaceSummary::BuildUniform(UniformValue, ChunkSize) : FVoxelChunkFaceSummary::Build(Voxels, ChunkSize);
+		return bUniform ? FVoxelChunkFaceSummary::BuildUniform(UniformValue, ChunkSize, bWithWetColumns)
+			: FVoxelChunkFaceSummary::Build(Voxels, ChunkSize, bWithWetColumns);
 	}
 }
 
@@ -519,6 +552,16 @@ static TAutoConsoleVariable<int32> CVarSeamMaxSubmitsPerTick(
 	     "convert + render command, ~0.01 ms). Leftovers keep their in-flight slot, backpressuring dispatch."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarSeamPrepareRenderVertices(
+	TEXT("voxel.Seam.PrepareRenderVertices"),
+	1,
+	TEXT("A/B (F1): 1 (the default) converts a seam's mesh to the renderer's vertices and their box on its seam worker, ")
+	TEXT("and the bucket's merge on the game thread concatenates the slots' vertices and unites their boxes; 0 converts the ")
+	TEXT("merged bucket at the submit, as before. The same vertices, indices and box either way; a bucket whose slots are ")
+	TEXT("not all prepared alike is converted at the submit. Never on a dedicated server, nor for a renderer that does not ")
+	TEXT("take prepared vertices. Read when a seam job launches and at each bucket merge."),
+	ECVF_Default);
+
 // Coordinated LOD transitions (R24): an LOD change swaps the interior with a crossfade, but its
 // rebuilt seams land later (a few frames for one chunk, up to ~0.6 s while an LOD ring sweeps and
 // its transitions merge) and, until then, the seams shown match the OLD interior while the fade is
@@ -613,6 +656,38 @@ static TAutoConsoleVariable<int32> CVarFarCompressionCodec(
 	     "codec), 2=LZ4, 3=Oodle, 4=LZ4Planar, 5=OodlePlanar. Uniform collapse always applies. "
 	     "Buffers written by any codec still decode (codec id is stored in the buffer header)."),
 	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCaveEntranceCellsPerFrame(
+	TEXT("voxel.World.CaveEntrances.CellsPerFrame"),
+	2,
+	TEXT("How many cave entrance cell jobs the generation queue may start a tick (at least 1): each makes its cell's context "
+	     "on the game thread and computes the cell on a worker. A chunk in reach of a cell not stored waits in the queue."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarCaveEntranceMaxCellJobs(
+	TEXT("voxel.World.CaveEntrances.MaxCellJobs"),
+	4,
+	TEXT("How many cave entrance cell jobs may be in flight at once (at least 1)."),
+	ECVF_Default);
+
+namespace VoxelChunkManagerCaveEntrances
+{
+	/**
+	 * A cell's computation on a worker: ComputeCell from the context, then StoreCell into the store. The job holds the
+	 * context (with its world mode, which holds the valley network, and its gathered conditioning and water), the store and
+	 * a count in the manager's worker jobs, which Shutdown waits for (the context's cave configuration is the world's
+	 * asset, as a generation request's is); it never touches the chunk manager.
+	 */
+	void Launch(const TSharedRef<std::atomic<int32>, ESPMode::ThreadSafe>& Jobs, const TSharedRef<const FVoxelCaveEntrances>& Store,
+		const FIntPoint& Cell, FVoxelCaveEntranceContext&& Context)
+	{
+		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(Jobs), Store, Cell, Context = MoveTemp(Context)]()
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_CaveEntranceCell);
+			Store->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Cell));
+		});
+	}
+}
 
 /** A mesh job's own far-compressed chunk: its snapshot, decoded on a worker, copied into the request on the job's worker (G65). */
 static void TakeDeferredMeshVoxels(TSharedPtr<const TArray<FVoxelData>>& DeferredVoxels, UE::Tasks::FTask& DeferredDecode,
@@ -967,6 +1042,10 @@ void UVoxelChunkManager::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 	SectionStart = FPlatformTime::Seconds();
 	const float TimeSlice = Configuration ? Configuration->StreamingTimeSliceMS : 2.0f;
 	double SubStart = SectionStart;
+	if (CaveEntrances.IsValid())
+	{
+		UpdateCaveEntranceCellJobs();
+	}
 	ProcessGenerationQueue(TimeSlice * 0.4f);
 	double SubEnd = FPlatformTime::Seconds();
 	Timing.GenLaunchMs = VoxelTickTiming::MsBetween(SubStart, SubEnd);
@@ -1293,10 +1372,19 @@ void UVoxelChunkManager::Initialize(
 	MaterialTable = Atlas ? TSharedPtr<const FVoxelMaterialTable>(Atlas->MakeMaterialTable()) : nullptr;
 
 	// Settings that run but give wrong results (tree template material ids, ...): say so at world start too,
-	// since an editor session loads the asset long before Play.
+	// since an editor session loads the asset long before Play. Cave layers over the generated layers' limit are an error,
+	// logged once here (D243): their sentence is the one the warnings carry, so it is not logged twice.
+	const FString CaveLayersOverLimit = Configuration->CaveConfiguration ? Configuration->CaveConfiguration->DescribeLayersOverLimit() : FString();
+	if (!CaveLayersOverLimit.IsEmpty())
+	{
+		UE_LOG(LogVoxelStreaming, Error, TEXT("World configuration %s: %s"), *Configuration->GetName(), *CaveLayersOverLimit);
+	}
 	for (const FString& Warning : Configuration->GetSettingsWarningsAgainst(MaterialTable.IsValid() ? *MaterialTable : FVoxelMaterialTable::Defaults()))
 	{
-		UE_LOG(LogVoxelStreaming, Warning, TEXT("World configuration %s: %s"), *Configuration->GetName(), *Warning);
+		if (Warning != CaveLayersOverLimit)
+		{
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("World configuration %s: %s"), *Configuration->GetName(), *Warning);
+		}
 	}
 
 	// Benchmark scheduler overrides (command line) — pin specific concurrency limits for A/B runs.
@@ -1394,6 +1482,24 @@ void UVoxelChunkManager::Initialize(
 	// right terrain math for every mode. Built by the one factory every other consumer uses (WM-A1), with the biome
 	// context set, so its continentalness-modulated height matches generation.
 	WorldMode = FVoxelWorldModeFactory::Create(*Configuration);
+
+	// The cave entrances' store (D241): null unless the world's caves turn entrances on where they apply, and then no
+	// request carries one and the generation queue holds nothing back
+	CaveEntrances = FVoxelCaveEntrances::Create(*Configuration);
+	CaveEntranceCellsInFlight.Reset();
+	CaveEntranceJobsStartedThisTick = 0;
+	CaveEntranceStats = FVoxelCaveEntranceStats();
+	bWarnedCaveEntranceCells = false;
+#if WITH_DEV_AUTOMATION_TESTS
+	bCaveEntranceJobsHeldForTest = false;
+	HeldCaveEntranceJobs.Reset();
+#endif
+	if (CaveEntrances.IsValid())
+	{
+		const FVoxelCaveEntranceSettings& Entrances = CaveEntrances->GetSettings();
+		UE_LOG(LogVoxelStreaming, Log, TEXT("Cave entrances on: cells of %.0f uu, %d candidates, tunnels to %.0f uu, %.0f uu wide"),
+			Entrances.CellSize, Entrances.Candidates, Entrances.MaxLength, Entrances.Width);
+	}
 
 	// Select the voxel data generator. Every world mode generates on the GPU when allowed: planets too since spherical
 	// Phase 2 (SP-B4). -VoxelForceCPU (headless and benchmark runs) and the cvar voxel.Stream.GPUGeneration 0 force the
@@ -1512,6 +1618,13 @@ void UVoxelChunkManager::Initialize(
 	EditManager = NewObject<UVoxelEditManager>(this);
 	EditManager->Initialize(Configuration);
 
+	// A world with an underground depth has a floor at its bounds' bottom: a player's edit under it is refused (D228).
+	// A world at a depth of 0 gives the edit manager no floor.
+	if (WorldMode.IsValid() && WorldMode->GetUndergroundDepth() > 0.0)
+	{
+		EditManager->SetWorldFloor(WorldMode->GetWorldBounds().MinZ);
+	}
+
 	// Subscribe to edit events - mark chunks dirty when edited
 	EditManager->OnChunkEdited.AddUObject(this, &UVoxelChunkManager::HandleChunkEdited);
 
@@ -1561,12 +1674,14 @@ void UVoxelChunkManager::Initialize(
 					EVoxelConditioningGather::Complete, Out);
 			}
 		});
-		// The water levels over a chunk (the sea, and the lakes and river reaches there): complete, as its conditioning.
-		// The box is grown by two voxels: an extraction tests points on the chunk's faces.
+		// The water levels over a chunk (the sea, and the lakes and river reaches there): complete, as its conditioning,
+		// over the box a reader of the chunk's voxels needs (GatherWaterLevelsForChunkReader).
 		ScatterManager->SetWaterGatherer([this](const FBox& ChunkBox)
 		{
-			return GatherWaterLevels(ChunkBox.ExpandBy(2.0 * (Configuration ? Configuration->VoxelSize : 100.0f)), EVoxelConditioningGather::Complete);
+			return GatherWaterLevelsForChunkReader(ChunkBox);
 		});
+		// The cave entrances' store, so the voxels a chunk's extraction reads past its data carry the tunnels (null: none)
+		ScatterManager->SetCaveEntrances(CaveEntrances);
 		// The edit layers, so a heightmap chunk's extraction knows the voxel over its top layer, the chunk above's bottom
 		// voxel with that chunk's edits applied (world modes review G26).
 		ScatterManager->SetEditLayerSource([this](const FIntVector& ChunkCoord) -> const FChunkEditLayer*
@@ -1863,6 +1978,10 @@ void UVoxelChunkManager::Shutdown()
 	UnloadQueue.Empty();
 	UnloadQueueSet.Empty();
 
+	// The generation times' census and its columns' grounds belong to this world: a manager initialised again (the world
+	// actor shuts down and initialises the same object) starts with none
+	ResetGenerationTimeCensus();
+
 	// Clear async generation state
 	// Note: In-flight async tasks will safely no-op due to weak pointer check
 	AsyncGenerationInProgress.Empty();
@@ -1924,13 +2043,19 @@ void UVoxelChunkManager::Shutdown()
 		const double Waited = FPlatformTime::Seconds() - WaitStart;
 		if (WorkerJobs->load() > 0)
 		{
-			UE_LOG(LogVoxelStreaming, Warning, TEXT("Shutdown: %d mesh, seam, generation or collision jobs still on workers after %.1f s; the meshers and the generator go regardless."), WorkerJobs->load(), Waited);
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("Shutdown: %d mesh, seam, generation, collision or cave entrance cell jobs still on workers after %.1f s; the meshers and the generator go regardless."), WorkerJobs->load(), Waited);
 		}
 		else if (Waited > 0.05)
 		{
 			UE_LOG(LogVoxelStreaming, Log, TEXT("Shutdown: waited %.0f ms for the jobs on workers."), Waited * 1000.0);
 		}
 	}
+
+	// The cave entrances' store goes with the world: a cell job still to come (only a test's held one) holds its own
+	// reference and stores there; nothing here looks at it again
+	CaveEntrances.Reset();
+	CaveEntranceCellsInFlight.Reset();
+	CaveEntranceStats.CellJobsInFlight = 0;
 
 	// Shutdown and cleanup generation components
 	if (Mesher)
@@ -2287,6 +2412,12 @@ bool UVoxelChunkManager::HasChunkVoxelData(const FIntVector& ChunkCoord) const
 	return State && State->Descriptor.HasVoxelDataAvailable();
 }
 
+int32 UVoxelChunkManager::GetChunkLODLevel(const FIntVector& ChunkCoord) const
+{
+	const FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
+	return State ? State->LODLevel : INDEX_NONE;
+}
+
 bool UVoxelChunkManager::IsChunkFarCompressed(const FIntVector& ChunkCoord) const
 {
 	const FVoxelChunkState* State = ChunkStates.Find(ChunkCoord);
@@ -2440,7 +2571,12 @@ bool UVoxelChunkManager::QueryEditMergedSurfacePoint(const FVector& WorldPos, FV
 			// from an off-grid Z or (X, Y) placed the surface up to a voxel above the mesh, more on a slope (G165). The
 			// height at (X, Y) is the bilinear blend of the four grid columns around it, as the mesh between them is, and
 			// the normal that blend's slope.
-			const int32 Window = ChunkSize;
+			// The relief's ground can lie that far under or over the height: the window grows by the reach, either way (the
+			// larger of the two, which is the one under unless the world pulls the ground over the height steeper than 1)
+			float ReliefBelow = 0.0f;
+			float ReliefAbove = 0.0f;
+			WM->GetReliefReach(ReliefBelow, ReliefAbove);
+			const int32 Window = ChunkSize + FMath::CeilToInt(FMath::Max(ReliefBelow, ReliefAbove) / VoxelSize);
 			const int32 Count = 2 * Window + 1;
 			const FVector& Origin = Configuration->WorldOrigin;
 			const double GridX = (WorldPos.X - Origin.X) / VoxelSize;
@@ -2709,7 +2845,125 @@ FVector UVoxelChunkManager::GetChunkLocalUp(const FIntVector& ChunkCoord) const
 	return WorldMode->GetUpVector(Configuration->WorldOrigin + (FVector(ChunkCoord) + FVector(0.5)) * ChunkWorldSize);
 }
 
+bool UVoxelChunkManager::HasGeneratedRelief() const
+{
+	const IVoxelWorldMode* WM = GetWorldMode();
+	// The world mode carries the relief only on a plane or an island that is not a block world (D220); the block-surface
+	// test stands in case a mode ever carries it on one
+	if (!bIsInitialized || !WM || !Configuration || !WM->GetRelief3D() || FVoxelBlockSurface::UsesBlockSurface(*Configuration))
+	{
+		return false;
+	}
+#if !UE_BUILD_SHIPPING
+	// The measurement switch: the readers answer with the height, for a before-and-after in one editor
+	if (CVarReliefReadersOnHeight.GetValueOnAnyThread() != 0)
+	{
+		return false;
+	}
+#endif
+	return true;
+}
+
 FVector UVoxelChunkManager::GetGeneratedSurfacePoint(const FVector& WorldPos) const
+{
+	// On a world with the relief the generated ground's surface is the relief's top (D223); elsewhere the height, bit for bit
+	if (HasGeneratedRelief())
+	{
+		return FVector(WorldPos.X, WorldPos.Y, GetGeneratedReliefTop(WorldPos.X, WorldPos.Y).Z);
+	}
+	return GetGeneratedHeightPoint(WorldPos);
+}
+
+FVoxelReliefTop UVoxelChunkManager::GetGeneratedReliefTop(double WorldX, double WorldY) const
+{
+	const IVoxelWorldMode* WM = GetWorldMode();
+	if (!HasGeneratedRelief())
+	{
+		// The height's form: the generated height, amplitude 0 and the height's normal
+		FVoxelReliefTop Top;
+		const FVector HeightPoint = GetGeneratedHeightPoint(FVector(WorldX, WorldY, 0.0));
+		Top.Z = static_cast<float>(HeightPoint.Z);
+		Top.Height = Top.Z;
+		if (!bIsInitialized || !WM || !Configuration)
+		{
+			return Top;
+		}
+		if (WM->GetWorldModeType() == EWorldMode::SphericalPlanet)
+		{
+			Top.Normal = FVector3f(WM->GetUpVector(HeightPoint));
+		}
+		else if (!FVoxelBlockSurface::UsesBlockSurface(*Configuration))
+		{
+			// Central differences of the generated heights one voxel either way, as the relief's top takes them where its
+			// amplitude is 0; a block world's top face is level and keeps the up
+			const double Step = Configuration->VoxelSize;
+			const float DHDX = (GetGeneratedColumnHeight(WorldX + Step, WorldY) - GetGeneratedColumnHeight(WorldX - Step, WorldY)) / static_cast<float>(2.0 * Step);
+			const float DHDY = (GetGeneratedColumnHeight(WorldX, WorldY + Step) - GetGeneratedColumnHeight(WorldX, WorldY - Step)) / static_cast<float>(2.0 * Step);
+			Top.Normal = FVector3f(-DHDX, -DHDY, 1.0f).GetSafeNormal();
+		}
+		return Top;
+	}
+
+	// The conditioning over the column and the columns one voxel either way: the slope weight and the height's normal read
+	// the generated heights there, and a zone or a line that reaches a neighbour column but not this one shapes them in the
+	// chunk. The water bodies within the relief's water margin of the column, as a reader of a chunk's voxels gathers them:
+	// a narrower gather gives the column an amplitude its chunk does not have.
+	FVoxelConditioning Conditioning;
+	if (!ConditioningSources.IsEmpty())
+	{
+		const FVector2D Reach(Configuration->VoxelSize, Configuration->VoxelSize);
+		GatherConditioningForRegion(FBox2D(FVector2D(WorldX, WorldY) - Reach, FVector2D(WorldX, WorldY) + Reach), EVoxelConditioningGather::Complete, Conditioning);
+	}
+	const FVector Point(WorldX, WorldY, 0.0);
+	const FVoxelWaterLevels Water = GatherWaterLevelsForChunkReader(FBox(Point, Point));
+	// The voxel grid's Z origin is the configuration's, the chunks' own: the top lies in the grid cell their voxels cross in
+	return FVoxelSurfaceQuery::GetReliefTop(*WM, WorldX, WorldY, Configuration->VoxelSize, Configuration->GetNoiseParams(),
+		!Conditioning.IsEmpty() ? &Conditioning : nullptr, Water, Configuration->WorldOrigin.Z);
+}
+
+bool UVoxelChunkManager::IsUnderGeneratedGround(const FVector& WorldPos) const
+{
+	const IVoxelWorldMode* WM = GetWorldMode();
+	if (!bIsInitialized || !WM || !Configuration)
+	{
+		return false;
+	}
+	const float VoxelSize = Configuration->VoxelSize;
+	FVector At = WorldPos;
+	if (FVoxelBlockSurface::UsesBlockSurface(*Configuration))
+	{
+		// A block world: a point anywhere in a block is in the voxel at the block's lower corner on the grid
+		const FVector& Origin = Configuration->WorldOrigin;
+		At = FVector(FVoxelBlockSurface::ColumnCorner(WorldPos.X, Origin.X, VoxelSize), FVoxelBlockSurface::ColumnCorner(WorldPos.Y, Origin.Y, VoxelSize),
+			FVoxelBlockSurface::ColumnCorner(WorldPos.Z, Origin.Z, VoxelSize));
+	}
+	// The conditioning and the water there, as a reader of a chunk's voxels gathers them
+	FVoxelConditioning Conditioning;
+	if (!ConditioningSources.IsEmpty())
+	{
+		if (WM->GetWorldModeType() == EWorldMode::SphericalPlanet)
+		{
+			const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(*WM);
+			GatherConditioningOnSphere(FSphericalPlanetWorldMode::GetDirectionFromCenter(At, Planet.GetPlanetParams().PlanetCenter), 0.0,
+				EVoxelConditioningGather::Complete, Conditioning);
+		}
+		else
+		{
+			// The column and the columns one voxel either way: the voxel's steep-face divisor and the relief's slope weight
+			// read the generated heights there, which a zone or a line reaching only a neighbour column shapes in the chunk
+			const FVector2D Reach(VoxelSize, VoxelSize);
+			GatherConditioningForRegion(FBox2D(FVector2D(At.X, At.Y) - Reach, FVector2D(At.X, At.Y) + Reach), EVoxelConditioningGather::Complete, Conditioning);
+		}
+	}
+	const FVoxelWaterLevels Water = GatherWaterLevelsForChunkReader(FBox(At, At));
+	const UVoxelCaveConfiguration* Caves = Configuration->bEnableCaves ? Configuration->CaveConfiguration.Get() : nullptr;
+	// The cave entrances' tubes where their cells are stored (a reader computes no cell; null without entrances)
+	const FVoxelData Voxel = FVoxelSurfaceQuery::GenerateVoxelAt(*WM, At, VoxelSize, Configuration->GetNoiseParams(),
+		!Conditioning.IsEmpty() ? &Conditioning : nullptr, Caves, Water, Configuration->bEnableBiomes, -1, nullptr, 0.0f, CaveEntrances.Get());
+	return Voxel.IsSolid();
+}
+
+FVector UVoxelChunkManager::GetGeneratedHeightPoint(const FVector& WorldPos) const
 {
 	const IVoxelWorldMode* WM = GetWorldMode();
 	if (!bIsInitialized || !WM || !Configuration)
@@ -3195,27 +3449,44 @@ void UVoxelChunkManager::ApplyDescentPrefetch(FLODQueryContext& Context, float D
 	// Ahead of the camera along local down by what it covers in LeadSeconds, stopping two chunks over the surface under it
 	// (the generated terrain under the camera: along its direction on a planet, at its (X, Y) on a heightmap world; or the
 	// sea where that is higher): the near window's layers stay over the ground.
-	ViewerPolicy.ApplyDescentPrefetch(Context, DeltaTime, Input, [this, bPlanet = Input.bPlanet](const FVector& Up, const FVector& Camera)
+	ViewerPolicy.ApplyDescentPrefetch(Context, DeltaTime, Input, [this](const FVector& Up, const FVector& Camera)
 	{
-		double SurfaceHeight;
-		if (bPlanet)
-		{
-			const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(*WorldMode);
-			SurfaceHeight = Configuration->WorldRadius + static_cast<double>(Planet.GetTerrainAltitude(Up, Configuration->GetNoiseParams()));
-		}
-		else
-		{
-			SurfaceHeight = GetGeneratedSurfacePoint(FVector(Camera.X, Camera.Y, 0.0)).Z;
-		}
-		// The water over the camera's column where it lies higher (a level is a height in the same terms as SurfaceHeight:
-		// the distance from the centre on a planet, world Z otherwise).
-		FVoxelWaterSample Water;
-		if (SampleWater(Camera, Water))
-		{
-			SurfaceHeight = FMath::Max(SurfaceHeight, Water.SurfaceLevel);
-		}
-		return SurfaceHeight;
+		return GetDescentPrefetchGround(Up, Camera);
 	});
+}
+
+double UVoxelChunkManager::GetDescentPrefetchGround(const FVector& Up, const FVector& Camera) const
+{
+	if (!Configuration || !WorldMode)
+	{
+		return 0.0;
+	}
+	double SurfaceHeight;
+	if (Configuration->WorldMode == EWorldMode::SphericalPlanet)
+	{
+		const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(*WorldMode);
+		SurfaceHeight = Configuration->WorldRadius + static_cast<double>(Planet.GetTerrainAltitude(Up, Configuration->GetNoiseParams()));
+	}
+	else
+	{
+		// The height, raised by the relief's reach above where the generated rung reads the relief: the prefetch stops over the
+		// highest ground the column can hold with no walk of the relief per tick (D233).
+		SurfaceHeight = GetGeneratedHeightPoint(FVector(Camera.X, Camera.Y, 0.0)).Z;
+		if (HasGeneratedRelief())
+		{
+			float ReachBelow = 0.0f, ReachAbove = 0.0f;
+			WorldMode->GetReliefReach(ReachBelow, ReachAbove);
+			SurfaceHeight += ReachAbove;
+		}
+	}
+	// The water over the camera's column where it lies higher (a level is a height in the same terms as SurfaceHeight:
+	// the distance from the centre on a planet, world Z otherwise).
+	FVoxelWaterSample Water;
+	if (SampleWater(Camera, Water))
+	{
+		SurfaceHeight = FMath::Max(SurfaceHeight, Water.SurfaceLevel);
+	}
+	return SurfaceHeight;
 }
 
 bool UVoxelChunkManager::IsVoxelWindowSuspended() const
@@ -3432,8 +3703,12 @@ void UVoxelChunkManager::ProcessGenerationQueue(float TimeSliceMS)
 	// Dropping them (the old behaviour) left the chunk in PendingGeneration with no queue entry for
 	// good. Unloads and the stuck-job watchdog release the slot, so this should not occur; it is a
 	// guard, bounded per frame so a queue of such requests cannot spin.
+	// On a world with cave entrances a request whose chunk's cells are not all stored is put back with them too (its state
+	// left PendingGeneration, not counted against the frame's chunks): a chunk never generates before the tunnels that can
+	// reach it are known, whatever the order the chunks come in. Without a store this test is false and nothing else runs.
 	TArray<FChunkLODRequest> DeferredInFlight;
 	constexpr int32 MaxDeferredInFlight = 48;
+	const bool bHoldForCaveEntrances = CaveEntrances.IsValid();
 
 	while (GenerationQueue.Num() > 0 && ProcessedCount < MaxChunks && DeferredInFlight.Num() < MaxDeferredInFlight &&
 	       AsyncGenerationInProgress.Num() < EffectiveMaxAsyncGenerationTasks)
@@ -3459,6 +3734,15 @@ void UVoxelChunkManager::ProcessGenerationQueue(float TimeSliceMS)
 		// Skip if state changed
 		if (GetChunkState(Request.ChunkCoord) != EChunkState::PendingGeneration)
 		{
+			continue;
+		}
+
+		// The cave entrance cells in the chunk's reach not all stored: their jobs are asked for (the nearest chunks' first,
+		// in the queue's order) and the request waits, without blocking the ones behind it whose cells are stored
+		if (bHoldForCaveEntrances && !RequestCaveEntranceCells(GetCaveEntranceHoldBox(Request.ChunkCoord)))
+		{
+			DeferredInFlight.Add(Request);
+			++CaveEntranceStats.RequestsHeld;
 			continue;
 		}
 
@@ -3488,8 +3772,9 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	OutRequest.ChunkSize = Configuration->ChunkSize;
 	OutRequest.VoxelSize = Configuration->VoxelSize;
 	OutRequest.NoiseParams = Configuration->GetNoiseParams();
-	// World mode, origin, terrain params and the island / planet params, from the one builder (WM-A1).
-	FVoxelWorldModeFactory::FillGenerationRequest(*Configuration, OutRequest);
+	// World mode, origin, terrain params, the island / planet params and the floor, from the one builder (WM-A1); the
+	// floor from this world mode's bounds (D228)
+	FVoxelWorldModeFactory::FillGenerationRequest(*Configuration, OutRequest, WorldMode.Get());
 	// The valleys: the world mode's network, so the generators and the analytic surface read the same tiles
 	OutRequest.Valleys = WorldMode.IsValid() ? WorldMode->GetValleyNetwork() : nullptr;
 
@@ -3500,6 +3785,9 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	// Cave parameters
 	OutRequest.bEnableCaves = Configuration->bEnableCaves;
 	OutRequest.CaveConfiguration = Configuration->CaveConfiguration;
+	// The cave entrances' store (null without entrances): the generators build the chunk's tube rows from it, its cells
+	// stored before the request was built (the queue's hold, or EnsureCaveEntranceCells)
+	OutRequest.CaveEntrances = CaveEntrances;
 
 	// The water over this chunk: the levels' range over the chunk's bounds, which the request copies as one level (the
 	// range is uniform with the sea alone; the per-column form comes with lakes). A level is world Z on a heightmap
@@ -3515,11 +3803,15 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	// levels gathered over the chunk (complete, as its conditioning) and the generators build its water columns from
 	// them, a level per column or per down-line (the hydrology plan's section 5.4). Every other chunk, and every chunk of
 	// a world with no body, keeps the one level above and builds nothing.
+	// On a world with the 3D relief the box grows by the relief's water margin in X and Y: the relief returns over that
+	// distance from a body (FVoxelChunkReliefColumns), so a chunk near a body carries it though its own water is uniform.
 	OutRequest.WaterBodies.Reset();
 	if (!WaterBodySources.IsEmpty())
 	{
-		FVoxelWaterLevels Gathered = GatherWaterLevelsForChunk(ChunkCoord);
-		if (!Gathered.GetRange(ChunkBox).bUniform)
+		const FVoxelRelief3DParams* Relief = WorldMode.IsValid() ? WorldMode->GetRelief3D() : nullptr;
+		const FBox BodiesBox = FVoxelRelief3D::GrowWaterGatherBox(ChunkBox, Relief);
+		FVoxelWaterLevels Gathered = Relief ? GatherWaterLevels(BodiesBox, EVoxelConditioningGather::Complete) : GatherWaterLevelsForChunk(ChunkCoord);
+		if (!Gathered.GetRange(BodiesBox).bUniform)
 		{
 			OutRequest.WaterBodies = MakeShared<const FVoxelWaterLevels>(MoveTemp(Gathered));
 			++WaterColumnRequests;
@@ -3534,6 +3826,224 @@ void UVoxelChunkManager::BuildChunkGenerationRequest(const FIntVector& ChunkCoor
 	}
 	++GenerationRequestsBuilt;
 }
+
+void UVoxelChunkManager::MakeCaveEntranceContext(const FIntPoint& Cell, const FVoxelCaveEntranceSettings& Settings, FVoxelCaveEntranceContext& Out) const
+{
+	Out = FVoxelCaveEntranceContext();
+	if (!bIsInitialized || !Configuration || !WorldMode.IsValid())
+	{
+		// No world: sanitised for the context's default voxel size; with no world mode the cell has no site
+		Out.Settings = Settings.Sanitized(Out.VoxelSize);
+		return;
+	}
+	Out.WorldMode = WorldMode;
+	Out.Noise = Configuration->GetNoiseParams();
+	Out.VoxelSize = Configuration->VoxelSize;
+	Out.bEnableBiomes = Configuration->bEnableBiomes;
+	Out.Caves = Configuration->bEnableCaves ? Configuration->CaveConfiguration.Get() : nullptr;
+	Out.Settings = Settings.Sanitized(Configuration->VoxelSize);
+	// The voxel grid's origin is the configuration's: the rule reads the grid's voxels, and GetGeneratedReliefTop passes its Z
+	Out.GridOrigin = Configuration->WorldOrigin;
+	Out.FloorZ = WorldMode->GetWorldBounds().MinZ;
+
+	// The conditioning and the water over the cell's gather bounds, complete, through the world's whole height: every column
+	// the cell's rule reads lies inside. The water's box grows as the 3D relief asks, as a chunk's request grows it
+	const FBox2D Bounds = FVoxelCaveEntrances::GetCellGatherBounds(Out.Settings, Out.VoxelSize, Cell);
+	const FBox Box(FVector(Bounds.Min.X, Bounds.Min.Y, -UE_LARGE_WORLD_MAX), FVector(Bounds.Max.X, Bounds.Max.Y, UE_LARGE_WORLD_MAX));
+	GatherConditioning(Box, EVoxelConditioningGather::Complete, Out.Conditioning);
+	Out.Water = GatherWaterLevels(FVoxelRelief3D::GrowWaterGatherBox(Box, WorldMode->GetRelief3D()), EVoxelConditioningGather::Complete);
+}
+
+void UVoxelChunkManager::GetGenerationRequestForChunk(const FIntVector& ChunkCoord, FVoxelNoiseGenerationRequest& OutRequest) const
+{
+	if (CaveEntrances.IsValid())
+	{
+		EnsureCaveEntranceCells(GetCaveEntranceHoldBox(ChunkCoord));
+	}
+	BuildChunkGenerationRequest(ChunkCoord, 0, OutRequest);
+}
+
+FBox UVoxelChunkManager::GetCaveEntranceHoldBox(const FIntVector& ChunkCoord) const
+{
+	return GetChunkWorldBox(ChunkCoord).ExpandBy(Configuration ? 2.0 * Configuration->VoxelSize : 0.0);
+}
+
+void UVoxelChunkManager::UpdateCaveEntranceCellJobs()
+{
+	CaveEntranceJobsStartedThisTick = 0;
+	if (!CaveEntrances.IsValid())
+	{
+		return;
+	}
+	// A job is over when the store holds its cell: nothing waits on a job, and a manager that has shut down never looks
+	for (auto It = CaveEntranceCellsInFlight.CreateIterator(); It; ++It)
+	{
+		if (CaveEntrances->FindCell(*It).IsValid())
+		{
+			It.RemoveCurrent();
+			++CaveEntranceStats.CellsStored;
+		}
+	}
+	CaveEntranceStats.CellJobsInFlight = CaveEntranceCellsInFlight.Num();
+}
+
+bool UVoxelChunkManager::RequestCaveEntranceCells(const FBox& Box)
+{
+	if (!CaveEntrances.IsValid())
+	{
+		return true;
+	}
+	TArray<FIntPoint> Cells;
+	CaveEntrances->GetCellsInReach(Box, Cells);
+	const int32 PerTick = FMath::Max(1, CVarCaveEntranceCellsPerFrame.GetValueOnGameThread());
+	const int32 MaxJobs = FMath::Max(1, CVarCaveEntranceMaxCellJobs.GetValueOnGameThread());
+	bool bReady = true;
+	for (const FIntPoint& Cell : Cells)
+	{
+		if (CaveEntrances->FindCell(Cell).IsValid())
+		{
+			continue;
+		}
+		bReady = false;
+		if (CaveEntranceCellsInFlight.Contains(Cell))
+		{
+			continue;
+		}
+		if (CaveEntranceJobsStartedThisTick >= PerTick || CaveEntranceCellsInFlight.Num() >= MaxJobs)
+		{
+			break;
+		}
+		if (!StartCaveEntranceCellJob(Cell))
+		{
+			break;
+		}
+	}
+	return bReady;
+}
+
+bool UVoxelChunkManager::CanMakeCaveEntranceCells() const
+{
+	if (CaveEntrances.IsValid() && bIsInitialized && Configuration && WorldMode.IsValid())
+	{
+		return true;
+	}
+	if (CaveEntrances.IsValid() && !bWarnedCaveEntranceCells)
+	{
+		bWarnedCaveEntranceCells = true;
+		UE_LOG(LogVoxelStreaming, Warning, TEXT("Cave entrances: a cell was asked for with no world to compute it in (configuration or world mode missing); it is left uncomputed (logged once a store)"));
+	}
+	return false;
+}
+
+bool UVoxelChunkManager::StartCaveEntranceCellJob(const FIntPoint& Cell)
+{
+	if (!CanMakeCaveEntranceCells())
+	{
+		return false;
+	}
+	const double Start = FPlatformTime::Seconds();
+	FVoxelCaveEntranceContext Context;
+	// The store's own settings, not the asset's: a cell is computed with the settings its store was made with
+	MakeCaveEntranceContext(Cell, CaveEntrances->GetSettings(), Context);
+	const double Ms = (FPlatformTime::Seconds() - Start) * 1000.0;
+	CaveEntranceStats.ContextMsMax = FMath::Max(CaveEntranceStats.ContextMsMax, Ms);
+	CaveEntranceStats.ContextMsTotal += Ms;
+
+	CaveEntranceCellsInFlight.Add(Cell);
+	++CaveEntranceJobsStartedThisTick;
+	++CaveEntranceStats.CellJobsStarted;
+	CaveEntranceStats.CellJobsInFlight = CaveEntranceCellsInFlight.Num();
+	CaveEntranceStats.MaxCellJobsInFlight = FMath::Max(CaveEntranceStats.MaxCellJobsInFlight, CaveEntranceStats.CellJobsInFlight);
+
+	const TSharedRef<const FVoxelCaveEntrances> Store = CaveEntrances.ToSharedRef();
+#if WITH_DEV_AUTOMATION_TESTS
+	if (bCaveEntranceJobsHeldForTest)
+	{
+		HeldCaveEntranceJobs.Add([Jobs = WorkerJobs, Store, Cell, Context = MoveTemp(Context)]() mutable
+		{
+			VoxelChunkManagerCaveEntrances::Launch(Jobs, Store, Cell, MoveTemp(Context));
+		});
+		return true;
+	}
+#endif
+	VoxelChunkManagerCaveEntrances::Launch(WorkerJobs, Store, Cell, MoveTemp(Context));
+	return true;
+}
+
+void UVoxelChunkManager::ComputeCaveEntranceCellsHere(const TArray<FIntPoint>& Cells) const
+{
+	if (!CanMakeCaveEntranceCells())
+	{
+		return;
+	}
+	for (const FIntPoint& Cell : Cells)
+	{
+		if (CaveEntrances->FindCell(Cell).IsValid())
+		{
+			continue;
+		}
+		FVoxelCaveEntranceContext Context;
+		// The store's own settings, as the cell jobs take them
+		MakeCaveEntranceContext(Cell, CaveEntrances->GetSettings(), Context);
+		CaveEntrances->StoreCell(FVoxelCaveEntrances::ComputeCell(Context, Cell));
+		++CaveEntranceStats.CellsComputedHere;
+	}
+}
+
+void UVoxelChunkManager::EnsureCaveEntranceCells(const FBox& Box) const
+{
+	if (!CaveEntrances.IsValid())
+	{
+		return;
+	}
+	TArray<FIntPoint> Cells;
+	CaveEntrances->GetCellsInReach(Box, Cells);
+	ComputeCaveEntranceCellsHere(Cells);
+}
+
+void UVoxelChunkManager::ListCaveEntrances(const FBox2D& Bounds, TArray<FVoxelCaveEntranceSite>& Out) const
+{
+	Out.Reset();
+	if (!CaveEntrances.IsValid() || !Bounds.bIsValid)
+	{
+		return;
+	}
+	// A site's mouth lies in its own cell: the cells meeting the bounds, by Y then X
+	const FVoxelCaveEntranceSettings& Settings = CaveEntrances->GetSettings();
+	const FIntPoint Low = FVoxelCaveEntrances::CellAt(Settings, Bounds.Min.X, Bounds.Min.Y);
+	const FIntPoint High = FVoxelCaveEntrances::CellAt(Settings, Bounds.Max.X, Bounds.Max.Y);
+	TArray<FIntPoint> Cells;
+	for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+	{
+		for (int32 X = Low.X; X <= High.X; ++X)
+		{
+			Cells.Add(FIntPoint(X, Y));
+		}
+	}
+	ComputeCaveEntranceCellsHere(Cells);
+	CaveEntrances->ListSites(Bounds, Out);
+}
+
+FVoxelCaveEntranceStats UVoxelChunkManager::GetCaveEntranceStats() const
+{
+	return CaveEntranceStats;
+}
+
+#if WITH_DEV_AUTOMATION_TESTS
+void UVoxelChunkManager::SetCaveEntranceJobsHeldForTest(bool bHeld)
+{
+	bCaveEntranceJobsHeldForTest = bHeld;
+	if (!bHeld)
+	{
+		TArray<TUniqueFunction<void()>> Release = MoveTemp(HeldCaveEntranceJobs);
+		HeldCaveEntranceJobs.Reset();
+		for (TUniqueFunction<void()>& Launch : Release)
+		{
+			Launch();
+		}
+	}
+}
+#endif
 
 // ==================== World Bounds and Local Frame (WM-A2) ====================
 
@@ -3643,7 +4153,9 @@ TSharedPtr<const FVoxelWaterLevels> UVoxelChunkManager::GatherTreeWater(const FB
 		return nullptr;
 	}
 	// The chunks a tree may be planted in around the region, as GatherTreeConditioning: each tree is tested against the
-	// level over its own column, so the levels must hold over every source chunk.
+	// level over its own column, so the levels must hold over every source chunk. Not grown by the 3D relief's water
+	// margin: the trees root at the generated height, never at the relief's top, because voxel trees are injected only on
+	// a block world and the relief applies only off one (D220; Streaming.Relief3D.Readers.TreesAndReliefExclusive).
 	const double Grow = (FVoxelTreeInjector::GetSourceChunkRadius(Configuration->TreeTemplates, Configuration->ChunkSize) + 1)
 		* static_cast<double>(Configuration->GetChunkWorldSize());
 	const FBox2D Grown = Region.ExpandBy(Grow);
@@ -4059,6 +4571,16 @@ FVoxelWaterLevels UVoxelChunkManager::GatherWaterLevelsForChunk(const FIntVector
 	return GatherWaterLevels(GetChunkWorldBox(ChunkCoord), EVoxelConditioningGather::Complete);
 }
 
+FVoxelWaterLevels UVoxelChunkManager::GatherWaterLevelsForChunkReader(const FBox& ChunkBox) const
+{
+	// Two voxels: an extraction tests points on the chunk's faces and reads the voxels past them
+	const FBox PointsBox = ChunkBox.ExpandBy(2.0 * (Configuration ? Configuration->VoxelSize : 100.0f));
+	// On a relief world, and by the relief's water margin: the keep weight at each of those points reads the bodies within
+	// the margin of it, as the generation requests of the chunk and its neighbours gathered them; no relief, no growth
+	const FVoxelRelief3DParams* Relief = WorldMode.IsValid() ? WorldMode->GetRelief3D() : nullptr;
+	return GatherWaterLevels(FVoxelRelief3D::GrowWaterGatherBox(PointsBox, Relief), EVoxelConditioningGather::Complete);
+}
+
 FVoxelWaterLevelRange UVoxelChunkManager::GetWaterRange(const FBox& Box, EVoxelConditioningGather Need) const
 {
 	if (WaterBodySources.IsEmpty())
@@ -4213,8 +4735,11 @@ FVoxelChunkWaterReader* UVoxelChunkManager::FindChunkWaterReader(const FIntVecto
 		}
 	}
 
-	// The chunk's request's own gather and test (BuildChunkGenerationRequest): a reader where the request carried the
-	// bodies, none where it kept the one level.
+	// The water over the chunk's own box: a reader where one level does not hold over it, none where it does. This is
+	// the request's gather and test on a world without the 3D relief (BuildChunkGenerationRequest). On a relief world the
+	// request gathers over the box grown by the relief's water margin, so it can carry the bodies for a chunk whose own
+	// water is uniform; that chunk gets no reader here, and the one level answers for each of its own columns as the
+	// request's rows do.
 	TSharedPtr<FVoxelChunkWaterReader> Reader;
 	FVoxelWaterLevels Gathered = GatherWaterLevelsForChunk(ChunkCoord);
 	if (!Gathered.GetRange(GetChunkWorldBox(ChunkCoord)).bUniform)
@@ -4316,8 +4841,16 @@ void UVoxelChunkManager::RebuildWorldBoundary()
 	{
 		return;
 	}
-	WorldBoundary.Build(Owner, WorldMode->GetWorldBounds(), Configuration->GetChunkWorldSize(),
+	WorldBoundary.Build(Owner, GetBoundaryWallBounds(*WorldMode), Configuration->GetChunkWorldSize(),
 		CVarWorldBoundary.GetValueOnGameThread() != 0);
+}
+
+FVoxelWorldBounds UVoxelChunkManager::GetBoundaryWallBounds(const IVoxelWorldMode& WorldMode)
+{
+	// The walls stand on the lowest ground's bound, as they did before a world could go deeper (D228)
+	FVoxelWorldBounds Bounds = WorldMode.GetWorldBounds();
+	Bounds.MinZ = static_cast<float>(WorldMode.GetSurfaceMinZ());
+	return Bounds;
 }
 
 void UVoxelChunkManager::SetWorldBoundaryCollisionEnabled(bool bEnabled)
@@ -4721,8 +5254,9 @@ void UVoxelChunkManager::RebuildFarField(bool bEnabled)
 				: (Settings.Bounds.IsBounded() ? FMath::Max(Settings.Bounds.HalfExtent.X, Settings.Bounds.HalfExtent.Y) : 2.0e6);
 			Settings.RootChunks = FVoxelFarFieldSettings::ComputeHeightmapRootChunks(Reach, Settings.ChunkWorldSize);
 		}
+		// The lowest ground, not the bounds' minimum: a world's underground depth (D228) leaves the far field's heights
 		const FVoxelWorldBounds HeightBounds = WorldMode->GetWorldBounds();
-		Settings.MinAltitude = HeightBounds.MinZ;
+		Settings.MinAltitude = static_cast<float>(WorldMode->GetSurfaceMinZ());
 		Settings.MaxAltitude = HeightBounds.MaxZ;
 		// The sea at its plane wherever the terrain dips near or under it, as the water tiles draw it over the streamed
 		// columns (D37: an island's far ocean keeps its open sea past the bounds and its seabed; its grid water and floor
@@ -5159,15 +5693,26 @@ FString UVoxelChunkManager::GetFarOceanDebugString() const
 
 void UVoxelChunkManager::NoteConditioningSourceRegistered(const TCHAR* What)
 {
-	if (GenerationRequestsBuilt == 0)
+	// On a world with cave entrances a cell's context (its conditioning and water) is gathered before any request is built
+	// (the first requests wait for their cells), and the stored cell is kept for the world's life: a cell job started or
+	// a cell computed on the calling thread makes the source late too. Without a store this is the request count alone.
+	const int64 CellsGathered = CaveEntrances.IsValid() ? CaveEntranceStats.CellJobsStarted + CaveEntranceStats.CellsComputedHere : 0;
+	if (GenerationRequestsBuilt == 0 && CellsGathered == 0)
 	{
 		return;
 	}
 	++LateConditioningSources;
 	RequestsBeforeLastLateSource = GenerationRequestsBuilt;
+	if (CellsGathered == 0)
+	{
+		UE_LOG(LogVoxelStreaming, Warning,
+			TEXT("%s was registered after this world had built %lld generation request(s): the chunks requested before it generated without it and are not generated again (they keep the natural terrain until they unload and load). Register conditioning and water bodies on UVoxelChunkManager::OnInitialized, before the first tick."),
+			What, GenerationRequestsBuilt);
+		return;
+	}
 	UE_LOG(LogVoxelStreaming, Warning,
-		TEXT("%s was registered after this world had built %lld generation request(s): the chunks requested before it generated without it and are not generated again (they keep the natural terrain until they unload and load). Register conditioning and water bodies on UVoxelChunkManager::OnInitialized, before the first tick."),
-		What, GenerationRequestsBuilt);
+		TEXT("%s was registered after this world had built %lld generation request(s) and gathered %lld cave entrance cell(s): the chunks requested before it generated without it and are not generated again (they keep the natural terrain until they unload and load), and the cave entrance cells gathered before it do not know it and are kept for the world's life (a mouth or a tunnel may stand in it). Register conditioning and water bodies on UVoxelChunkManager::OnInitialized, before the first tick."),
+		What, GenerationRequestsBuilt, CellsGathered);
 }
 
 void UVoxelChunkManager::AddTerrainConditioner(IVoxelTerrainConditioner* InConditioner)
@@ -5489,9 +6034,25 @@ bool UVoxelChunkManager::QuerySurfacePoint(const FVector& WorldPos, EVoxelSurfac
 		return QueryEditMergedSurfacePoint(WorldPos, OutSample);
 	}
 
+	// The generated rung stands on the relief's top where the world has the relief (D233); the natural rung and a world with no
+	// relief keep the height. HasGeneratedRelief is false on a planet, a block world and with voxel.Relief.ReadersOnHeight at 1.
+	const bool bReliefTop = Layer == EVoxelSurfaceLayer::Generated && HasGeneratedRelief();
+
 	// The generated rung's conditioning, gathered for the place as GetGeneratedSurfacePoint gathers it.
 	FVoxelConditioning Conditioning;
-	if (Layer == EVoxelSurfaceLayer::Generated && !ConditioningSources.IsEmpty())
+	if (bReliefTop)
+	{
+		// The columns one voxel either way as well as the column (as GetGeneratedReliefTop gathers them): the slope weight and
+		// the normal read the generated heights there, and a zone or a line that reaches a neighbour but not this column
+		// shapes them in the chunk
+		if (!ConditioningSources.IsEmpty())
+		{
+			const FVector2D Reach(Configuration->VoxelSize, Configuration->VoxelSize);
+			GatherConditioningForRegion(FBox2D(FVector2D(WorldPos.X, WorldPos.Y) - Reach, FVector2D(WorldPos.X, WorldPos.Y) + Reach),
+				EVoxelConditioningGather::Complete, Conditioning);
+		}
+	}
+	else if (Layer == EVoxelSurfaceLayer::Generated && !ConditioningSources.IsEmpty())
 	{
 		if (WM->GetWorldModeType() == EWorldMode::SphericalPlanet)
 		{
@@ -5505,6 +6066,16 @@ bool UVoxelChunkManager::QuerySurfacePoint(const FVector& WorldPos, EVoxelSurfac
 		}
 	}
 	const FVoxelBiomeSnapshot Snapshot = FVoxelBiomeSnapshot::FromConfig(Configuration->BiomeConfiguration);
+	if (bReliefTop)
+	{
+		// The water bodies within the relief's water margin of the column, as a reader of a chunk's voxels gathers them (a
+		// narrower gather gives the column an amplitude its chunk does not have); the grid's Z origin is the chunks' own
+		const FVector Point(WorldPos.X, WorldPos.Y, 0.0);
+		OutSample = FVoxelSurfaceQuery::SampleSurfacePoint(*WM, WorldPos, Configuration->VoxelSize, Configuration->GetNoiseParams(), Snapshot,
+			GatherWaterLevelsForChunkReader(FBox(Point, Point)), !Conditioning.IsEmpty() ? &Conditioning : nullptr,
+			TOptional<double>(Configuration->WorldOrigin.Z));
+		return true;
+	}
 	OutSample = FVoxelSurfaceQuery::SampleSurfacePoint(*WM, WorldPos, Configuration->VoxelSize, Configuration->GetNoiseParams(), Snapshot,
 		GatherWaterLevelsAt(WorldPos), !Conditioning.IsEmpty() ? &Conditioning : nullptr);
 	if (Layer == EVoxelSurfaceLayer::Generated && IsBlockSurface())
@@ -5622,11 +6193,13 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 	}
 
 	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
-	// The water pull's face summary is built with the voxels, on this worker (G307).
+	// The water pull's face summary is built with the voxels, on this worker (G307), and with it the water tile's column
+	// mask for a chunk under its tile's level (F3), which the mesh submit then reads instead of scanning the voxels.
 	const bool bBuildFaceSummary = CVarWaterFaceSummary.GetValueOnGameThread() != 0;
+	const bool bWithWetColumns = bBuildFaceSummary && WantsWetColumns(ChunkCoord);
 
 	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, GeneratorPtr, GenRequest = MoveTemp(GenRequest), ChunkCoord, DispatchSerial,
-		bInjectTrees, bBuildFaceSummary, CapturedTreeTemplates = MoveTemp(CapturedTreeTemplates),
+		bInjectTrees, bBuildFaceSummary, bWithWetColumns, CapturedTreeTemplates = MoveTemp(CapturedTreeTemplates),
 		CapturedTreeDensity, CapturedWorldSeed, CapturedWorldOrigin,
 		CapturedNoiseParams, CapturedWorldMode,
 		CapturedBiomeConfig, CapturedEnableWaterLevel, CapturedWaterLevel, TreeConditioning = MoveTemp(TreeConditioning), TreeWaterOver]() mutable
@@ -5670,7 +6243,7 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 				if (bBuildFaceSummary)
 				{
 					Result.FaceSummary = VoxelChunkManagerFaceSummary::BuildGenerated(VoxelData, GenRequest.ChunkSize, Result.bUniform,
-						Result.UniformValue);
+						Result.UniformValue, bWithWetColumns);
 				}
 				Result.VoxelData = MoveTemp(VoxelData);
 			}
@@ -5701,7 +6274,8 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 	{
 		// Only the dispatch that owns the chunk's in-flight slot may complete it; this also removes
 		// the slot. A superseded result (unloaded chunk, watchdog re-queue) is discarded.
-		if (!AcceptAsyncResult(AsyncGenerationInProgress, Result.ChunkCoord, Result.DispatchSerial, WorstGenerationAsyncSeconds))
+		double DispatchedAtSeconds = 0.0;
+		if (!AcceptAsyncResult(AsyncGenerationInProgress, Result.ChunkCoord, Result.DispatchSerial, WorstGenerationAsyncSeconds, &DispatchedAtSeconds))
 		{
 			UE_LOG(LogVoxelStreaming, Verbose, TEXT("Chunk (%d,%d,%d) async generation discarded - superseded dispatch"),
 				Result.ChunkCoord.X, Result.ChunkCoord.Y, Result.ChunkCoord.Z);
@@ -5750,12 +6324,21 @@ void UVoxelChunkManager::ProcessCompletedAsyncGenerations(FVoxelTimingStats& Tim
 				if (!State->Descriptor.FaceSummary.IsValid() && CVarWaterFaceSummary.GetValueOnGameThread() != 0)
 				{
 					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelApply_FaceSummaryLaunch);
-					LaunchFaceSummaryBuild(Result.ChunkCoord, *State);
+					LaunchFaceSummaryBuild(Result.ChunkCoord, *State, WantsWetColumns(Result.ChunkCoord));
 				}
 				double T1 = FPlatformTime::Seconds();
 				OnChunkGenerationComplete(Result.ChunkCoord);
 				NotifySeconds += FPlatformTime::Seconds() - T1;
 				StoreSeconds += T1 - T0;
+#if !UE_BUILD_SHIPPING
+				// The generation times' census: the dispatch's stamp to the result's, both taken already (the CPU worker's end, the
+				// GPU readback's landing); at 0 this test is all it costs. After the store's span is summed, so the record's
+				// surface query is not counted as store time (the adaptive throttle reads it)
+				if (CVarStreamGenTimes.GetValueOnGameThread() != 0)
+				{
+					RecordGenerationTime(Result.ChunkCoord, Result.CompletedSeconds - DispatchedAtSeconds);
+				}
+#endif
 			}
 		}
 		else
@@ -5932,8 +6515,9 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 
 	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
 	const bool bBuildFaceSummary = CVarWaterFaceSummary.GetValueOnGameThread() != 0;
+	const bool bWithWetColumns = bBuildFaceSummary && WantsWetColumns(ChunkCoord); // F3, as LaunchAsyncGeneration
 
-	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, DispatchSerial, bBuildFaceSummary,
+	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, DispatchSerial, bBuildFaceSummary, bWithWetColumns,
 		GenRequest = MoveTemp(GenRequest), VoxelData = MoveTemp(VoxelData),
 		CapturedTreeTemplates = MoveTemp(CapturedTreeTemplates),
 		CapturedTreeDensity, CapturedWorldSeed, CapturedWorldOrigin,
@@ -5966,7 +6550,7 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 			if (bBuildFaceSummary)
 			{
 				Result.FaceSummary = VoxelChunkManagerFaceSummary::BuildGenerated(VoxelData, GenRequest.ChunkSize, Result.bUniform,
-					Result.UniformValue);
+					Result.UniformValue, bWithWetColumns);
 			}
 			Result.VoxelData = MoveTemp(VoxelData);
 			Result.DispatchSerial = DispatchSerial;
@@ -6363,7 +6947,8 @@ uint32 UVoxelChunkManager::StampAsyncDispatch(TMap<FIntVector, FAsyncJobStamp>& 
 	return Stamp.Serial;
 }
 
-bool UVoxelChunkManager::AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InFlight, const FIntVector& ChunkCoord, uint32 Serial, double& WorstSeconds)
+bool UVoxelChunkManager::AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InFlight, const FIntVector& ChunkCoord, uint32 Serial, double& WorstSeconds,
+	double* OutDispatchedAtSeconds)
 {
 	const FAsyncJobStamp* Stamp = InFlight.Find(ChunkCoord);
 	if (!Stamp || Stamp->Serial != Serial)
@@ -6371,8 +6956,138 @@ bool UVoxelChunkManager::AcceptAsyncResult(TMap<FIntVector, FAsyncJobStamp>& InF
 		return false;
 	}
 	WorstSeconds = FMath::Max(WorstSeconds, FPlatformTime::Seconds() - Stamp->DispatchedAtSeconds);
+	if (OutDispatchedAtSeconds)
+	{
+		*OutDispatchedAtSeconds = Stamp->DispatchedAtSeconds;
+	}
 	InFlight.Remove(ChunkCoord);
 	return true;
+}
+
+// ==================== The generation times' census (voxel.Stream.GenTimes) ====================
+
+void UVoxelChunkManager::FGenerationTimeCensus::FBucket::Add(double Ms)
+{
+	MinMs = Count == 0 ? Ms : FMath::Min(MinMs, Ms);
+	MaxMs = Count == 0 ? Ms : FMath::Max(MaxMs, Ms);
+	TotalMs += Ms;
+	++Count;
+	if (Samples.Num() < SampleCap)
+	{
+		Samples.Add(static_cast<float>(Ms));
+	}
+	else
+	{
+		Samples[NextSample] = static_cast<float>(Ms);
+		NextSample = (NextSample + 1) % SampleCap;
+	}
+}
+
+double UVoxelChunkManager::FGenerationTimeCensus::FBucket::GetPercentile(double Share) const
+{
+	if (Samples.Num() == 0)
+	{
+		return 0.0;
+	}
+	TArray<float> Sorted = Samples;
+	Sorted.Sort();
+	// The nearest rank: the smallest kept time with at least Share of the kept times at or under it (the 90th percentile
+	// of 10 times is the 9th, not the greatest)
+	return Sorted[FMath::Clamp(FMath::CeilToInt32(Share * Sorted.Num()) - 1, 0, Sorted.Num() - 1)];
+}
+
+int32 UVoxelChunkManager::FGenerationTimeCensus::GetDepthClass(double DepthMetres)
+{
+	if (DepthMetres < 0.0)
+	{
+		return 0;
+	}
+	return DepthMetres < 50.0 ? 1 : DepthMetres < 100.0 ? 2 : DepthMetres < 200.0 ? 3 : 4;
+}
+
+const TCHAR* UVoxelChunkManager::FGenerationTimeCensus::GetDepthClassName(int32 DepthClass)
+{
+	static const TCHAR* const Names[NumDepthClasses] = { TEXT("above"), TEXT("0-50"), TEXT("50-100"), TEXT("100-200"), TEXT("200+") };
+	return DepthClass >= 0 && DepthClass < NumDepthClasses ? Names[DepthClass] : TEXT("?");
+}
+
+const TCHAR* UVoxelChunkManager::FGenerationTimeCensus::GetGeneratorName(int32 Generator)
+{
+	return Generator == 1 ? TEXT("GPU") : TEXT("CPU");
+}
+
+int64 UVoxelChunkManager::FGenerationTimeCensus::GetTotalCount() const
+{
+	int64 Total = 0;
+	for (int32 Generator = 0; Generator < NumGenerators; ++Generator)
+	{
+		for (int32 DepthClass = 0; DepthClass < NumDepthClasses; ++DepthClass)
+		{
+			Total += Buckets[Generator][DepthClass].Count;
+		}
+	}
+	return Total;
+}
+
+void UVoxelChunkManager::FGenerationTimeCensus::Reset()
+{
+	for (int32 Generator = 0; Generator < NumGenerators; ++Generator)
+	{
+		for (int32 DepthClass = 0; DepthClass < NumDepthClasses; ++DepthClass)
+		{
+			Buckets[Generator][DepthClass] = FBucket();
+		}
+	}
+}
+
+void UVoxelChunkManager::ResetGenerationTimeCensus()
+{
+	GenerationTimeCensus.Reset();
+	GenerationTimeGroundByColumn.Reset();
+}
+
+void UVoxelChunkManager::RecordGenerationTime(const FIntVector& ChunkCoord, double Seconds)
+{
+	const IVoxelWorldMode* WM = GetWorldMode();
+	if (!WM || !Configuration)
+	{
+		return;
+	}
+	// The chunk's centre against the generated ground of its column: on a heightmap world one surface query a chunk column
+	// (every chunk of the column has the same centre X and Y), on a planet one a chunk, along its centre's own up
+	const FVector Centre = GetChunkWorldBox(ChunkCoord).GetCenter();
+	// A failed surface query (the manager not initialised) leaves the depth at 0: the record falls in the 0-50 m class,
+	// and on a heightmap world the column is not cached, so its ground is asked again next time
+	double DepthUU = 0.0;
+	if (WM->GetWorldModeType() == EWorldMode::SphericalPlanet)
+	{
+		FVoxelSurfaceSample Sample;
+		if (QuerySurfacePoint(Centre, EVoxelSurfaceLayer::Generated, Sample))
+		{
+			DepthUU = static_cast<double>(WM->GetAltitude(Sample.Position)) - WM->GetAltitude(Centre);
+		}
+	}
+	else
+	{
+		const FIntPoint Column(ChunkCoord.X, ChunkCoord.Y);
+		const double* Ground = GenerationTimeGroundByColumn.Find(Column);
+		if (!Ground)
+		{
+			FVoxelSurfaceSample Sample;
+			if (QuerySurfacePoint(Centre, EVoxelSurfaceLayer::Generated, Sample))
+			{
+				// Bounded: a long play's columns are let go past this many, and worked out again when they come back
+				if (GenerationTimeGroundByColumn.Num() >= 16384)
+				{
+					GenerationTimeGroundByColumn.Reset();
+				}
+				Ground = &GenerationTimeGroundByColumn.Add(Column, Sample.Position.Z);
+			}
+		}
+		DepthUU = Ground ? *Ground - Centre.Z : 0.0;
+	}
+	const int32 Generator = bUseGPUGenerationActive && GPUGeneratorPtr ? 1 : 0;
+	GenerationTimeCensus.Buckets[Generator][FGenerationTimeCensus::GetDepthClass(DepthUU / 100.0)].Add(Seconds * 1000.0);
 }
 
 void UVoxelChunkManager::CancelInFlightGeneration(const FIntVector& ChunkCoord)
@@ -7312,6 +8027,13 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 	const FVoxelSeamKey Key = Job.Key;
 	++MeshWorkStats.SeamJobs;
 	const double DispatchedAt = SeamRegistry->NowSeconds(); // same clock as the job's schedule stamp
+	// The seam's render vertices and box made on its worker (F1), by the chunk mesh jobs' rule (G294): where the renderer
+	// takes them, never on a dedicated server (it draws nothing; its renderer converts the bucket at the submit as before).
+	// The attributes stay: the bucket's stale-card refit reads the normals, and a bucket whose slots are not all prepared
+	// alike is merged from them and converted at the submit (MergeVoxelSeamSlots)
+	const UWorld* SeamWorld = GetWorld();
+	const bool bPrepareSeamVertices = CVarSeamPrepareRenderVertices.GetValueOnGameThread() != 0 && MeshRenderer
+		&& MeshRenderer->TakesPreparedVertices() && !IsRunningDedicatedServer() && !(SeamWorld && SeamWorld->GetNetMode() == NM_DedicatedServer);
 
 	if (Job.Key.Type == EVoxelSeamType::Face)
 	{
@@ -7330,7 +8052,7 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 		const int32 FaceLODLevel = FMath::Min(States[0]->MeshedLODLevel, States[1]->MeshedLODLevel);
 		SeamJobsInFlight.Add(Job.Key);
 		SeamInFlightPeak = FMath::Max(SeamInFlightPeak, SeamJobsInFlight.Num());
-		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = FaceLODLevel, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes]() mutable
+		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = FaceLODLevel, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes, bPrepareSeamVertices]() mutable
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SeamFace);
 			WaitForSnapshotDecodes(SnapshotDecodes);
@@ -7341,6 +8063,13 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 			if (bSuccess)
 			{
 				MeshData.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(MeshData); // G116: the seam's fitted cards, merged per bucket
+				// The renderer's vertices and box, here rather than at the bucket's submit on the game thread (F1); kept with the
+				// attributes, which a refit and a fallback merge read. A result dropped before its submit frees them with its mesh
+				if (bPrepareSeamVertices && MeshData.IsValid())
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_PrepareSeamVertices);
+					MeshData.PrepareRenderVertices(/*bDropConverted*/ false);
+				}
 			}
 			if (UVoxelChunkManager* This = WeakThis.Get())
 			{
@@ -7382,7 +8111,7 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 
 		SeamJobsInFlight.Add(Job.Key);
 		SeamInFlightPeak = FMath::Max(SeamInFlightPeak, SeamJobsInFlight.Num());
-		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes]() mutable
+		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes, bPrepareSeamVertices]() mutable
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SeamEdge);
 			WaitForSnapshotDecodes(SnapshotDecodes);
@@ -7393,6 +8122,13 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 			if (bSuccess)
 			{
 				MeshData.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(MeshData); // G116: the seam's fitted cards, merged per bucket
+				// The renderer's vertices and box, here rather than at the bucket's submit on the game thread (F1); kept with the
+				// attributes, which a refit and a fallback merge read. A result dropped before its submit frees them with its mesh
+				if (bPrepareSeamVertices && MeshData.IsValid())
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_PrepareSeamVertices);
+					MeshData.PrepareRenderVertices(/*bDropConverted*/ false);
+				}
 			}
 			if (UVoxelChunkManager* This = WeakThis.Get())
 			{
@@ -7433,7 +8169,7 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 
 		SeamJobsInFlight.Add(Job.Key);
 		SeamInFlightPeak = FMath::Max(SeamInFlightPeak, SeamJobsInFlight.Num());
-		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes]() mutable
+		Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, SeamMesherPtr, SeamRequest = MoveTemp(SeamRequest), Key, LODLevel = MinParticipantLOD, DirtiedAt = Job.DirtiedAtSeconds, ReadyAt = Job.ReadyAtSeconds, ScheduledAt = Job.ScheduledAtSeconds, DispatchedAt, OwnerEpoch = Job.OwnerResidencyEpoch, SnapshotDecodes, bPrepareSeamVertices]() mutable
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_SeamCorner);
 			WaitForSnapshotDecodes(SnapshotDecodes);
@@ -7444,6 +8180,13 @@ void UVoxelChunkManager::DispatchSeamJob(const FVoxelSeamJob& Job)
 			if (bSuccess)
 			{
 				MeshData.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(MeshData); // G116: the seam's fitted cards, merged per bucket
+				// The renderer's vertices and box, here rather than at the bucket's submit on the game thread (F1); kept with the
+				// attributes, which a refit and a fallback merge read. A result dropped before its submit frees them with its mesh
+				if (bPrepareSeamVertices && MeshData.IsValid())
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_PrepareSeamVertices);
+					MeshData.PrepareRenderVertices(/*bDropConverted*/ false);
+				}
 			}
 			if (UVoxelChunkManager* This = WeakThis.Get())
 			{
@@ -7571,6 +8314,133 @@ void UVoxelChunkManager::ProcessCompletedSeamMeshes()
 	}
 }
 
+bool MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*> Slots, bool bUsePrepared, FChunkMeshData& OutMerged)
+{
+	bool bPrepared = false;
+
+	// The prepared path (F1): only when concatenating the slots' own conversions gives the conversion of their
+	// concatenation byte for byte. The conversion decides each attribute once for the whole mesh (present when its array
+	// is at least one a vertex), so a merged mesh with an attribute on some slots and not on others would convert those
+	// slots differently from their own conversion: every valid slot must have it full-size or every one lack it. The
+	// blends need only each slot full-size or empty: the merge pads a slot without them with zeros, and a slot converted
+	// without them writes 0 (a slot with a part of them would keep that part merged but not in its own conversion)
+	if (bUsePrepared)
+	{
+		bool bAllPrepared = true;
+		int32 ValidSlots = 0;
+		int32 WithNormals = 0, WithUVs = 0, WithColors = 0;
+		for (const FChunkMeshData* SlotPtr : Slots)
+		{
+			if (!SlotPtr || !SlotPtr->IsValid())
+			{
+				continue;
+			}
+			const FChunkMeshData& SlotMesh = *SlotPtr;
+			const int32 NumVerts = SlotMesh.Positions.Num();
+			++ValidSlots;
+			bAllPrepared = bAllPrepared && SlotMesh.HasRenderVertices() && SlotMesh.RenderBounds.IsValid;
+			// An array that is neither full-size nor empty has no alike counterpart: it fails both counts below
+			const auto Count = [NumVerts](int32 Num, int32& Full) -> bool
+			{
+				Full += (Num == NumVerts) ? 1 : 0;
+				return Num == NumVerts || Num == 0;
+			};
+			bAllPrepared = Count(SlotMesh.Normals.Num(), WithNormals) && bAllPrepared;
+			bAllPrepared = Count(SlotMesh.UVs.Num(), WithUVs) && bAllPrepared;
+			bAllPrepared = Count(SlotMesh.Colors.Num(), WithColors) && bAllPrepared;
+			bAllPrepared = bAllPrepared && (SlotMesh.MaterialBlends.Num() == NumVerts || SlotMesh.MaterialBlends.Num() == 0);
+		}
+		const auto Alike = [ValidSlots](int32 Full) { return Full == 0 || Full == ValidSlots; };
+		bPrepared = ValidSlots > 0 && bAllPrepared && Alike(WithNormals) && Alike(WithUVs) && Alike(WithColors);
+	}
+
+	if (bPrepared)
+	{
+		// The positions (the merged mesh's validity and counts read them) and the render vertices, one copy each a slot;
+		// the box the union of the slots' boxes in slot order, which equals the region's box over the merged vertices
+		// point by point, signed zeros included (FBox's min and max keep the later of two equal values both ways)
+		int32 TotalVerts = 0, TotalIndices = 0;
+		for (const FChunkMeshData* SlotPtr : Slots)
+		{
+			if (SlotPtr && SlotPtr->IsValid())
+			{
+				TotalVerts += SlotPtr->Positions.Num();
+				TotalIndices += SlotPtr->Indices.Num();
+			}
+		}
+		OutMerged.Positions.Reserve(OutMerged.Positions.Num() + TotalVerts);
+		OutMerged.RenderVertices.Reserve(OutMerged.RenderVertices.Num() + TotalVerts);
+		OutMerged.Indices.Reserve(OutMerged.Indices.Num() + TotalIndices);
+		OutMerged.RenderBounds = FBox(ForceInit);
+		for (const FChunkMeshData* SlotPtr : Slots)
+		{
+			if (!SlotPtr || !SlotPtr->IsValid())
+			{
+				continue;
+			}
+			const FChunkMeshData& SlotMesh = *SlotPtr;
+			const uint32 Base = static_cast<uint32>(OutMerged.Positions.Num());
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_MergeAttributes);
+				OutMerged.Positions.Append(SlotMesh.Positions);
+				OutMerged.RenderVertices.Append(SlotMesh.RenderVertices);
+				OutMerged.RenderBounds += SlotMesh.RenderBounds;
+			}
+			{
+				// The same values in the same order as the attribute merge's rebase, written without a capacity check each
+				TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_MergeIndices);
+				const int32 First = OutMerged.Indices.Num();
+				const int32 Count = SlotMesh.Indices.Num();
+				OutMerged.Indices.SetNumUninitialized(First + Count, EAllowShrinking::No);
+				uint32* Out = OutMerged.Indices.GetData() + First;
+				const uint32* In = SlotMesh.Indices.GetData();
+				for (int32 i = 0; i < Count; ++i)
+				{
+					Out[i] = Base + In[i];
+				}
+			}
+		}
+		return true;
+	}
+
+	// The attribute merge, the code SubmitSeamOwnerBucket ran inline until F1's step 0: the renderer converts its result
+	for (const FChunkMeshData* SlotPtr : Slots)
+	{
+		if (!SlotPtr || !SlotPtr->IsValid())
+		{
+			continue;
+		}
+		const FChunkMeshData& SlotMesh = *SlotPtr;
+		const uint32 Base = static_cast<uint32>(OutMerged.Positions.Num());
+		{
+			// The attribute half of the merge, timed apart from the index half (F1 step 0 asks what moving it saves)
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_MergeAttributes);
+			OutMerged.Positions.Append(SlotMesh.Positions);
+			OutMerged.Normals.Append(SlotMesh.Normals);
+			OutMerged.UVs.Append(SlotMesh.UVs);
+			OutMerged.UV1s.Append(SlotMesh.UV1s);
+			OutMerged.Colors.Append(SlotMesh.Colors);
+			// The material blends (VP2-O4): a slot without them (not Dual Contouring) has none, so the merged array is
+			// padded to stay one entry per vertex
+			if (SlotMesh.MaterialBlends.Num() > 0 || OutMerged.MaterialBlends.Num() > 0)
+			{
+				OutMerged.MaterialBlends.SetNumZeroed(Base);
+				OutMerged.MaterialBlends.Append(SlotMesh.MaterialBlends);
+				OutMerged.MaterialBlends.SetNumZeroed(OutMerged.Positions.Num());
+			}
+		}
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_MergeIndices);
+			OutMerged.Indices.Reserve(OutMerged.Indices.Num() + SlotMesh.Indices.Num());
+			for (const uint32 Idx : SlotMesh.Indices)
+			{
+				OutMerged.Indices.Add(Base + Idx);
+			}
+		}
+	}
+	return false;
+}
+
 void UVoxelChunkManager::SubmitSeamOwnerBucket(const FIntVector& Owner)
 {
 	FSeamOwnerSlots* OwnerSlots = SeamOwnerSlots.Find(Owner);
@@ -7581,48 +8451,42 @@ void UVoxelChunkManager::SubmitSeamOwnerBucket(const FIntVector& Owner)
 
 	FChunkMeshData Merged;
 	int32 MinLOD = TNumericLimits<int32>::Max();
-	TArray<TSharedPtr<const FVoxelPrebuiltChunkMeshCards, ESPMode::ThreadSafe>, TInlineAllocator<7>> SlotCards;
-	for (int32 s = 0; s < 7; ++s)
 	{
-		FChunkMeshData& SlotMesh = OwnerSlots->Slots[s];
-		if (!SlotMesh.IsValid())
+		// The bucket's merge on the game thread, apart from the conversion and the bounds the renderer and the region
+		// do after it (F1 step 0: VoxelSeam_Convert, VoxelSeam_Bounds)
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelSeam_Merge);
+		TArray<TSharedPtr<const FVoxelPrebuiltChunkMeshCards, ESPMode::ThreadSafe>, TInlineAllocator<7>> SlotCards;
+		FChunkMeshData* SlotMeshes[7];
+		for (int32 s = 0; s < 7; ++s)
 		{
-			continue;
+			FChunkMeshData& SlotMesh = OwnerSlots->Slots[s];
+			SlotMeshes[s] = &SlotMesh;
+			if (!SlotMesh.IsValid())
+			{
+				continue;
+			}
+			// A seam kept from before a Lumen cards change (lost render data re-sends the slots without meshing them again)
+			// has its cards fitted again, once, here. Before the merge below: the refit reads and writes the slot's cards
+			// alone, which the merge neither reads nor copies
+			if (AreVoxelPrebuiltChunkMeshCardsStale(SlotMesh))
+			{
+				SlotMesh.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(SlotMesh);
+			}
+			SlotCards.Add(SlotMesh.PrebuiltLumenCards);
+			MinLOD = FMath::Min(MinLOD, FMath::Max(OwnerSlots->SlotLOD[s], 0));
 		}
-		// A seam kept from before a Lumen cards change (lost render data re-sends the slots without meshing them again) has
-		// its cards fitted again, once, here
-		if (AreVoxelPrebuiltChunkMeshCardsStale(SlotMesh))
+		// The slots' prepared vertices concatenated when every slot has them alike (F1, voxel.Seam.PrepareRenderVertices),
+		// else the attribute merge, which the renderer converts at the submit (FVoxelSubmitCounters' seam counts say which;
+		// the renderer tells the two apart by the merged mesh's render vertices, so the path's return is not needed here)
+		MergeVoxelSeamSlots(TConstArrayView<FChunkMeshData*>(SlotMeshes), CVarSeamPrepareRenderVertices.GetValueOnGameThread() != 0,
+			Merged);
+		if (MinLOD == TNumericLimits<int32>::Max())
 		{
-			SlotMesh.PrebuiltLumenCards = PrebuildVoxelChunkMeshCards(SlotMesh);
+			MinLOD = 0; // all slots empty: the submit removes the bucket, the LOD is unused
 		}
-		SlotCards.Add(SlotMesh.PrebuiltLumenCards);
-		MinLOD = FMath::Min(MinLOD, FMath::Max(OwnerSlots->SlotLOD[s], 0));
-		const uint32 Base = static_cast<uint32>(Merged.Positions.Num());
-		Merged.Positions.Append(SlotMesh.Positions);
-		Merged.Normals.Append(SlotMesh.Normals);
-		Merged.UVs.Append(SlotMesh.UVs);
-		Merged.UV1s.Append(SlotMesh.UV1s);
-		Merged.Colors.Append(SlotMesh.Colors);
-		// The material blends (VP2-O4): a slot without them (not Dual Contouring) has none, so the merged array is padded
-		// to stay one entry per vertex
-		if (SlotMesh.MaterialBlends.Num() > 0 || Merged.MaterialBlends.Num() > 0)
-		{
-			Merged.MaterialBlends.SetNumZeroed(Base);
-			Merged.MaterialBlends.Append(SlotMesh.MaterialBlends);
-			Merged.MaterialBlends.SetNumZeroed(Merged.Positions.Num());
-		}
-		Merged.Indices.Reserve(Merged.Indices.Num() + SlotMesh.Indices.Num());
-		for (const uint32 Idx : SlotMesh.Indices)
-		{
-			Merged.Indices.Add(Base + Idx);
-		}
+		// The bucket's Lumen cards from its seams' (G116; null when a seam has none: the upload fits the bucket then)
+		Merged.PrebuiltLumenCards = MergeVoxelPrebuiltChunkMeshCards(SlotCards);
 	}
-	if (MinLOD == TNumericLimits<int32>::Max())
-	{
-		MinLOD = 0; // all slots empty: the submit removes the bucket, the LOD is unused
-	}
-	// The bucket's Lumen cards from its seams' (G116; null when a seam has none: the upload fits the bucket then)
-	Merged.PrebuiltLumenCards = MergeVoxelPrebuiltChunkMeshCards(SlotCards);
 
 	if (SeamHolds.IsSeamOwnerHeld(Owner))
 	{
@@ -8974,6 +9838,22 @@ bool UVoxelChunkManager::UsesWaterTiles() const
 		&& Configuration->WorldMode != EWorldMode::SphericalPlanet;
 }
 
+bool UVoxelChunkManager::IsChunkAboveWaterTileLevel(const FIntVector& ChunkCoord) const
+{
+	if (!Configuration)
+	{
+		return false;
+	}
+	// World Z, as generation floods (G19).
+	const FVector ChunkWorldPos = FVoxelCoordinates::ChunkToWorld(ChunkCoord, Configuration->ChunkSize, Configuration->VoxelSize) + Configuration->WorldOrigin;
+	return ChunkWorldPos.Z > GetWaterTileGrid().GetTileLevel(FIntVector2(ChunkCoord.X, ChunkCoord.Y));
+}
+
+bool UVoxelChunkManager::WantsWetColumns(const FIntVector& ChunkCoord) const
+{
+	return CVarWaterTileMaskFromSummary.GetValueOnGameThread() != 0 && UsesWaterTiles() && !IsChunkAboveWaterTileLevel(ChunkCoord);
+}
+
 bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoord, uint8* OutFloodedFaces, int32* OutFloodedVoxels)
 {
 	const VoxelResidencyStats::FReadScope ResidencyReadScope(TEXT("water pull"));
@@ -9185,7 +10065,8 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 	FaceSlabsCache.Remove(ChunkCoord);
 
 	// Water flows in: write the seeds' flags into the chunk's own array, and flood from them. The write drops the array's
-	// face summary; the one it held before is brought up to date with the voxels flagged after the flood (G307).
+	// face summary; the one it held before is brought up to date with the voxels flagged after the flood (G307), its water
+	// tile's column mask too when it holds one (F3).
 	const TSharedPtr<const FVoxelChunkFaceSummary> SummaryBefore = State->Descriptor.FaceSummary;
 	TArray<FVoxelData>& VoxelData = State->Descriptor.GetVoxelDataMutable();
 	for (const int32 SeedIdx : Seeds)
@@ -9240,7 +10121,7 @@ bool UVoxelChunkManager::PropagateWaterFromNeighbors(const FIntVector& ChunkCoor
 	}
 	if (SummaryBefore.IsValid())
 	{
-		State->Descriptor.SetFaceSummary(SummaryBefore->WithWaterAdded(BFSQueue));
+		State->Descriptor.SetFaceSummary(SummaryBefore->WithWaterAdded(BFSQueue, VoxelData));
 	}
 
 	UE_LOG(LogVoxelStreaming, Verbose, TEXT("Chunk (%d,%d,%d): PropagateWaterFromNeighbors — %d seeds, %d total propagated"),
@@ -9314,7 +10195,7 @@ TSharedPtr<const FVoxelChunkFaceSummary> UVoxelChunkManager::GetOrBuildFaceSumma
 	return Built;
 }
 
-void UVoxelChunkManager::LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State)
+void UVoxelChunkManager::LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FVoxelChunkState& State, bool bWithWetColumns)
 {
 	FChunkDescriptor& D = State.Descriptor;
 	const int32 CS = D.ChunkSize;
@@ -9325,7 +10206,7 @@ void UVoxelChunkManager::LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FV
 	// A uniform chunk's summary reads no voxel.
 	if (D.Residency == EVoxelDataResidency::Uniform && D.bUniformValueValid)
 	{
-		D.SetFaceSummary(FVoxelChunkFaceSummary::BuildUniform(D.UniformValue, CS));
+		D.SetFaceSummary(FVoxelChunkFaceSummary::BuildUniform(D.UniformValue, CS, bWithWetColumns));
 		return;
 	}
 	if (!D.IsVoxelDataResident())
@@ -9342,13 +10223,13 @@ void UVoxelChunkManager::LaunchFaceSummaryBuild(const FIntVector& ChunkCoord, FV
 	++FaceSummaryBuildsInFlight.FindOrAdd(ChunkCoord);
 	++WaterPullStats.SummariesLaunched;
 	TWeakObjectPtr<UVoxelChunkManager> WeakThis(this);
-	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, CS, Shared]()
+	Async(EAsyncExecution::ThreadPool, [WorkerGuard = FVoxelWorkerJobGuard(WorkerJobs), WeakThis, ChunkCoord, CS, Shared, bWithWetColumns]()
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWorker_FaceSummary);
 		FFaceSummaryBuildResult Result;
 		Result.ChunkCoord = ChunkCoord;
 		Result.Voxels = Shared;
-		Result.Summary = FVoxelChunkFaceSummary::Build(*Shared, CS);
+		Result.Summary = FVoxelChunkFaceSummary::Build(*Shared, CS, bWithWetColumns);
 		if (UVoxelChunkManager* This = WeakThis.Get())
 		{
 			This->CompletedFaceSummaries.Enqueue(MoveTemp(Result));
@@ -9510,15 +10391,11 @@ void UVoxelChunkManager::UpdateWaterTileContribution(const FIntVector& ChunkCoor
 	const int32 CS = State->Descriptor.ChunkSize;
 
 	// Chunks entirely above the water level cannot hold water flags — skip the full-volume
-	// column scan (this runs per mesh submit) and just clear any stale contribution. World Z, as generation floods (G19).
-	if (Configuration)
+	// column scan (this runs per mesh submit) and just clear any stale contribution.
+	if (IsChunkAboveWaterTileLevel(ChunkCoord))
 	{
-		const FVector ChunkWorldPos = FVoxelCoordinates::ChunkToWorld(ChunkCoord, CS, Configuration->VoxelSize) + Configuration->WorldOrigin;
-		if (ChunkWorldPos.Z > GetWaterTileGrid().GetTileLevel(FIntVector2(ChunkCoord.X, ChunkCoord.Y)))
-		{
-			RemoveWaterTileContribution(ChunkCoord);
-			return;
-		}
+		RemoveWaterTileContribution(ChunkCoord);
+		return;
 	}
 
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_TileMask);
@@ -9528,20 +10405,58 @@ void UVoxelChunkManager::UpdateWaterTileContribution(const FIntVector& ChunkCoor
 	// The water as it is: an edit-driven flood puts its flags in the edit layer (UVoxelWaterPropagation), so a chunk with
 	// edits builds its columns from the edit-merged voxels, which a dug channel's water and a filled sea's rock are part of
 	// (G59). The snapshot is the one the seam jobs read for this content version; most chunks have no edits.
-	TSharedPtr<const TArray<FVoxelData>> EditMerged;
-	if (EditManager && EditManager->ChunkHasEdits(ChunkCoord))
+	const bool bHasEdits = EditManager && EditManager->ChunkHasEdits(ChunkCoord);
+	auto ScanColumns = [this, &ChunkCoord, State, CS, bHasEdits](TArray<bool>& OutMask)
 	{
-		EditMerged = GetVoxelSnapshot(ChunkCoord);
-	}
-	else if (State->Descriptor.IsCompact())
+		TSharedPtr<const TArray<FVoxelData>> EditMerged;
+		if (bHasEdits)
+		{
+			EditMerged = GetVoxelSnapshot(ChunkCoord);
+		}
+		else if (State->Descriptor.IsCompact())
+		{
+			// A far-compressed chunk reads its snapshot (the generated voxels, no edits), decoded on a worker (G65).
+			EditMerged = GetVoxelSnapshot(ChunkCoord, *State);
+		}
+		const TArray<FVoxelData>& MaskVoxels = EditMerged.IsValid() ? *EditMerged : State->Descriptor.GetVoxelDataForRead();
+		return CVarWaterStridedScans.GetValueOnGameThread() != 0
+			? FVoxelWaterMesher::BuildColumnMaskByColumn(MaskVoxels, CS, OutMask)
+			: FVoxelWaterMesher::BuildColumnMask(MaskVoxels, CS, OutMask);
+	};
+	// The mask built with the chunk's face summary off the game thread (F3): the summary describes the generated voxels
+	// exactly (every write of them drops it; the pull's flood brings its mask up to date), so for a chunk without edits it
+	// is the scan's. A chunk with edits, a summary without the mask (built on the game thread, launched with the cvar 0 or
+	// over the level), or none yet, scans.
+	const TSharedPtr<const FVoxelChunkFaceSummary>& Summary = State->Descriptor.FaceSummary;
+	bool bAnyWater;
+	if (CVarWaterTileMaskFromSummary.GetValueOnGameThread() != 0 && !bHasEdits && Summary.IsValid() && Summary->HasWetColumns())
 	{
-		// A far-compressed chunk reads its snapshot (the generated voxels, no edits), decoded on a worker (G65).
-		EditMerged = GetVoxelSnapshot(ChunkCoord, *State);
+		bAnyWater = Summary->CopyWetColumns(PartialMask);
+		++WaterPullStats.TileMasksFromSummary;
+		if (CVarWaterFaceSummaryVerify.GetValueOnGameThread() != 0)
+		{
+			TArray<bool> Scanned;
+			Scanned.SetNumZeroed(CS * CS);
+			const bool bScannedAny = ScanColumns(Scanned);
+			++WaterPullStats.TileMasksVerified;
+			if (bScannedAny != bAnyWater || Scanned != PartialMask)
+			{
+				++WaterPullStats.TileMaskVerifyMismatches;
+				int32 Differ = 0;
+				for (int32 I = 0; I < CS * CS; ++I)
+				{
+					Differ += Scanned[I] != PartialMask[I] ? 1 : 0;
+				}
+				UE_LOG(LogVoxelStreaming, Warning, TEXT("Chunk (%d,%d,%d): the water tile's column mask from the face summary differs from the scan in %d columns (any water %d against %d; voxel.Water.FaceSummaryVerify)"),
+					ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, Differ, bAnyWater ? 1 : 0, bScannedAny ? 1 : 0);
+			}
+		}
 	}
-	const TArray<FVoxelData>& MaskVoxels = EditMerged.IsValid() ? *EditMerged : State->Descriptor.GetVoxelDataForRead();
-	bool bAnyWater = CVarWaterStridedScans.GetValueOnGameThread() != 0
-		? FVoxelWaterMesher::BuildColumnMaskByColumn(MaskVoxels, CS, PartialMask)
-		: FVoxelWaterMesher::BuildColumnMask(MaskVoxels, CS, PartialMask);
+	else
+	{
+		bAnyWater = ScanColumns(PartialMask);
+		++WaterPullStats.TileMasksScanned;
+	}
 
 	// The tiles are the sea's (the hydrology plan's section 5.5): a column whose level is not the sea's, a lake's or a
 	// river reach's, adds nothing to the mask. Its water is drawn by the body's own mesh. Only a chunk a body may reach
@@ -9664,7 +10579,9 @@ void UVoxelChunkManager::AuditWaterTiles(int32 MaxList, const FIntPoint& DetailC
 			{
 				const double WX = Configuration->WorldOrigin.X + (static_cast<double>(TileCoord.X) * CS + X + 0.5) * VS;
 				const double WY = Configuration->WorldOrigin.Y + (static_cast<double>(TileCoord.Y) * CS + Y + 0.5) * VS;
-				const double Ground = GetGeneratedSurfacePoint(FVector(WX, WY, 0.0)).Z;
+				// The height: a water body's footprint has no relief (amplitude 0 there), so the count is the same and the audit
+				// does not pay a walk of the relief for every column (D233).
+				const double Ground = GetGeneratedHeightPoint(FVector(WX, WY, 0.0)).Z;
 				const bool bShould = Ground < WaterZ - VS; // at least a voxel of water over the ground
 				const bool bWet = Wet[X + Y * CS];
 				A.Wet += bWet ? 1 : 0;
@@ -9775,7 +10692,8 @@ void UVoxelChunkManager::AuditWaterTiles(int32 MaxList, const FIntPoint& DetailC
 						{
 							const double WX = Configuration->WorldOrigin.X + (static_cast<double>(Coord.X) * CS + X + 0.5) * VS;
 							const double WY = Configuration->WorldOrigin.Y + (static_cast<double>(Coord.Y) * CS + Y + 0.5) * VS;
-							FreshMissing += GetGeneratedSurfacePoint(FVector(WX, WY, 0.0)).Z < WaterZ - VS ? 1 : 0;
+							// The height, as the audit's first walk reads it (a water footprint has no relief)
+							FreshMissing += GetGeneratedHeightPoint(FVector(WX, WY, 0.0)).Z < WaterZ - VS ? 1 : 0;
 						}
 					}
 				}

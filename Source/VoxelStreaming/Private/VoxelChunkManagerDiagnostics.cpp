@@ -87,6 +87,26 @@ FString UVoxelChunkManager::GetDebugStats() const
 		Stats += FString::Printf(TEXT("LOD transition holds: open %d (seams pending %d) | lifetime %lld, timeouts %lld, max %.0f ms | deferred buckets %d\n"),
 			SeamHolds.NumGroups(), SeamHolds.NumPendingSeams(), TotalSeamHoldGroups, TotalSeamHoldTimeouts, SeamHoldSecondsMaxLifetime * 1000.0,
 			SeamHolds.NumDeferredBuckets());
+		// The slots the manager keeps for every owner's next merge (F1: a prepared slot holds its render vertices beside
+		// the mesher's arrays, 28 bytes a vertex more)
+		int32 ValidSlots = 0, PreparedSlots = 0;
+		int64 SlotVertices = 0, SlotBytes = 0, RenderVertexBytes = 0;
+		for (const TPair<FIntVector, FSeamOwnerSlots>& Pair : SeamOwnerSlots)
+		{
+			for (const FChunkMeshData& Slot : Pair.Value.Slots)
+			{
+				SlotBytes += static_cast<int64>(Slot.GetMemoryUsage());
+				RenderVertexBytes += static_cast<int64>(Slot.RenderVertices.GetAllocatedSize());
+				if (Slot.IsValid())
+				{
+					++ValidSlots;
+					SlotVertices += Slot.Positions.Num();
+					PreparedSlots += Slot.HasRenderVertices() ? 1 : 0;
+				}
+			}
+		}
+		Stats += FString::Printf(TEXT("Seam slots: %d owners, %d valid slots (%d prepared), %lld vertices, %.2f MiB (render vertices %.2f MiB)\n"),
+			SeamOwnerSlots.Num(), ValidSlots, PreparedSlots, SlotVertices, SlotBytes / (1024.0 * 1024.0), RenderVertexBytes / (1024.0 * 1024.0));
 	}
 
 	// Async pipeline health (R23c): in-flight counts, worst dispatch->complete, watchdog re-queues.
@@ -389,6 +409,45 @@ UVoxelChunkManager::FVoxelMemoryStats UVoxelChunkManager::GetVoxelMemoryStats() 
 		+ Stats.RendererGPUBytes + Stats.CollisionBytes + Stats.ScatterBytes;
 
 	return Stats;
+}
+
+UVoxelChunkManager::FViewerLayerCensus UVoxelChunkManager::GetViewerLayerCensus() const
+{
+	FViewerLayerCensus Census;
+	Census.TotalLoaded = LoadedChunkCoords.Num();
+	Census.TotalTracked = ChunkStates.Num();
+	Census.Memory = GetVoxelMemoryStats();
+	if (!Configuration)
+	{
+		return Census;
+	}
+	Census.Viewer = CurrentViewerPosition;
+	Census.ViewerChunk = WorldToChunkCoord(CurrentViewerPosition);
+	for (int32 Offset = FViewerLayerCensus::MinLayerOffset; Offset <= FViewerLayerCensus::MaxLayerOffset; ++Offset)
+	{
+		FViewerLayerCensus::FLayer& Layer = Census.Layers.AddDefaulted_GetRef();
+		Layer.Offset = Offset;
+		for (int32 DY = -1; DY <= 1; ++DY)
+		{
+			for (int32 DX = -1; DX <= 1; ++DX)
+			{
+				const FIntVector Coord = Census.ViewerChunk + FIntVector(DX, DY, Offset);
+				const FVoxelChunkState* State = ChunkStates.Find(Coord);
+				Layer.Tracked += State ? 1 : 0;
+				if (State && LoadedChunkCoords.Contains(Coord))
+				{
+					++Layer.Loaded;
+					const int32 LOD = FMath::Max(0, State->LODLevel);
+					if (Layer.LoadedByLOD.Num() <= LOD)
+					{
+						Layer.LoadedByLOD.SetNumZeroed(LOD + 1);
+					}
+					++Layer.LoadedByLOD[LOD];
+				}
+			}
+		}
+	}
+	return Census;
 }
 
 void UVoxelChunkManager::DrawDebugVisualization() const

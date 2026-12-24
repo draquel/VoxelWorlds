@@ -1,10 +1,12 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelHydrology.h"
+#include "VoxelGeneration.h"
 #include "IVoxelWorldMode.h"
 #include "VoxelBlockSurface.h"
 #include "VoxelHash.h"
 #include "VoxelRiverCourse.h"
+#include "VoxelHydrologyRavines.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelWorldModeFactory.h"
 #include "SphericalPlanetWorldMode.h"
@@ -82,6 +84,8 @@ FVoxelHydrologyGround FVoxelHydrologyGround::FromConfig(const UVoxelWorldConfigu
 {
 	FVoxelHydrologyGround Ground;
 	const FVoxelNoiseParams Noise = Config.GetNoiseParams();
+	// The hydrology reads the world mode's height, not the 3D relief's top: a river or a lake is placed on the terrain the
+	// relief is suppressed under (a water body's footprint has amplitude 0), and a trace must not move with a knoll (D233).
 	Ground.Height = [WorldMode, Noise](double X, double Y)
 	{
 		return WorldMode->GetSurfaceOnUpLine(FVector(X, Y, 0.0), Noise).Position.Z;
@@ -405,6 +409,12 @@ double FVoxelHydrology::GetBlockBedGrade()
 	// Adjacent columns, diagonals included, are up to a voxel times root two apart along a line: a grade under one over
 	// root two keeps the block tops to a block a column (the engine's limit, FVoxelConditioningLine::GetWarnings).
 	return FVoxelConditioningLineShape::BoundMargin * UE_DOUBLE_INV_SQRT_2;
+}
+
+double FVoxelHydrology::EdgeOverGround(double SurfaceLevel, double GroundAtEdge, double OtherWaterLevelAtEdge)
+{
+	// What holds the water at the edge is the bank or other water standing there, whichever is higher.
+	return FMath::Max(0.0, SurfaceLevel - FMath::Max(GroundAtEdge, OtherWaterLevelAtEdge));
 }
 
 uint32 FVoxelHydrology::MakeReachId(int32 Seed, const FIntPoint& StartCell)
@@ -1788,11 +1798,46 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 
 	TArray<FIntPoint>& Cells = Trace->Cells;
 	TArray<int32>& LakeOf = Trace->LakeOf;
-	const auto Push = [&Cells, &LakeOf](const FIntPoint& Cell, int32 Lake)
+	// Once a descent follows a ravine (D238), each cell's ravine and arc, and the length of the step that came to it (a
+	// step along a ravine's line is the line's length, not the cells'). Empty until then: a descent that meets no
+	// ravine is made as it always was. The next cell pushed takes the pending ravine, arc and step, if any.
+	TArray<int32>& RavineOf = Trace->RavineOf;
+	TArray<double>& RavineArc = Trace->RavineArc;
+	TArray<double> StepIn;
+	int32 PendingRavine = INDEX_NONE;
+	double PendingArc = 0.0;
+	double PendingStep = -1.0;
+	// Whether the descent has followed a ravine: from then on each cell carries its ravine, its arc and its step (a
+	// descent that follows one from its spring has none before)
+	bool bFollowed = false;
+	const auto Push = [&](const FIntPoint& Cell, int32 Lake)
 	{
+		if (bFollowed)
+		{
+			StepIn.Add(PendingStep >= 0.0 ? PendingStep : (Cells.Num() > 0 ? Grid.GetStepLength(Cells.Last(), Cell) : 0.0));
+			RavineOf.Add(PendingRavine);
+			RavineArc.Add(PendingArc);
+			PendingRavine = INDEX_NONE;
+			PendingArc = 0.0;
+			PendingStep = -1.0;
+		}
 		Cells.Add(Cell);
 		LakeOf.Add(Lake);
 	};
+	// The descent cut back to its first Num cells
+	const auto Trim = [&](int32 Num)
+	{
+		Cells.SetNum(Num, EAllowShrinking::No);
+		LakeOf.SetNum(Num, EAllowShrinking::No);
+		if (bFollowed)
+		{
+			RavineOf.SetNum(Num, EAllowShrinking::No);
+			RavineArc.SetNum(Num, EAllowShrinking::No);
+			StepIn.SetNum(Num, EAllowShrinking::No);
+		}
+	};
+	// The length of the step that came to a cell of the descent
+	const auto StepTo = [&](int32 Index) { return bFollowed ? StepIn[Index] : Grid.GetStepLength(Cells[Index - 1], Cells[Index]); };
 	// The valley rivers a descent from this spring may reach (the valleys plan, D179): it ends in the first one whose
 	// water it enters, a river like one that ends in the sea
 	TArray<TSharedRef<const FVoxelHydrologySystem>> ValleyRivers;
@@ -1931,12 +1976,138 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 	};
 
 	FIntPoint Cell = Trace->Spring;
-	int32 DescentStart = 0;   // where the descent in hand began: the spring, or the cell past the last lake's saddle
+	int32 DescentStart = 0;   // where the descent in hand began: the spring, the cell past the last lake's saddle, or a ravine's last cell
 	double Length = 0.0;
 	bool bEndsUnderLake = false;
 	Trace->End = EVoxelHydrologyEnd::TooLong;
+
+	// A descent that comes onto a ravine follows the ravine's line to its lower end (D238): from the cell it came to, to
+	// the ravine's cell at or past that cell's arc, then cell by cell down the line (VoxelHydrologyRavines::FRavineCells),
+	// its length the line's. It ends on the way where a descent ends (the sea, a valley river, the longest river, a cell
+	// it has been on); else it goes on from the ravine's last cell by the usual rules. Where a lower ravine lies across the
+	// line (the read at a cell's place on the line answers another ravine, not followed yet), the run ends at the cell
+	// before and the descent comes onto that ravine at the cell, as onto any; a ravine followed before never takes it
+	// again. Smooth heightmap worlds alone: a block world's or a planet's descents never follow one.
+	const FVoxelValleyNetwork* RavineNetwork = TraceGround.Valleys.IsValid() && !TraceGround.bBlocks && !TraceGround.bRadial && TraceGround.Valleys->HasRavines()
+		? TraceGround.Valleys.Get() : nullptr;
+	// A lower ravine the line of the one followed comes onto, to follow next from the cell in hand
+	bool bOntoNext = false;
+	FVoxelRavineAt NextRavine;
+	const auto FollowRavine = [&](const FVoxelRavineAt& At, bool& bOutEnded) -> bool
+	{
+		bOutEnded = false;
+		VoxelHydrologyRavines::FRavineCells Line;
+		if (!VoxelHydrologyRavines::MakeRavineCells(*RavineNetwork, At.Seed, Heights.GetCellSize(), [&Grid](const FVector& Place) { return Grid.CellAt(Place); }, Line))
+		{
+			return false;
+		}
+		// The ravine is recorded as followed only once its cells are made
+		const int32 RavineIndex = Trace->Ravines.Add(At.Seed);
+		const int32 Start = VoxelHydrologyRavines::FindRavineEntry(Line, Cell, At.Arc);
+		if (!bFollowed)
+		{
+			bFollowed = true;
+			RavineOf.Init(INDEX_NONE, Cells.Num());
+			RavineArc.Init(0.0, Cells.Num());
+			StepIn.SetNum(Cells.Num());
+			for (int32 Index = 0; Index < Cells.Num(); ++Index)
+			{
+				StepIn[Index] = Index > 0 ? Grid.GetStepLength(Cells[Index - 1], Cells[Index]) : 0.0;
+			}
+		}
+		// The step that came to the cell in hand, not yet pushed
+		double CellStep = PendingStep >= 0.0 ? PendingStep : (Cells.Num() > 0 ? Grid.GetStepLength(Cells.Last(), Cell) : 0.0);
+		FIntPoint From = Cell;
+		if (Line.Cells[Start] != Cell)
+		{
+			// The cell the descent came to (on the wall, off the line), then the step onto the line's cell
+			Push(Cell, INDEX_NONE);
+			CellStep = -1.0;
+		}
+		for (int32 K = Start; K < Line.Cells.Num(); ++K)
+		{
+			const FIntPoint& On = Line.Cells[K];
+			double Step;
+			if (K == Start && On == Cell)
+			{
+				Step = CellStep;
+			}
+			else
+			{
+				Step = K == Start ? Grid.GetStepLength(From, On) : Line.Along[K] - Line.Along[K - 1];
+				Length += Step;
+			}
+			const auto PushOn = [&]()
+			{
+				PendingRavine = RavineIndex;
+				PendingArc = Line.Arcs[K];
+				PendingStep = Step;
+				Push(On, INDEX_NONE);
+			};
+			if (Cells.Contains(On))
+			{
+				Trace->End = EVoxelHydrologyEnd::TooLong;
+				bOutEnded = true;
+				return true;
+			}
+			if (Heights.IsSea(On) || (ValleyRivers.Num() > 0 && InValleyRiver(On)))
+			{
+				PushOn();
+				Trace->End = Heights.IsSea(On) ? EVoxelHydrologyEnd::Sea : EVoxelHydrologyEnd::ValleyRiver;
+				Trace->Mouth = On;
+				bOutEnded = true;
+				return true;
+			}
+			if (Length > Settings.MaxRiverLength)
+			{
+				PushOn();
+				Trace->End = EVoxelHydrologyEnd::TooLong;
+				bOutEnded = true;
+				return true;
+			}
+			FVoxelRavineAt Under;
+			if (K > Start && RavineNetwork->FindRavineAt(Line.Places[K], Under) && Under.Seed != At.Seed && !Trace->Ravines.Contains(Under.Seed))
+			{
+				// A lower ravine across the line: the run ends at the cell before, and the descent comes onto it here
+				PendingStep = Step;
+				Cell = On;
+				DescentStart = Cells.Num();
+				NextRavine = Under;
+				bOntoNext = true;
+				return true;
+			}
+			if (K + 1 == Line.Cells.Num())
+			{
+				// The ravine's last cell: the descent goes on from it by the usual rules, and no lake takes it back
+				PendingRavine = RavineIndex;
+				PendingArc = Line.Arcs[K];
+				PendingStep = Step;
+				Cell = On;
+				DescentStart = Cells.Num();
+				return true;
+			}
+			PushOn();
+		}
+		return true;
+	};
+
 	for (;;)
 	{
+		if (bOntoNext)
+		{
+			// Onto a lower ravine across the line of the one followed, at once: within a run the line is the way on, and
+			// the sea and the valley rivers are met cell by cell along it
+			bOntoNext = false;
+			bool bEnded = false;
+			if (FollowRavine(NextRavine, bEnded))
+			{
+				if (bEnded)
+				{
+					break;
+				}
+				continue;
+			}
+		}
 		if (Heights.IsSea(Cell))
 		{
 			Push(Cell, INDEX_NONE);
@@ -1964,12 +2135,11 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 				const int32 Seen = Cells.Find(End);
 				if (Seen != INDEX_NONE)
 				{
-					Cells.SetNum(Seen + 1);
-					LakeOf.SetNum(Seen + 1);
+					Trim(Seen + 1);
 					Length = 0.0;
 					for (int32 Index = 1; Index < Cells.Num(); ++Index)
 					{
-						Length += Grid.GetStepLength(Cells[Index - 1], Cells[Index]);
+						Length += StepTo(Index);
 					}
 				}
 				else
@@ -1986,6 +2156,23 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 				break;
 			}
 		}
+		if (RavineNetwork)
+		{
+			// A descent that comes onto a ravine it has not followed yet follows its line (D238)
+			FVoxelRavineAt OnRavine;
+			if (RavineNetwork->FindRavineAt(Heights.PlaceOf(Cell), OnRavine) && !Trace->Ravines.Contains(OnRavine.Seed))
+			{
+				bool bEnded = false;
+				if (FollowRavine(OnRavine, bEnded))
+				{
+					if (bEnded)
+					{
+						break;
+					}
+					continue;
+				}
+			}
+		}
 		if (Length > Settings.MaxRiverLength)
 		{
 			Push(Cell, INDEX_NONE);
@@ -1995,6 +2182,13 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 		FIntPoint Next;
 		if (Heights.GetDownhill(Cell, Next))
 		{
+			if (bFollowed && Cells.Contains(Next))
+			{
+				// After a ravine's line the ground may lead back to a cell the descent has been on: a way on is never two ways
+				Push(Cell, INDEX_NONE);
+				Trace->End = EVoxelHydrologyEnd::TooLong;
+				break;
+			}
 			Push(Cell, INDEX_NONE);
 			Length += Grid.GetStepLength(Cell, Next);
 			Cell = Next;
@@ -2026,10 +2220,9 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 			// first's outlet the second's cell: from the saddle it goes on by the second's outlet, not through it (G231).
 			for (int32 Index = Entry - 1; Index + 1 < Cells.Num(); ++Index)
 			{
-				Length -= Grid.GetStepLength(Cells[Index], Cells[Index + 1]);
+				Length -= StepTo(Index + 1);
 			}
-			Cells.SetNum(Entry, EAllowShrinking::No);
-			LakeOf.SetNum(Entry, EAllowShrinking::No);
+			Trim(Entry);
 			if (Trace->Lakes.Num() > Settings.MaxLakesPerRiver)
 			{
 				Trace->End = EVoxelHydrologyEnd::TooManyLakes;
@@ -2057,10 +2250,9 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 			}
 			for (int32 Index = Entry; Index + 1 < Cells.Num(); ++Index)
 			{
-				Length -= Grid.GetStepLength(Cells[Index], Cells[Index + 1]);
+				Length -= StepTo(Index + 1);
 			}
-			Cells.SetNum(LastKept + 1, EAllowShrinking::No);
-			LakeOf.SetNum(LastKept + 1, EAllowShrinking::No);
+			Trim(LastKept + 1);
 			for (int32 Index = Entry; Index < Cells.Num(); ++Index)
 			{
 				LakeOf[Index] = LakeIndex;
@@ -2078,10 +2270,9 @@ TSharedRef<const FVoxelHydrologyTrace> FVoxelHydrology::TraceSpring(const FVoxel
 		// cell's way on is then the cell's alone, whichever descent comes to it.
 		for (int32 Index = Entry; Index + 1 < Cells.Num(); ++Index)
 		{
-			Length -= Grid.GetStepLength(Cells[Index], Cells[Index + 1]);
+			Length -= StepTo(Index + 1);
 		}
-		Cells.SetNum(Entry + 1, EAllowShrinking::No);
-		LakeOf.SetNum(Entry + 1, EAllowShrinking::No);
+		Trim(Entry + 1);
 		LakeOf[Entry] = LakeIndex;
 		FIntPoint At = Cells[Entry];
 		for (int32 Guard = Lake->Cells.Num() + 1; At != Lake->PreSaddle && Guard > 0; --Guard)
@@ -2134,6 +2325,15 @@ namespace VoxelHydrologyPrivate
 		TArray<FVector> Ups;
 		bool bRounded = true;
 		double HalfWidth = 0.0;
+		/** Each point's zone where the chain follows a ravine (D238); empty for a chain that follows none */
+		TArray<FVoxelConditioningLineShape::ERiverProfileZone> Zones;
+		/** Why the chain's line onto a ravine could not be made on this attempt; empty when made */
+		FString RavineFault;
+		/** The runs on ravines of the chain's line, and those laid as rounded cells */
+		int32 NumRavineRuns = 0;
+		int32 NumRavineRunsUnlined = 0;
+		/** Those runs, each with its ravine and how it was laid, in order down the line */
+		TArray<FVoxelHydrologyRavineRun> RavineRuns;
 
 		// The first profile: the surface it arrives with at its end. NaN until made
 		double Arrival = std::numeric_limits<double>::quiet_NaN();
@@ -2141,11 +2341,100 @@ namespace VoxelHydrologyPrivate
 		FVoxelConditioningLineShape::FRiverProfile FirstProfile;
 		/** The level this chain starts at when other chains end at its first cell: the lowest they arrive with */
 		double StartLevel = std::numeric_limits<double>::quiet_NaN();
+		/** The rules its banks on a ravine are read by (G390's tiers, Mended first) */
+		FVoxelRiverCourse::ERavineBankRules BankRules = FVoxelRiverCourse::ERavineBankRules::Mended;
 	};
 }
 
 namespace VoxelHydrologyPrivate
 {
+	/** The worst turn of a line, the turn at its start from the heading it must leave on included (radians) */
+	static double GetWorstTurnFrom(TConstArrayView<FVector> Points, const FVector2D& StartHeading)
+	{
+		double Worst = FVoxelConditioningLineShape::GetWorstTurn(Points);
+		if (Points.Num() >= 2)
+		{
+			const FVector2D First = (FVector2D(Points[1]) - FVector2D(Points[0])).GetSafeNormal();
+			Worst = FMath::Max(Worst, FMath::Acos(FMath::Clamp(FVector2D::DotProduct(First, StartHeading), -1.0, 1.0)));
+		}
+		return Worst;
+	}
+
+	/**
+	 * RoundChain's corners spread on a heightmap world when the line must leave its start on a given heading. The line
+	 * before the start is its own image mirrored across the start's normal to the heading (where RoundChain mirrors it
+	 * through the start point, which leaves the start on the chord of the window ahead): an average of a line so mirrored
+	 * leaves the start on the heading itself, set beside it by a distance square to the heading. That offset is taken
+	 * back out over twice the spread's distance, eased (no turn at the start), and the start stays where it was.
+	 * @param Dense The line sampled evenly, a spacing apart
+	 * @param Spacing The vertices' spacing
+	 * @param MaxTurn The bound on a vertex's turn
+	 * @param Distance The distance the first try spreads over
+	 * @param Heading The unit heading at the start
+	 * @param Out Receives the vertices
+	 * @return Whether the line, the turn from the heading at its start included, is within the bound (with the shape's margin)
+	 */
+	static bool RoundChainHolding(TConstArrayView<FVector> Dense, double Spacing, double MaxTurn, double Distance, const FVector2D& Heading, TArray<FVector>& Out)
+	{
+		using FShape = FVoxelConditioningLineShape;
+		const double Bound = FShape::BoundMargin * MaxTurn;
+		const int32 Num = Dense.Num();
+		Out = TArray<FVector>(Dense);
+		if (Num < 2 || GetWorstTurnFrom(Out, Heading) <= Bound)
+		{
+			return Num >= 2;
+		}
+		const FVector2D Start(Dense[0]);
+		const auto Mirror = [&](const FVector& Point)
+		{
+			const FVector2D Flat(Point);
+			return FVector(Flat - 2.0 * FVector2D::DotProduct(Flat - Start, Heading) * Heading, Point.Z);
+		};
+		double Total = 0.0;
+		for (int32 Index = 1; Index < Num; ++Index)
+		{
+			Total += FVector2D::Distance(FVector2D(Dense[Index - 1]), FVector2D(Dense[Index]));
+		}
+		TArray<FVector> Padded;
+		TArray<FVector> Spread;
+		TArray<FVector> Cut;
+		for (int32 Try = 0; Try < 5; ++Try, Distance *= 1.5)
+		{
+			const int32 Pad = FMath::Min(Num - 1, 2 * FMath::RoundToInt32(Distance / FMath::Max(Spacing, 1.0)) + 1);
+			Padded.Reset(Num + 2 * Pad);
+			for (int32 Index = Pad; Index >= 1; --Index)
+			{
+				Padded.Add(Mirror(Dense[Index]));
+			}
+			Padded.Append(Dense.GetData(), Num);
+			for (int32 Index = 1; Index <= Pad; ++Index)
+			{
+				Padded.Add(2.0 * Dense[Num - 1] - Dense[Num - 1 - Index]);
+			}
+			FShape::SpreadCorners(Padded, Spacing, Distance, Spread);
+			// The spread start's offset from the start, square to the heading by the mirror's symmetry, eased out
+			const FVector2D Offset = Start - FVector2D(Spread[Pad]);
+			const double EaseLength = FMath::Min(2.0 * Distance, 0.5 * Total);
+			Cut.Reset(Num);
+			double Along = 0.0;
+			for (int32 Index = 0; Index < Num; ++Index)
+			{
+				Along += Index > 0 ? FVector2D::Distance(FVector2D(Dense[Index - 1]), FVector2D(Dense[Index])) : 0.0;
+				const double Share = FMath::Clamp(Along / FMath::Max(EaseLength, UE_DOUBLE_SMALL_NUMBER), 0.0, 1.0);
+				const double Keep = 1.0 - Share * Share * (3.0 - 2.0 * Share);
+				Cut.Add(Spread[Pad + Index] + FVector(Offset * Keep, 0.0));
+			}
+			Cut[0] = Dense[0];
+			Cut[Num - 1] = Dense[Num - 1];
+			FShape::ResampleEvenly(Cut, Spacing, Out);
+			if (GetWorstTurnFrom(Out, Heading) <= Bound)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/**
 	 * A chain's cells as a line: sampled evenly, its corners spread along it until no vertex turns by more than the
 	 * bound, its two ends where they were. FVoxelConditioningLineShape::RoundCorners narrows its window toward the
@@ -2158,10 +2447,14 @@ namespace VoxelHydrologyPrivate
 	 * @param Distance The distance the first try spreads over
 	 * @param SphereRadius A planet: the datum radius, to whose sphere every sampled and spread point is brought back (a
 	 *                     mean of points on a sphere lies under it); 0 on a heightmap world
+	 * @param StartHeading A heightmap world: the unit heading the line must leave its start on (the line before it goes on
+	 *                     so, as where a reach leaves a ravine's line), with the turn from it bound as every vertex's;
+	 *                     zero when the start's direction is free
 	 * @param Out Receives the vertices
 	 * @return Whether the line is within the bound (with the shape's margin)
 	 */
-	bool RoundChain(TConstArrayView<FVector> Raw, double Spacing, double MaxTurn, double Distance, double SphereRadius, TArray<FVector>& Out)
+	bool RoundChain(TConstArrayView<FVector> Raw, double Spacing, double MaxTurn, double Distance, double SphereRadius, const FVector2D& StartHeading,
+		TArray<FVector>& Out)
 	{
 		using FShape = FVoxelConditioningLineShape;
 		const auto OntoSphere = [SphereRadius](TArray<FVector>& Points)
@@ -2179,6 +2472,10 @@ namespace VoxelHydrologyPrivate
 		OntoSphere(Dense);
 		Out = Dense;
 		const int32 Num = Dense.Num();
+		if (!StartHeading.IsNearlyZero())
+		{
+			return RoundChainHolding(Dense, Spacing, MaxTurn, Distance, StartHeading.GetSafeNormal(), Out);
+		}
 		if (Num < 3 || FShape::GetWorstTurn(Out) <= FShape::BoundMargin * MaxTurn)
 		{
 			return Num >= 2;
@@ -2515,16 +2812,44 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 	constexpr int32 NumAttempts = 3;
 	const double CornerCells[NumAttempts] = { 1.0, 2.0, 4.0 };
 	const double BendDeepening[NumAttempts] = { 1.0, 1.5, 2.0 };
+
+	// The cells the descents followed a ravine's line through (D238): each one's ravine and arc, the first river's
+	// that has it. Empty on a world without ravines and wherever no descent followed one: those chains are made as ever.
+	const FVoxelValleyNetwork* RavineNetwork = Ground.Valleys.IsValid() && !Ground.bBlocks && !bRadial && Ground.Valleys->HasRavines() ? Ground.Valleys.Get() : nullptr;
+	TMap<FIntPoint, TPair<FIntPoint, double>> RavineCells;
+	if (RavineNetwork)
+	{
+		for (const TSharedRef<const FVoxelHydrologyTrace>& River : Rivers)
+		{
+			for (int32 Index = 0; Index < River->RavineOf.Num() && Index < River->Cells.Num(); ++Index)
+			{
+				const int32 Ravine = River->RavineOf[Index];
+				if (Ravine != INDEX_NONE && River->Ravines.IsValidIndex(Ravine) && !RavineCells.Contains(River->Cells[Index]))
+				{
+					RavineCells.Add(River->Cells[Index], TPair<FIntPoint, double>(River->Ravines[Ravine], River->RavineArc[Index]));
+				}
+			}
+		}
+	}
+	const auto OnRavineAt = [RavineNetwork](const FVector& Place)
+	{
+		FVoxelRavineAt At;
+		return RavineNetwork && RavineNetwork->FindRavineAt(Place, At);
+	};
+
 	for (int32 Attempt = 0; Attempt < NumAttempts; ++Attempt)
 	{
 	System->Reaches.Reset();
 	System->Refused.Reset();
 	System->DeepestCut = 0.0;
+	System->NumRavineRuns = 0;
+	System->NumRavineRunsUnlined = 0;
 	FString BendFault;
 
 	// Each chain's line: the cells' places with their corners rounded, a vertex every two voxels, and the ground and
-	// the bodies read along it.
-	for (FChain& Chain : Chains)
+	// the bodies read along it. A chain that joins another on a ravine is given the joined chain's line (JoinLine) when
+	// its own, made without it, ends in no water there (below).
+	const auto MakeLine = [&](FChain& Chain, TConstArrayView<FVector> JoinLine)
 	{
 		Chain.Points.Reset();
 		Chain.Ground.Reset();
@@ -2533,6 +2858,11 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		Chain.StartLevel = NoLevel;
 		Chain.HalfWidth = Voxel * FMath::Min(static_cast<double>(Settings.MaxHalfWidthVoxels),
 			Settings.HalfWidthVoxels * (1.0 + Settings.HalfWidthGrowth * FMath::Log2(static_cast<double>(Chain.Flow))));
+		Chain.Zones.Reset();
+		Chain.RavineFault.Reset();
+		Chain.NumRavineRuns = 0;
+		Chain.NumRavineRunsUnlined = 0;
+		Chain.RavineRuns.Reset();
 		TArray<FVector> Raw;
 		Raw.Reserve(Chain.Cells.Num());
 		for (const FIntPoint& Cell : Chain.Cells)
@@ -2540,7 +2870,50 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			Raw.Add(Grid.PointOf(Heights.PlaceOf(Cell)));
 		}
 		const double MaxTurn = FShape::GetMaxTurnForReach(Spacing, Chain.HalfWidth + BankWidth);
-		Chain.bRounded = RoundChain(Raw, Spacing, MaxTurn, CellSize * CornerCells[Attempt], bRadial ? Ground.PlanetRadius : 0.0, Chain.Points);
+		const bool bOnRavine = RavineCells.Num() > 0 && Chain.Cells.ContainsByPredicate([&RavineCells](const FIntPoint& Cell) { return RavineCells.Contains(Cell); });
+		if (bOnRavine)
+		{
+			// A chain whose descents followed a ravine: its runs on the ravines' lines, the rest rounded (D238)
+			TArray<VoxelHydrologyRavines::FChainCell> RavineChain;
+			RavineChain.Reserve(Chain.Cells.Num());
+			for (int32 Index = 0; Index < Chain.Cells.Num(); ++Index)
+			{
+				VoxelHydrologyRavines::FChainCell& Cell = RavineChain.AddDefaulted_GetRef();
+				Cell.Cell = Chain.Cells[Index];
+				Cell.Place = Raw[Index];
+				if (const TPair<FIntPoint, double>* On = RavineCells.Find(Chain.Cells[Index]))
+				{
+					Cell.bOnRavine = true;
+					Cell.Seed = On->Key;
+					Cell.Arc = On->Value;
+				}
+			}
+			VoxelHydrologyRavines::FChainLine Line;
+			// A chain that joins another on a ravine ends in the joined reach's water: within its half width of the line
+			const double JoinWithin = Chain.bEndsAtJoin && Chains.IsValidIndex(Chain.Downstream) ? Voxel * FMath::Min(static_cast<double>(Settings.MaxHalfWidthVoxels),
+				Settings.HalfWidthVoxels * (1.0 + Settings.HalfWidthGrowth * FMath::Log2(static_cast<double>(Chains[Chain.Downstream].Flow)))) : 0.0;
+			VoxelHydrologyRavines::MakeChainLine(*RavineNetwork, RavineChain, Spacing, MaxTurn, Voxel, CellSize * CornerCells[Attempt], Attempt > 0, Attempt + 1 == NumAttempts, JoinWithin, JoinLine,
+				[&Grid](const FVector& Place) { return Grid.CellAt(Place); },
+				[&](TConstArrayView<FVector> Piece, const FVector2D& StartHeading, TArray<FVector>& OutRounded)
+				{
+					return RoundChain(Piece, Spacing, MaxTurn, CellSize * CornerCells[Attempt], 0.0, StartHeading, OutRounded);
+				},
+				Line);
+			Chain.Points = MoveTemp(Line.Points);
+			Chain.Zones = MoveTemp(Line.Zones);
+			Chain.bRounded = Line.bWithinBound;
+			Chain.RavineFault = MoveTemp(Line.Fault);
+			Chain.NumRavineRuns = Line.NumRuns;
+			Chain.NumRavineRunsUnlined = Line.NumUnlined;
+			for (const VoxelHydrologyRavines::FChainLine::FRun& Run : Line.Runs)
+			{
+				Chain.RavineRuns.Add({ Run.Seed, Run.bLined, Run.bJoin, Run.FirstVertex, Run.LastVertex, Run.ArcVertex, Run.LineVertex });
+			}
+		}
+		else
+		{
+			Chain.bRounded = RoundChain(Raw, Spacing, MaxTurn, CellSize * CornerCells[Attempt], bRadial ? Ground.PlanetRadius : 0.0, FVector2D::ZeroVector, Chain.Points);
+		}
 		Chain.Ground.Reserve(Chain.Points.Num());
 		Chain.BodyLevels.Reserve(Chain.Points.Num());
 		Chain.Ups.Reset();
@@ -2554,6 +2927,53 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			{
 				Chain.Ups.Add(Place);
 			}
+		}
+	};
+	for (FChain& Chain : Chains)
+	{
+		MakeLine(Chain, TConstArrayView<FVector>());
+	}
+	if (RavineNetwork)
+	{
+		// A join on a ravine whose line came down the wall onto the line where no reach's water lies (upstream of the
+		// joined reach's start with no other reach down the line there, or past where the joined reach leaves the
+		// ravine) is made again ending in the joined reach's water.
+		const auto NearLine = [](TConstArrayView<FVector> Line, const FVector2D& Point, double Within)
+		{
+			for (int32 Index = 1; Index < Line.Num(); ++Index)
+			{
+				const FVector2D A(Line[Index - 1]), B(Line[Index]);
+				const FVector2D Closest = FMath::ClosestPointOnSegment2D(Point, A, B);
+				if (FVector2D::Distance(Closest, Point) <= Within)
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		for (int32 Index = 0; Index < Chains.Num(); ++Index)
+		{
+			FChain& Chain = Chains[Index];
+			if (Chain.Zones.Num() == 0 || !Chain.bEndsAtJoin || !Chains.IsValidIndex(Chain.Downstream) || Chain.Points.Num() < 2 || !RavineCells.Contains(Chain.Cells.Last()))
+			{
+				continue;
+			}
+			const FChain& Down = Chains[Chain.Downstream];
+			const FVector2D End(Chain.Points.Last());
+			bool bInWater = NearLine(Down.Points, End, Down.HalfWidth + BankWidth);
+			for (int32 Other = 0; Other < Chains.Num() && !bInWater; ++Other)
+			{
+				bInWater = Other != Index && Chains[Other].Downstream == Chain.Downstream && NearLine(Chains[Other].Points, End, Chains[Other].HalfWidth + BankWidth);
+			}
+			if (!bInWater)
+			{
+				MakeLine(Chain, Down.Points);
+			}
+		}
+		for (const FChain& Chain : Chains)
+		{
+			System->NumRavineRuns += Chain.NumRavineRuns;
+			System->NumRavineRunsUnlined += Chain.NumRavineRunsUnlined;
 		}
 	}
 
@@ -2585,6 +3005,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		FShape::FRiverProfileParams ChainParams = Params;
 		ChainParams.HalfWidth = static_cast<float>(Chain.HalfWidth);
 		ChainParams.MaxBendDeepening = BendDeepening[Attempt];
+		ChainParams.Zones = Chain.Zones;
 		if (Num > 0 && !FMath::IsNaN(BodyLevels[Num - 1]))
 		{
 			// The reach comes to the water it ends in at that water's level, as it comes to the sea's: ground a little
@@ -2610,12 +3031,21 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			Floors.Add(Chain.HalfWidth * (Taper.IsValidIndex(Index) ? Taper[Index] : 1.0));
 		}
 		TArray<double> BankGround;
-		FVoxelRiverCourse::ReadBanks(Chain.Points, Chain.Ups, Floors, BankWidth, Voxel, BankMargin, GroundAt, BodyLevelAt, BankGround);
+		if (Chain.Zones.Num() > 0)
+		{
+			// On a ravine: off one no bank read inside one (D238); on a wall the banks across the water there, and the
+			// rim's vertex reading the ravine (G390), by the tier of rules the chain is made with
+			FVoxelRiverCourse::ReadBanks(Chain.Points, Chain.Ups, Floors, BankWidth, Voxel, BankMargin, Chain.Zones, OnRavineAt,
+				Chain.BankRules, GroundAt, BodyLevelAt, BankGround);
+		}
+		else
+		{
+			FVoxelRiverCourse::ReadBanks(Chain.Points, Chain.Ups, Floors, BankWidth, Voxel, BankMargin, GroundAt, BodyLevelAt, BankGround);
+		}
 		return FShape::MakeRiverProfile(Chain.Points, Chain.Ground, BankGround, TConstArrayView<double>(), BodyLevels, ChainParams);
 	};
 
-	// First the surfaces the chains arrive with, from the springs down: a chain's start is the lowest of the chains
-	// that end at it, so the surface never rises from one reach to the next.
+	// The order the chains are made in: from the springs down.
 	TArray<int32> Order;
 	{
 		TArray<int32> Pending;
@@ -2654,6 +3084,50 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			}
 		}
 	}
+	// The tiers of bank rules on a ravine, in the order they are tried (G390): mended, the walls alone mended, version 2's.
+	using ERules = FVoxelRiverCourse::ERavineBankRules;
+	const auto RulesName = [](ERules Rules) { return Rules == ERules::Mended ? TEXT("the mended") : Rules == ERules::WallsOnly ? TEXT("the walls-only") : TEXT("version 2's"); };
+	const auto NextRules = [](ERules Rules) { return Rules == ERules::Mended ? ERules::WallsOnly : ERules::Version2; };
+	// A chain's profile on a ravine is made with its tier of rules; one whose bed that tier would cut past the cap is
+	// made again with each later tier, and kept with the first that passes (the chain falls back). The levels handed on
+	// down the chains are the profile kept.
+	const auto FallBack = [&](FChain& Chain, FShape::FRiverProfile& Profile, double EndLevel)
+	{
+		if (Chain.Zones.Num() == 0 || Profile.DeepestCut <= MaxCut)
+		{
+			return;
+		}
+		const ERules Made = Chain.BankRules;
+		const double MadeCut = Profile.DeepestCut;
+		while (Chain.BankRules != ERules::Version2)
+		{
+			Chain.BankRules = NextRules(Chain.BankRules);
+			FShape::FRiverProfile Later = MakeProfile(Chain, EndLevel);
+			if (Later.DeepestCut <= MaxCut)
+			{
+				Profile = MoveTemp(Later);
+				UE_LOG(LogVoxelGeneration, Log, TEXT("Hydrology: the river reach from cell (%d, %d) of the system at mouth (%d, %d) is made with %s banks: %s read would cut its bed %.0f uu under the ground (the cap is %.0f) (G390)"),
+					Chain.Cells[0].X, Chain.Cells[0].Y, System->Mouth.X, System->Mouth.Y, RulesName(Chain.BankRules), RulesName(Made), MadeCut, MaxCut);
+				return;
+			}
+		}
+		Chain.BankRules = Made;
+	};
+	// One pass over the chains: the profiles, then the reaches. Every chain on a ravine starts at the tier From.
+	const auto MakeReaches = [&](ERules From)
+	{
+	System->Reaches.Reset();
+	System->Refused.Reset();
+	System->DeepestCut = 0.0;
+	BendFault.Reset();
+	for (FChain& Chain : Chains)
+	{
+		Chain.Arrival = NoLevel;
+		Chain.StartLevel = NoLevel;
+		Chain.BankRules = From;
+	}
+	// First the surfaces the chains arrive with, from the springs down: a chain's start is the lowest of the chains
+	// that end at it, so the surface never rises from one reach to the next.
 	for (const int32 Index : Order)
 	{
 		FChain& Chain = Chains[Index];
@@ -2668,6 +3142,7 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		if (Chain.Points.Num() >= 2)
 		{
 			Chain.FirstProfile = MakeProfile(Chain, NoLevel);
+			FallBack(Chain, Chain.FirstProfile, NoLevel);
 			if (Chain.FirstProfile.Surface.Num() > 0)
 			{
 				Chain.Arrival = Chain.FirstProfile.Surface.Last();
@@ -2678,7 +3153,12 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 	// Then each chain's river reach and bed.
 	for (const int32 Index : Order)
 	{
-		const FChain& Chain = Chains[Index];
+		FChain& Chain = Chains[Index];
+		if (!Chain.RavineFault.IsEmpty())
+		{
+			BendFault = FString::Printf(TEXT("the river reach from cell (%d, %d) %s"), Chain.Cells[0].X, Chain.Cells[0].Y, *Chain.RavineFault);
+			break;
+		}
 		if (Chain.Points.Num() < 2)
 		{
 			System->Refused = TEXT("a river reach of one place");
@@ -2694,9 +3174,18 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		Reach.StartCell = Chain.Cells[0];
 		Reach.Flow = Chain.Flow;
 		Reach.bEndsAtJoin = Chain.Downstream != INDEX_NONE;
+		Reach.RavineRuns = Chain.RavineRuns;
 		// A chain that ends in the sea or a lake was given its whole profile above; one that ends at a join is made
 		// again with its last vertices in the reach it joins.
 		Reach.Profile = FMath::IsNaN(EndLevel) ? Chain.FirstProfile : MakeProfile(Chain, EndLevel);
+		if (!FMath::IsNaN(EndLevel))
+		{
+			// The arrival handed down was this chain's first profile's; the reach is made by the chain's rules too, and
+			// falls back here when only its end in the reach it joins takes the bed past the cap.
+			FallBack(Chain, Reach.Profile, EndLevel);
+		}
+		Reach.BankRules = Chain.BankRules;
+		Reach.Zones = Chain.Zones;
 		const FShape::FRiverProfile& Profile = Reach.Profile;
 		if (Profile.Num < 2)
 		{
@@ -2732,13 +3221,23 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 			// height, a river reach's levels are water levels.
 			const FVector Place = PlaceOfPoint(Chain.Points[Vertex]);
 			Bed.Vertices.Add(FVoxelConditioningLineVertex(Place, static_cast<float>(Profile.Bed[Vertex]), static_cast<float>(FMath::Max(Half, 1.0))));
-			Vertices.Add(FVoxelWaterReachVertex(Place, Profile.Bed[Vertex] + LevelBase, Profile.Surface[Vertex] + LevelBase, Half + BankWidth));
+			// On a wall the water is the core's width, where its banks were read (G390's mended rules); elsewhere, and
+			// on a chain made with version 2's rules, the core and the bank.
+			const bool bWallCore = Chain.BankRules != ERules::Version2 && Chain.Zones.IsValidIndex(Vertex) && Chain.Zones[Vertex] == FVoxelConditioningLineShape::ERiverProfileZone::Wall;
+			Vertices.Add(FVoxelWaterReachVertex(Place, Profile.Bed[Vertex] + LevelBase, Profile.Surface[Vertex] + LevelBase, bWallCore ? Half : Half + BankWidth));
 			if (Vertex > Profile.First)
 			{
 				Reach.Length += FVector::Dist(Chain.Points[Vertex], Chain.Points[Vertex - 1]);
 			}
 		}
-		const TSharedRef<const FVoxelWaterReach> Shape = FVoxelWaterReach::Make(MoveTemp(Vertices), bRadial, Settings.FlowSpeed);
+		// A reach whose line comes down a ravine's wall marks its steep stretches: the water on the wall is no water to
+		// the game layer (D238). Any other reach is never steep.
+		bool bOnWall = false;
+		for (int32 Vertex = Profile.First; Vertex < Profile.First + Profile.Num && !bOnWall; ++Vertex)
+		{
+			bOnWall = Chain.Zones.IsValidIndex(Vertex) && Chain.Zones[Vertex] == FVoxelConditioningLineShape::ERiverProfileZone::Wall;
+		}
+		const TSharedRef<const FVoxelWaterReach> Shape = FVoxelWaterReach::Make(MoveTemp(Vertices), bRadial, Settings.FlowSpeed, bOnWall);
 		if (Shape->NumSegments() < 1)
 		{
 			System->Refused = TEXT("a river reach of one place");
@@ -2761,6 +3260,31 @@ TSharedRef<const FVoxelHydrologySystem> FVoxelHydrology::BuildSystem(const FVoxe
 		}
 		Reach.Body = FVoxelWaterBody::MakeReach(MakeReachId(Ground.Seed, Reach.StartCell), Shape, Frame);
 		System->Reaches.Add(MoveTemp(Reach));
+	}
+	}; // MakeReaches
+	// The tiers in order, each whole (G390): a tier that does not make the system on this attempt (a bed past the cap
+	// with its chains' own fall-backs too, or any other fault) gives way to the next. The last, version 2's, makes it as
+	// the ravine network's version 2 made it on this attempt, so no system that version kept is refused now.
+	const bool bOnRavine = Chains.ContainsByPredicate([](const FChain& Chain) { return Chain.Zones.Num() > 0; });
+	FString FirstFault;
+	for (ERules From = ERules::Mended;; From = NextRules(From))
+	{
+		MakeReaches(From);
+		System->BankRules = From;
+		const bool bMade = System->Refused.IsEmpty() && BendFault.IsEmpty();
+		if (bMade && From != ERules::Mended)
+		{
+			UE_LOG(LogVoxelGeneration, Log, TEXT("Hydrology: the system at mouth (%d, %d) is made with %s banks on attempt %d: with the mended ones %s (G390)"),
+				System->Mouth.X, System->Mouth.Y, RulesName(From), Attempt + 1, *FirstFault);
+		}
+		if (bMade || !bOnRavine || From == ERules::Version2)
+		{
+			break;
+		}
+		if (FirstFault.IsEmpty())
+		{
+			FirstFault = !System->Refused.IsEmpty() ? System->Refused : BendFault;
+		}
 	}
 	System->NumAttempts = Attempt + 1;
 	if (BendFault.IsEmpty())

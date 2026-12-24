@@ -108,6 +108,60 @@ struct VOXELCORE_API FVoxelValleySettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "River", meta = (ClampMin = "1", ClampMax = "8"))
 	int32 RiverHalfWaves = 2;
 
+	// ---- Ravines (the terrain variety plan's D226, D237) ----
+
+	/** Cut ravines, narrow steep-walled cuts down the valley network's links, into the ground the valleys leave (heightmap worlds: a planet ignores them). Off by default: a world that has not turned them on generates what it did */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines")
+	bool bEnableRavines = false;
+
+	/** The share of the network's eligible nodes (land, with a link, not a valley) that seed a ravine, by a hash of the node's cell and the seed */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float RavineDensity = 0.15f;
+
+	/** How far a ravine's floor lies under the ground at its deepest, at the least (each ravine takes a depth between this and the greatest by a hash) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "100.0"))
+	float RavineDepthMin = 2000.0f;
+
+	/** How far a ravine's floor lies under the ground at its deepest, at the most */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "100.0"))
+	float RavineDepthMax = 4000.0f;
+
+	/** Half the width of a ravine's flat floor, at the least (each ravine takes a width between this and the greatest by a hash) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "100.0"))
+	float RavineFloorHalfWidthMin = 400.0f;
+
+	/** Half the width of a ravine's flat floor, at the most (with the wall, at most a quarter of the lattice's cell) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "100.0"))
+	float RavineFloorHalfWidthMax = 800.0f;
+
+	/** How wide the wall is, from the floor's edge to the rim */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "50.0"))
+	float RavineWallWidth = 500.0f;
+
+	/** How many links down the network a ravine may follow from its seed */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "1", ClampMax = "6"))
+	int32 RavineMaxLinks = 4;
+
+	/** The shortest run, in cell widths, over which a ravine's floor falls from the ground to its depth (each ravine takes a run between this and the longest by a hash) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "0.25"))
+	float RavineRunMin = 0.5f;
+
+	/** The longest run, in cell widths, over which a ravine's floor falls (never more than the links the ravine follows) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "0.25"))
+	float RavineRunMax = 1.5f;
+
+	/** A ravine that cuts less than this anywhere (the ground less its floor) is not made */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "0.0"))
+	float RavineMinCut = 300.0f;
+
+	/** How far a ravine's line strays sideways from the curve through the nodes (0: the curve itself; at most a quarter of the lattice's cell) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "0.0"))
+	float RavineWander = 2000.0f;
+
+	/** The period of the line's wander along it (at least a sixth of the lattice's cell) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ravines", meta = (ClampMin = "1.0"))
+	float RavineWanderLength = 15000.0f;
+
 	// ---- The network ----
 
 	/** The network keeps what it works out by tiles of this many cells a side (it changes no valley, only how the work is cut up) */
@@ -120,6 +174,13 @@ struct VOXELCORE_API FVoxelValleySettings
 	 * @return The line
 	 */
 	FString DescribeGeneration() const;
+
+	/**
+	 * The ravine settings as one line of text, for the fingerprint's ravine term; not part of DescribeGeneration, so a
+	 * world with ravines off keeps its fingerprint string byte for byte.
+	 * @return The line, or empty with ravines off
+	 */
+	FString DescribeRavines() const;
 
 	/** @return A hash of DescribeGeneration */
 	uint32 GetGenerationHash() const;

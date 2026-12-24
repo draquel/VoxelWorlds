@@ -86,6 +86,38 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore Veins", meta = (EditCondition = "bEnableOreVeins"))
 	TArray<FOreVeinConfig> GlobalOreVeins;
 
+	// ==================== Deep rock (G407) ====================
+
+	/**
+	 * A rock of its own below a depth under the surface: a solid voxel at DeepRockMinDepth or deeper takes DeepRockMaterialID
+	 * in place of the material the biome, the height rules, a conditioning line's band and the cave wall override gave it,
+	 * and an entrance tube's wall takes it in place of the cave wall material there; the ores still win over it. Read by
+	 * both generators on heightmap worlds (the plane, the island, a block world) and by the surface readers; a planet
+	 * ignores it. Off by default: no voxel changes (VoxelDeepRock::Applies).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Biomes|Deep rock")
+	bool bEnableDeepRock = false;
+
+	/** The deep rock's material */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Biomes|Deep rock", meta = (EditCondition = "bEnableDeepRock"))
+	uint8 DeepRockMaterialID = 2;
+
+	/**
+	 * The depth the deep rock starts at, in voxels under the surface: the depth the materials read (in the 3D relief's band
+	 * the depth under the relief's surface). With a minimum under half of DeepRockBlendDepth the deep rock reaches the
+	 * surface in the generated chunks and in the surface conditions, while the surface material shares that the far field
+	 * and the map read do not take it, so keep the minimum at or above half the blend.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Biomes|Deep rock", meta = (ClampMin = "0", EditCondition = "bEnableDeepRock"))
+	float DeepRockMinDepth = 80.0f;
+
+	/**
+	 * The band about DeepRockMinDepth over which the change is dithered, in voxels: a voxel's start depth is DeepRockMinDepth
+	 * plus up to half of this either way, by a hash of its position. 0: a sharp line at DeepRockMinDepth
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Biomes|Deep rock", meta = (ClampMin = "0", EditCondition = "bEnableDeepRock"))
+	float DeepRockBlendDepth = 4.0f;
+
 	// ==================== Underwater Material Settings ====================
 
 	/**
@@ -205,7 +237,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Continentalness", meta = (EditCondition = "bEnableContinentalness"))
 	FRuntimeFloatCurve ContinentalnessHeightScaleCurve;
 
-	/** Number of samples in the baked continentalness curves */
+	/**
+	 * Bake the two continentalness curves to 256 samples in place of 32: a step in a curve can be an eighth as wide.
+	 * Changes the terrain a little everywhere, so the save fingerprint gains a term.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Continentalness", meta = (EditCondition = "bEnableContinentalness"))
+	bool bFineContinentalnessCurves = false;
+
+	/** Number of samples in the baked continentalness curves without the fine bake */
 	static constexpr int32 CONTINENTALNESS_CURVE_SAMPLE_COUNT = 32;
 
 	/**
@@ -217,14 +256,119 @@ public:
 	 */
 	void GetContinentalnessTerrainParams(float Continentalness, float& OutHeightOffset, float& OutHeightScaleMultiplier) const;
 
-	/** Rebuild baked curve arrays from the FRuntimeFloatCurve properties. Call after curves change. */
+	/**
+	 * Rebuild baked curve arrays from the FRuntimeFloatCurve properties (FVoxelCurveBake::Bake): the continentalness
+	 * curves to VOXELGEN_FINE_CURVE_SAMPLES samples with bFineContinentalnessCurves, CONTINENTALNESS_CURVE_SAMPLE_COUNT
+	 * without; the erosion curves always to VOXELGEN_FINE_CURVE_SAMPLES, a curve with no keys to its identity (scale 1,
+	 * ridge 0, shape weight 1), then clamped (scale at least 0, ridge and shape weight in [0, 1]). Call after curves change.
+	 */
 	void RebuildBakedCurves();
 
-	/** Baked height curve samples (CONTINENTALNESS_CURVE_SAMPLE_COUNT entries, evenly spaced over [-1,1]) */
+	/**
+	 * Baked height curve samples, evenly spaced over [-1,1]: CONTINENTALNESS_CURVE_SAMPLE_COUNT entries, or
+	 * VOXELGEN_FINE_CURVE_SAMPLES with the fine bake
+	 */
 	TArray<float> BakedHeightCurve;
 
-	/** Baked height scale curve samples (CONTINENTALNESS_CURVE_SAMPLE_COUNT entries, evenly spaced over [-1,1]) */
+	/**
+	 * Baked height scale curve samples, evenly spaced over [-1,1]: CONTINENTALNESS_CURVE_SAMPLE_COUNT entries, or
+	 * VOXELGEN_FINE_CURVE_SAMPLES with the fine bake
+	 */
 	TArray<float> BakedHeightScaleCurve;
+
+	// ==================== Erosion ====================
+
+	/**
+	 * A second field beside continentalness that sets how rugged the ground is from region to region (D225). Off: the
+	 * terrain is today's. Heightmap worlds only: a planet ignores it.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion")
+	bool bEnableErosion = false;
+
+	/** The field's frequency (1 / wavelength in uu) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (ClampMin = "0.000000001", ClampMax = "0.001", EditCondition = "bEnableErosion"))
+	float ErosionNoiseFrequency = 0.00001f;
+
+	/** Added to the world's seed for the field */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	int32 ErosionSeedOffset = 3456;
+
+	/** The field through the fields' fixed CDF: uniform on [-1, 1], so a band of the curves' axis is that share of the world */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	bool bEqualizeErosion = true;
+
+	/**
+	 * Erosion to a multiplier of the height scale: gentle ground under 1, rugged over it. Baked samples under 0 are 0.
+	 * Default keys (-1, 0.35), (0, 1), (1, 1.6)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	FRuntimeFloatCurve ErosionHeightScaleCurve;
+
+	/**
+	 * Erosion to the hill noise's ridge weight: 0 the noise as the world sets it, 1 its ridged form, between them a blend.
+	 * Baked samples are clamped to [0, 1]. Default keys (-1, 0), (0.2, 0), (0.7, 1), (1, 1)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	FRuntimeFloatCurve ErosionRidgeCurve;
+
+	/**
+	 * Erosion to the shape curve's weight (D234): 0 leaves the hill noise as it is, 1 puts it through the shape curve.
+	 * Read only with the shape curve on. Baked samples are clamped to [0, 1]. Default keys (-1, 1), (1, 1)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Erosion", meta = (EditCondition = "bEnableErosion"))
+	FRuntimeFloatCurve ErosionShapeWeightCurve;
+
+	/** ErosionHeightScaleCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], each at least 0 */
+	TArray<float> BakedErosionHeightScale;
+
+	/** ErosionRidgeCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], each in [0, 1] */
+	TArray<float> BakedErosionRidge;
+
+	/** ErosionShapeWeightCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], each in [0, 1] */
+	TArray<float> BakedErosionShapeWeight;
+
+	/**
+	 * Whether the erosion field blends the hill noise toward its ridged form anywhere: the field on and a sample of the
+	 * baked ridge weight over 0 (the save fingerprint's RidgedNoise term reads it, FVoxelWorldModeFactory::ReachesRidgedNoise;
+	 * D235). Reads the baked table, so call it after RebuildBakedCurves.
+	 * @return True when some erosion value gives a ridge weight over 0
+	 */
+	bool ErosionReachesRidgedForm() const;
+
+	// ==================== Terrain noise shape ====================
+
+	/**
+	 * Reshapes the hill noise before it is scaled into a height (D234): the noise's value goes through NoiseShapeCurve,
+	 * blended by the erosion's shape weight where the erosion field is on (everywhere with it off). Steps in the curve
+	 * give terraces and mesas. Heightmap worlds only: a planet ignores it.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Terrain noise shape")
+	bool bEnableNoiseShape = false;
+
+	/**
+	 * The hill noise's value, in [-1, 1], to the value that is scaled into a height. Not clamped: a curve may reach
+	 * beyond [-1, 1] and the terrain's bounds widen to hold it. A curve with no keys is the identity. Default keys
+	 * (-1, -1), (1, 1): the identity
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Terrain noise shape", meta = (EditCondition = "bEnableNoiseShape"))
+	FRuntimeFloatCurve NoiseShapeCurve;
+
+	/** NoiseShapeCurve baked by RebuildBakedCurves: VOXELGEN_FINE_CURVE_SAMPLES samples over [-1, 1], unclamped */
+	TArray<float> BakedNoiseShape;
+
+	/**
+	 * The settings of this configuration that reshape the terrain beyond the continentalness curves' 32-sample bake, as
+	 * one line in a fixed order and format; empty when none is on. The save fingerprint's TerrainRegions term is its CRC
+	 * (FVoxelWorldModeFactory::MakeFingerprint).
+	 * @param bHeightmapWorld Whether the world's surface is the heightmap function (the plane, the island, a block world).
+	 *        A planet ignores the erosion field and the noise shape, so for it they are left out: switching them on
+	 *        changes no voxel and must not refuse a save
+	 * @return The line's parts joined by ';' (none leading): "FineCont=1" with the continentalness and its fine bake on
+	 *         (every world); with bHeightmapWorld, "Erosion=1;EroFreq=...;EroSeed=...;EroEq=...;EroCurves=..." with the
+	 *         erosion field on (EroCurves the three erosion tables' hash, chained) and "NoiseShape=<hash>" with the noise
+	 *         shape on (the shape table's hash); empty when none is on
+	 */
+	FString DescribeTerrainRegions(bool bHeightmapWorld) const;
 
 	// ==================== GPU Generation Data (Phase B) ====================
 	// Baked, GPU-uploadable mirror of the biome/height-rule/ore-vein data for the density compute shader.
@@ -236,7 +380,7 @@ public:
 
 	/** float4s per baked record. Biome layout (5): [TempMin,TempMax,MoistMin,MoistMax][ContMin,ContMax,
 	 *  SurfaceDepth,SubsurfaceDepth][SurfMat,SubMat,DeepMat,UwSurfMat][UwSubMat,Priority,OreStart,OreCount]
-	 *  [BiomeID,0,0,0]. */
+	 *  [BiomeID,ErosionMin,ErosionMax,0]. */
 	static constexpr int32 GPU_BIOME_FLOAT4_STRIDE = VOXELGEN_BIOME_FLOAT4_STRIDE;
 	/** Height-rule layout (2): [MinHeight,MaxHeight,MaxDepthBelowSurface,MaterialID][bSurfaceOnly,0,0,0]. */
 	static constexpr int32 GPU_HEIGHTRULE_FLOAT4_STRIDE = VOXELGEN_HEIGHTRULE_FLOAT4_STRIDE;
@@ -249,6 +393,13 @@ public:
 	TArray<FVector4f> BakedGpuHeightRules;
 	/** Baked ore veins, flattened per-biome (each biome's OreStart/OreCount indexes into here). */
 	TArray<FVector4f> BakedGpuOreVeins;
+	/**
+	 * The tables the density shader reads when a fine or a region curve is on: VOXELGEN_CURVE_TABLE_COUNT tables of
+	 * VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4, in the tables' order (VOXELGEN_CURVE_TABLE_*); empty when
+	 * none is on (the fine bake, the erosion field, the noise shape). The two continentalness tables are zero without
+	 * the fine bake (the shader then reads the 32-sample curves). Built by BuildGpuData.
+	 */
+	TArray<FVector4f> BakedGpuCurveTables;
 
 	/** Element counts (records, not float4s) for the baked GPU arrays above. */
 	int32 BakedGpuBiomeCount = 0;
@@ -261,6 +412,20 @@ public:
 	 * Call after the biome/ore/height caches are rebuilt (PostLoad / PostEditChangeProperty).
 	 */
 	void BuildGpuData();
+
+	/**
+	 * Writes a baked table into a curve tables array of BakedGpuCurveTables' layout (VOXELGEN_CURVE_TABLE_COUNT tables of
+	 * VOXELGEN_FINE_CURVE_SAMPLES floats, four to a float4): its samples, the first VOXELGEN_FINE_CURVE_SAMPLES of them.
+	 * A table of fewer samples is padded with that table's identity, the value the CPU's lookup (FVoxelCurveBake::Eval)
+	 * gives a missing table: 1 for the erosion's height scale and shape weight, 0 for its ridge, the input (-1 + 2 i /
+	 * (VOXELGEN_FINE_CURVE_SAMPLES - 1)) for the noise shape; the two continentalness tables are left as they are (zero
+	 * in a zeroed array). BuildGpuData and the GPU generator's per-chunk fallback both pack through it.
+	 * @param Tables The tables, already VOXELGEN_CURVE_TABLE_COUNT x VOXELGEN_FINE_CURVE_SAMPLES / 4 float4s
+	 * @param Table Which table (VOXELGEN_CURVE_TABLE_*)
+	 * @param Samples The baked samples
+	 * @return Whether the table was written (false when Tables is too small or Table is out of range)
+	 */
+	static bool PackGpuCurveTable(TArray<FVector4f>& Tables, int32 Table, const TArray<float>& Samples);
 
 	// ==================== API ====================
 
@@ -303,7 +468,8 @@ public:
 
 	/**
 	 * Select the appropriate biome for given climate values.
-	 * Uses simple priority-based selection (first matching biome wins).
+	 * Uses simple priority-based selection (first matching biome wins). It takes no erosion, so it does not honour a
+	 * biome's ErosionRange: a reader that must agree with generation calls GetBiomeBlend.
 	 * @param Temperature Normalized temperature (-1 to 1)
 	 * @param Moisture Normalized moisture (-1 to 1)
 	 * @param Continentalness Normalized continentalness (-1 to 1), default 0 for backward compat
@@ -312,7 +478,8 @@ public:
 	const FBiomeDefinition* SelectBiome(float Temperature, float Moisture, float Continentalness = 0.0f) const;
 
 	/**
-	 * Select the biome ID for given climate values.
+	 * Select the biome ID for given climate values. It takes no erosion, so it does not honour a biome's ErosionRange:
+	 * a reader that must agree with generation calls GetBiomeBlend.
 	 * @param Temperature Normalized temperature (-1 to 1)
 	 * @param Moisture Normalized moisture (-1 to 1)
 	 * @param Continentalness Normalized continentalness (-1 to 1), default 0 for backward compat
@@ -322,14 +489,16 @@ public:
 	uint8 SelectBiomeID(float Temperature, float Moisture, float Continentalness = 0.0f) const;
 
 	/**
-	 * Calculate blended biome selection for smooth transitions.
-	 * Uses distance-based weighting from biome boundaries.
+	 * Calculate blended biome selection for smooth transitions, on a heightmap column.
+	 * Uses distance-based weighting from biome boundaries (FVoxelBiomeSnapshot::ComputeBiomeBlend). With bEnableErosion
+	 * each biome's ErosionRange gates its weight at Erosion; without it Erosion is not read.
 	 * @param Temperature Normalized temperature (-1 to 1)
 	 * @param Moisture Normalized moisture (-1 to 1)
 	 * @param Continentalness Normalized continentalness (-1 to 1), default 0 for backward compat
+	 * @param Erosion The column's erosion (FInfinitePlaneWorldMode::SampleErosion; 0 with the field off)
 	 * @return Blend result with up to MAX_BIOME_BLEND biomes and their weights
 	 */
-	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness = 0.0f) const;
+	FBiomeBlend GetBiomeBlend(float Temperature, float Moisture, float Continentalness = 0.0f, float Erosion = 0.0f) const;
 
 	/**
 	 * Get material ID considering biome blending.

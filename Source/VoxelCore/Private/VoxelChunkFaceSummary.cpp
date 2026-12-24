@@ -46,7 +46,150 @@ void FVoxelChunkFaceSummary::Pack(const TArray<uint64>& Full)
 	Words.Shrink();
 }
 
-TSharedPtr<const FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::Build(const TArray<FVoxelData>& Voxels, int32 InChunkSize)
+bool FVoxelChunkFaceSummary::BuildWetColumns(const TArray<FVoxelData>& VoxelData, int32 InChunkSize, TArray<bool>& OutMask)
+{
+	const int32 SliceSize = InChunkSize * InChunkSize;
+	if (InChunkSize <= 0 || VoxelData.Num() < SliceSize * InChunkSize || OutMask.Num() < SliceSize)
+	{
+		return false;
+	}
+
+	// In the array's own order, a slice at a time (G294). A column's voxels are a slice apart (16 KB on a 64-voxel chunk), so
+	// the walk up each column to its first water touched a page a voxel. Each voxel is read as its packed word into a word a
+	// column, the same few integer operations on every lane, so the inner loop vectorizes. A column is wet when any of its
+	// voxels is (IsWetColumnVoxelWord).
+	static_assert(sizeof(FVoxelData) == sizeof(uint32), "the column mask reads a voxel as its packed word");
+	TArray<uint32, TInlineAllocator<64 * 64>> Columns;
+	Columns.SetNumZeroed(SliceSize);
+	uint32* RESTRICT Wet = Columns.GetData();
+	const FVoxelData* RESTRICT Voxels = VoxelData.GetData();
+	for (int32 Z = 0; Z < InChunkSize; ++Z)
+	{
+		const FVoxelData* RESTRICT Slice = Voxels + Z * SliceSize;
+		for (int32 Index = 0; Index < SliceSize; ++Index)
+		{
+			uint32 Word;
+			FMemory::Memcpy(&Word, &Slice[Index], sizeof(uint32));
+			Wet[Index] |= IsWetColumnVoxelWord(Word);
+		}
+	}
+
+	bool* Mask = OutMask.GetData();
+	bool bHasAnyWater = false;
+	for (int32 Index = 0; Index < SliceSize; ++Index)
+	{
+		const bool bWet = Wet[Index] != 0;
+		Mask[Index] |= bWet;
+		bHasAnyWater |= bWet;
+	}
+	return bHasAnyWater;
+}
+
+namespace VoxelChunkFaceSummaryPrivate
+{
+	/** A column mask as bools packed into ChunkSize^2 / 64 words (bit X + Y * ChunkSize). */
+	void PackColumns(const TArray<bool>& Mask, int32 ChunkSize, TArray<uint64>& OutWords, bool& bOutAny)
+	{
+		const int32 SliceSize = ChunkSize * ChunkSize;
+		OutWords.Init(0ull, SliceSize / 64);
+		bOutAny = false;
+		for (int32 Index = 0; Index < SliceSize; ++Index)
+		{
+			if (Mask[Index])
+			{
+				OutWords[Index >> 6] |= 1ull << (Index & 63);
+				bOutAny = true;
+			}
+		}
+	}
+}
+
+bool FVoxelChunkFaceSummary::CopyWetColumns(TArray<bool>& OutMask) const
+{
+	const int32 SliceSize = ChunkSize * ChunkSize;
+	if (!HasWetColumns() || OutMask.Num() < SliceSize || WetColumns.Num() * 64 != SliceSize)
+	{
+		return false;
+	}
+	bool* Mask = OutMask.GetData();
+	for (int32 Index = 0; Index < SliceSize; ++Index)
+	{
+		Mask[Index] |= ((WetColumns[Index >> 6] >> (Index & 63)) & 1ull) != 0;
+	}
+	return bAnyWetColumn;
+}
+
+TSharedRef<FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::MakeWithWaterAdded(const TArray<int32>& FlaggedIndices) const
+{
+	const TSharedRef<FVoxelChunkFaceSummary> Out = MakeShared<FVoxelChunkFaceSummary>();
+	Out->ChunkSize = ChunkSize;
+	Out->WordsPerFace = WordsPerFace;
+	TArray<uint64> Full;
+	Full.SetNumUninitialized(NumFaces * 2 * WordsPerFace);
+	for (int32 Face = 0; Face < NumFaces; ++Face)
+	{
+		for (int32 Mask = 0; Mask < 2; ++Mask)
+		{
+			for (int32 W = 0; W < WordsPerFace; ++W)
+			{
+				Full[(Face * 2 + Mask) * WordsPerFace + W] = GetWord(Face, static_cast<EMask>(Mask), W);
+			}
+		}
+	}
+	const int32 CS = ChunkSize;
+	const int32 Slice = CS * CS;
+	auto Flag = [&Full, this](int32 Face, int32 A, int32 B)
+	{
+		const int32 Bit = A + B * ChunkSize;
+		Full[(Face * 2 + EMask::Dry) * WordsPerFace + (Bit >> 6)] &= ~(1ull << (Bit & 63));
+		Full[(Face * 2 + EMask::Water) * WordsPerFace + (Bit >> 6)] |= 1ull << (Bit & 63);
+	};
+	for (const int32 Index : FlaggedIndices)
+	{
+		if (Index < 0 || Index >= Slice * CS)
+		{
+			continue;
+		}
+		const int32 Z = Index / Slice;
+		const int32 Y = (Index - Z * Slice) / CS;
+		const int32 X = Index - Z * Slice - Y * CS;
+		if (X == CS - 1) { Flag(0, Y, Z); }
+		if (X == 0)      { Flag(1, Y, Z); }
+		if (Y == CS - 1) { Flag(2, X, Z); }
+		if (Y == 0)      { Flag(3, X, Z); }
+		if (Z == CS - 1) { Flag(4, X, Y); }
+		if (Z == 0)      { Flag(5, X, Y); }
+	}
+	Out->Pack(Full);
+	return Out;
+}
+
+TSharedPtr<const FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::WithWaterAdded(const TArray<int32>& FlaggedIndices, const TArray<FVoxelData>& VoxelsAfter) const
+{
+	const TSharedRef<FVoxelChunkFaceSummary> Out = MakeWithWaterAdded(FlaggedIndices);
+	const int32 Slice = ChunkSize * ChunkSize;
+	// Without the voxels after (another size), the mask is left out: the tile then scans, never reads a stale mask.
+	if (!HasWetColumns() || VoxelsAfter.Num() != Slice * ChunkSize)
+	{
+		return Out;
+	}
+	// The flood sets the flag on air only, so each column's test can only turn true: ORing in the flagged voxels' own test
+	// (the same predicate as the scan's) gives the mask of the voxels after.
+	Out->WetColumns = WetColumns;
+	Out->bAnyWetColumn = bAnyWetColumn;
+	for (const int32 Index : FlaggedIndices)
+	{
+		if (Index >= 0 && Index < VoxelsAfter.Num() && IsWetColumnVoxel(VoxelsAfter[Index]))
+		{
+			const int32 Column = Index % Slice;
+			Out->WetColumns[Column >> 6] |= 1ull << (Column & 63);
+			Out->bAnyWetColumn = true;
+		}
+	}
+	return Out;
+}
+
+TSharedPtr<const FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::Build(const TArray<FVoxelData>& Voxels, int32 InChunkSize, bool bWithWetColumns)
 {
 	if (!SupportsChunkSize(InChunkSize) || Voxels.Num() != InChunkSize * InChunkSize * InChunkSize)
 	{
@@ -92,10 +235,19 @@ TSharedPtr<const FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::Build(const TAr
 		}
 	}
 	Out->Pack(Full);
+	if (bWithWetColumns)
+	{
+		// The water tile's column mask (F3): the scan the submit would run, here on the worker that built the voxels.
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelWater_BuildWetColumns);
+		TArray<bool> Mask;
+		Mask.SetNumZeroed(InChunkSize * InChunkSize);
+		BuildWetColumns(Voxels, InChunkSize, Mask);
+		VoxelChunkFaceSummaryPrivate::PackColumns(Mask, InChunkSize, Out->WetColumns, Out->bAnyWetColumn);
+	}
 	return Out;
 }
 
-TSharedPtr<const FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::BuildUniform(const FVoxelData& Value, int32 InChunkSize)
+TSharedPtr<const FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::BuildUniform(const FVoxelData& Value, int32 InChunkSize, bool bWithWetColumns)
 {
 	if (!SupportsChunkSize(InChunkSize))
 	{
@@ -113,52 +265,19 @@ TSharedPtr<const FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::BuildUniform(co
 		Out->Offsets[Face * 2 + EMask::Dry] = INDEX_NONE;
 		Out->Offsets[Face * 2 + EMask::Water] = INDEX_NONE;
 	}
+	if (bWithWetColumns)
+	{
+		// Every column or none, by the one value's test.
+		const bool bWet = IsWetColumnVoxel(Value);
+		Out->WetColumns.Init(bWet ? ~0ull : 0ull, InChunkSize * InChunkSize / 64);
+		Out->bAnyWetColumn = bWet;
+	}
 	return Out;
 }
 
 TSharedPtr<const FVoxelChunkFaceSummary> FVoxelChunkFaceSummary::WithWaterAdded(const TArray<int32>& FlaggedIndices) const
 {
-	const TSharedRef<FVoxelChunkFaceSummary> Out = MakeShared<FVoxelChunkFaceSummary>();
-	Out->ChunkSize = ChunkSize;
-	Out->WordsPerFace = WordsPerFace;
-	TArray<uint64> Full;
-	Full.SetNumUninitialized(NumFaces * 2 * WordsPerFace);
-	for (int32 Face = 0; Face < NumFaces; ++Face)
-	{
-		for (int32 Mask = 0; Mask < 2; ++Mask)
-		{
-			for (int32 W = 0; W < WordsPerFace; ++W)
-			{
-				Full[(Face * 2 + Mask) * WordsPerFace + W] = GetWord(Face, static_cast<EMask>(Mask), W);
-			}
-		}
-	}
-	const int32 CS = ChunkSize;
-	const int32 Slice = CS * CS;
-	auto Flag = [&Full, this](int32 Face, int32 A, int32 B)
-	{
-		const int32 Bit = A + B * ChunkSize;
-		Full[(Face * 2 + EMask::Dry) * WordsPerFace + (Bit >> 6)] &= ~(1ull << (Bit & 63));
-		Full[(Face * 2 + EMask::Water) * WordsPerFace + (Bit >> 6)] |= 1ull << (Bit & 63);
-	};
-	for (const int32 Index : FlaggedIndices)
-	{
-		if (Index < 0 || Index >= Slice * CS)
-		{
-			continue;
-		}
-		const int32 Z = Index / Slice;
-		const int32 Y = (Index - Z * Slice) / CS;
-		const int32 X = Index - Z * Slice - Y * CS;
-		if (X == CS - 1) { Flag(0, Y, Z); }
-		if (X == 0)      { Flag(1, Y, Z); }
-		if (Y == CS - 1) { Flag(2, X, Z); }
-		if (Y == 0)      { Flag(3, X, Z); }
-		if (Z == CS - 1) { Flag(4, X, Y); }
-		if (Z == 0)      { Flag(5, X, Y); }
-	}
-	Out->Pack(Full);
-	return Out;
+	return MakeWithWaterAdded(FlaggedIndices);
 }
 
 bool FVoxelChunkFaceSummary::SameBits(const FVoxelChunkFaceSummary& Other) const

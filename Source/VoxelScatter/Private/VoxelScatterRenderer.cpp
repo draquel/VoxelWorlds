@@ -123,6 +123,12 @@ static TAutoConsoleVariable<int32> CVarVoxelScatterTrunkCollision(
 	TEXT("is ignored: the HISMs block a pawn with the mesh (before G336). Read when a scatter renderer initializes (a new world or PIE)."),
 	ECVF_Default);
 
+FName UVoxelScatterRenderer::GetScatterComponentTag()
+{
+	static const FName Tag(TEXT("VoxelScatter"));
+	return Tag;
+}
+
 UVoxelScatterRenderer::UVoxelScatterRenderer()
 {
 }
@@ -2010,6 +2016,7 @@ UHierarchicalInstancedStaticMeshComponent* UVoxelScatterRenderer::CreateHISMComp
 
 	// Configure the component
 	ConfigureHISMComponent(HISM, Definition);
+	HISM->ComponentTags.AddUnique(GetScatterComponentTag());
 
 	// Apply billboard-specific material override
 	if (Definition.MeshType == EScatterMeshType::CrossBillboard)
@@ -2410,6 +2417,7 @@ UInstancedSkinnedMeshComponent* UVoxelScatterRenderer::CreateSkinnedComponent(co
 	Component->bReceivesDecals = Definition.bReceivesDecals;
 	// No bodies of its own (the Megaplants have no physics asset): bEnableCollision's capsules are the collision component's (G149)
 	Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	Component->ComponentTags.AddUnique(GetScatterComponentTag());
 	Component->SetCanEverAffectNavigation(false);
 	ApplyOverrideMaterials(Component, Definition);
 
@@ -2611,6 +2619,7 @@ UInstancedStaticMeshComponent* UVoxelScatterRenderer::CreateCapsuleComponent(con
 	Component->AttachToComponent(ContainerActor->GetRootComponent(), FAttachmentTransformRules::KeepRelativeTransform);
 	Component->SetRelativeLocation(Origin);
 	Component->SetStaticMesh(Capsule);
+	Component->ComponentTags.AddUnique(GetScatterComponentTag());
 
 	// Hidden and casting nothing: never added to the render scene (UPrimitiveComponent::ShouldComponentAddToScene), so the
 	// capsules cost the physics scene alone

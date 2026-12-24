@@ -404,8 +404,9 @@ bool UVoxelMapSubsystem::ResolveChunkManager()
 	// authority) instead of hardcoded constants, so the gradient spans the terrain this config
 	// actually produces.
 	{
+		// The lowest ground, not the bounds' minimum: a world's underground depth (D228) lowers that, not the shading
 		const FVoxelWorldBounds HeightBounds = CachedWorldMode->GetWorldBounds();
-		TileFrame.MinAltitude = HeightBounds.MinZ;
+		TileFrame.MinAltitude = GetHeightmapShadingMinZ(*CachedWorldMode);
 		TileFrame.MaxAltitude = HeightBounds.MaxZ;
 	}
 
@@ -773,6 +774,11 @@ bool UVoxelMapSubsystem::IsTileExplored(FIntPoint TileCoord) const
 {
 	int32 Face = 0, U = 0, V = 0;
 	return TileToMaskTile(TileCoord, Face, U, V) && ExploredMask.IsExplored(Face, U, V);
+}
+
+float UVoxelMapSubsystem::GetHeightmapShadingMinZ(const IVoxelWorldMode& WorldMode)
+{
+	return static_cast<float>(WorldMode.GetSurfaceMinZ());
 }
 
 bool UVoxelMapSubsystem::IsTileInsideWorld(FIntPoint TileCoord) const

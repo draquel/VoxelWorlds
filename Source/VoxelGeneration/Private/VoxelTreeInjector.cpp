@@ -185,6 +185,9 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 	// Hoisted biome snapshot for the per-tree surface queries below (plain data; same lifetime
 	// contract as the generator's own use of the config — it outlives generation).
 	const FVoxelBiomeSnapshot BiomeSnapshot = FVoxelBiomeSnapshot::FromConfig(BiomeConfig);
+	// A ravine's wall reads its layers at the depth under the ground it was cut from, as generation does (D240): the
+	// network where the world has ravines, null elsewhere (no depth of its own is passed)
+	const TSharedPtr<const FVoxelValleyNetwork> Ravines = FVoxelSurfaceQuery::GetRavineNetwork(WorldMode);
 
 	for (int32 TreeIdx = 0; TreeIdx < NumTrees; ++TreeIdx)
 	{
@@ -198,10 +201,12 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 		// Per-tree seed (for height/radius variation in StampTree)
 		const uint32 TreeSeed = ChunkSeed ^ (TreeIdx * 2654435761u);
 
-		// Sample terrain height at this XY position using world mode
 		const float WorldX = WorldOrigin.X + (ChunkVoxelOrigin.X + LocalX) * VoxelSize;
 		const float WorldY = WorldOrigin.Y + (ChunkVoxelOrigin.Y + LocalY) * VoxelSize;
 
+		// Sample terrain height at this XY position using world mode. The tree roots at the generated height: the 3D relief
+		// is not in it because voxel trees are injected only on a block world and the relief applies only off one (D220).
+		// Streaming.Relief3D.Readers.TreesAndReliefExclusive fails if that stops being true.
 		float TerrainHeight = static_cast<float>(WorldMode.GetSurfaceOnUpLine(FVector(WorldX, WorldY, 0.0), NoiseParams).Position.Z);
 
 		// Advance seed state to maintain determinism (must happen before any continue)
@@ -248,7 +253,8 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 		uint8 BiomeID = 0;
 		FVoxelSurfaceQuery::QuerySurfaceConditions(WorldX, WorldY, TerrainHeight, VoxelSize,
 			BiomeSnapshot, WorldSeed, bTreeWater, TreeWaterLevel,
-			SurfaceMaterial, BiomeID);
+			SurfaceMaterial, BiomeID, nullptr, 0.0f,
+			Ravines.IsValid() ? FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Ravines, WorldX, WorldY, TerrainHeight, VoxelSize) : 0.0f);
 
 		// Check per-template placement rules
 		if (!Tmpl.CanSpawnAt(TerrainHeight, SlopeAngle, SurfaceMaterial, BiomeID))

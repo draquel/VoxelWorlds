@@ -17,6 +17,25 @@ FVoxelBiomeSnapshot FVoxelBiomeSnapshot::FromConfig(const UVoxelBiomeConfigurati
 		Snapshot.BakedHeightCurve = Config->BakedHeightCurve;
 		Snapshot.BakedHeightScaleCurve = Config->BakedHeightScaleCurve;
 
+		// Erosion (relief per region): the tables only when the field is on, so a world without it copies nothing more
+		Snapshot.bEnableErosion = Config->bEnableErosion;
+		Snapshot.ErosionSeedOffset = Config->ErosionSeedOffset;
+		Snapshot.ErosionNoiseFrequency = Config->ErosionNoiseFrequency;
+		Snapshot.bEqualizeErosion = Config->bEqualizeErosion;
+		if (Config->bEnableErosion)
+		{
+			Snapshot.BakedErosionHeightScale = Config->BakedErosionHeightScale;
+			Snapshot.BakedErosionRidge = Config->BakedErosionRidge;
+			Snapshot.BakedErosionShapeWeight = Config->BakedErosionShapeWeight;
+		}
+
+		// The noise shape (D234): the table only when it is on
+		Snapshot.bEnableNoiseShape = Config->bEnableNoiseShape;
+		if (Config->bEnableNoiseShape)
+		{
+			Snapshot.BakedNoiseShape = Config->BakedNoiseShape;
+		}
+
 		// Biome / material selection
 		Snapshot.Biomes = Config->Biomes;
 		Snapshot.BiomeBlendWidth = Config->BiomeBlendWidth;
@@ -33,6 +52,12 @@ FVoxelBiomeSnapshot FVoxelBiomeSnapshot::FromConfig(const UVoxelBiomeConfigurati
 			});
 		}
 
+		// The deep rock (G407)
+		Snapshot.bEnableDeepRock = Config->bEnableDeepRock;
+		Snapshot.DeepRockMaterialID = Config->DeepRockMaterialID;
+		Snapshot.DeepRockMinDepth = Config->DeepRockMinDepth;
+		Snapshot.DeepRockBlendDepth = Config->DeepRockBlendDepth;
+
 		// Temperature / moisture noise
 		Snapshot.TemperatureSeedOffset = Config->TemperatureSeedOffset;
 		Snapshot.TemperatureNoiseFrequency = Config->TemperatureNoiseFrequency;
@@ -45,6 +70,7 @@ FVoxelBiomeSnapshot FVoxelBiomeSnapshot::FromConfig(const UVoxelBiomeConfigurati
 		Snapshot.TemperatureLatitudeWeight = Config->TemperatureLatitudeWeight;
 		Snapshot.TemperatureLapseRate = Config->TemperatureLapseRate;
 	}
+	Snapshot.RefreshTerrainNoiseGain();
 	return Snapshot;
 }
 
@@ -102,6 +128,29 @@ void FVoxelBiomeSnapshot::EvalBakedCurves(
 	OutHeightScaleMultiplier = FMath::Lerp(ScaleCurve[Idx0], ScaleCurve[Idx0 + 1], Frac);
 }
 
+void FVoxelBiomeSnapshot::RefreshTerrainNoiseGain()
+{
+	// The lookups lerp between neighbouring samples, so no value they give exceeds the table's largest sample; a table of
+	// fewer than 2 samples reads as its missing value (FVoxelCurveBake::Eval): 1 for the scale, the identity for the shape
+	float Gain = 1.0f;
+	if (bEnableErosion && BakedErosionHeightScale.Num() >= 2)
+	{
+		Gain = FMath::Max(0.0f, FMath::Max(BakedErosionHeightScale));
+	}
+	if (bEnableNoiseShape && BakedNoiseShape.Num() >= 2)
+	{
+		// The shape's output is at most its largest |sample|, and never less than the noise's own 1 (a weight under 1
+		// blends toward the input)
+		float ShapeReach = 1.0f;
+		for (const float Sample : BakedNoiseShape)
+		{
+			ShapeReach = FMath::Max(ShapeReach, FMath::Abs(Sample));
+		}
+		Gain *= ShapeReach;
+	}
+	TerrainNoiseGain = Gain;
+}
+
 void FVoxelBiomeSnapshot::GetContinentalnessExtremes(float& OutMinOffset, float& OutMaxOffset, float& OutMaxScaleMult) const
 {
 	OutMinOffset = 0.0f;
@@ -136,7 +185,7 @@ const FBiomeDefinition* FVoxelBiomeSnapshot::FindBiome(const TArray<FBiomeDefini
 
 FBiomeBlend FVoxelBiomeSnapshot::ComputeBiomeBlend(
 	const TArray<FBiomeDefinition>& InBiomes, float InBiomeBlendWidth,
-	float Temperature, float Moisture, float Continentalness)
+	float Temperature, float Moisture, float Continentalness, float Erosion, bool bUseErosion)
 {
 	if (InBiomes.Num() == 0)
 	{
@@ -147,6 +196,10 @@ FBiomeBlend FVoxelBiomeSnapshot::ComputeBiomeBlend(
 	Temperature = FMath::Clamp(Temperature, -1.0f, 1.0f);
 	Moisture = FMath::Clamp(Moisture, -1.0f, 1.0f);
 	Continentalness = FMath::Clamp(Continentalness, -1.0f, 1.0f);
+	if (bUseErosion)
+	{
+		Erosion = FMath::Clamp(Erosion, -1.0f, 1.0f);
+	}
 
 	// Ensure minimum blend width
 	const float EffectiveBlendWidth = FMath::Max(InBiomeBlendWidth, 0.01f);
@@ -182,6 +235,24 @@ FBiomeBlend FVoxelBiomeSnapshot::ComputeBiomeBlend(
 			ContFactor = T * T * (3.0f - 2.0f * T); // smoothstep
 		}
 
+		// Step 2b: the erosion gate, on a world with an erosion field: the continentalness gate's arithmetic on the biome's
+		// erosion range, its factor multiplying the continentalness one. Without the field the gate factor is the
+		// continentalness factor alone (the weight's operations are then those of the blend before the erosion gate).
+		float GateFactor = ContFactor;
+		if (bUseErosion)
+		{
+			const float ErosionDist = Biome.GetErosionSignedDistance(Erosion);
+			if (ErosionDist < -EffectiveBlendWidth)
+			{
+				continue; // Excluded by the erosion gate
+			}
+			if (ErosionDist < EffectiveBlendWidth)
+			{
+				const float T = (ErosionDist + EffectiveBlendWidth) / (2.0f * EffectiveBlendWidth);
+				GateFactor = ContFactor * (T * T * (3.0f - 2.0f * T)); // smoothstep
+			}
+		}
+
 		// Step 3: Temperature/Moisture weight — 2D signed distance with smoothstep
 		const float TMDist = Biome.GetSignedDistanceToEdge2D(Temperature, Moisture);
 		float TMWeight;
@@ -199,12 +270,12 @@ FBiomeBlend FVoxelBiomeSnapshot::ComputeBiomeBlend(
 			TMWeight = 0.0f;
 		}
 
-		// Step 4: Combined weight = TM selection * continentalness gate * priority boost
+		// Step 4: Combined weight = TM selection * the gates (continentalness, erosion) * priority boost
 		// Priority boost ensures higher-priority biomes dominate in blend zones.
 		// Uses exponential scaling so high-priority biomes strongly outweigh low-priority
 		// in contested blend regions. Priority 0 → 1.0x, Priority 10 → 4.0x.
 		const float PriorityBoost = FMath::Pow(2.0f, Biome.SelectionPriority * 0.2f);
-		const float FinalWeight = TMWeight * ContFactor * PriorityBoost;
+		const float FinalWeight = TMWeight * GateFactor * PriorityBoost;
 
 		if (FinalWeight > 0.001f)
 		{

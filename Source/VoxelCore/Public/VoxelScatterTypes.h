@@ -76,6 +76,13 @@ struct VOXELCORE_API FVoxelSurfacePoint
 	/** Whether this surface point is submerged (open-sky surface below the water level) */
 	bool bIsUnderwater = false;
 
+	/**
+	 * Whether this point lies under a roof the 3D relief made (D230 (a)): it is underground and within its column's relief
+	 * reach of the terrain height, so it is an overhang's floor or a hollow in the relief, not a cave. Nothing grows on it
+	 * (FScatterDefinition::CanSpawnAt), whatever a definition's location mask. Always false on a world with no relief.
+	 */
+	bool bIsUnderRelief = false;
+
 	/** Pre-computed slope angle in degrees (0 = flat, 90 = vertical). Computed during surface extraction. */
 	float SlopeAngle = -1.0f;
 
@@ -594,6 +601,12 @@ struct VOXELCORE_API FScatterDefinition
 		}
 
 		// Cheap integer/bool checks first (ordered by rejection likelihood)
+
+		// Under a roof the 3D relief made: nothing grows there, whatever the location mask (D230 (a))
+		if (Point.bIsUnderRelief)
+		{
+			return false;
+		}
 
 		// Check face type (single bool + enum comparison)
 		if (bTopFacesOnly && Point.FaceType != EVoxelFaceType::Top)

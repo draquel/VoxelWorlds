@@ -8,10 +8,17 @@
 
 namespace VoxelNoiseDetail
 {
-	// The Simplex kernel's table and constants, shared with VoxelNoise.ush (VoxelGenerationShared.ush).
-#define VOXELGEN_GRAD3_ROW(X, Y, Z) { X, Y, Z }
-	constexpr int32 Grad3[12][3] = VOXELGEN_SIMPLEX_GRAD3(VOXELGEN_GRAD3_ROW);
+	// The Simplex kernel's two gradient tables and its constants, shared with VoxelNoise.ush (VoxelGenerationShared.ush),
+	// indexed by EVoxelSimplexGradients: the classic twelve, then the turned twelve (D235, G378). The classic rows' 0 and
+	// +-1 are exact as floats, so a corner on the classic table multiplies as the integer rows did, with the same bits.
+#define VOXELGEN_GRAD3_ROW(X, Y, Z) { static_cast<float>(X), static_cast<float>(Y), static_cast<float>(Z) }
+	constexpr float Grad3[2][12][3] = {
+		VOXELGEN_SIMPLEX_GRAD3(VOXELGEN_GRAD3_ROW),
+		VOXELGEN_SIMPLEX_GRAD3_TURNED(VOXELGEN_GRAD3_ROW)
+	};
 #undef VOXELGEN_GRAD3_ROW
+	static_assert(static_cast<int32>(EVoxelSimplexGradients::Classic) == 0 && static_cast<int32>(EVoxelSimplexGradients::Turned) == 1,
+		"Grad3's first index is EVoxelSimplexGradients");
 
 	constexpr float SkewF3 = VOXELGEN_SIMPLEX_SKEW_F3;
 	constexpr float UnskewG3 = VOXELGEN_SIMPLEX_UNSKEW_G3;
@@ -76,12 +83,13 @@ namespace VoxelNoiseDetail
 	 * sphere's face edges). The continuous kernel is that one less its value and slope at d^2 = 0.5, so it reaches zero
 	 * there with a zero slope: v^2 (v^2 + 0.4 v + 0.06) with v = 0.5 - d^2. It stays within 1.2% rms of the old noise
 	 * (VOXELGEN_SIMPLEX_SCALE_CONTINUOUS, 33.25 against the classic 32, keeps its spread), so the landscape is the same.
-	 * The classic kernel is the tests' control (VoxelClassicNoiseControl).
+	 * The classic kernel is the tests' control (VoxelClassicNoiseControl). The gradient is the hash's row of the table
+	 * Gradients names (D235); the float and the double reference share this one corner.
 	 */
 	template <typename T>
-	FORCEINLINE T SimplexCorner(uint32 Hash, T X, T Y, T Z)
+	FORCEINLINE T SimplexCorner(uint32 Hash, T X, T Y, T Z, EVoxelSimplexGradients Gradients)
 	{
-		const int32* G = Grad3[Hash % 12u];
+		const float* G = Grad3[static_cast<int32>(Gradients)][Hash % 12u];
 		const T V = T(VOXELGEN_SIMPLEX_CONTINUOUS_RADIUS2) - X * X - Y * Y - Z * Z;
 		if (V <= T(0))
 		{
@@ -113,7 +121,7 @@ FVoxelNoiseSplit FVoxelNoise::Split(const FVector& NoisePoint, EVoxelNoiseType T
 	return Out;
 }
 
-float FVoxelNoise::Simplex(const FVoxelNoiseSplit& Origin, const FVector3f& Offset, int32 Seed)
+float FVoxelNoise::Simplex(const FVoxelNoiseSplit& Origin, const FVector3f& Offset, int32 Seed, EVoxelSimplexGradients Gradients)
 {
 	using namespace VoxelNoiseDetail;
 
@@ -152,10 +160,10 @@ float FVoxelNoise::Simplex(const FVoxelNoiseSplit& Origin, const FVector3f& Offs
 	const uint32 BY = static_cast<uint32>(Origin.Cell.Y) + static_cast<uint32>(CY);
 	const uint32 BZ = static_cast<uint32>(Origin.Cell.Z) + static_cast<uint32>(CZ);
 
-	const float N0 = SimplexCorner(LatticeHash(BX, BY, BZ, Seed), X0, Y0, Z0);
-	const float N1 = SimplexCorner(LatticeHash(BX + I1, BY + J1, BZ + K1, Seed), X1, Y1, Z1);
-	const float N2 = SimplexCorner(LatticeHash(BX + I2, BY + J2, BZ + K2, Seed), X2, Y2, Z2);
-	const float N3 = SimplexCorner(LatticeHash(BX + 1u, BY + 1u, BZ + 1u, Seed), X3, Y3, Z3);
+	const float N0 = SimplexCorner(LatticeHash(BX, BY, BZ, Seed), X0, Y0, Z0, Gradients);
+	const float N1 = SimplexCorner(LatticeHash(BX + I1, BY + J1, BZ + K1, Seed), X1, Y1, Z1, Gradients);
+	const float N2 = SimplexCorner(LatticeHash(BX + I2, BY + J2, BZ + K2, Seed), X2, Y2, Z2, Gradients);
+	const float N3 = SimplexCorner(LatticeHash(BX + 1u, BY + 1u, BZ + 1u, Seed), X3, Y3, Z3, Gradients);
 	return VOXELGEN_SIMPLEX_SCALE_CONTINUOUS * (N0 + N1 + N2 + N3);
 }
 
@@ -247,7 +255,8 @@ void FVoxelNoise::Cellular(const FVoxelNoiseSplit& Origin, const FVector3f& Offs
 	}
 }
 
-float FVoxelNoise::Sample(const FVoxelNoiseSplit& Origin, const FVector3f& Offset, EVoxelNoiseType Type, int32 Seed)
+float FVoxelNoise::Sample(const FVoxelNoiseSplit& Origin, const FVector3f& Offset, EVoxelNoiseType Type, int32 Seed,
+	EVoxelSimplexGradients Gradients)
 {
 	switch (Type)
 	{
@@ -267,7 +276,7 @@ float FVoxelNoise::Sample(const FVoxelNoiseSplit& Origin, const FVector3f& Offse
 	}
 	case EVoxelNoiseType::Simplex:
 	default:
-		return Simplex(Origin, Offset, Seed);
+		return Simplex(Origin, Offset, Seed, Gradients);
 	}
 }
 
@@ -283,7 +292,7 @@ int32 FVoxelNoise::OctaveFrequencies(const FVoxelNoiseParams& Params, float* Out
 	return Count;
 }
 
-float FVoxelNoise::FBM3D(const FVector& Position, const FVoxelNoiseParams& Params)
+float FVoxelNoise::FBM3D(const FVector& Position, const FVoxelNoiseParams& Params, EVoxelSimplexGradients Gradients)
 {
 	float Frequencies[MaxOctaves];
 	const int32 Count = OctaveFrequencies(Params, Frequencies);
@@ -293,7 +302,7 @@ float FVoxelNoise::FBM3D(const FVector& Position, const FVoxelNoiseParams& Param
 	for (int32 i = 0; i < Count; ++i)
 	{
 		const FVoxelNoiseSplit Point = Split(Position * static_cast<double>(Frequencies[i]), Params.NoiseType);
-		const float Value = Sample(Point, FVector3f::ZeroVector, Params.NoiseType, Params.Seed);
+		const float Value = Sample(Point, FVector3f::ZeroVector, Params.NoiseType, Params.Seed, Gradients);
 		Total += (Params.bRidged ? RidgedOctave(Value) : Value) * Amplitude;
 		MaxValue += Amplitude;
 		Amplitude *= Params.Persistence;
@@ -302,7 +311,8 @@ float FVoxelNoise::FBM3D(const FVector& Position, const FVoxelNoiseParams& Param
 	return MaxValue > 0.0f ? FinishFBM(Total / MaxValue, Params.bRidged) : 0.0f;
 }
 
-float FVoxelNoise::FBM3D(const FVector& Origin, const FVector3f& Offset, const FVoxelNoiseParams& Params)
+float FVoxelNoise::FBM3D(const FVector& Origin, const FVector3f& Offset, const FVoxelNoiseParams& Params,
+	EVoxelSimplexGradients Gradients)
 {
 	float Frequencies[MaxOctaves];
 	FVoxelNoiseSplit Splits[MaxOctaves];
@@ -313,7 +323,7 @@ float FVoxelNoise::FBM3D(const FVector& Origin, const FVector3f& Offset, const F
 	float MaxValue = 0.0f;
 	for (int32 i = 0; i < Count; ++i)
 	{
-		const float Value = Sample(Splits[i], Offset * Frequencies[i], Params.NoiseType, Params.Seed);
+		const float Value = Sample(Splits[i], Offset * Frequencies[i], Params.NoiseType, Params.Seed, Gradients);
 		Total += (Params.bRidged ? RidgedOctave(Value) : Value) * Amplitude;
 		MaxValue += Amplitude;
 		Amplitude *= Params.Persistence;
@@ -332,6 +342,19 @@ int32 FVoxelNoise::SplitOctaves(const FVector& Origin, const FVoxelNoiseParams& 
 	return Count;
 }
 
+EVoxelSimplexGradients FVoxelNoise::HeightmapGradients(const FVoxelNoiseParams& Params)
+{
+	// The ridged sum's crests are where an octave crosses 0; on the classic table those run in straight lines (G378), so
+	// a heightmap world's ridged sum reads the turned table (D235). The plain sum keeps the classic one and its bits.
+	return Params.bRidged ? EVoxelSimplexGradients::Turned : EVoxelSimplexGradients::Classic;
+}
+
+FVector3f FVoxelNoise::SimplexGradient(EVoxelSimplexGradients Gradients, int32 Index)
+{
+	const float* G = VoxelNoiseDetail::Grad3[static_cast<int32>(Gradients)][static_cast<uint32>(Index) % 12u];
+	return FVector3f(G[0], G[1], G[2]);
+}
+
 FVoxelNoiseParams FVoxelNoise::MakeFieldParams(int32 Seed, float Frequency)
 {
 	FVoxelNoiseParams Params;
@@ -346,7 +369,7 @@ FVoxelNoiseParams FVoxelNoise::MakeFieldParams(int32 Seed, float Frequency)
 
 // ==================== Double reference ====================
 
-double FVoxelNoise::ReferenceSample(const FVector& P, EVoxelNoiseType Type, int32 Seed)
+double FVoxelNoise::ReferenceSample(const FVector& P, EVoxelNoiseType Type, int32 Seed, EVoxelSimplexGradients Gradients)
 {
 	using namespace VoxelNoiseDetail;
 
@@ -362,10 +385,10 @@ double FVoxelNoise::ReferenceSample(const FVector& P, EVoxelNoiseType Type, int3
 		SimplexCorners(X0, Y0, Z0, I1, J1, K1, I2, J2, K2);
 		const double G = 1.0 / 6.0;
 		const uint32 BX = Wrap(CX), BY = Wrap(CY), BZ = Wrap(CZ);
-		const double N0 = SimplexCorner(LatticeHash(BX, BY, BZ, Seed), X0, Y0, Z0);
-		const double N1 = SimplexCorner(LatticeHash(BX + I1, BY + J1, BZ + K1, Seed), X0 - I1 + G, Y0 - J1 + G, Z0 - K1 + G);
-		const double N2 = SimplexCorner(LatticeHash(BX + I2, BY + J2, BZ + K2, Seed), X0 - I2 + 2.0 * G, Y0 - J2 + 2.0 * G, Z0 - K2 + 2.0 * G);
-		const double N3 = SimplexCorner(LatticeHash(BX + 1u, BY + 1u, BZ + 1u, Seed), X0 - 1.0 + 3.0 * G, Y0 - 1.0 + 3.0 * G, Z0 - 1.0 + 3.0 * G);
+		const double N0 = SimplexCorner(LatticeHash(BX, BY, BZ, Seed), X0, Y0, Z0, Gradients);
+		const double N1 = SimplexCorner(LatticeHash(BX + I1, BY + J1, BZ + K1, Seed), X0 - I1 + G, Y0 - J1 + G, Z0 - K1 + G, Gradients);
+		const double N2 = SimplexCorner(LatticeHash(BX + I2, BY + J2, BZ + K2, Seed), X0 - I2 + 2.0 * G, Y0 - J2 + 2.0 * G, Z0 - K2 + 2.0 * G, Gradients);
+		const double N3 = SimplexCorner(LatticeHash(BX + 1u, BY + 1u, BZ + 1u, Seed), X0 - 1.0 + 3.0 * G, Y0 - 1.0 + 3.0 * G, Z0 - 1.0 + 3.0 * G, Gradients);
 		return static_cast<double>(VOXELGEN_SIMPLEX_SCALE_CONTINUOUS) * (N0 + N1 + N2 + N3);
 	}
 
@@ -403,7 +426,7 @@ double FVoxelNoise::ReferenceSample(const FVector& P, EVoxelNoiseType Type, int3
 	return Type == EVoxelNoiseType::Cellular ? F1 * 2.0 - 1.0 : (F2 - F1) * 2.0 - 1.0;
 }
 
-double FVoxelNoise::ReferenceFBM3D(const FVector& Position, const FVoxelNoiseParams& Params)
+double FVoxelNoise::ReferenceFBM3D(const FVector& Position, const FVoxelNoiseParams& Params, EVoxelSimplexGradients Gradients)
 {
 	float Frequencies[MaxOctaves];
 	const int32 Count = OctaveFrequencies(Params, Frequencies);
@@ -412,7 +435,7 @@ double FVoxelNoise::ReferenceFBM3D(const FVector& Position, const FVoxelNoisePar
 	double MaxValue = 0.0;
 	for (int32 i = 0; i < Count; ++i)
 	{
-		const double Value = ReferenceSample(Position * static_cast<double>(Frequencies[i]), Params.NoiseType, Params.Seed);
+		const double Value = ReferenceSample(Position * static_cast<double>(Frequencies[i]), Params.NoiseType, Params.Seed, Gradients);
 		const double Ridge = 1.0 - FMath::Abs(Value);
 		Total += (Params.bRidged ? Ridge * Ridge : Value) * Amplitude;
 		MaxValue += Amplitude;

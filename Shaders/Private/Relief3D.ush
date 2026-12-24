@@ -1,0 +1,198 @@
+// Copyright Daniel Raquel. All Rights Reserved.
+//
+// The 3D relief on the GPU (the terrain variety plan): a bounded 3D noise term added to the terrain's signed distance in a
+// band around the height, in the heightmap branch of GenerateVoxelDensity.usf. Mirrors FVoxelRelief3D (VoxelRelief3D.h)
+// operation for operation, in the same order: the CPU generator (FVoxelCPUNoiseGenerator::GenerateChunkHeightmap) and
+// the single-voxel reader take the same values (VoxelWorlds.Generation.GPUvsCPURelief3DParity). Any change here must be
+// mirrored there.
+//
+// Include AFTER the generation globals and VoxelNoise.ush: this file reads the Relief* parameters, NoiseOrigins (the
+// relief's and the mask's splits at ReliefNoiseOrigin and ReliefMaskNoiseOrigin, the chunk's origin corner with its Z
+// scaled by ReliefVerticalScale, and (X, Y, 0)), WaterLevelEnabled and WaterLevelHeight.
+
+#pragma once
+
+// FVoxelRelief3D::GradientDivisor's upper clamp: the steep-face density's largest divisor, sqrt(1 + VOXELGEN_MAX_DENSITY_SLOPE^2)
+#define VOXELGEN_RELIEF_MAX_GRADIENT_DIVISOR sqrt(1.0f + VOXELGEN_MAX_DENSITY_SLOPE * VOXELGEN_MAX_DENSITY_SLOPE)
+
+/**
+ * The relief's noise at a voxel (FVoxelRelief3D::Noise): simplex fBm of ReliefOctaves octaves at ReliefFrequency, the
+ * relief's lacunarity and persistence, seed ReliefSeed, at the chunk's relief origin plus the voxel's offset with its Z
+ * scaled by ReliefVerticalScale (the origin's Z was scaled on the CPU).
+ *
+ * @param VoxelOffset The voxel's offset from the chunk's origin corner (its index times the voxel size)
+ * @return The noise, clamped to [-1, 1]
+ */
+float ReliefNoise(float3 VoxelOffset)
+{
+    const float3 Offset = float3(VoxelOffset.x, VoxelOffset.y, VoxelOffset.z * ReliefVerticalScale);
+    return clamp(NoiseFBM3D(ReliefNoiseOrigin, Offset, VOXELGEN_NOISE_TYPE_SIMPLEX, ReliefSeed, ReliefOctaves, ReliefFrequency,
+        VOXELGEN_RELIEF_LACUNARITY, VOXELGEN_RELIEF_PERSISTENCE), -1.0f, 1.0f);
+}
+
+/**
+ * A column's region mask (FVoxelRelief3D::RegionMask): M = 0.5 + 0.5 x fBm at (X, Y, 0) (VOXELGEN_RELIEF_MASK_OCTAVES
+ * octaves at ReliefMaskFrequency, seed ReliefMaskSeed), unclamped, then smoothstep(Threshold - Fade, Threshold + Fade, M).
+ *
+ * @param ColumnOffset The column's offset from the chunk's origin corner, in the plane
+ * @return The mask in [0, 1]; 1 without the region mask
+ */
+float ReliefRegionMask(float2 ColumnOffset)
+{
+    if (ReliefRegionMaskEnabled == 0u)
+    {
+        return 1.0f;
+    }
+    const float M = 0.5f + 0.5f * NoiseFBM3D(ReliefMaskNoiseOrigin, float3(ColumnOffset.x, ColumnOffset.y, 0.0f), VOXELGEN_NOISE_TYPE_SIMPLEX,
+        ReliefMaskSeed, VOXELGEN_RELIEF_MASK_OCTAVES, ReliefMaskFrequency, VOXELGEN_RELIEF_LACUNARITY, VOXELGEN_RELIEF_PERSISTENCE);
+    const float Low = ReliefMaskThreshold - ReliefMaskFade;
+    const float High = ReliefMaskThreshold + ReliefMaskFade;
+    if (High <= Low)
+    {
+        return M >= ReliefMaskThreshold ? 1.0f : 0.0f;
+    }
+    const float T = clamp((M - Low) / (High - Low), 0.0f, 1.0f);
+    return T * T * (3.0f - 2.0f * T);
+}
+
+/**
+ * The slope weight (FVoxelRelief3D::SlopeWeight): MinSlopeWeight + w (1 - MinSlopeWeight), w the smoothstep of the slope
+ * from SlopeWeightStart to SlopeWeightFull.
+ *
+ * @param Slope The height's gradient magnitude at the column
+ * @return 1 without the slope weight
+ */
+float ReliefSlopeWeight(float Slope)
+{
+    if (ReliefSlopeWeightEnabled == 0u)
+    {
+        return 1.0f;
+    }
+    const float Range = max(ReliefSlopeWeightFull - ReliefSlopeWeightStart, 1.e-8f);
+    const float T = clamp((Slope - ReliefSlopeWeightStart) / Range, 0.0f, 1.0f);
+    const float W = T * T * (3.0f - 2.0f * T);
+    return ReliefMinSlopeWeight + W * (1.0f - ReliefMinSlopeWeight);
+}
+
+/**
+ * The sea term (FVoxelRelief3D::SeaKeep), against the request's one water level.
+ *
+ * @param Height The column's height
+ * @return 1 unless the relief is suppressed under the sea and the world has a water level; else
+ *         saturate((Height - WaterLevel) / WaterMargin)
+ */
+float ReliefSeaKeep(float Height)
+{
+    if (ReliefSuppressUnderSea == 0u || WaterLevelEnabled == 0)
+    {
+        return 1.0f;
+    }
+    return clamp((Height - WaterLevelHeight) / max(ReliefWaterMargin, 1.e-8f), 0.0f, 1.0f);
+}
+
+/**
+ * Whether a voxel takes the relief (FVoxelRelief3D::InBand): its column's amplitude is over 0 and the voxel lies within
+ * the column's reach, Amplitude (1 + |Bias|), under the height, and within it over the height once the distance over the
+ * height is multiplied by AboveHeightPull.
+ *
+ * @param Height The column's height
+ * @param Z The voxel's Z
+ * @param Amplitude The column's amplitude
+ * @return Whether the voxel is in the band
+ */
+bool ReliefInBand(float Height, float Z, float Amplitude)
+{
+    if (Amplitude <= 0.0f)
+    {
+        return false;
+    }
+    const float ColumnReach = Amplitude * (1.0f + abs(ReliefBias));
+    return Height - Z <= ColumnReach && (Z - Height) * ReliefAboveHeightPull <= ColumnReach;
+}
+
+/**
+ * The field whose zero is the relief's surface, positive inside the ground (FVoxelRelief3D::Field): Vertical = Height - Z,
+ * multiplied by AboveHeightPull where it is under 0; Field = Vertical + Amplitude (NoiseValue + Bias).
+ *
+ * @param Height The column's height
+ * @param Z The voxel's Z
+ * @param Amplitude The column's amplitude
+ * @param NoiseValue The relief's noise at the voxel (ReliefNoise)
+ * @return The field, in uu
+ */
+float ReliefField(float Height, float Z, float Amplitude, float NoiseValue)
+{
+    float Vertical = Height - Z;
+    if (Vertical < 0.0f)
+    {
+        Vertical *= ReliefAboveHeightPull;
+    }
+    return Vertical + Amplitude * (NoiseValue + ReliefBias);
+}
+
+/**
+ * The field's gradient (FVoxelRelief3D::FieldGradient). With P = (Z > Height ? AboveHeightPull : 1):
+ * (P HeightGradient.x + Amplitude NoiseGradient.x, P HeightGradient.y + Amplitude NoiseGradient.y, -P + Amplitude NoiseGradient.z).
+ *
+ * @param Height The column's height
+ * @param Z The voxel's Z
+ * @param Amplitude The column's amplitude
+ * @param HeightGradient The height's gradient at the column, by central differences of its four neighbours
+ * @param NoiseGradient The noise's gradient at the voxel, per uu
+ * @return The gradient
+ */
+float3 ReliefFieldGradient(float Height, float Z, float Amplitude, float2 HeightGradient, float3 NoiseGradient)
+{
+    const float Pull = Z > Height ? ReliefAboveHeightPull : 1.0f;
+    return float3(
+        Pull * HeightGradient.x + Amplitude * NoiseGradient.x,
+        Pull * HeightGradient.y + Amplitude * NoiseGradient.y,
+        -Pull + Amplitude * NoiseGradient.z);
+}
+
+/**
+ * What the density divides the field by (FVoxelRelief3D::GradientDivisor).
+ *
+ * @param Gradient The field's gradient (ReliefFieldGradient)
+ * @return clamp(|Gradient|, VOXELGEN_RELIEF_MIN_GRADIENT, sqrt(1 + VOXELGEN_MAX_DENSITY_SLOPE^2))
+ */
+float ReliefGradientDivisor(float3 Gradient)
+{
+    return clamp(sqrt(Gradient.x * Gradient.x + Gradient.y * Gradient.y + Gradient.z * Gradient.z), VOXELGEN_RELIEF_MIN_GRADIENT,
+        VOXELGEN_RELIEF_MAX_GRADIENT_DIVISOR);
+}
+
+/**
+ * The depth a material reads in the band, in voxels (FVoxelRelief3D::MaterialDepthVoxels): within the density's reach,
+ * Field / (GradientDivisor VoxelSize), and at least VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS where the surface faces down
+ * (Gradient.z >= 0); beyond it (no gradient), Field / VoxelSize.
+ *
+ * @param Field The relief's field at the voxel, in uu
+ * @param Gradient The field's gradient (read with bHaveGradient)
+ * @param bHaveGradient Whether the gradient was taken (the voxel is within the density's reach)
+ * @param VoxelSize The voxel size, in uu
+ * @return The depth, in voxels
+ */
+float ReliefMaterialDepthVoxels(float Field, float3 Gradient, bool bHaveGradient, float VoxelSize)
+{
+    if (!bHaveGradient)
+    {
+        return Field / VoxelSize;
+    }
+    const float Depth = Field / (ReliefGradientDivisor(Gradient) * VoxelSize);
+    return Gradient.z < 0.0f ? Depth : max(Depth, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS);
+}
+
+/**
+ * The depth a cave reads in a column with the relief, in voxels (FVoxelRelief3D::CaveDepthVoxels): the depth under the
+ * lowest ground the relief can make in the column, for every voxel of the column; no noise is sampled.
+ *
+ * @param DepthUnderHeightVoxels The voxel's vertical depth under its column's height, in voxels
+ * @param Amplitude The column's amplitude, in uu
+ * @param VoxelSize The voxel size, in uu
+ * @return DepthUnderHeightVoxels - Amplitude (1 - Bias) / VoxelSize
+ */
+float ReliefCaveDepthVoxels(float DepthUnderHeightVoxels, float Amplitude, float VoxelSize)
+{
+    return DepthUnderHeightVoxels - Amplitude * (1.0f - ReliefBias) / VoxelSize;
+}

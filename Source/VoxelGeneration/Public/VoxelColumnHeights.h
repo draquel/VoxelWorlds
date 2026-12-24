@@ -24,12 +24,27 @@ struct VOXELGENERATION_API FVoxelColumnHeights
 	TArray<float> Heights;
 	/** The continentalness the height sampled (the biome blend reuses it). */
 	TArray<float> Continentalness;
+	/** The erosion the height sampled (FInfinitePlaneWorldMode::SampleErosion; 0 with the field off). */
+	TArray<float> Erosion;
 	/**
 	 * The steep-face density's divisor a column (FVoxelTerrainShape::SlopeDivisor of its four neighbours' heights, the
 	 * margin's at the chunk's border): the generator divides the column's signed distances by it. Empty unless
 	 * Request.bSlopeCorrectedDensity.
 	 */
 	TArray<float> SlopeDivisors;
+	/** A column's height gradient, ((X+ - X-) / (2 * VoxelSize), (Y+ - Y-) / (2 * VoxelSize)), unclamped; empty unless Request.Relief3D.bEnabled. */
+	TArray<FVector2f> HeightGradients;
+	/**
+	 * Relief.Amplitude * RegionMask * SlopeWeight(|HeightGradient|) * SeaKeep * Keep, a column, Keep the chunk's keep
+	 * weight there (FVoxelChunkReliefColumns: its zones, lines, valleys and water bodies); empty unless Request.Relief3D.bEnabled.
+	 */
+	TArray<float> ReliefAmplitudes;
+	/**
+	 * The depth, uu, a column a ravine cuts adds to the depth its material's layer is chosen by (D240;
+	 * VoxelValleyCarve::RavineMaterialShift, from the column's height after the zones): 0 off a ravine and on its floor.
+	 * Empty when no ravine piece reaches the chunk's columns.
+	 */
+	TArray<float> RavineMaterialShift;
 
 	/** The sides of MarginHeights, in its order */
 	enum class EMargin : int32
@@ -59,7 +74,7 @@ struct VOXELGENERATION_API FVoxelColumnHeights
 	int32 MarginIndex(EMargin Side, int32 Along) const { return static_cast<int32>(Side) * ChunkSize + Along; }
 
 	/**
-	 * Works out a chunk's columns: per column the 2D terrain noise, the continentalness' modulation, the island's edge
+	 * Works out a chunk's columns: per column the 2D terrain noise, the continentalness' and the erosion's modulation, the island's edge
 	 * falloff, the valleys, the conditioning lines and the zones, as the heightmap generator applies them.
 	 * @param Request The chunk's generation request (its chunk, voxel size, noise, valleys and conditioning)
 	 * @param WorldMode The heightmap world mode generation made for the request (InfinitePlane or IslandBowl); its

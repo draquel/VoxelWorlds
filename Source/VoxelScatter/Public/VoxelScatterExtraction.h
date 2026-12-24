@@ -11,7 +11,56 @@
 class IVoxelWorldMode;
 class UVoxelCaveConfiguration;
 class FVoxelMaterialTable;
+class FVoxelCaveEntrances;
+struct FVoxelCaveEntranceSite;
 struct FVoxelConditioning;
+
+/**
+ * How far scatter's clear area at a cave entrance runs along the tunnel's heading from the mouth, in world units: the
+ * capsule of FScatterEntranceClearSegment reaches this far past the mouth, the entrance settings' ClearRadius about it
+ * (D249). Read by FScatterExtractionContext::GatherEntranceMouths.
+ */
+inline constexpr float ScatterEntranceClearLength = 800.0f;
+
+/**
+ * Scatter's clear area at one cave entrance, in XY: a capsule, the points within the entrance settings' ClearRadius of
+ * the segment from A to B (D249, G428). A is the mouth; B is A plus ScatterEntranceClearLength along the XY of the tube's
+ * first step (the site's Points[1] - Points[0]), so the area covers the opening on the tunnel's side. A site with one
+ * point, or whose first step is vertical, has B = A: the capsule is then the disc about the mouth.
+ */
+struct FScatterEntranceClearSegment
+{
+	/** The mouth's XY */
+	FVector2D A = FVector2D::ZeroVector;
+	/** The segment's far end: A, or A plus ScatterEntranceClearLength along the tube's first step in XY */
+	FVector2D B = FVector2D::ZeroVector;
+
+	/**
+	 * The segment of a stored site.
+	 * @param Site A cave entrance site (its Mouth and Points)
+	 * @return A at the mouth's XY, B as the type's comment says
+	 */
+	static FScatterEntranceClearSegment FromSite(const FVoxelCaveEntranceSite& Site);
+
+	/**
+	 * The squared XY distance from a point to the segment (to A when B = A).
+	 * @param Point A position in XY, world units
+	 * @return The squared distance, in uu^2
+	 */
+	double DistSquaredTo(const FVector2D& Point) const
+	{
+		const FVector2D AB = B - A;
+		const double LengthSquared = AB.SizeSquared();
+		const double T = LengthSquared > 0.0 ? FMath::Clamp(FVector2D::DotProduct(Point - A, AB) / LengthSquared, 0.0, 1.0) : 0.0;
+		return FVector2D::DistSquared(Point, A + AB * T);
+	}
+
+	/** Whether both ends are equal, exactly */
+	bool operator==(const FScatterEntranceClearSegment& Other) const
+	{
+		return A == Other.A && B == Other.B;
+	}
+};
 
 /**
  * Global signals used to classify extracted surface points as underground / underwater — the things a
@@ -69,6 +118,35 @@ struct FScatterExtractionContext
 	 */
 	const UVoxelCaveConfiguration* CaveConfiguration = nullptr;
 
+	/**
+	 * The world's store of cave entrance cells when a stored tunnel comes within reach of the voxels the extraction reads
+	 * past the chunk (the chunk's columns grown by two voxels, at any height), so those voxels carry the tunnel's carve as
+	 * the chunk does (GetVoxelOutsideChunk). Null: no tunnel there, or a world without entrances (the voxel is then what it
+	 * was, and no voxel pays for the store's lookups).
+	 */
+	TSharedPtr<const FVoxelCaveEntrances> CaveEntrances;
+
+	/**
+	 * The stored cave entrance sites' clear areas whose capsule (EntranceClearRadius about the segment from the mouth along
+	 * the tunnel's heading, FScatterEntranceClearSegment; D249) meets the chunk's columns, whether or not a tunnel's rows
+	 * reach the chunk (GatherEntranceMouths). A surface point on the ground inside a capsule is dropped
+	 * (UVoxelScatterManager::ExtractChunkSurfacePoints), so nothing is placed there; one in the feather's band past it
+	 * (EntranceClearFeather) is thinned. Empty: no clear area (a world without entrances, a radius of 0, or no capsule or
+	 * band near the chunk).
+	 */
+	TArray<FScatterEntranceClearSegment> EntranceClearSegments;
+
+	/** The capsules' radius about each of EntranceClearSegments, in world units (the entrance settings' ClearRadius); 0 with none */
+	float EntranceClearRadius = 0.0f;
+
+	/**
+	 * The width of the band past EntranceClearRadius in which a surface point on the ground keeps a share of its spawn
+	 * weight, the smoothstep of (d - EntranceClearRadius) / EntranceClearFeather at a distance d from the nearest of
+	 * EntranceClearSegments (the entrance settings' ClearFeather; G417). 0: the hard edge, and no weight is touched; 0 with
+	 * no segment
+	 */
+	float EntranceClearFeather = 0.0f;
+
 	/** Whether the world's biomes are on (bEnableBiomes): which biome generation gives a planet voxel, for the cave
 	 *  configuration's biome overrides (GetVoxelOutsideChunk). */
 	bool bEnableBiomes = false;
@@ -100,9 +178,20 @@ struct FScatterExtractionContext
 	float GetGeneratedTerrainHeight(double WorldX, double WorldY) const;
 
 	/**
+	 * How far under the generated height the 3D relief can put the ground at a column (the terrain variety plan):
+	 * FVoxelRelief3D::AmplitudeBoundAt * (1 + |Bias|), with Conditioning and Water's bodies. The reach over the height is
+	 * this over the relief's AboveHeightPull. Nothing is sampled on a world with no relief (or no WorldMode).
+	 * @param X World X of the column
+	 * @param Y World Y of the column
+	 * @return The reach, in uu; 0 on a world with none
+	 */
+	float GetReliefReachBelow(double X, double Y) const;
+
+	/**
 	 * A voxel just outside the chunk that its extraction reads, which the chunk's own data cannot show, as generation
 	 * makes it (FVoxelSurfaceQuery::GenerateVoxelAt: the signed distance to the generated surface, the cave carve where it
-	 * is solid under the ground, CaveConfiguration), with the neighbour's edit there applied (OutsideEdits). On a heightmap
+	 * is solid under the ground, CaveConfiguration, then the cave entrances' tubes, CaveEntrances), with the neighbour's
+	 * edit there applied (OutsideEdits). On a heightmap
 	 * world the voxel over a column's top layer (the chunk above's bottom voxel; world modes review G26, G28), on a planet
 	 * a voxel past the chunk's +X, +Y or +Z face (G29, G72). Only Density and MaterialID are meaningful. The one
 	 * outside-voxel source (code review CR2, SCAT-16).
@@ -117,4 +206,17 @@ struct FScatterExtractionContext
 	 */
 	FVoxelData GetVoxelOutsideChunk(const FIntVector& LocalCoord, const FVector& WorldPos, float VoxelSize, int32 BiomeHint = -1,
 		const float* GeneratedHeight = nullptr) const;
+
+	/**
+	 * Sets EntranceClearSegments, EntranceClearRadius and EntranceClearFeather for a chunk: the stored sites whose clear
+	 * segment (FScatterEntranceClearSegment::FromSite) comes within the store's ClearRadius plus ClearFeather of the
+	 * chunk's columns in XY; the cells read are those within that reach plus ScatterEntranceClearLength of the columns
+	 * (G417). Clears all three when there is no store, the radius is 0 or no segment is that near. Only the stored cells are
+	 * read (a cell not computed yet has no site here).
+	 * Game thread or any thread: the store is thread-safe.
+	 * @param Store The world's store of cave entrance cells, or null for a world without entrances
+	 * @param ChunkBox The chunk's box in world units (its Z is not read)
+	 * @return True when at least one site's capsule meets the chunk
+	 */
+	bool GatherEntranceMouths(const FVoxelCaveEntrances* Store, const FBox& ChunkBox);
 };

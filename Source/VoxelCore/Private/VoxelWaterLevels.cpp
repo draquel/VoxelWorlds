@@ -131,10 +131,12 @@ FVoxelWaterFrame FVoxelWaterFrame::FromConfig(const UVoxelWorldConfiguration& Co
 
 // ==================== A river reach ====================
 
-TSharedRef<const FVoxelWaterReach> FVoxelWaterReach::Make(TArray<FVoxelWaterReachVertex> InVertices, bool bInRadial, float InFlowSpeed)
+TSharedRef<const FVoxelWaterReach> FVoxelWaterReach::Make(TArray<FVoxelWaterReachVertex> InVertices, bool bInRadial, float InFlowSpeed,
+	bool bInSteepMarked)
 {
 	TSharedRef<FVoxelWaterReach> Reach = MakeShared<FVoxelWaterReach>();
 	Reach->FlowSpeed = FMath::Max(InFlowSpeed, 0.0f);
+	Reach->bSteepMarked = bInSteepMarked;
 
 	// Two vertices at one place make a segment of no length: merged by the conditioning line's rule
 	// (FVoxelConditioningLine::Make), so a reach and its bed made from the same vertices have the same segments.
@@ -855,6 +857,74 @@ bool FVoxelWaterLevels::FindBodyAt(const FVector& WorldPos, FBodyAt& Out) const
 	return bFound;
 }
 
+float FVoxelWaterLevels::GetDistanceToBodies(const FVector& WorldPos, float MaxDistance) const
+{
+	double Best = FMath::Max(static_cast<double>(MaxDistance), 0.0);
+	if (bSeaAlone || Frame.bRadial)
+	{
+		return static_cast<float>(Best);
+	}
+	const double X = WorldPos.X;
+	const double Y = WorldPos.Y;
+	for (const FVoxelWaterBody& Body : Bodies)
+	{
+		if (Body.Kind == EVoxelWaterBodyKind::Sea || Best <= 0.0
+			|| !Body.Bounds.IsValid || X < Body.Bounds.Min.X - Best || X > Body.Bounds.Max.X + Best
+			|| Y < Body.Bounds.Min.Y - Best || Y > Body.Bounds.Max.Y + Best)
+		{
+			continue;
+		}
+		if (Body.Kind == EVoxelWaterBodyKind::Lake)
+		{
+			const FVoxelWaterLake& Lake = *Body.Lake;
+			if (Lake.Covers(X, Y))
+			{
+				return 0.0f;
+			}
+			// The cells within the distance found so far: the nearest point of each footprint cell's square
+			const double CellSize = Lake.GetCellSize();
+			const FVector Origin = Lake.GetGridPlace(0.0, 0.0);
+			const FIntPoint Size = Lake.GetSize();
+			const int32 X0 = FMath::Max(FMath::FloorToInt32((X - Best - Origin.X) / CellSize), 0);
+			const int32 X1 = FMath::Min(FMath::FloorToInt32((X + Best - Origin.X) / CellSize), Size.X - 1);
+			const int32 Y0 = FMath::Max(FMath::FloorToInt32((Y - Best - Origin.Y) / CellSize), 0);
+			const int32 Y1 = FMath::Min(FMath::FloorToInt32((Y + Best - Origin.Y) / CellSize), Size.Y - 1);
+			for (int32 CellY = Y0; CellY <= Y1; ++CellY)
+			{
+				for (int32 CellX = X0; CellX <= X1; ++CellX)
+				{
+					if (!Lake.HasCell(CellX, CellY))
+					{
+						continue;
+					}
+					const double MinX = Origin.X + CellX * CellSize;
+					const double MinY = Origin.Y + CellY * CellSize;
+					const double Dx = FMath::Max3(MinX - X, 0.0, X - (MinX + CellSize));
+					const double Dy = FMath::Max3(MinY - Y, 0.0, Y - (MinY + CellSize));
+					Best = FMath::Min(Best, FMath::Sqrt(Dx * Dx + Dy * Dy));
+				}
+			}
+		}
+		else if (Body.Kind == EVoxelWaterBodyKind::Reach)
+		{
+			// The nearest segment within the footprint's widest half width and the distance found so far, less the half
+			// width at the nearest place on it
+			const FVoxelWaterReach& Reach = *Body.Reach;
+			const TArray<FVoxelWaterReachVertex>& Vertices = Reach.GetVertices();
+			const auto PositionOf = [&Vertices](int32 Index) -> const FVector& { return Vertices[Index].Position; };
+			int32 Segment = 0;
+			double T = 0.0;
+			double DistSq = 0.0;
+			if (Reach.GetPolyline().FindNearest(X, Y, Reach.GetReach() + Best + 1.0, PositionOf, Segment, T, DistSq))
+			{
+				const double HalfWidth = Vertices[Segment].HalfWidth + T * (Vertices[Segment + 1].HalfWidth - Vertices[Segment].HalfWidth);
+				Best = FMath::Min(Best, FMath::Max(FMath::Sqrt(DistSq) - HalfWidth, 0.0));
+			}
+		}
+	}
+	return static_cast<float>(Best);
+}
+
 bool FVoxelWaterLevels::SampleBodies(const FVector& WorldPos, FVoxelWaterSample& Out) const
 {
 	FBodyAt At;
@@ -876,6 +946,9 @@ bool FVoxelWaterLevels::SampleBodies(const FVector& WorldPos, FVoxelWaterSample&
 		// Level across the river, sloped along it: the up tilted against the slope, the current along the surface.
 		Out.SurfaceNormal = (Up - At.Reach.Downstream * At.Reach.Slope).GetSafeNormal(UE_SMALL_NUMBER, Up);
 		Out.Flow = (At.Reach.Downstream + Up * At.Reach.Slope).GetSafeNormal() * At.Body->Reach->GetFlowSpeed();
+		// A surface falling more steeply than the bound on a reach that marks it (a brook down a ravine's wall, D238): the
+		// game layer's no water. Any other reach is never steep.
+		Out.bSteep = At.Body->Reach->IsSteepMarked() && At.Reach.Slope < -FVoxelWaterReach::SteepSlope;
 	}
 	return true;
 }

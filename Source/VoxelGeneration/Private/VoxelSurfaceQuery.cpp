@@ -1,6 +1,7 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelSurfaceQuery.h"
+#include "VoxelDeepRock.h"
 #include "IVoxelWorldMode.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelCPUNoiseGenerator.h"
@@ -10,14 +11,36 @@
 #include "VoxelNoise.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveEntrances.h"
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelBiomeRegistry.h"
 #include "VoxelBiomeBlendDither.h"
 #include "VoxelTerrainShape.h"
+#include "VoxelRelief3D.h"
+#include "VoxelValleyNetwork.h"
+#include "VoxelGeneration.h"
+#include "Misc/ScopeLock.h"
 #include "VoxelGenerationShared.ush"
 
 namespace
 {
+	/**
+	 * The depth, in voxels, a ravine's wall adds at a heightmap surface to the depth its material layer is chosen by
+	 * (D240): the network's GetRavineMaterialShiftAt from the natural height it carves (its ground's) and the generated
+	 * height there, over the voxel size, as the chunk's columns add it. 0 on a world without ravines, and 0 at once where
+	 * no ravine piece reaches the column (FVoxelValleyNetwork::RavineReachesAt, asked when the network checks the reach; G380).
+	 * @param WorldMode A heightmap world mode
+	 * @param WorldX, WorldY The column
+	 * @param SurfaceHeight The column's generated height (the conditioning applied)
+	 * @param VoxelSize The voxel size
+	 * @return The depth to add, in voxels: 0 off a ravine, on its floor and on a world without ravines
+	 */
+	float RavineLayerShiftVoxels(const IVoxelWorldMode& WorldMode, float WorldX, float WorldY, float SurfaceHeight, float VoxelSize)
+	{
+		const TSharedPtr<const FVoxelValleyNetwork> Ravines = FVoxelSurfaceQuery::GetRavineNetwork(WorldMode);
+		return Ravines.IsValid() ? FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Ravines, WorldX, WorldY, SurfaceHeight, VoxelSize) : 0.0f;
+	}
+
 	/** The natural height at a heightmap (X, Y), as the modes sample it (the X and Y floats). */
 	FORCEINLINE float NaturalHeight(const IVoxelWorldMode& WorldMode, float WorldX, float WorldY, const FVoxelNoiseParams& NoiseParams)
 	{
@@ -58,20 +81,169 @@ namespace
 		Mix.Materials[1] = Band;
 		Mix.Weight = 0.0f;
 	}
+
+	/**
+	 * The generated heights one voxel away in X and Y from a heightmap column (-X, +X, -Y, +Y: the columns a chunk reads,
+	 * with the same conditioning), for the steep-face density's slope divisor and the relief's height gradient.
+	 */
+	void NeighbourGeneratedHeights(const IVoxelWorldMode& WorldMode, const FVector& ColumnPos, float VoxelSize,
+		const FVoxelNoiseParams& NoiseParams, const FVoxelConditioning* Conditioning, float OutHeights[4])
+	{
+		auto NeighbourHeight = [&](double OffsetX, double OffsetY)
+		{
+			return static_cast<float>(FVoxelSurfaceQuery::GetGeneratedSurface(WorldMode, ColumnPos + FVector(OffsetX, OffsetY, 0.0), NoiseParams, Conditioning).Position.Z);
+		};
+		OutHeights[0] = NeighbourHeight(-VoxelSize, 0.0);
+		OutHeights[1] = NeighbourHeight(VoxelSize, 0.0);
+		OutHeights[2] = NeighbourHeight(0.0, -VoxelSize);
+		OutHeights[3] = NeighbourHeight(0.0, VoxelSize);
+	}
+
+	/** The height's gradient from the four neighbour heights: the chunk's unclamped central difference */
+	FORCEINLINE FVector2f HeightGradientOf(const float Heights[4], float VoxelSize)
+	{
+		return FVector2f((Heights[1] - Heights[0]) / (2.0f * VoxelSize), (Heights[3] - Heights[2]) / (2.0f * VoxelSize));
+	}
+
+	/**
+	 * The first factors of a column's relief amplitude: FVoxelRelief3D::AmplitudeBoundAt (the setting's amplitude, the
+	 * region mask, the keep weight) times the sea term, which reads the world's sea as the chunk reads the request's
+	 * water level. The slope weight is ReliefSlopeWeighted's.
+	 */
+	float ReliefSeaKeptBound(const IVoxelWorldMode& WorldMode, const FVoxelRelief3DParams& Relief, double WorldX, double WorldY,
+		float Height, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Water)
+	{
+		float Bound = FVoxelRelief3D::AmplitudeBoundAt(WorldMode, WorldX, WorldY, Conditioning, Water);
+		if (Bound > 0.0f)
+		{
+			const FVoxelSeaSurface& Sea = Water.GetSea();
+			Bound *= FVoxelRelief3D::SeaKeep(Relief, Height, Sea.bEnabled && !Sea.bRadial, static_cast<float>(Sea.PlaneZ));
+		}
+		return Bound;
+	}
+
+	/**
+	 * The column's amplitude from ReliefSeaKeptBound's value: times the slope weight of the height's gradient where the
+	 * setting is on and the bound is over 0. The gradient is asked for only then, so a caller samples the neighbour
+	 * heights lazily.
+	 */
+	template<typename FHeightGradientFn>
+	FORCEINLINE float ReliefSlopeWeighted(const FVoxelRelief3DParams* Relief, float Bound, FHeightGradientFn&& HeightGradient)
+	{
+		return Bound > 0.0f && Relief && Relief->bSlopeWeight
+			? Bound * FVoxelRelief3D::SlopeWeight(*Relief, HeightGradient().Size())
+			: Bound;
+	}
+
+	/**
+	 * The relief's noise gradient, per uu, by central differences one voxel either way of a point given as an origin plus
+	 * an offset (FVoxelRelief3D::Noise's form): six noise samples.
+	 */
+	FVector3f ReliefNoiseGradient(const FVoxelRelief3DParams& Relief, const FVector& Origin, const FVector3f& Offset, float VoxelSize)
+	{
+		auto NoiseAt = [&](float OffsetX, float OffsetY, float OffsetZ)
+		{
+			return FVoxelRelief3D::Noise(Relief, Origin, Offset + FVector3f(OffsetX, OffsetY, OffsetZ));
+		};
+		const float Step = 2.0f * VoxelSize;
+		return FVector3f(
+			(NoiseAt(VoxelSize, 0.0f, 0.0f) - NoiseAt(-VoxelSize, 0.0f, 0.0f)) / Step,
+			(NoiseAt(0.0f, VoxelSize, 0.0f) - NoiseAt(0.0f, -VoxelSize, 0.0f)) / Step,
+			(NoiseAt(0.0f, 0.0f, VoxelSize) - NoiseAt(0.0f, 0.0f, -VoxelSize)) / Step);
+	}
+
+	/**
+	 * The density a voxel in its column's band takes, as the chunk makes it: the relief's field at the voxel, within the
+	 * density's reach over its gradient's length (the noise's gradient by ReliefNoiseGradient, the height's from the
+	 * caller), beyond it alone, mapped by SignedDistanceToDensity. The height's gradient is asked for only within the reach.
+	 * @param OutField Optional: the field at the voxel
+	 */
+	template<typename FHeightGradientFn>
+	uint8 ReliefBandDensity(const FVoxelRelief3DParams& Relief, float Height, float VoxelZ, float Amplitude, const FVector& Origin,
+		const FVector3f& Offset, float VoxelSize, FHeightGradientFn&& HeightGradient, float* OutField = nullptr)
+	{
+		const float Field = FVoxelRelief3D::Field(Relief, Height, VoxelZ, Amplitude, FVoxelRelief3D::Noise(Relief, Origin, Offset));
+		if (OutField)
+		{
+			*OutField = Field;
+		}
+		if (FMath::Abs(Field) < VOXELGEN_DENSITY_REACH_VOXELS * VoxelSize)
+		{
+			const FVector3f NoiseGradient = ReliefNoiseGradient(Relief, Origin, Offset, VoxelSize);
+			const FVector3f Gradient = FVoxelRelief3D::FieldGradient(Relief, Height, VoxelZ, Amplitude, HeightGradient(), NoiseGradient);
+			return FInfinitePlaneWorldMode::SignedDistanceToDensity(Field / FVoxelRelief3D::GradientDivisor(Gradient), VoxelSize);
+		}
+		return FInfinitePlaneWorldMode::SignedDistanceToDensity(Field, VoxelSize);
+	}
+}
+
+TSharedPtr<const FVoxelValleyNetwork> FVoxelSurfaceQuery::GetRavineNetwork(const IVoxelWorldMode& WorldMode)
+{
+	if (WorldMode.GetWorldModeType() == EWorldMode::SphericalPlanet)
+	{
+		return nullptr;
+	}
+	TSharedPtr<const FVoxelValleyNetwork> Valleys = WorldMode.GetValleyNetwork();
+	if (!Valleys.IsValid() || !Valleys->HasRavines())
+	{
+		return nullptr;
+	}
+	if (!Valleys->GetGround().Height)
+	{
+		// The shift reads the natural height the network carves (its ground's): without one the readers' walls read the
+		// surface's layers while the chunks' read the ground's. Said once per network, not once per sample.
+		static FCriticalSection WarnedLock;
+		static TArray<TWeakPtr<const FVoxelValleyNetwork>> Warned;
+		FScopeLock Lock(&WarnedLock);
+		Warned.RemoveAll([](const TWeakPtr<const FVoxelValleyNetwork>& Network) { return !Network.IsValid(); });
+		if (!Warned.ContainsByPredicate([&Valleys](const TWeakPtr<const FVoxelValleyNetwork>& Network) { return Network.Pin() == Valleys; }))
+		{
+			Warned.Add(Valleys);
+			UE_LOG(LogVoxelGeneration, Warning,
+				TEXT("A valley network with ravines has no ground height function: the surface query's readers (the map, the far field, the trees) read a ravine wall's material at the surface's layers, not the ground's (D240)"));
+		}
+		return nullptr;
+	}
+	return Valleys;
+}
+
+float FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(const FVoxelValleyNetwork& Ravines, float WorldX, float WorldY, float SurfaceHeight, float VoxelSize)
+{
+	if (VoxelSize <= 0.0f || !Ravines.GetGround().Height)
+	{
+		return 0.0f;
+	}
+	// No ravine piece reaches the column: the shift is 0, so neither the natural height nor the valleys' carve is
+	// evaluated (G380)
+	if (Ravines.ChecksRavineReach() && !Ravines.RavineReachesAt(WorldX, WorldY))
+	{
+		return 0.0f;
+	}
+	const double Natural = Ravines.GetGround().Height(WorldX, WorldY);
+	return Ravines.GetRavineMaterialShiftAt(WorldX, WorldY, Natural, SurfaceHeight) / VoxelSize;
 }
 
 void FVoxelSurfaceQuery::SampleHeightmapClimate(
 	float WorldX, float WorldY, float TerrainHeight,
 	int32 WorldSeed,
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
-	float& OutTemperature, float& OutMoisture, float& OutContinentalness)
+	float& OutTemperature, float& OutMoisture, float& OutContinentalness, float* OutErosion)
 {
 	OutTemperature = 0.0f;
 	OutMoisture = 0.0f;
 	OutContinentalness = 0.0f;
+	if (OutErosion)
+	{
+		*OutErosion = 0.0f;
+	}
 	if (!BiomeSnapshot.bIsValid)
 	{
 		return;
+	}
+	if (OutErosion)
+	{
+		// The erosion field (0 with it off): the biome blend's erosion gate reads it as the generator's column pass samples it
+		*OutErosion = FInfinitePlaneWorldMode::SampleErosion(WorldX, WorldY, WorldSeed, BiomeSnapshot);
 	}
 	// The fields the CPU generator samples (FVoxelNoise::MakeFieldParams: simplex, two octaves), at (X, Y, 0): the climate is 2D.
 	const FVector BiomeSamplePos(WorldX, WorldY, 0.0f);
@@ -119,6 +291,8 @@ bool FVoxelSurfaceQuery::QueryClimateAt(
 {
 	OutSample = FVoxelClimateSample();
 	float Continentalness = 0.0f;
+	// The climate reads the generated height, not the 3D relief's top: the climate and the biome blend are one value over
+	// a column, and a knoll's top must not give a column another biome than the voxels under it have (D233).
 	const FVoxelTerrainSurfacePoint Surface = GetGeneratedSurface(WorldMode, WorldPos, NoiseParams, Conditioning, &Continentalness);
 	OutSample.SurfaceAltitude = Surface.Altitude;
 	OutSample.Up = WorldMode.GetUpVector(WorldPos);
@@ -131,19 +305,23 @@ bool FVoxelSurfaceQuery::QueryClimateAt(
 	{
 		// A heightmap column: the fields at (X, Y) with the surface's height; the seed is the noise's (the configuration's world seed).
 		SampleHeightmapClimate(static_cast<float>(WorldPos.X), static_cast<float>(WorldPos.Y), static_cast<float>(Surface.Position.Z), NoiseParams.Seed,
-			BiomeSnapshot, OutSample.Temperature, OutSample.Moisture, OutSample.Continentalness);
+			BiomeSnapshot, OutSample.Temperature, OutSample.Moisture, OutSample.Continentalness, &OutSample.Erosion);
+		OutSample.BiomeID = BiomeSnapshot.GetBiomeBlend(OutSample.Temperature, OutSample.Moisture, OutSample.Continentalness,
+			OutSample.Erosion).GetDominantBiome();
 	}
 	else
 	{
 		// A planet: the fields along the direction at the terrain's altitude; the continentalness the radial height sampled.
+		// A planet has no erosion field: the sample's Erosion stays 0 and no biome's erosion range is read.
 		const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(WorldMode);
 		const FVector Direction = FSphericalPlanetWorldMode::GetDirectionFromCenter(WorldPos, Planet.GetPlanetParams().PlanetCenter);
 		OutSample.SinLatitude = static_cast<float>(Direction.Z);
 		OutSample.Continentalness = Continentalness;
 		SamplePlanetClimate(Direction, Planet.GetPlanetParams().PlanetRadius, Surface.Altitude, NoiseParams.Seed, BiomeSnapshot,
 			OutSample.Temperature, OutSample.Moisture);
+		OutSample.BiomeID = BiomeSnapshot.GetBiomeBlendWithoutErosion(OutSample.Temperature, OutSample.Moisture,
+			OutSample.Continentalness).GetDominantBiome();
 	}
-	OutSample.BiomeID = BiomeSnapshot.GetBiomeBlend(OutSample.Temperature, OutSample.Moisture, OutSample.Continentalness).GetDominantBiome();
 	return true;
 }
 
@@ -209,9 +387,10 @@ void FVoxelSurfaceQuery::QuerySurfaceConditionsAt(
 	if (WorldMode.GetWorldModeType() != EWorldMode::SphericalPlanet)
 	{
 		const FColumnWater Over = WaterOver(Water, Surface.Position);
-		QuerySurfaceConditions(static_cast<float>(Surface.Position.X), static_cast<float>(Surface.Position.Y),
-			static_cast<float>(Surface.Position.Z), VoxelSize, BiomeSnapshot, NoiseParams.Seed,
-			Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level), OutSurfaceMaterial, OutBiomeID, Conditioning);
+		const float X = static_cast<float>(Surface.Position.X), Y = static_cast<float>(Surface.Position.Y), Z = static_cast<float>(Surface.Position.Z);
+		QuerySurfaceConditions(X, Y, Z, VoxelSize, BiomeSnapshot, NoiseParams.Seed,
+			Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level), OutSurfaceMaterial, OutBiomeID, Conditioning,
+			0.0f, RavineLayerShiftVoxels(WorldMode, X, Y, Z, VoxelSize));
 		return;
 	}
 	const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(WorldMode);
@@ -224,6 +403,7 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMixAt(
 	const IVoxelWorldMode& WorldMode,
 	const FVoxelTerrainSurfacePoint& Surface,
 	float Continentalness,
+	float VoxelSize,
 	const FVoxelNoiseParams& NoiseParams,
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
 	const FVoxelWaterLevels& Water,
@@ -232,9 +412,10 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMixAt(
 	if (WorldMode.GetWorldModeType() != EWorldMode::SphericalPlanet)
 	{
 		const FColumnWater Over = WaterOver(Water, Surface.Position);
-		return QuerySurfaceMaterialMix(static_cast<float>(Surface.Position.X), static_cast<float>(Surface.Position.Y),
-			static_cast<float>(Surface.Position.Z), BiomeSnapshot, NoiseParams.Seed, Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level),
-			Conditioning);
+		const float X = static_cast<float>(Surface.Position.X), Y = static_cast<float>(Surface.Position.Y), Z = static_cast<float>(Surface.Position.Z);
+		// A ravine's wall reads the depth under the ground it was cut from, as QuerySurfaceConditionsAt's material (D240)
+		return QuerySurfaceMaterialMix(X, Y, Z, BiomeSnapshot, NoiseParams.Seed, Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level),
+			Conditioning, nullptr, 0.0f, 0.0f, RavineLayerShiftVoxels(WorldMode, X, Y, Z, VoxelSize));
 	}
 	const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(WorldMode);
 	const FVector Direction = FSphericalPlanetWorldMode::GetDirectionFromCenter(Surface.Position, Planet.GetPlanetParams().PlanetCenter);
@@ -256,6 +437,10 @@ uint8 FVoxelSurfaceQuery::QueryMapSurfaceMaterial(
 	const FVoxelNoiseParams& FallbackMoistureNoise)
 {
 	const bool bPlanet = WorldMode.GetWorldModeType() == EWorldMode::SphericalPlanet;
+	// A ravine's wall on a heightmap world: the depth its material layer is chosen by, as generation's (D240), from the
+	// surface's world Z (a heightmap's altitude is measured from the sea level)
+	const float LayerShiftVoxels = bPlanet ? 0.0f
+		: RavineLayerShiftVoxels(WorldMode, static_cast<float>(Position.X), static_cast<float>(Position.Y), static_cast<float>(Position.Z), VoxelSize);
 	uint8 MaterialID = 0;
 	if (bUseBiomes && BiomeSnapshot.bIsValid)
 	{
@@ -273,7 +458,7 @@ uint8 FVoxelSurfaceQuery::QueryMapSurfaceMaterial(
 			QuerySurfaceConditions(
 				static_cast<float>(Position.X), static_cast<float>(Position.Y), SurfaceAltitude, VoxelSize,
 				BiomeSnapshot, NoiseParams.Seed, Over.bWater, static_cast<float>(Over.Level),
-				MaterialID, BiomeID, Conditioning);
+				MaterialID, BiomeID, Conditioning, 0.0f, LayerShiftVoxels);
 		}
 		return MaterialID;
 	}
@@ -295,15 +480,15 @@ uint8 FVoxelSurfaceQuery::QueryMapSurfaceMaterial(
 			Moisture = FVoxelCPUNoiseGenerator::FBM3D(BiomeSamplePos, FallbackMoistureNoise);
 		}
 		const FBiomeBlend Blend = FVoxelBiomeRegistry::GetBiomeBlend(Temperature, Moisture, 0.15f);
-		MaterialID = FVoxelBiomeRegistry::GetBlendedMaterial(Blend, 0.0f,
+		MaterialID = FVoxelBiomeRegistry::GetBlendedMaterial(Blend, LayerShiftVoxels,
 			FVoxelBlendDitherKey(FVoxelBiomeBlendDither::KeyAt(Position, VoxelSize), NoiseParams.Seed));
 	}
 	else
 	{
-		// Legacy: the world mode's hardcoded material by depth (the surface's at depth 0).
+		// Legacy: the world mode's hardcoded material by depth (the surface's at depth 0, a ravine wall's shifted), in uu.
 		MaterialID = WorldMode.GetMaterialAtDepth(Position,
 			bPlanet ? static_cast<float>(static_cast<const FSphericalPlanetWorldMode&>(WorldMode).GetPlanetParams().PlanetRadius + SurfaceAltitude) : SurfaceAltitude,
-			0.0f);
+			LayerShiftVoxels * VoxelSize);
 	}
 	// A conditioning line's band, as the generators' fallback and legacy pipelines write it over their material.
 	if (HasLines(Conditioning))
@@ -331,7 +516,8 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 	bool bEnableBiomes,
 	int32 BiomeHint,
 	const FVoxelTerrainSurfacePoint* Surface,
-	float Continentalness)
+	float Continentalness,
+	const FVoxelCaveEntrances* Entrances)
 {
 	FVoxelTerrainSurfacePoint Sampled;
 	if (!Surface)
@@ -344,6 +530,9 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 	// IslandBowl alike), a planet's shell distance to the generated altitude along the voxel's direction.
 	uint8 Density = 0;
 	float DepthBelowSurface = 0.0f;
+	// The depth the cave carve reads: the vertical depth, and in a heightmap column with the 3D relief the depth under the
+	// lowest ground the relief can make there (FVoxelRelief3D::CaveDepthVoxels), as the chunk takes it
+	float CaveDepth = 0.0f;
 	bool bUnderwater = false;
 	const FSphericalPlanetParams* PlanetParams = nullptr;
 	FVector Direction = FVector::UpVector;
@@ -353,24 +542,89 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 	if (!bPlanet)
 	{
 		const float GeneratedHeight = static_cast<float>(Surface->Position.Z);
-		const float SignedDistance = FInfinitePlaneWorldMode::CalculateSignedDistance(static_cast<float>(WorldPos.Z), GeneratedHeight);
-		float DensityDistance = SignedDistance;
-		// The steep-face density: within the reach of the surface the distance goes over the column's slope divisor, from the
-		// generated heights one voxel away in X and Y (the columns a chunk reads, with the same conditioning), as the chunk
-		// does. Past the reach the density is saturated whatever the divisor, so those voxels take no extra sample.
-		if (WorldMode.UsesSlopeCorrectedDensity() && FMath::Abs(SignedDistance) < VOXELGEN_DENSITY_REACH_VOXELS * VoxelSize)
-		{
-			auto NeighbourHeight = [&](double OffsetX, double OffsetY)
-			{
-				return static_cast<float>(GetGeneratedSurface(WorldMode, WorldPos + FVector(OffsetX, OffsetY, 0.0), NoiseParams, Conditioning).Position.Z);
-			};
-			const float SlopeDivisor = FVoxelTerrainShape::SlopeDivisor(NeighbourHeight(-VoxelSize, 0.0), NeighbourHeight(VoxelSize, 0.0),
-				NeighbourHeight(0.0, -VoxelSize), NeighbourHeight(0.0, VoxelSize), VoxelSize);
-			DensityDistance = SignedDistance / SlopeDivisor;
-		}
-		Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(DensityDistance, VoxelSize);
-		DepthBelowSurface = (GeneratedHeight - static_cast<float>(WorldPos.Z)) / VoxelSize;
+		const float VoxelZ = static_cast<float>(WorldPos.Z);
+		const float SignedDistance = FInfinitePlaneWorldMode::CalculateSignedDistance(VoxelZ, GeneratedHeight);
+		const float DensityReach = VOXELGEN_DENSITY_REACH_VOXELS * VoxelSize;
+		DepthBelowSurface = (GeneratedHeight - VoxelZ) / VoxelSize;
+		CaveDepth = DepthBelowSurface;
 		bUnderwater = Over.bWater && GeneratedHeight < Over.Level;
+
+		// The generated heights one voxel away in X and Y (-X, +X, -Y, +Y; the columns a chunk reads, with the same
+		// conditioning), sampled once, on the first read: the steep-face density's slope divisor and the relief's height
+		// gradient and slope weight read them.
+		float NeighbourHeights[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		bool bNeighbourHeights = false;
+		auto GetNeighbourHeights = [&]() -> const float*
+		{
+			if (!bNeighbourHeights)
+			{
+				NeighbourGeneratedHeights(WorldMode, WorldPos, VoxelSize, NoiseParams, Conditioning, NeighbourHeights);
+				bNeighbourHeights = true;
+			}
+			return NeighbourHeights;
+		};
+		auto HeightGradient = [&]() { return HeightGradientOf(GetNeighbourHeights(), VoxelSize); };
+
+		// The 3D relief: the column's amplitude is the bound (the setting's amplitude, the region mask, the keep weight)
+		// times the sea term and the slope weight, as FVoxelColumnHeights makes it and GetReliefColumnAmplitude reads it
+		// (the same helpers, taken lazily here). A world without the relief, or a column whose bound is 0, takes none of
+		// what follows. Nor does a voxel outside the band of the setting's own amplitude (the most any column has) that no
+		// cave can carve (over the height, or with caves off): nothing reads the amplitude there.
+		const FVoxelRelief3DParams* Relief = WorldMode.GetRelief3D();
+		float AmplitudeBound = 0.0f;
+		if (Relief && (FVoxelRelief3D::InBand(*Relief, GeneratedHeight, VoxelZ, Relief->Amplitude) || (Caves && DepthBelowSurface > 0.0f)))
+		{
+			AmplitudeBound = ReliefSeaKeptBound(WorldMode, *Relief, WorldPos.X, WorldPos.Y, GeneratedHeight, Conditioning, Water);
+		}
+		// The slope weight is taken once, when first read: it needs the four neighbour heights
+		float ColumnAmplitude = -1.0f;
+		auto GetColumnAmplitude = [&]()
+		{
+			if (ColumnAmplitude < 0.0f)
+			{
+				ColumnAmplitude = ReliefSlopeWeighted(Relief, AmplitudeBound, HeightGradient);
+			}
+			return ColumnAmplitude;
+		};
+
+		// The band's test with the bound first: the band only narrows as the amplitude falls, so a voxel outside the bound's
+		// band takes no neighbour height for the slope weight
+		const bool bInBand = AmplitudeBound > 0.0f
+			&& FVoxelRelief3D::InBand(*Relief, GeneratedHeight, VoxelZ, AmplitudeBound)
+			&& FVoxelRelief3D::InBand(*Relief, GeneratedHeight, VoxelZ, GetColumnAmplitude());
+		if (bInBand)
+		{
+			// The relief's field at the voxel, as the chunk takes it. Within the density's reach, over its gradient's length:
+			// the noise's gradient by central differences of the six neighbours one voxel away, the height's from the four
+			// neighbour heights. Beyond it the density is saturated either way, so no neighbour is sampled.
+			Density = ReliefBandDensity(*Relief, GeneratedHeight, VoxelZ, GetColumnAmplitude(), WorldPos, FVector3f::ZeroVector, VoxelSize, HeightGradient);
+		}
+		else
+		{
+			float DensityDistance = SignedDistance;
+			// The steep-face density: within the reach of the surface the distance goes over the column's slope divisor, from
+			// the generated heights one voxel away in X and Y, as the chunk does. Past the reach the density is saturated
+			// whatever the divisor, so those voxels take no extra sample.
+			if (WorldMode.UsesSlopeCorrectedDensity() && FMath::Abs(SignedDistance) < DensityReach)
+			{
+				const float* H = GetNeighbourHeights();
+				DensityDistance = SignedDistance / FVoxelTerrainShape::SlopeDivisor(H[0], H[1], H[2], H[3], VoxelSize);
+			}
+			Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(DensityDistance, VoxelSize);
+		}
+
+		// A cave in a column with the relief reads the depth under the lowest ground the relief can make there, in the band
+		// and under it (no noise). The cave depth, and the slope weight it asks for, are worked out only where a cave can
+		// carve (caves on, the voxel solid); the bound above (the mask sample and KeepAt) already ran for any voxel under
+		// the height with caves on.
+		if (Caves && Density >= VOXEL_SURFACE_THRESHOLD && AmplitudeBound > 0.0f)
+		{
+			const float Amplitude = GetColumnAmplitude();
+			if (Amplitude > 0.0f)
+			{
+				CaveDepth = FVoxelRelief3D::CaveDepthVoxels(*Relief, DepthBelowSurface, Amplitude, VoxelSize);
+			}
+		}
 	}
 	else
 	{
@@ -382,14 +636,25 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 		const float SignedDistance = FSphericalPlanetWorldMode::ShellSignedDistance(Distance, Params.PlanetRadius + Altitude, Params);
 		Density = FInfinitePlaneWorldMode::SignedDistanceToDensity(SignedDistance, VoxelSize);
 		DepthBelowSurface = static_cast<float>((static_cast<double>(Altitude) - (Distance - Params.PlanetRadius)) / VoxelSize);
+		CaveDepth = DepthBelowSurface;
 		bUnderwater = Over.bWater && static_cast<double>(Altitude) < Over.Level - Params.PlanetRadius;
 		PlanetParams = &Params;
 	}
 
-	// The cave carve where the voxel is solid and under the ground, as generation applies it. Without a biome hint the
-	// biome costs two climate fields on a planet, so the depth is checked against the layers' windows first (G72).
-	if (Caves && Density >= VOXEL_SURFACE_THRESHOLD && DepthBelowSurface > 0.0f
-		&& (BiomeHint >= 0 || Caves->AnyLayerReachesDepth(DepthBelowSurface)))
+	// The voxel's height over the world's floor in voxels (D228), as the request's floor gives it to the generators: the world
+	// mode's GetFloorZ() (its GetWorldBounds().MinZ, kept by the mode) where its underground depth is over 0. Worked out only
+	// where a cave or a tube can carve; without a floor it is the default, which changes nothing.
+	auto GetVoxelsAboveFloor = [&WorldMode, &WorldPos, VoxelSize]()
+	{
+		return WorldMode.GetUndergroundDepth() > 0.0
+			? static_cast<float>((WorldPos.Z - WorldMode.GetFloorZ()) / VoxelSize)
+			: TNumericLimits<float>::Max();
+	};
+
+	// The cave carve where the voxel is solid and its cave depth is under the ground, as generation applies it. Without a
+	// biome hint the biome costs two climate fields on a planet, so the depth is checked against the layers' windows first (G72).
+	if (Caves && Density >= VOXEL_SURFACE_THRESHOLD && CaveDepth > 0.0f
+		&& (BiomeHint >= 0 || Caves->AnyLayerReachesDepth(CaveDepth)))
 	{
 		uint8 BiomeID = BiomeHint >= 0 ? static_cast<uint8>(BiomeHint) : 0;
 		if (BiomeHint < 0 && bPlanet && Caves->BiomeOverrides.Num() > 0 && bEnableBiomes)
@@ -409,7 +674,7 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 				Moisture = Snapshot.ShapeMoisture(Moisture);
 			}
 			BiomeID = Snapshot.bIsValid
-				? Snapshot.GetBiomeBlend(Temperature, Moisture, Continentalness).GetDominantBiome()
+				? Snapshot.GetBiomeBlendWithoutErosion(Temperature, Moisture, Continentalness).GetDominantBiome()
 				: FVoxelBiomeRegistry::GetBiomeBlend(Temperature, Moisture, 0.15f).GetDominantBiome();
 		}
 		// The lines over the column keep caves under their minimum depth, as generation does; so does a lake over its
@@ -421,14 +686,202 @@ FVoxelData FVoxelSurfaceQuery::GenerateVoxelAt(
 				? Conditioning->GetMinCaveDepthOnSphere(Direction, PlanetParams->PlanetRadius)
 				: Conditioning->GetMinCaveDepthAt(WorldPos.X, WorldPos.Y));
 		}
-		const float Carve = FVoxelCPUNoiseGenerator::CalculateCaveDensity(WorldPos, DepthBelowSurface, BiomeID, Caves, NoiseParams.Seed,
-			bUnderwater, PlanetParams, MinDepthUnderLines);
+		const float Carve = FVoxelCPUNoiseGenerator::CalculateCaveDensity(WorldPos, CaveDepth, BiomeID, Caves, NoiseParams.Seed,
+			bUnderwater, PlanetParams, MinDepthUnderLines, 0, GetVoxelsAboveFloor());
 		if (Carve > 0.0f)
 		{
 			Density = static_cast<uint8>(FMath::Clamp(FMath::Max(0.0f, static_cast<float>(Density) - Carve * 255.0f), 0.0f, 255.0f));
 		}
 	}
+
+	// The cave entrances' tubes after the caves, as the chunk carves them: rows of the stored tunnels near the point, with
+	// the point as their origin (so P is zero). A cell not stored yet is left out without a word. Over a world's floor the
+	// tube fades out as the caves do (D228).
+	if (Entrances)
+	{
+		FVoxelChunkEntranceSegments Rows;
+		FVoxelChunkEntranceSegments::BuildForBox(*Entrances, WorldPos, FBox(WorldPos, WorldPos), Rows, EVoxelCaveEntranceUnstored::Skip);
+		if (Rows.Num() > 0)
+		{
+			const float VoxelsAboveFloor = GetVoxelsAboveFloor();
+			const float FloorFade = VoxelsAboveFloor < VOXELGEN_CAVE_FLOOR_FADE_VOXELS ? FVoxelCPUNoiseGenerator::GetCaveFloorFade(VoxelsAboveFloor) : 1.0f;
+			VoxelCaveEntranceCarve::Apply(Rows.DistanceAt(FVector3f::ZeroVector), VoxelSize, Density, FloorFade);
+		}
+	}
 	return FVoxelData(0, Density);
+}
+
+float FVoxelSurfaceQuery::GetReliefColumnAmplitude(
+	const IVoxelWorldMode& WorldMode,
+	double WorldX, double WorldY, float VoxelSize,
+	const FVoxelNoiseParams& NoiseParams,
+	const FVoxelConditioning* Conditioning,
+	const FVoxelWaterLevels& Water,
+	float* OutHeight,
+	FVector2f* OutHeightGradient)
+{
+	const FVector ColumnPos(WorldX, WorldY, 0.0);
+	const float Height = static_cast<float>(GetGeneratedSurface(WorldMode, ColumnPos, NoiseParams, Conditioning).Position.Z);
+	if (OutHeight)
+	{
+		*OutHeight = Height;
+	}
+	if (OutHeightGradient)
+	{
+		*OutHeightGradient = FVector2f::ZeroVector;
+	}
+	if (WorldMode.GetWorldModeType() == EWorldMode::SphericalPlanet)
+	{
+		return 0.0f;
+	}
+
+	// The neighbour heights, sampled once and only when the slope weight or the caller reads the gradient
+	float NeighbourHeights[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	bool bNeighbourHeights = false;
+	auto HeightGradient = [&]()
+	{
+		if (!bNeighbourHeights)
+		{
+			NeighbourGeneratedHeights(WorldMode, ColumnPos, VoxelSize, NoiseParams, Conditioning, NeighbourHeights);
+			bNeighbourHeights = true;
+		}
+		return HeightGradientOf(NeighbourHeights, VoxelSize);
+	};
+	if (OutHeightGradient)
+	{
+		*OutHeightGradient = HeightGradient();
+	}
+
+	// GetRelief3D is null on a world with no relief, a block world included (FVoxelRelief3D::UsesRelief3D)
+	const FVoxelRelief3DParams* Relief = WorldMode.GetRelief3D();
+	if (!Relief)
+	{
+		return 0.0f;
+	}
+	return ReliefSlopeWeighted(Relief, ReliefSeaKeptBound(WorldMode, *Relief, WorldX, WorldY, Height, Conditioning, Water), HeightGradient);
+}
+
+FVoxelReliefTop FVoxelSurfaceQuery::GetReliefTop(
+	const IVoxelWorldMode& WorldMode,
+	double WorldX, double WorldY, float VoxelSize,
+	const FVoxelNoiseParams& NoiseParams,
+	const FVoxelConditioning* Conditioning,
+	const FVoxelWaterLevels& Water,
+	double GridOriginZ)
+{
+	FVoxelReliefTop Top;
+	if (WorldMode.GetWorldModeType() == EWorldMode::SphericalPlanet)
+	{
+		// A planet has no heightmap column: its generated surface on the up-line, with the local up
+		const FVoxelTerrainSurfacePoint Surface = GetGeneratedSurface(WorldMode, FVector(WorldX, WorldY, 0.0), NoiseParams, Conditioning);
+		Top.Height = static_cast<float>(Surface.Position.Z);
+		Top.Z = Top.Height;
+		Top.Normal = FVector3f(Surface.Normal);
+		return Top;
+	}
+
+	FVector2f HeightGradient = FVector2f::ZeroVector;
+	Top.Amplitude = GetReliefColumnAmplitude(WorldMode, WorldX, WorldY, VoxelSize, NoiseParams, Conditioning, Water, &Top.Height, &HeightGradient);
+	Top.Z = Top.Height;
+	if (Top.Amplitude <= 0.0f)
+	{
+		// No relief on the column: the height, with its central-difference normal (ComputeSurfaceNormal's formula)
+		Top.Normal = FVector3f(-HeightGradient.X, -HeightGradient.Y, 1.0f).GetSafeNormal();
+		return Top;
+	}
+
+	// Walk the voxel grid's own Zs (GridOriginZ + k x VoxelSize, where the chunks sample) down from the reach over the
+	// height to the reach under it, so the walk sees the ground the chunk shows: a solid slab thinner than a voxel that
+	// falls between two grid Zs is air to the chunk and to the walk (R11). The noise is read at the column plus an offset
+	// in Z, as a chunk reads it at its origin plus an offset. The field is at most 0 over the reach and at least 0 under
+	// it (|noise| <= 1), so a crossing exists; the first grid Z in the ground after one in the air brackets the topmost
+	// crossing, a roof over a hollow included.
+	const FVoxelRelief3DParams& Relief = *WorldMode.GetRelief3D();
+	const float Height = Top.Height;
+	const float Amplitude = Top.Amplitude;
+	const float Reach = FVoxelRelief3D::Reach(Relief, Amplitude);
+	const FVector Origin(WorldX, WorldY, static_cast<double>(Height));
+	auto FieldAt = [&](float Offset)
+	{
+		return FVoxelRelief3D::Field(Relief, Height, Height + Offset, Amplitude, FVoxelRelief3D::Noise(Relief, Origin, FVector3f(0.0f, 0.0f, Offset)));
+	};
+	// Whether the voxel at a grid Z is solid, as the chunk decides it: the density ReliefBandDensity gives, against the
+	// surface threshold. Its sign is the field's but in a hair under 0 (SignedDistanceToDensity truncates 127.5 to the
+	// threshold), so only there is the density worked out; a field at or over 0 is solid, one under -0.01 of a voxel
+	// times the largest gradient divisor is air whatever the divisor.
+	const float SureAirField = -0.01f * VoxelSize * FMath::Sqrt(1.0f + VOXELGEN_MAX_DENSITY_SLOPE * VOXELGEN_MAX_DENSITY_SLOPE);
+	auto SolidAt = [&](float GridZ, float& OutField)
+	{
+		const float Offset = GridZ - Height;
+		OutField = FieldAt(Offset);
+		if (OutField >= 0.0f)
+		{
+			return true;
+		}
+		if (OutField < SureAirField)
+		{
+			return false;
+		}
+		return ReliefBandDensity(Relief, Height, GridZ, Amplitude, Origin, FVector3f(0.0f, 0.0f, Offset), VoxelSize,
+			[&HeightGradient]() { return HeightGradient; }) >= VOXEL_SURFACE_THRESHOLD;
+	};
+	// The grid's indices: the lowest grid Z at or over the reach over the height, the highest at or under the reach under it
+	const int64 TopIndex = FMath::CeilToInt64((static_cast<double>(Height) + Reach / Relief.AboveHeightPull - GridOriginZ) / VoxelSize);
+	const int64 BottomIndex = FMath::FloorToInt64((static_cast<double>(Height) - Reach - GridOriginZ) / VoxelSize);
+	auto GridZAt = [GridOriginZ, VoxelSize](int64 Index) { return static_cast<float>(GridOriginZ + static_cast<double>(Index) * VoxelSize); };
+
+	float AirOffset = GridZAt(TopIndex) - Height;
+	float AirField = 0.0f;
+	float SolidOffset = AirOffset;
+	float SolidField = 0.0f;
+	const bool bTopSolid = SolidAt(GridZAt(TopIndex), AirField);
+	SolidField = AirField;
+	if (!bTopSolid)
+	{
+		for (int64 Index = TopIndex - 1; ; --Index)
+		{
+			const float GridZ = GridZAt(Index);
+			float Field = 0.0f;
+			// The lowest grid Z is the ground whatever its rounding: the field there is at least 0 but for float error
+			if (SolidAt(GridZ, Field) || Index <= BottomIndex)
+			{
+				SolidOffset = GridZ - Height;
+				SolidField = Field;
+				break;
+			}
+			AirOffset = GridZ - Height;
+			AirField = Field;
+		}
+		// The true field's crossing inside that one cell
+		for (int32 Bisection = 0; Bisection < 6; ++Bisection)
+		{
+			const float MidOffset = 0.5f * (AirOffset + SolidOffset);
+			const float MidField = FieldAt(MidOffset);
+			if (MidField >= 0.0f)
+			{
+				SolidOffset = MidOffset;
+				SolidField = MidField;
+			}
+			else
+			{
+				AirOffset = MidOffset;
+				AirField = MidField;
+			}
+		}
+	}
+	// The zero within the last bracket, by linear interpolation of its two fields (the air one under 0). The ratio is
+	// clamped to the bracket: a solid end solid by the density's rounding, or the lowest grid Z forced solid, can carry a
+	// field under 0, and the line through two fields under 0 crosses outside the bracket
+	const float Span = SolidField - AirField;
+	const float CrossingOffset = Span > 0.0f ? AirOffset + (SolidOffset - AirOffset) * FMath::Clamp(-AirField / Span, 0.0f, 1.0f) : SolidOffset;
+	Top.Z = Height + CrossingOffset;
+
+	// The normal: the field's gradient negated, from the noise's gradient a voxel either way and the height's
+	const FVector3f NoiseGradient = ReliefNoiseGradient(Relief, Origin, FVector3f(0.0f, 0.0f, CrossingOffset), VoxelSize);
+	const FVector3f Gradient = FVoxelRelief3D::FieldGradient(Relief, Height, Top.Z, Amplitude, HeightGradient, NoiseGradient);
+	const float GradientLength = Gradient.Size();
+	Top.Normal = GradientLength >= VOXELGEN_RELIEF_MIN_GRADIENT ? -Gradient / GradientLength : FVector3f::UpVector;
+	return Top;
 }
 
 float FVoxelSurfaceQuery::GetSurfaceHeight(
@@ -480,13 +933,57 @@ FVector FVoxelSurfaceQuery::ComputeSurfaceNormal(
 	return FVector(-DX, -DY, 1.0f).GetSafeNormal();
 }
 
+namespace
+{
+	/**
+	 * The surface voxel's material from a column's biome blend at a material depth (0: the surface's own), blend zones
+	 * dithered at the surface's voxel (G39), the height rules applied; a conditioning line's band is the caller's.
+	 * Generation reads a relief voxel's material at the depth under the relief's surface, deep on an underside, with the
+	 * voxel's own Z for the height rules: the depth at the surface's Z is that voxel. One body for QuerySurfaceConditions
+	 * and QuerySurfaceMaterialMix's material at a depth, so the two read the same bits from one blend. A ravine's wall
+	 * adds LayerShiftVoxels to the depth the layers are chosen by, not to the height rules' (D240), as generation does.
+	 */
+	uint8 BlendMaterialAtDepth(const FVoxelBiomeSnapshot& BiomeSnapshot, const FBiomeBlend& Blend, float WorldX, float WorldY,
+		float TerrainHeight, float VoxelSize, int32 WorldSeed, bool bEnableWaterLevel, float WaterLevel, float MaterialDepthVoxels,
+		float LayerShiftVoxels)
+	{
+		const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(FVector(WorldX, WorldY, TerrainHeight), VoxelSize), WorldSeed);
+		const bool bIsUnderwater = bEnableWaterLevel && TerrainHeight < WaterLevel;
+		const float LayerDepth = LayerShiftVoxels != 0.0f ? MaterialDepthVoxels + LayerShiftVoxels : MaterialDepthVoxels;
+		const uint8 Material = bIsUnderwater
+			? BiomeSnapshot.GetBlendedMaterialWithWater(Blend, LayerDepth, TerrainHeight, WaterLevel, Dither)
+			: BiomeSnapshot.GetBlendedMaterial(Blend, LayerDepth, Dither);
+		// Height material rules (snow on peaks, etc.)
+		return BiomeSnapshot.ApplyHeightMaterialRules(Material, TerrainHeight, MaterialDepthVoxels);
+	}
+
+	/**
+	 * The deep rock over a surface voxel's material at a material depth, as generation writes it after the band and before
+	 * the ores (G407): the surface's voxel's dither key, the key BlendMaterialAtDepth reads. Heightmap worlds' readers only.
+	 * @return The deep rock's material where its rule holds at the depth, Material otherwise
+	 */
+	uint8 ApplyDeepRockAtDepth(const FVoxelBiomeSnapshot& BiomeSnapshot, uint8 Material, float WorldX, float WorldY,
+		float TerrainHeight, float VoxelSize, float MaterialDepthVoxels)
+	{
+		if (!BiomeSnapshot.bEnableDeepRock)
+		{
+			return Material;
+		}
+		return VoxelDeepRock::Applies(MaterialDepthVoxels, BiomeSnapshot.DeepRockMinDepth, BiomeSnapshot.DeepRockBlendDepth,
+			FVoxelBiomeBlendDither::KeyAt(FVector(WorldX, WorldY, TerrainHeight), VoxelSize))
+			? BiomeSnapshot.DeepRockMaterialID : Material;
+	}
+}
+
 void FVoxelSurfaceQuery::QuerySurfaceConditions(
 	float WorldX, float WorldY, float TerrainHeight, float VoxelSize,
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
 	int32 WorldSeed,
 	bool bEnableWaterLevel, float WaterLevel,
 	uint8& OutSurfaceMaterial, uint8& OutBiomeID,
-	const FVoxelConditioning* Conditioning)
+	const FVoxelConditioning* Conditioning,
+	float MaterialDepthVoxels,
+	float LayerShiftVoxels)
 {
 	OutSurfaceMaterial = 0;
 	OutBiomeID = 0;
@@ -503,33 +1000,25 @@ void FVoxelSurfaceQuery::QuerySurfaceConditions(
 	}
 
 	// The climate fields as the CPU generator samples them (the shared sampler)
-	float Temperature = 0.0f, Moisture = 0.0f, Continentalness = 0.0f;
-	SampleHeightmapClimate(WorldX, WorldY, TerrainHeight, WorldSeed, BiomeSnapshot, Temperature, Moisture, Continentalness);
+	float Temperature = 0.0f, Moisture = 0.0f, Continentalness = 0.0f, Erosion = 0.0f;
+	SampleHeightmapClimate(WorldX, WorldY, TerrainHeight, WorldSeed, BiomeSnapshot, Temperature, Moisture, Continentalness, &Erosion);
 
-	// Select biome (now with continentalness for proper tiered gating)
-	FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
+	// Select biome (continentalness, and the erosion where the field is on, for the tiered gates)
+	FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness, Erosion);
 	OutBiomeID = Blend.GetDominantBiome();
 
-	// Get surface material (depth = 0 for surface), blend zones dithered at the surface's voxel (G39)
-	const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(FVector(WorldX, WorldY, TerrainHeight), VoxelSize), WorldSeed);
-	const bool bIsUnderwater = bEnableWaterLevel && TerrainHeight < WaterLevel;
-	if (bIsUnderwater)
-	{
-		OutSurfaceMaterial = BiomeSnapshot.GetBlendedMaterialWithWater(Blend, 0.0f, TerrainHeight, WaterLevel, Dither);
-	}
-	else
-	{
-		OutSurfaceMaterial = BiomeSnapshot.GetBlendedMaterial(Blend, 0.0f, Dither);
-	}
-
-	// Apply height material rules (snow on peaks, etc.)
-	OutSurfaceMaterial = BiomeSnapshot.ApplyHeightMaterialRules(OutSurfaceMaterial, TerrainHeight, 0.0f);
+	// The surface voxel's material at its material depth (0: the surface's own), the height rules applied
+	OutSurfaceMaterial = BlendMaterialAtDepth(BiomeSnapshot, Blend, WorldX, WorldY, TerrainHeight, VoxelSize, WorldSeed, bEnableWaterLevel,
+		WaterLevel, MaterialDepthVoxels, LayerShiftVoxels);
 
 	// A conditioning line's band, after the height rules, as generation writes it.
 	if (HasLines(Conditioning))
 	{
 		Conditioning->GetBandAt(WorldX, WorldY, OutSurfaceMaterial);
 	}
+
+	// The deep rock at the material depth, after the band, as generation writes it (G407)
+	OutSurfaceMaterial = ApplyDeepRockAtDepth(BiomeSnapshot, OutSurfaceMaterial, WorldX, WorldY, TerrainHeight, VoxelSize, MaterialDepthVoxels);
 }
 
 FVoxelSurfaceSample FVoxelSurfaceQuery::SampleSurface(
@@ -539,9 +1028,34 @@ FVoxelSurfaceSample FVoxelSurfaceQuery::SampleSurface(
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
 	int32 WorldSeed,
 	bool bEnableWaterLevel, float WaterLevel,
-	const FVoxelConditioning* Conditioning)
+	const FVoxelConditioning* Conditioning,
+	const FVoxelWaterLevels* Water,
+	TOptional<double> ReliefTopGridOriginZ)
 {
 	FVoxelSurfaceSample Sample;
+
+	// The relief's top (D233): where the column has the relief the sample stands on the highest ground generation makes there.
+	// The material and the slope come from that top (the height rules and the water test read its Z; the normal is the
+	// field's); the biome is the column's own, as everywhere (the climate reads X and Y). A column with no relief falls to
+	// the height's sample below, bit for bit.
+	if (ReliefTopGridOriginZ.IsSet() && WorldMode.GetRelief3D())
+	{
+		const FVoxelWaterLevels SeaOnly = bEnableWaterLevel
+			? FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(WaterLevel))
+			: FVoxelWaterLevels();
+		const FVoxelReliefTop Top = GetReliefTop(WorldMode, WorldX, WorldY, VoxelSize, NoiseParams, Conditioning, Water ? *Water : SeaOnly,
+			ReliefTopGridOriginZ.GetValue());
+		if (Top.Amplitude > 0.0f)
+		{
+			Sample.Position = FVector(WorldX, WorldY, Top.Z);
+			Sample.Normal = FVector(Top.Normal).GetSafeNormal();
+			Sample.SlopeDegrees = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Top.Normal.Z, -1.0f, 1.0f)));
+			QuerySurfaceConditions(WorldX, WorldY, Top.Z, VoxelSize, BiomeSnapshot, WorldSeed, bEnableWaterLevel, WaterLevel,
+				Sample.MaterialID, Sample.BiomeID, Conditioning, 0.0f, RavineLayerShiftVoxels(WorldMode, WorldX, WorldY, Top.Height, VoxelSize));
+			Sample.Altitude = WorldMode.GetAltitude(Sample.Position);
+			return Sample;
+		}
+	}
 
 	// The generated height: the natural height with the conditioning zones layered on as the generator does (G23).
 	const bool bConditioned = Conditioning && !Conditioning->IsEmpty();
@@ -567,10 +1081,11 @@ FVoxelSurfaceSample FVoxelSurfaceQuery::SampleSurface(
 	Sample.SlopeDegrees = FMath::RadiansToDegrees(FMath::Atan(GradientMag));
 	Sample.Normal = FVector(-DX, -DY, 1.0f).GetSafeNormal();
 
+	// A ravine's wall reads the depth under the ground it was cut from, as generation does (D240)
 	QuerySurfaceConditions(
 		WorldX, WorldY, CentreHeight, VoxelSize,
 		BiomeSnapshot, WorldSeed, bEnableWaterLevel, WaterLevel,
-		Sample.MaterialID, Sample.BiomeID, Conditioning);
+		Sample.MaterialID, Sample.BiomeID, Conditioning, 0.0f, RavineLayerShiftVoxels(WorldMode, WorldX, WorldY, CentreHeight, VoxelSize));
 
 	Sample.Position = FVector(WorldX, WorldY, CentreHeight);
 	Sample.Altitude = WorldMode.GetAltitude(Sample.Position);
@@ -652,7 +1167,8 @@ void FVoxelSurfaceQuery::QueryPlanetSurfaceConditionsAt(
 	float Temperature = 0.0f, Moisture = 0.0f;
 	SamplePlanetClimate(Direction, Params.PlanetRadius, TerrainAltitude, NoiseParams.Seed, BiomeSnapshot, Temperature, Moisture);
 
-	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
+	// A planet has no erosion field: no biome's erosion range is read
+	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlendWithoutErosion(Temperature, Moisture, Continentalness);
 	OutBiomeID = Blend.GetDominantBiome();
 	// Blend zones dithered at the voxel's key (G39): its position along the direction, in double
 	const FVoxelBlendDitherKey Dither(FVoxelBiomeBlendDither::KeyAt(
@@ -701,7 +1217,8 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QueryPlanetSurfaceMaterialMixAt(
 	// Climate and the blend as QueryPlanetSurfaceConditionsAt has them
 	float Temperature = 0.0f, Moisture = 0.0f;
 	SamplePlanetClimate(Direction, Params.PlanetRadius, TerrainAltitude, NoiseParams.Seed, BiomeSnapshot, Temperature, Moisture);
-	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
+	// A planet has no erosion field: no biome's erosion range is read
+	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlendWithoutErosion(Temperature, Moisture, Continentalness);
 	Mix.BiomeID = Blend.GetDominantBiome();
 
 	// On a conditioning line's band the surface is the band's material alone (the biome stays the column's).
@@ -764,7 +1281,9 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
 	int32 WorldSeed,
 	bool bEnableWaterLevel, float WaterLevel,
-	const FVoxelConditioning* Conditioning)
+	const FVoxelConditioning* Conditioning,
+	uint8* OutMaterialAtDepth, float MaterialDepthVoxels, float VoxelSize,
+	float LayerShiftVoxels)
 {
 	FVoxelSurfaceMaterialMix Mix;
 	if (!BiomeSnapshot.bIsValid)
@@ -773,6 +1292,11 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 		if (HasLines(Conditioning) && Conditioning->GetBandAt(WorldX, WorldY, OnlyBand))
 		{
 			SetBandMix(Mix, OnlyBand);
+		}
+		if (OutMaterialAtDepth)
+		{
+			// As QuerySurfaceConditions with no biome pipeline: the band's material, or 0
+			*OutMaterialAtDepth = Mix.Materials[0];
 		}
 		return Mix;
 	}
@@ -799,21 +1323,35 @@ FVoxelSurfaceMaterialMix FVoxelSurfaceQuery::QuerySurfaceMaterialMix(
 		? BiomeSnapshot.ShapeContinentalness(
 			FVoxelCPUNoiseGenerator::FBM3D(BiomeSamplePos, ClimateParams(BiomeSnapshot.ContinentalnessSeedOffset, BiomeSnapshot.ContinentalnessNoiseFrequency)))
 		: 0.0f;
-	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness);
+	// The erosion field, as SampleHeightmapClimate samples it (0 with the field off)
+	const float Erosion = FInfinitePlaneWorldMode::SampleErosion(WorldX, WorldY, WorldSeed, BiomeSnapshot);
+	const FBiomeBlend Blend = BiomeSnapshot.GetBiomeBlend(Temperature, Moisture, Continentalness, Erosion);
 	Mix.BiomeID = Blend.GetDominantBiome();
 
 	// On a conditioning line's band the surface is the band's material alone (the biome stays the column's).
 	uint8 Band = 0;
-	if (HasLines(Conditioning) && Conditioning->GetBandAt(WorldX, WorldY, Band))
+	const bool bBand = HasLines(Conditioning) && Conditioning->GetBandAt(WorldX, WorldY, Band);
+	if (OutMaterialAtDepth)
+	{
+		// QuerySurfaceConditions' material at the depth, from this blend (the same climate, so the same blend): the band
+		// over it where one lies, as there
+		*OutMaterialAtDepth = bBand ? Band : BlendMaterialAtDepth(BiomeSnapshot, Blend, WorldX, WorldY, TerrainHeight, VoxelSize, WorldSeed,
+			bEnableWaterLevel, WaterLevel, MaterialDepthVoxels, LayerShiftVoxels);
+		// ... and the deep rock over both, as there (G407)
+		*OutMaterialAtDepth = ApplyDeepRockAtDepth(BiomeSnapshot, *OutMaterialAtDepth, WorldX, WorldY, TerrainHeight, VoxelSize, MaterialDepthVoxels);
+	}
+	if (bBand)
 	{
 		SetBandMix(Mix, Band);
 		return Mix;
 	}
 
 	// The blend's surface materials and shares, height rules applied to each, merged per material (as the planet's mix).
+	// The layers are read at the surface's depth, 0, or a ravine wall's under the ground it was cut from (D240); the
+	// height rules at the surface's.
 	uint8 Materials[MAX_BIOME_BLEND];
 	float Shares[MAX_BIOME_BLEND];
-	const int32 Num = BiomeSnapshot.GetBlendedMaterialShares(Blend, 0.0f, bEnableWaterLevel, TerrainHeight, WaterLevel, Materials, Shares);
+	const int32 Num = BiomeSnapshot.GetBlendedMaterialShares(Blend, LayerShiftVoxels, bEnableWaterLevel, TerrainHeight, WaterLevel, Materials, Shares);
 	uint8 Merged[MAX_BIOME_BLEND];
 	float MergedShares[MAX_BIOME_BLEND];
 	int32 MergedNum = 0;
@@ -863,14 +1401,15 @@ FVoxelSurfaceSample FVoxelSurfaceQuery::SampleSurfacePoint(
 	const FVoxelNoiseParams& NoiseParams,
 	const FVoxelBiomeSnapshot& BiomeSnapshot,
 	const FVoxelWaterLevels& Water,
-	const FVoxelConditioning* Conditioning)
+	const FVoxelConditioning* Conditioning,
+	TOptional<double> ReliefTopGridOriginZ)
 {
 	if (WorldMode.GetWorldModeType() != EWorldMode::SphericalPlanet)
 	{
 		// Heightmap modes: the (X, Y) sample with the zones there, and the water over that column (a level is a world Z).
 		const FColumnWater Over = WaterOver(Water, WorldPos);
 		return SampleSurface(WorldMode, static_cast<float>(WorldPos.X), static_cast<float>(WorldPos.Y), VoxelSize, NoiseParams,
-			BiomeSnapshot, NoiseParams.Seed, Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level), Conditioning);
+			BiomeSnapshot, NoiseParams.Seed, Over.bWater && !Water.IsRadial(), static_cast<float>(Over.Level), Conditioning, &Water, ReliefTopGridOriginZ);
 	}
 
 	const FSphericalPlanetWorldMode& Planet = static_cast<const FSphericalPlanetWorldMode&>(WorldMode);

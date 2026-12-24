@@ -1,6 +1,7 @@
 # World Modes
 
-> State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5), with the underground depth of the terrain variety plan's T5c (2026-12-16) and
+> the sections dated where they are described. Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
 **Dependencies**: VoxelCore
@@ -38,6 +39,9 @@ public:
     // Where the world ends
     virtual bool              IsInsideWorld(double X, double Y) const;  // island: R + F footprint; plane: always
     virtual FVoxelWorldBounds GetWorldBounds() const;                   // Unbounded / Circle / Rectangle / Shell, Z range
+    virtual double            GetUndergroundDepth() const;              // uu under the lowest ground (D228); 0: no floor
+    virtual double            GetSurfaceMinZ() const;                   // the lowest ground: MinZ without the depth
+    virtual double            GetFloorZ() const;                        // GetWorldBounds().MinZ, kept by the plane and island
 
     // Local frame
     virtual FVector            GetUpVector(const FVector& WorldPos) const;    // +Z; radial on a planet
@@ -349,8 +353,9 @@ float BaseHeight = 0.0f;         // additional offset
 
 The terrain noise at (X, Y, 0) gives the height, `SeaLevel + BaseHeight + Noise * HeightScale`
 (`NoiseToTerrainHeight`, unclamped, as the GPU's `WorldModeSDF.ush`), with continentalness's offset and scale
-multiplier when the biome configuration enables it (`ComputeEffectiveTerrainParams`, `BIOME_SYSTEM.md`), then the
-conditioning lines and zones. The density is the signed distance to that height:
+multiplier when the biome configuration enables it (`ComputeEffectiveTerrainParams`, `BIOME_SYSTEM.md`) and the erosion
+field's terms and the shape curve where it turns them on ("Relief per region" below; the one function is
+`SampleTerrainColumn`), then the conditioning lines and zones. The density is the signed distance to that height:
 
 ```cpp
 float FInfinitePlaneWorldMode::GetDensityAt(const FVector& WorldPos, int32 LODLevel, float NoiseValue) const
@@ -369,8 +374,11 @@ the surface does not move.
 
 - **Vertical window from the terrain** (D8): every chunk column streams its own surface slab (the world mode's
   `GetSurfaceRange` over the footprint ± 1.5 chunks, up to the water plane) at every distance, plus the viewer's layer
-  ± 2 in the columns near the viewer; all clipped to the terrain's height bounds plus one chunk. The viewer's altitude
-  never removes the ground, and a climbing viewer loads no air above the bounds.
+  ± 2 in the columns near the viewer; all clipped to the world's bounds (the terrain's height bounds, lowered by the
+  underground depth, below) plus one chunk. In the viewer's column and the eight about it, where a column has a gap
+  between the viewer's near layers and the bottom of its slab (the viewer under it), the Load window also takes the
+  layers of that gap; a viewer whose nine columns have no gap has the window it had before. The viewer's altitude never removes the ground, and a
+  climbing viewer loads no air above the bounds.
 - **Horizon** (load at the view distance, unload at 1.2x) is measured horizontally; **LOD distance** in 3D.
 - **The far field**: past the window the generated surface is drawn to `voxel.World.FarFieldDistance` (2,000,000 uu),
   a quadtree of patches per root tile of `voxel.World.FarFieldRootChunks` chunks on the chunk grid (0 = automatic), the
@@ -461,14 +469,16 @@ just past the edge. `voxel.World.FarOcean 0` hides it; `voxel.World.FarOceanStat
 
 - **Hard boundary at R + F.** The chunk manager builds invisible collision walls on the bounds (`FVoxelWorldBoundary`,
   `UVoxelChunkManager::RebuildWorldBoundary`): an inscribed polygon for a circle, its chords within 50 uu of the circle,
-  four walls for a rectangle; 5 m thick, from a chunk under the lowest terrain to 50,000 uu over the highest. They block
+  four walls for a rectangle; 5 m thick, from a chunk under the lowest terrain to 50,000 uu over the highest. The
+  walls read the surface's bound (`UVoxelChunkManager::GetBoundaryWallBounds`, `GetSurfaceMinZ`), so an underground
+  depth does not lower them, and a cave under them can run out of the island (G399). They block
   pawns, NPCs and physics bodies, and let sight, interaction and camera traces through. `bWorldBoundary` builds them;
   `voxel.World.Boundary 0` turns their collision off at runtime. Unbounded worlds and planets have none.
 - **Soft push-back before it** (VoxelCharacterPlugin). Within `UVCMovementComponent::WorldEdgePushBackDistance`
   (4,000 uu) of the edge a current caps the pawn's outward speed, down to drifting back at `WorldEdgePushBackSpeed`
   (250 uu/s) at the edge; the HUD says why. Debug flight is exempt.
 - **Recovery (every world mode).** A player that falls out of the world (KillZ, or `AVCCharacterBase::OutOfWorldDepth`,
-  20,000 uu, under the world's lowest terrain) goes back to the last ground it stood on and dies there through the
+  20,000 uu, under the world's bound, `GetWorldBounds().MinZ`: under its floor where it has an underground depth) goes back to the last ground it stood on and dies there through the
   combat pipeline, so the usual respawn follows. A terrain wait that times out with nothing under the pawn moves it to
   the respawn point.
 
@@ -743,14 +753,176 @@ also generates hydrology has a river on every valley's floor (`WATER_SYSTEM.md`,
   block tops follow the carved height, so a floor is a level of blocks and a side steps a block a column as any ground
   does. A valley river's bed steps a block a column at most (`WATER_SYSTEM.md`, "Valley rivers").
 - **The survey.** `voxel.World.Valleys.Survey` builds a window's tiles (a planet's every tile) and logs the nodes,
-  sinks, breaches, valley links and length and the longest valley (`Documentation/EDITOR_CONSOLE_GUIDE.md`).
+  sinks, breaches, valley links and length and the longest valley (`Documentation/EDITOR_CONSOLE_GUIDE.md`); on a world
+  with ravines a second line (below).
+
+## Ravines
+
+A valley configuration whose `bEnableRavines` is on cuts ravines into the ground the valleys leave: narrow cuts with
+steep walls and a flat floor a player walks into and out of, down the network's links (`Documentation/TERRAIN_VARIETY_PLAN.md`
+at the project root, section 6.5, its T4b; D226, D237). They are off by default; a world with no valley configuration,
+or with ravines off, generates the voxels it did, and a planet ignores them (below). The readers of the height act at a
+ravine since the plan's T4c (section 6.5.1; D238 to D240): a brook follows its floor, no generated POI stands on one and
+its walls show the ground's layers (below).
+
+- **The settings** (`FVoxelValleySettings`, category Ravines; D237's set B as the defaults): `RavineDensity` (0.15, the
+  share of eligible nodes that seed a ravine), `RavineDepthMin` and `RavineDepthMax` (20 to 40 m), `RavineFloorHalfWidthMin`
+  and `RavineFloorHalfWidthMax` (4 to 8 m), `RavineWallWidth` (5 m, the floor's edge to the rim), `RavineMaxLinks` (4),
+  `RavineRunMin` and `RavineRunMax` (0.5 to 1.5 cells), `RavineMinCut` (3 m), `RavineWander` (20 m) and
+  `RavineWanderLength` (150 m). `FVoxelValleyNetwork::Sanitize` holds each in its range: the wall width to 50 uu up to a
+  quarter cell less 100 uu, the floor half width and the wall together to a quarter cell, the wander to a quarter cell,
+  the wander's period to at least a sixth of a cell, the run's two ends to 0.25 up to `RavineMaxLinks` (the longest no
+  shorter than the shortest), a range given upside down to one value. A ravine takes its depth, floor half width and run
+  between each pair by a hash of its seed's cell.
+- **The layer.** Ravines are a second layer of the network, in tiles of their own on the valleys' tiling (`FVoxelRavineTile`,
+  `GetRavineTile`): a ravine tile holds the ravines seeded in its cells (`FVoxelRavine`) and their pieces, built on first
+  use by any thread and kept. A ravine reads the valley layer only through its nodes (`GetNode`) and its carve
+  (`GatherSegments`), never through a point query's reach or another ravine tile, so it is a pure function of the seed,
+  the settings and the natural ground, the same from any tile size and any order of asking. The valley tiles do not know
+  the ravines: `BuildTile`, the margin, the valley rivers and `FindFloorAt` see valleys only. `GatherRavineSegments`
+  collects the pieces that reach a box from the ravine tiles within `GetRavineReachCells` (`RavineMaxLinks` + 1 cells).
+  On a world without ravines `GetRavineTile` answers one empty tile, made once and shared by every coordinate (until
+  T4c it made a new one at every call).
+  On `VoxelDemo`'s world with set B a ravine tile of 8 cells costs about 0.1 ms on one thread, its valley tiles built.
+- **The rule** (`BuildRavinePath`, `VoxelRavines.cpp`), with `L` the lattice's cell:
+  - *Seeds.* A node that is land, has a link, is not a valley and whose link is not a breach step is eligible; it seeds
+    a ravine where a hash of its cell and the seed is under `RavineDensity`.
+  - *The path.* From the seed down the links, at most `RavineMaxLinks`, to the first sea node or valley node, else the
+    node the links run out at. A path that reaches a node with no link or with a breach link is dropped: the ground there
+    is a hollow whose way out climbs.
+  - *The line.* Straight from the seed to the first link's middle, a quadratic Bezier about each node between (from the
+    middle of the link in to the middle of the link out), straight to the last node; sampled every `L / 24` of arc, the
+    last regular sample left out within a quarter step of the last node. Each sample moves sideways by `RavineWander`
+    times a 1D value noise of period `RavineWanderLength`, faded in from the seed and out to the last node over a period,
+    so the line starts at the seed and ends at the last node. A sample within `L / 192` of the last one kept is left
+    out, the seed's and the last node's always kept.
+  - *The ground* at each sample is the natural height with the valleys' carve; the samples stop at the first one on a
+    valley's floor (a valley weight of 0.5 or more), so a ravine never crosses a valley's floor.
+  - *The floor* is the ground less the depth, eased in over half a cell, up to the run (`Run x L`) and not lowered past
+    it, the least so far; held at no less than the path's lowest ground and, on a world with a sea, the sea's level plus
+    `MinFloorHeight`. It never rises.
+  - *The end* is the first sample after the seed from which no sample, down to the path's lowest ground, stands over its
+    floor: a ravine cuts through every rise over its floor on the way to that lowest ground and ends where the ground
+    stays under it, so it holds no water. Its kind (`EVoxelRavineEnd`): shore where the sea's hold set the floor there,
+    valley where the samples stopped on a valley's floor or at a valley node and the end is the last sample, daylight
+    otherwise. A ravine whose end lies within `L / 2` of its seed (short), or whose greatest cut is under `RavineMinCut`
+    (shallow), is dropped.
+  - *The pieces.* One `FVoxelValleySegment` per pair of samples up to the end: the floor at each end, the ravine's one
+    floor half width, an outer half width of the floor's plus `RavineWallWidth`, no river, a taper from 0 at the seed over
+    twice the outer half width, and the direction of the piece before it in its ravine (`RavinePreviousX`, `RavinePreviousY`,
+    in 32767ths, in the tail the struct's alignment leaves; `SetRavinePrevious`). A `static_assert` beside the struct
+    holds its size at 104 bytes, so a valley's segment costs no more for it.
+- **In the height.** One formula, in float, at the four places the valleys' carve is evaluated (the point query
+  `ApplyToHeight`, a chunk's segment list `FVoxelChunkValleySegments::Apply`, a chunk's columns
+  `FVoxelChunkValleyColumns::Apply`, the density shader's `GpuApplyRavines` in `Ravines.ush`):
+  1. where the valleys' sea rule leaves the natural height as it is (a sea, and ground under its level), nothing more;
+  2. `Carved`, the valleys' height (`VoxelValleyCarve::Finish` over the valley rows), as before;
+  3. for each ravine row its weight and floor (`VoxelValleyCarve::RavineSegmentAt`), and `RavineCut = min(RavineCut,
+     Weight x min(Floor - Carved, 0))` from 0 (`FoldRavine`);
+  4. the height is `Carved + RavineCut`; with no ravine row it is `Carved`.
+  Then the conditioning lines and the zones, as before. A ravine only ever lowers the ground, and where two overlap the
+  deepest cut wins. `RavineSegmentAt` is the valleys' step in XY (a capsule about the piece, the floor and the taper
+  interpolated along it, a smoothstep across the wall) with one rule of its own: before its start a piece counts only
+  where the point also lies past the previous piece's end along that piece's direction, the wedge a bend's outer side
+  leaves; elsewhere the piece before holds the point. A ravine's first piece keeps its whole cap. Without the rule each
+  piece's start cap carried its start floor back over the previous piece's sloping floor and cut a crescent ledge at
+  every joint of a steep floor (up to 132.6 uu on the T4b candidate; 10.3 uu per 25 uu of arc, the floor's own slope,
+  after). What the rule leaves: on a bend's inner side, off the centre line, the floor steps along the ray from a joint
+  by about the slope times the offset times the bend's angle (16.2 uu at half the floor half width in the test; up to
+  22.7 uu per 25 uu at the floor's edge against 10 on the centre line on the candidate). The ravine rows carry the
+  predecessor's direction in the two z slots a heightmap world's rows leave at 0 (`AppendRavineRows`), so a ravine row
+  never goes to `SegmentAt`. `ApplyValleysToHeight` is the point query without the ravines: what the ravines are cut
+  into.
+- **The point query** keeps each bucket's ravine rows in the bucket's own frame (its corner), not the tile's: across a
+  steep wall the tile's frame in float would move the cut by about a tenth of a uu from the chunk's. A chunk's list on a
+  heightmap world computes no bounds for its pieces (`FVoxelChunkValleySegments::Bounds` is set on a planet alone, whose
+  voxels test it; until T4c a list holding ravine pieces computed them for no reader).
+- **The slab.** A column's surface range (`AddValleyFloorsToRange`, `GetFloorRange`) widens by the ravine pieces'
+  floors as by the valleys', or the chunks that hold a ravine's slot under the valleys' floors would be left out as solid.
+- **The relief's weight.** The carve weight that keeps the 3D relief off a floor (`GetCarveWeightAt`,
+  `FVoxelChunkValleyColumns::GetGreatestWeight`) is the greatest of the valleys' and the ravines' weights: a ravine's floor
+  is kept plain, its walls take the relief.
+- **On the GPU** the cut is a variant of the density shader of its own, chosen per world (`GPU_PIPELINE.md`), so a world
+  without ravines compiles none of its code and, since T4c, makes and uploads no ravine buffer for a chunk.
+- **Saves.** A world with ravines on gains the term `Ravines=<version>:<hash of DescribeRavines>`
+  (`GetRavineFingerprintTerm`) after the valleys' term; the valleys' term, its format and
+  `FVoxelValleyNetwork::Version` do not move, so a world with ravines off keeps its fingerprint, and `GenerationVersion`
+  does not move. `RavineVersion` is 2 since the terrain variety plan's T4c (1 at T4b): the same ravine settings make
+  other brooks, POIs and wall materials (below), so a ravine world's saves made before it no longer match its fingerprint; the hydrology's
+  own term does not move. It is 3 since the plan's T6c (G390): a brook that comes down a wall reads its banks there over
+  its water's width, and the vertex at the rim reads the ravine (`WATER_SYSTEM.md`, "Brooks at a ravine"), so its
+  surface and bed on the wall lie lower; a chain or a system those rules do not make falls back to the walls
+  mended alone, then to version 2's rules.
+- **On a planet** `HasRavines` is false: no ravine tile, row or fingerprint term, and the settings check warns that
+  the planet ignores them (`UVoxelWorldConfiguration::CollectSettingsWarnings`). **On a block world** the ravines are the
+  smooth world's, as the valleys are (generation does not know the meshing mode), and so is the wall's material (below):
+  in the T4c candidate's block copy a wall seen near shows grass, soil and stone blocks. A block world's brooks do not follow a ravine (`WATER_SYSTEM.md`, "Brooks at a ravine").
+- **The survey.** On a world with ravines `voxel.World.Valleys.Survey` logs a second line and writes a `ravines` object:
+  the seeds and the drops by kind, the kept ravines (over the window's tiles, and those seeded in the window) by end,
+  length and greatest cut, the share cutting 20 m or more and reaching 90 % of their depth, and the rule's checks (a
+  floor that rises, an end whose ground stands over its floor, a ravine that another tile size builds otherwise, the
+  water a ravine adds where there was none by `MeasureRavineNewFlood`'s two depression fills), a ravine tile's time and
+  the most ravine rows an LOD 0 chunk holds along the lines; with `lines` each kept ravine's vertices.
+- **The reads** (the terrain variety plan's T4c, section 6.5.1). Three reads of the ravine layer, from any thread, each
+  answering nothing on a world without ravines (a planet among them):
+  - `FindRavineAt`: the ravine a point lies on, among those of the ravine tiles within `GetRavineReachCells` whose
+    centre line passes within their outer half width of it (`FVoxelRavineAt`: the seed, the arc along the line from
+    the seed, the offset from the line, the floor's height there, the ravine's length, its two half widths and its
+    end's kind, and `EVoxelRavinePlace`: on the floor within the floor's half width, else on the wall). Two ravines can
+    lie over one place, each built from its own seed: the read answers the one whose floor is lowest at the point, the
+    one that sets the ground there, and of two equal the one whose seed's cell comes first (Y, then X).
+  - `GetRavineLine`: a ravine's centre line from an arc to its end, a vertex every given spacing along the pieces' XY
+    length and one at the end, each with the floor there, interpolated along its piece as the height's formula does.
+  - `MeetsRavine`: whether a disc meets a ravine, that is whether any ravine's centre line passes within the radius
+    plus that ravine's outer half width of the disc's centre.
+  Hydrology reads the first two (`WATER_SYSTEM.md`, "Brooks at a ravine"), the POI layer the third
+  (`Plugins/VoxelWorldPOI/Documentation/POI_SYSTEM.md`, "Placement").
+- **The wall's material** (D240). On a column a ravine cuts, the depth the biome's layers (and without biomes the
+  world mode's material) are chosen by is the material depth plus, in uu over the voxel size,
+  share x clamp(Carved - Final, 0, -RavineCut): `Carved` the height with the valleys before the ravines,
+  `RavineCut` the ravines' cut (0 or less), `Final` the column's height after the ravines, the lines and the zones, and
+  the share (`VoxelValleyCarve::RavineWallShare`) one taken from the weight of the piece whose cut is the
+  deepest: 1 up to a weight of 0.75 (the wall), 0 at a weight of 1 (the floor), a smoothstep between (the wall's foot)
+  (`VoxelValleyCarve::RavineMaterialShift`). So a wall's voxels read the depth under the ground it was cut from: the
+  surface and subsurface materials in the first voxels under the rim, the deep material under them, in level bands
+  along the wall whatever its flare; the floor reads its material depth as before. Only the part of the cut still open
+  counts: a column a zone fills back to the ground reads the surface material on top, and a bed or a road that cuts
+  further adds nothing past the ravine's own cut. The cave depth, the ores' depth and the height material rules read
+  the material depth, as before. It is evaluated
+  - in the CPU generator, per column (`FVoxelColumnHeights::RavineMaterialShift`, from
+    `FVoxelChunkValleyColumns::ApplyKeepingRavine`, whose fold keeps the deepest piece's weight beside the cut:
+    `VoxelValleyCarve::FoldRavine`'s five-argument form, the same cut to the bit);
+  - in the density shader's variant with ravines (`GPU_PIPELINE.md`, "Ravines"), the variants without untouched;
+  - at a point (`FVoxelValleyNetwork::GetRavineMaterialShiftAt`) for the readers of a surface's material:
+    `FVoxelSurfaceQuery`'s `QuerySurfaceConditionsAt`, `QuerySurfaceMaterialMixAt`, `QueryMapSurfaceMaterial` and
+    `SampleSurface`, and the readers that take their own depth, the far field (`FVoxelFarFieldSurface::Ravines`) and the
+    tree injector, through `FVoxelSurfaceQuery::GetRavineNetwork` and `GetRavineLayerShiftVoxels`.
+  Before these point readers evaluate the natural height and the valleys' carve, they ask whether a ravine piece
+  reaches the point (`FVoxelValleyNetwork::RavineReachesAt`: a piece of the point's bucket with a weight over 0 there,
+  as the fold reads it; false without ravines and on a planet), and take 0 where none does (under the sea the check takes the tile's reach, built on first use, where the readers took
+  none before, with the same values): the same bits as the full
+  evaluation (`Generation.Ravines.ReaderCheck`, `Generation.Ravines.ReaderCheckReaders`). The console variable
+  `voxel.World.Valleys.RavineReaderCheck` (1; read when a world's valley network is made) at 0 evaluates both at every
+  point, for an A/B (G380).
+  No ravine has a material or a setting of its own, and the drawn slope rock still applies to whatever material a face
+  has. On the plan's T4 candidate, at the bend where T4b drew both walls soil-brown like the floor, the walls read grey
+  rock from a little over their foot up, the same on the GPU and the CPU; the map draws the ravine greyer; far, in a
+  blurred frame, the wall is dark grey as near (the plan's section 9). Its cost in the readers, with the check, on the
+  plan's `T4_B` against the same world without ravines: a map tile +8.9 % on a worker (5.865 ms against 5.385; 7.815
+  without the check) and a far field patch build +8.3 % (1.630 ms against 1.505; 1.745 without), within the plan's
+  nearest line of 15 %; the CPU and GPU density generators take their own column's shift, not the point readers'. The rest is in
+  the findings register (G380).
+- **Roads and trees.** Nothing of theirs changed: the road router reads the carved ground and goes round a ravine, or
+  dips through a part shallow enough for a trail's step, and is kept off a ravine brook's footprint as off any river
+  reach; trees stand on a floor's surface material, and a brook's clear width takes them off its banks there as
+  anywhere.
 
 ## Terrain shape
 
 A world configuration that names a `UVoxelTerrainShapeConfiguration` (`UVoxelWorldConfiguration::TerrainShapeConfiguration`;
 `Documentation/TERRAIN_VARIETY_PLAN.md` at the project root, D220-D222) opts in to its settings
 (`FVoxelTerrainShapeSettings`); a world that names none, or names one with every setting off, generates what it did.
-Since the plan's T1 it holds one setting, the steep face's density.
+It holds two settings: the steep face's density (the plan's T1) and the 3D relief (T2a, below).
 
 - **The setting.** `bSlopeCorrectedDensity`. It is read on the plane and the island when the meshing is not cubic
   (`FVoxelTerrainShape::UsesSlopeCorrectedDensity`, D220): `FVoxelWorldModeFactory::Create` sets it on the mode
@@ -789,6 +961,366 @@ Since the plan's T1 it holds one setting, the steep face's density.
   lands on the surface (`Meshing.SteepFace.MarchingCubes`, `.DualContouring`; `MARCHING_CUBES_MESHING.md`,
   `DUAL_CONTOURING.md`).
 
+### The 3D relief
+
+`FVoxelTerrainShapeSettings::Relief3D` (`FVoxelRelief3DSettings`; the plan's T2a, section 6.2, D230-D232) adds a bounded
+3D noise term to the terrain's signed distance in a band around the height, so the ground overhangs, bulges and
+hollows. It is on when `bEnabled` and `Amplitude` is over 0, on the plane and the island when the meshing is not cubic
+(`FVoxelRelief3D::UsesRelief3D`, D220); a planet or a block world that names it generates as before. A world with the
+relief has the steep face's density too (`FVoxelTerrainShape::UsesSlopeCorrectedDensity` is true for it), and every
+voxel outside the relief's band, and every voxel of a column whose amplitude is 0, is what that density alone gives
+(the one exception is the caves, below). `FVoxelRelief3D::MakeParams` resolves the settings for one world
+(`FVoxelRelief3DParams`); `FVoxelWorldModeFactory::Create` sets them on the mode (`IVoxelWorldMode::GetRelief3D`) and
+`FillGenerationRequest` on each request (`FVoxelNoiseGenerationRequest::Relief3D`). `Scripts/setup_demo_world.py`
+writes them from a control file's `terrain_shape.relief3d`.
+
+- **The settings**, with their defaults. `Amplitude` 1800 uu, the most the relief moves the ground; `Wavelength` 3300
+  uu, the noise's first octave, with `Octaves` 3 (a lacunarity of 2 and a persistence of 0.5); `VerticalScale` 1, the
+  factor on Z before the noise reads it; `Bias` 0 (over 0 adds rock above the height, under 0 carves; clamped to -1..1);
+  `AboveHeightPull` 1.5 (clamped to 1..4); `SeedOffset` 7919, added to the world's noise seed (the mask's seed is one
+  more). The region mask, on: `bRegionMask`, `MaskWavelength` 60000 uu, `MaskThreshold` 0.55, `MaskFade` 0.1. The slope
+  weight, on: `bSlopeWeight`, `SlopeWeightStart` 0.5, `SlopeWeightFull` 1.5, `MinSlopeWeight` 0.5. `WaterMargin` 800
+  uu. `bSuppressUnderSea`, off. `FarFieldRockShare` 0, the far field's rock (D224; "What reads the relief", below).
+  The reach, Amplitude x (1 + |Bias|), is at most 64 voxels (`VOXELGEN_RELIEF_MAX_REACH_VOXELS`): a larger amplitude is cut to it, and `FVoxelWorldModeFactory::Create` logs a
+  warning once. The default is the region mask with the slope weight, its floor at 0.5 (D231, 2026-12-10): with the
+  mask alone gentle ground in an outcrop region takes the whole amplitude and leaves about 25 pieces of rock a square
+  kilometre hanging in the air. The floor, `MinSlopeWeight`, is the share of the amplitude gentle ground keeps, and it
+  trades the relief on meadows against floating rock (the survey's counts, below). An asset saved before the change
+  that left the slope weight at the old defaults (off, 0.25) holds no value for them and loads with the new ones.
+- **The field.** With H the column's height and Z the voxel's: Vertical = H - Z, multiplied by `AboveHeightPull` where
+  it is under 0 (over the height); Field = Vertical + Amplitude x (Noise + Bias) (`FVoxelRelief3D::Field`). The noise
+  (`FVoxelRelief3D::Noise`) is a simplex fBm on (x, y, z x `VerticalScale`), clamped to [-1, 1]. The field is
+  positive inside the ground, and its zero is the relief's surface. The pull makes a voxel over the height need
+  stronger noise to be solid than a voxel under it needs to be air, which holds floating rock down (with a pull of 1
+  the survey counted 2.7 to 6.3 times the floating pieces). A voxel takes the field only in its column's band
+  (`FVoxelRelief3D::InBand`): the amplitude over 0, H - Z at most the reach and (Z - H) x `AboveHeightPull` at most the
+  reach, the reach being Amplitude x (1 + |Bias|) of that column (`FVoxelRelief3D::Reach`). A chunk whose Z range no
+  column's band reaches samples no noise.
+- **The amplitude per column** (`FVoxelColumnHeights::ReliefAmplitudes`) is the product of the setting's amplitude, the
+  region mask, the slope weight, the sea term and the keep weight:
+  - the region mask (`FVoxelRelief3D::RegionMask`): M = 0.5 + 0.5 x a two-octave 2D fBm at the column, through
+    smoothstep(threshold - fade, threshold + fade, M), so a world has outcrop regions and plain ground; 1 with the mask
+    off. At the defaults the relief dies away over a few hundred metres at a region's edge; at the one edge looked at in
+    a world (`T2_Relief18Masked`) it showed no line or step;
+  - the slope weight (`FVoxelRelief3D::SlopeWeight`): from `MinSlopeWeight` on gentle ground to 1, a smoothstep of the
+    height's slope (its gradient's length) from `SlopeWeightStart` to `SlopeWeightFull`: crags on cliffs, less on
+    meadows (half the amplitude at the defaults); 1 with it off;
+  - the sea term (`FVoxelRelief3D::SeaKeep`): with `bSuppressUnderSea` and a water level, (H - the level) over
+    `WaterMargin`, clamped to 0..1; else 1;
+  - the keep weight: what stands on the height keeps the relief away from it, so a road, a pad, a river or a lake is
+    not buried, blocked or left hanging. It is the product of 1 - the profile of each conditioning zone (a POI's pad),
+    1 - the conditioning lines' largest profile (a road, a trail, a hand-placed line), 1 - smoothstep(0.5, 1, the
+    valleys' largest carve weight) (a valley's floor and its river), and smoothstep(0, `WaterMargin`, the distance to
+    the nearest water body's footprint) (a lake, a pond, a river reach; `FVoxelWaterLevels::GetDistanceToBodies`,
+    `WATER_SYSTEM.md`) (`FVoxelRelief3D::KeepFromTerms`). Each kind fades over what it already has: a zone and a line
+    over their own falloff, a valley over its carve weight, water over `WaterMargin`. A chunk's table is built once
+    (`FVoxelChunkReliefColumns`, from the request's zones, the chunk's line segments and valley columns and the
+    request's water bodies); `FVoxelRelief3D::KeepAt` gives the same weight at a point. On a relief world a chunk's
+    request gathers the water bodies over its box grown by `WaterMargin`, so a chunk near a body carries it though its
+    own water is one level. A reader of the chunk's voxels must weigh a column with the same bodies: the water it hands
+    `KeepAt`, `AmplitudeBoundAt` and `FVoxelSurfaceQuery::GenerateVoxelAt` is gathered over its points' box grown by
+    `WaterMargin` (`FVoxelRelief3D::GrowWaterGatherBox`, which the request's gather uses too). Scatter's is
+    `UVoxelChunkManager::GatherWaterLevelsForChunkReader`: the chunk's box grown by two voxels (the points on and past
+    its faces) and, on a relief world, by the margin (`Streaming.Relief3D.ReaderWaterNearLake`: a lake 300 uu past a
+    chunk's face, the reader's amplitude bound and voxels the chunk's and its neighbour's).
+
+  `FVoxelRelief3D::AmplitudeBoundAt` is the product without the slope weight and the sea term, the most a column's
+  amplitude can be, for the readers that need a column's reach at a point (scatter).
+- **The density.** In the band, within the density's reach of the relief's surface (|Field| under
+  `VOXELGEN_DENSITY_REACH_VOXELS`, 8.07 voxels), the density is the field over the length of its gradient
+  (`FVoxelRelief3D::GradientDivisor`, clamped to 0.25 .. sqrt(65)), so it ramps across the relief's surface whatever its
+  slope, as the steep face's density does across a steep face. The gradient (`FVoxelRelief3D::FieldGradient`), with P
+  the pull over the height and 1 under it, is (P x Hx + A x Nx, P x Hy + A x Ny, -P + A x Nz): the height's gradient from
+  the column (`FVoxelColumnHeights::HeightGradients`), the noise's by central differences of the voxel's six
+  neighbours, the amplitude's own gradient left out; over the height the pull scales the height's horizontal terms as
+  it scales the vertical one. Beyond the density's reach the density is the field alone, saturated either way. The CPU
+  generator samples each noise position of a chunk once (the chunk and a voxel beyond each face); the shader samples a
+  voxel's noise once, and its six neighbours' only within the reach.
+- **Materials.** In the band the depth a material reads is the depth under the relief's surface, not under the height
+  (`FVoxelRelief3D::MaterialDepthVoxels`): within the density's reach, the field over its gradient's length and the
+  voxel size where the surface faces up, and at least 64 voxels (`VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS`) where it faces
+  down; beyond the reach, the field over the voxel size. So a knoll's top takes the surface material, ground the relief
+  carved exposes no deep one, and an overhang's underside takes the deep material. The biomes' materials, the height
+  rules, the legacy path and the ores read it: ore can show on an overhang's underside, as on a cave wall. The
+  underwater material test and the caves' seal under a sea keep the height's test against the level.
+- **Caves.** In a column whose amplitude is over 0, every voxel's cave depth, in the band and under it, is the depth
+  under the height less Amplitude x (1 - Bias), in voxels (`FVoxelRelief3D::CaveDepthVoxels`): the depth under the
+  lowest ground the relief can make there. Under the height the field is never less than the vertical distance less
+  Amplitude x (1 - Bias), so a cave stays its layer's minimum depth under the relief's surface and none opens into the
+  relief's hollows; it takes no noise sample and is continuous across columns as the amplitude fades. Where the
+  amplitude is 0 nothing changes. This departs from the design's wording, the lesser of the depth under the height and
+  the field, which let a cave lie one or two voxels under a hollow at the band's edge (579 carved voxels in the test
+  that found it); under D232 (a) it stands as built, put to the user with the default on 2026-12-10 and not
+  objected to, the user's word asked again before the terrain variety line lands. Its size: a cave starts Amplitude x
+  (1 - Bias) deeper under a relief column, the column's amplitude at a bias of 0 (at most 18 m at the defaults, about
+  6 m on average over the columns with relief, 607 uu, against 11.4 m with the region mask alone) and up to two
+  amplitudes at a bias of -1; a layer with a
+  `MaxDepth` keeps its thickness, its whole range moved down by the same distance. In the timing
+  test's near-surface chunks with the region mask off the caves' work fell from about 6.1 ms a chunk to 0.7 ms, so
+  relief ground has far fewer caves near the surface.
+- **The single-voxel reader and the window.** `FVoxelSurfaceQuery::GenerateVoxelAt` gives a chunk's voxel on a relief
+  world (the field, its gradient and the two depths; `Generation.Relief3D.VoxelAtMatchesChunk`), and scatter reads it
+  past a chunk's faces. `IVoxelWorldMode::GetReliefReach` gives the reach under the height and over it (the reach over
+  `AboveHeightPull`); `GetSurfaceRange` and the plane's and the island's `GetWorldBounds` widen by it, and so does the
+  edit-merged rung's window about the height, so the LOD slab and the map's and the far field's altitude ranges hold
+  the relief's ground.
+- **The CPU and the GPU** run the same arithmetic in the same order (`Relief3D.ush`, `GPU_PIPELINE.md`;
+  `Generation.GPUvsCPURelief3DParity`).
+- **Saves.** Every member of the settings but `FarFieldRockShare` (the far field's look, no voxel) is part of the
+  terrain shape's line (`FVoxelRelief3DSettings::DescribeGeneration`), so the fingerprint's `TerrainShape` term changes with any of them and a save made with other settings is refused; an
+  asset with the relief ticked and an amplitude of 0 is the plain world. `GenerationVersion` does not move.
+- **Scatter** reads the voxels; nothing grows under a roof the relief made (`SCATTER_SYSTEM.md`, "The 3D relief").
+- **What reads the relief** (the plan's T2b, D223 (a) and D233, 2026-12-11). The natural surface stays the height; the
+  generated rung answers with the relief, reader by reader, as it answers with the block top on a block world. Two
+  primitives sit beside the height:
+  - **The relief's top**, `FVoxelSurfaceQuery::GetReliefTop` (a `FVoxelReliefTop`: the top's Z, the height, the
+    column's amplitude and a normal): a walk down the voxel grid's own Zs (the world origin's Z plus a whole number of
+    voxels) from the column's reach above the height, then a bisection inside the cell where the voxels cross from air
+    to solid, so the top lies where a chunk's mesh has its ground; ground thinner than a voxel that the grid misses is
+    not ground. It is the highest crossing on the column, a floating rock's top included (as scatter's column scan takes
+    the topmost crossing), and under an overhang it is the roof's top, not the floor; a caller that needs the floor
+    reads the voxels. Where the column's amplitude is 0 (a pad, a road, a water body, a valley's floor, outside the
+    mask) it is the height bit for bit. Its normal is the field's gradient at the top where the amplitude is over 0, the
+    height's gradient elsewhere. A column's amplitude is computed one way everywhere,
+    `FVoxelSurfaceQuery::GetReliefColumnAmplitude` (the bound times the sea term times the slope weight from four
+    columns a voxel away, as `GenerateVoxelAt` computes it), and the water a reader passes holds every body within
+    `WaterMargin` of the point (`FVoxelRelief3D::GrowWaterGatherBox`). It costs about 3.3 us a column against 0.26 us
+    for the height (`[ReliefTopTiming]` in `Generation.Relief3D.Timing`, 10,000 columns of the default world, 59 % of
+    them with the relief). Tests `Generation.Relief3D.Top.*`: the topmost crossing of generated chunks within half a
+    voxel on 99.5 % of the columns and within one on all, roofed columns among them, far from the origin and at voxel
+    sizes 75 and 100.
+  - **The field at a point**, `UVoxelChunkManager::IsUnderGeneratedGround`: whether the voxel generation makes at a
+    point is solid (`GenerateVoxelAt`, the caves included, no edits, no voxel trees, no biome hint: G372).
+
+  On the chunk manager (game thread): `GetGeneratedSurfacePoint` is the relief's top where `HasGeneratedRelief` is
+  true (a plane or an island with smooth meshing whose world mode has the relief) and the height elsewhere, bit for
+  bit as before; `GetGeneratedHeightPoint` is always the height, for the readers that stay on it;
+  `GetGeneratedReliefTop` gives the top with its amplitude and normal, gathering the conditioning over the column and
+  its neighbours a voxel away and the water within the margin. `QuerySurfacePoint`'s generated rung samples at the top
+  (`SampleSurfacePoint` with the grid's origin Z), its normal, slope and material read there; the natural rung stays
+  at the height. The development switch `voxel.Relief.ReadersOnHeight 1` (not in Shipping) makes `HasGeneratedRelief`
+  false, so every reader answers with the height: the before of an alternated measurement in one editor. Every reader
+  asks `HasGeneratedRelief`, never the switch.
+
+  | Reader | Gets | Why |
+  |---|---|---|
+  | The spawn search (`FVCTerrainQueryHelper::FindSpawnablePosition`), the bench's and the `vox.*` commands' ground, a dungeon entrance's shaft | The relief's top, through `GetGeneratedSurfacePoint` | They stand something on the ground; a dungeon's entrance is on its pad, where the two agree |
+  | The navigation grid beyond the loaded chunks (`UVoxelSurfaceNavigationSubsystem::HeightForCell`, `ProjectToSurface`) | The relief's top | A path over unloaded ground meets the ground the voxels will have; measured within 1 % (`SURFACE_NAVIGATION.md`) |
+  | The PCG surface sampler beyond the loaded chunks | The height | Its bulk cost: a sample at the top is 4.39 us against 1.76 us, 2.49 times, on the game thread (`PCG_BIOME_DECORATION_SETUP.md`); its points there stand at the height on a relief world, G375 |
+  | `GetSurfaceOrSeaLevel` | The relief's top against the water's level (D233, 5) | Its callers use the answer as a level: a pool the relief carved under the sea answers with the sea |
+  | The arrow in a chunk with no cooked collision | The field at a point | An overhang has air under its roof and a cliff's face stands over the height (`CHARACTER_SYSTEM.md` in VoxelCharacterPlugin) |
+  | The normal and the slope of a surface sample (`SampleSurface`) | The field's gradient at the top (D233, 4) | The ground's own slope |
+  | Scatter's slope and face tests | The voxels (D233, 6) | They read the density; a few relief faces read gentler than they are (G373) |
+  | The descent prefetch's ground under the camera (`GetDescentPrefetchGround`) | The height raised by the relief's reach above (D233, 1) | No walk per frame; the window stops over the highest ground the relief can make |
+  | The viewer's altitude over the ground that sets the far field's hand-over | The height (D233, 2) | The user's decision with the five others; the hand-over itself reads as a change of detail (D224's evidence) |
+  | `GetSurfacePointAt` | The natural rung, the height (D233, 3) | It is the natural surface; a caller that stands something on the ground calls `GetGeneratedSurfacePoint` |
+  | The tree injector | The height | Voxel trees exist only on block worlds and the relief only off them, so they never share a world (`Streaming.Relief3D.Readers.TreesAndReliefExclusive` fails if that changes) |
+  | POI siting and the POI search, roads, the hand-placed line and water body, hydrology, the valley network, the climate and the biome blend, the map's tiles, the water tiles' audit | The height | Their conditioning or footprint suppresses the relief where they stand; a POI with no pad emits a zone of strength 0 that does (`POI_SYSTEM.md` in VoxelWorldPOI) |
+  | The editor's cave view (`FVoxelCaveQuery::SampleCaveDensityAt`) | The column's amplitude | It reads the cave depth the generator reads (G368, fixed; it takes no conditioning and no lakes, so beside a pad or a lake it can show deeper caves than the generator) |
+  | The far field's terrain patches | The height shifted to the relief's mean surface, and a share of rock where a world sets one | D224, below |
+
+  The far field (D224 (a), decided by the user on 2026-12-11). A terrain patch's altitude is the relief's mean
+  surface, the field's zero with the noise at its mean (`FVoxelRelief3D::MeanSurfaceZ`: the height plus the column's
+  amplitude times the bias, divided by the pull for a positive bias; the height itself at a bias of 0), and where the
+  column's amplitude is over 0 its material mix takes a share of rock, `FarFieldRockShare` x min(amplitude /
+  `Amplitude`, 1), the rock being the material generation writes on the relief's underside there; the rock takes the
+  mix's second place only when that place is empty or holds less (`LOD_SYSTEM.md`, "The Far Field"). The share's
+  default is 0 (a world that wants the rock sets it): at 0.5 the rock moved about a fifth of the land by about 4 levels
+  of 255 for a patch build 43 % slower. With the share and the bias both 0, the defaults, the far field computes no
+  column amplitude and builds bit for bit as before (`Streaming.Relief3D.FarField.OffIsFree`).
+
+  `vox.World` prints the relief's top, the height and the column's amplitude on a relief world. The costs on the
+  default world against the readers on the height, alternated in one editor: the chord bench 0.95, 0.92 and 0.92 of
+  the base (P50, P95, P99); the worst spawn search: the first measure, on the spawn search's first T2b build, 2.22
+  times at the sea start, over the budget of twice, accepted; the final code 1.76 times (37 us more); the respawn
+  search 0.99 to 1.03 (G376 for a world with roads); the start
+  to the pawn standing +28 ms (1 %, inside one arm's 44 ms spread); the navigation grid's cold routes within 1 % at the
+  medians; CPU generation a chunk +0.5 %. A world without the relief, a planet and a block world answer every reader
+  as before (`Streaming.Relief3D.Readers.OffIsFree`), and its voxels, meshes, map and scatter are unchanged; a relief
+  world's voxels change only under a POI with no pad. Every call site of the ladder and what it got:
+  `Documentation/TerrainVariety/T2_LADDER_READERS.md` at the project root.
+- **The survey.** `voxel.World.Relief.Survey` counts the rock that floats: on a lattice of sites over a window it
+  generates each site's chunks on the CPU with the world's own requests and counts the solid pieces joined to nothing,
+  in the open by size and in caves (`Documentation/EDITOR_CONSOLE_GUIDE.md`). On the candidate worlds of the plan's T2a,
+  per square kilometre in the open (under 8 voxels, 8 to 64, over 64): the relief everywhere at 18 m 42.6, 37.7, 8.1;
+  with the region mask 13.0, 11.4, 1.1; with the mask and the slope weight at a floor of 0.25 0, 0.3, 0; at 0.5 (the
+  default) 0.8, 0.5, 0; at 0.75 3.8, 3.8, 0.3; the plain world 0, 0, 0.
+- **The cost.** CPU generation a chunk against the same world with the steep face's density alone, over the default
+  world's sample (`Generation.Relief3D.Timing`, `plane_world_*`), with the caves and without them: the region mask
+  with the slope weight at 0.5 (the default) +0.5 % and +12.1 %; at 0.25 +1.4 % and +7.0 %; the mask alone +0.0 % and
+  +18.7 %. With the caves the relief's noise is paid back by the caves it pushes deeper; without them the default is
+  within the plan's 15 % budget. The relief everywhere (no mask) costs +75.6 % without caves (G367).
+- **The overhang survey** (the plan's T6a, for D229's target of a cliff of 30 m or more with an overhang a player can
+  walk under). `voxel.World.Relief.Overhangs` finds the cliffs of a window and a walk on foot from each one's foot to a
+  place under its rock (`Documentation/EDITOR_CONSOLE_GUIDE.md`); the core is `FVoxelOverhangSurvey` in VoxelGeneration,
+  the console feeds it the world's own readers. Its definitions, working ones of D229's words, the user judging the
+  place on its shot and its walk:
+  - A **cliff**: on a lattice of the columns' relief tops (`FVoxelSurfaceQuery::GetReliefTop`, 300 uu apart), the
+    columns joined by their 8 neighbours each with a top 30 m or more over a foot within 20 m horizontally; a column
+    whose water stands over its top is no foot, so a drop into the sea is no cliff. Each cliff keeps a start in each
+    tile of 60 m it covers: the pair of top and foot of greatest drop there.
+  - **Under its rock**: a cell where every column within 2 m has rock within 15 m over the capsule's top.
+  - **Walked under**: a route of the pawn's capsule (radius 34 uu, half height 88 uu) on a lattice of 25 uu by
+    `FVoxelCaveRoute::Search` with the route's support, fall and gap rules, from the start's foot under the open sky to
+    such a cell, in a box about the cliff. The open rule reads the terrain's field alone, with no caves and no cave
+    entrances, so the overhang is the relief's and a closed hollow or a tunnel is none
+    (`VoxelWorlds.Generation.Overhangs.WalkUnder`, `.Heightfield`); a 29 m drop and a 31 m drop over 25 m are no
+    cliff (`.Cliffs`); a start in each tile, the tiles on multiples of 60 m from the world's origin, is `.Starts`.
+  - **The rules of the walk** (`hold=`, `FVoxelOverhangParams::bHold`). Since the plan's T6a route search the default
+    is `hold=1`, the route's hold rule set (`CAVE_SYSTEM.md`, "The route"): a support of 1.25 m, a cell stood on with a
+    floor within 0.5 m and every column within the capsule's radius and 0.34 m floored within 1.5 m, gaps of 0.5 m, the
+    goal a cell stood on, and the stencil every cell the capsule touches above the step height. `hold=0` gives the
+    reference rules (the support 1.5 m, falls of 1 m, gaps of 1.5 m). A ledge 3 cells wide beside a chasm is walked by
+    the reference rules and not by the hold set, one 7 cells wide by both (`.Ledge`).
+  - A cell under a water surface is neither open, nor a floor, nor a roof. A walk can still stand over water shallower
+    than the support (1.5 m) and over the few cells the gap rule lets stand on no floor; its file counts those cells
+    (`on_water_cells`). The walk file is in the route's shape, so `vox.WalkRoute` walks the pawn along it and back.
+  - The survey reads the terrain's field, not the played world: a cave or a tunnel can cut a walk it finds, and under
+    `hold=0` the walk's support rule can accept a line the pawn does not keep (G455; under the hold set every walk the
+    pawn walked was held). A walk found is proven only by the pawn's walk in the play. Two runs on one window write the
+    same cliffs and walks.
+  - **What it writes.** A cliff's walk reads `found`, else `capped` when a start capped, else `untried` when a start was
+    not tried, else `none` (a start's own label is `not_tried`). `max=` (200) caps the walks tried: the starts past it
+    are left untried, and the targets' judge then reads the cliff as undecided. The survey file and each walk file
+    carry `hold`, `stand_cells`, `margin_m` and `edge_depth_cells`, each walk file `exposed_path_cells` and, under the
+    hold set, `stencil_cells` and `stencil_step_m`. A walk file carries `hold` inside `params` only, so `vox.WalkRoute`
+    walks it closely only when given `close=1` (G465). A cliff whose foot lies under the sea is listed and its starts
+    tried with no wet cell refused, though a column under water should be no foot (G463).
+
+  On VoxelDemo's two candidates (the plan's section 9, T6a): the relief candidate has 4 cliffs of 30 m within 2 km and
+  no walk at the default definition, one at `under=1`; the candidate with relief per region has a walk under cliff 5,
+  443 m from the spawn; VoxelDemo before the plan's T6c had no cliff of 30 m. Under the hold set (the plan's T6a route search) the
+  regions candidate's 22 starts within 2 km at 30 m give no walk (12 of them with their feet under the sea); at
+  `cliff=20` one, under cliff 70 (a drop of 20.97 m, 409 m from the spawn, walked there and back with no fall, the rock
+  3 m over the pawn's head), which the plan's D256 takes as the cliff target there; within 4 km 27 walks at 30 m, all
+  3.7 to 4.0 km from the spawn. Since the plan's T6c (D262) the regions candidate is VoxelDemo's own world
+  (`VoxelDemoTerrainShapeConfig`), and `Scripts/qa/demo_targets.py` reads the same walk under cliff 70 there.
+
+---
+
+## Relief per region
+
+A heightmap world can have gentle ground, rugged ground and terraced ground side by side (the terrain variety plan's
+T3, `Documentation/TERRAIN_VARIETY_PLAN.md` at the project root, section 6.4, D225, D234). The settings sit on the
+world's biome configuration beside continentalness (`BIOME_SYSTEM.md`), each off by default; a configuration with all
+three off generates the bits it did.
+
+- **The erosion field** (`bEnableErosion`). A second field beside continentalness: a 2-octave Simplex field
+  (`FVoxelNoise::MakeFieldParams`, seed the world's plus `ErosionSeedOffset`, 3456; `ErosionNoiseFrequency`, 0.00001)
+  at (X, Y, 0), equalised through the climate fields' CDF when `bEqualizeErosion` (on by default), so a band of its
+  [-1, 1] is that share of the world (`FInfinitePlaneWorldMode::SampleErosion`, `FVoxelBiomeSnapshot::ShapeErosion`).
+  It reads neither the height nor the climate nor the biomes, so nothing is circular (D225). Three curves over it: the
+  height scale multiplier (`ErosionHeightScaleCurve`; default keys (-1, 0.35), (0, 1), (1, 1.6): gentle under 1, rugged
+  over it), the ridge weight (`ErosionRidgeCurve`; (-1, 0), (0.2, 0), (0.7, 1), (1, 1): 0 the terrain noise as the
+  world sets it, 1 its ridged form, between them a blend) and the shape weight (`ErosionShapeWeightCurve`; (-1, 1),
+  (1, 1): how far the shape curve acts, D234).
+- **The shape curve** (`bEnableNoiseShape`, `NoiseShapeCurve`). The hill noise's value, in [-1, 1], through a curve
+  before it is scaled into a height: steps in the curve give terraces and mesas. The default keys (-1, -1), (1, 1) are
+  the identity, so terraces come from a world's own curve. The output is not clamped: a curve may reach past [-1, 1].
+- **The tables.** The four curves are always baked to 256 samples over [-1, 1] (`VOXELGEN_FINE_CURVE_SAMPLES`, sample i
+  at -1 + 2 i / 255; `FVoxelCurveBake::Bake`): a height scale sample is clamped to at least 0, a ridge or shape weight
+  sample to [0, 1], the shape's samples are left as they are, and a curve with no keys bakes to its identity (1, 0, 1,
+  the input). The lookup (`FVoxelCurveBake::Eval`) clamps its input to [-1, 1] and lerps between neighbouring samples,
+  so a key falling between two samples is spread over one sample's spacing (2/255).
+- **The height.** One function makes a heightmap column's natural height,
+  `FInfinitePlaneWorldMode::SampleTerrainColumn`, called by every CPU reader (the plane's `SampleTerrainHeight`, the
+  island's height before its falloff, a chunk's column pass `FVoxelColumnHeights`, the valley network's ground), and
+  the density shader's `GpuHeightmapHeightAt` makes the same operations in the same order (`GPU_PIPELINE.md`; a world
+  with neither the field nor the shape gets the shader's variant without them, its height step the one from before
+  them, "The variant"):
+  1. C, the shaped continentalness, and its height offset and scale (`ComputeEffectiveTerrainParams`).
+  2. E, the shaped erosion (0 with the field off), and the three tables at E: EroScale, Ridge and Weight (1, 0 and 1
+     with the field off).
+  3. N0, the terrain noise as the world configures it, and N1, the same noise with the ridged flag forced on: N is N0
+     where Ridge is 0 or less, N1 where it is 1 or more, else N0 + Ridge (N1 - N0); only the forms needed are
+     evaluated. On Simplex N1 reads the turned gradient table (`NOISE_LIBRARY.md`, "Creases"; D235), as N0 does when
+     the world itself is ridged; a plain N0 reads the classic table.
+  4. With the shape curve on, N + Weight (Shape(N) - N) (`ApplyNoiseShape`; skipped where Weight is 0 or less).
+  5. SeaLevel + (BaseHeight + Offset) + N ((HeightScale x ContScale) x EroScale); with the field off the last
+     multiplication is not made.
+
+  Then, as before, the island's falloff, the valleys, the conditioning lines and zones. With the field and the shape
+  off the function runs the operations it ran before either existed (`Generation.TerrainRegions.OffIsFree`).
+- **The bounds.** `GetTerrainHeightBounds` multiplies the noise's amplitude by the snapshot's gain
+  (`FVoxelBiomeSnapshot::GetTerrainNoiseGain`: the height scale table's largest sample with the field on, times the
+  shape table's largest magnitude when that is over 1 with the shape on; exactly 1 with both off, when the
+  multiplication is skipped), so the bounds still hold every height the generator can make
+  (`Generation.TerrainRegions.Bounds`).
+- **A biome's range of the field** (`FBiomeDefinition::ErosionRange`, default the whole field): it gates the biome's
+  weight as its continentalness range does, and only on a world with the field (`BIOME_SYSTEM.md`, "Selection and
+  blend"), so a rugged region can be a rock biome.
+- **What reads it.** The height's readers (the far field, the map, the surface queries, POI placement and the pads,
+  the roads, the valleys, the hydrology) read the height above, so they read the new terms with no change of their own.
+  The erosion value travels with the height where a biome is chosen: `FVoxelColumnHeights::Erosion` for a chunk's
+  blend, `FVoxelClimateSample::Erosion` from `FVoxelSurfaceQuery::QueryClimateAt`, and the surface conditions and the
+  surface material mix sample it as generation does (`Biome.ErosionRange.ClimateMatchesGeneration`). The editor's
+  field viewer has an `Erosion` field (`EDITOR_TOOLS.md`) and `voxel.World.HeightProfile` logs `cont=` and, on a world
+  with the field, `ero=` at each point.
+- **The world kinds.** Erosion and the shape curve act where the height is this function: the plane and the island,
+  smooth or cubic (a block world shares the function). A planet ignores them: `FSphericalPlanetWorldMode` and the
+  shader's planet branch read neither, the biome blend on a planet reads no erosion range
+  (`FVoxelBiomeSnapshot::GetBiomeBlendWithoutErosion`), and the world configuration's settings check
+  (`CollectSettingsWarnings`) adds one warning naming what is on and ignored. The fine bake of the continentalness curves (`BIOME_SYSTEM.md`) is a table's size and applies to
+  every world kind.
+- **Saves.** The fingerprint gains `TerrainRegions=1:<hash>` (`UVoxelBiomeConfiguration::DescribeTerrainRegions`: the
+  fine bake on every world; the field's settings and its three tables' hash, and the shape table's hash, on a heightmap
+  world only, so turning them on for a planet refuses no save). `GenerationVersion` does not move. A heightmap world
+  that reaches the ridged form on Simplex (its terrain noise ridged, or its erosion field on with a ridge curve over
+  0 somewhere: `FVoxelWorldModeFactory::ReachesRidgedNoise`, `UVoxelBiomeConfiguration::ErosionReachesRidgedForm`) also
+  gains `RidgedNoise=2`, right after the regions term, since the turned gradient table gives it other voxels (D235); a
+  planet, a plain world, a ridged world on another noise type and a ridge curve of 0 have no term, and their saves load
+  as before.
+- **Tuning.** A shape curve's step is in the hill noise's units, so its height in metres follows the local height scale
+  (continentalness's and the erosion's multipliers): on the plan's candidate world one curve gave 26 m cliffs where
+  continentalness was high and 5 m benches where it was low. The candidate's final curve, twenty levels 0.1 of the noise
+  apart with risers 0.03 wide, gave steps of 7 to 13 m; its values are in the plan's section 9 (T3) and the shots in
+  `Documentation/TerrainVariety/` (`t3_*`).
+- **Known.** Since D235 the two forms are two different fields on a Simplex world (the plain form on the classic
+  gradient table, the ridged on the turned), so where the ridge weight is between 0 and 1 the blend lays one over the
+  other rather than reshaping one field. On the plan's candidate at its blend band's site the height's standard
+  deviation over a 50 m square fell from 651.2 to 543.7 uu (0.835 of before), and over a 2 km grid rose from 3433.6 to
+  3812.8 uu (1.110); the shots show no seam and no second relief over the gentle ground, and the user accepted the
+  look (the plan's section 9, D235's result). The ridged form's long straight creases (G378) are gone; short straight
+  crests of tens of metres that end in bends stay (`NOISE_LIBRARY.md`, "Creases"; G446). The cost against the plan's
+  budget is G377: about 0.2 ms more a chunk on the CPU with the field on, +20 % of the cheapest chunk (the heightmap
+  alone) and, by arithmetic, 1 to 4 % of a full one.
+
+---
+
+## The underground depth
+
+A heightmap world can go deeper than its lowest ground (the terrain variety plan's T5c, D228;
+`Documentation/TERRAIN_VARIETY_PLAN.md`, section 6.7). Today's bound already lies under the deepest sea bed the height
+can make (with the 3D relief, under its reach too); an underground depth lowers it further, and the lowered bound is
+the world's **floor**.
+
+- **The setting.** `UVoxelWorldConfiguration::UndergroundDepth`, in metres, 0 by default.
+  `FVoxelWorldModeFactory::GetUndergroundDepth` turns it into uu, clamped to 0 to 1000 m, on the plane and the island with smooth meshing; on a
+  planet and on a block world it is 0, and a depth set there is ignored with one settings warning. `Create` hands it
+  to the world mode (`SetUndergroundDepth`).
+- **Two bounds.** `GetWorldBounds().MinZ` is lowered by the depth: the streaming window's clip follows it with no
+  change to the LOD strategy (`LOD_SYSTEM.md`, "The Vertical Window"), and so do the out-of-world line, the cave
+  entrances' walk and the world report's "terrain Z". `GetSurfaceMinZ` is the lowest ground, the bound a world at a
+  depth of 0 has, exactly (the plane and the island keep it from before the depth is taken off,
+  `GetSurfaceWorldBounds`): `GetAltitudeBounds`, the map's depth shading (`UVoxelMapSubsystem::GetHeightmapShadingMinZ`),
+  the island's boundary wall and the far field's logged minimum read it. The far ocean reads no Z. `GetFloorZ` is
+  `GetWorldBounds().MinZ` too: the plane and the island keep it, worked out again by each setter whose state the bounds
+  read, so the readers that ask per voxel or per chunk (the single-voxel reader, `FillGenerationRequest`) do not work the
+  bounds out on every call (on VoxelDemo's terrain with biomes that was about 0.1 microseconds a call, 15 % of the
+  single-voxel reader's time under the ground).
+- **At the floor.** The caves fade out over the 8 voxels above it and nothing carves under it (`CAVE_SYSTEM.md`, "The
+  floor"); a player's edit under it is refused (`EDIT_LAYER.md`, "A player's edit under the floor").
+- **Saves.** Over 0 the fingerprint gains `UndergroundDepth=<metres>` (the clamped value), after the cave terms.
+  `GenerationVersion` does not move. `Scripts/setup_demo_world.py` takes `underground_depth`.
+- **What a deep viewer costs.** On the plan's candidate world (VoxelDemo's terrain with the deep draft, the GPU
+  generator) a viewer on the surface holds 1014 chunks and 615 MB at every depth; a viewer at the spike's point 350 m down holds 1108 chunks
+  at a depth of 0 and 1278 chunks, 457 MB, at 200 m, with their own layer loaded from 200 m (the plan's section 9,
+  T5c). The point measured, Z -36112, is 1.1 m under the 200 m world's floor of -36000; its chunk still holds the floor. The chord bench on the surface at 200 m is within 1 % of the same world at 0 in frame P95.
+
+Tests: `VoxelWorlds.WorldModes.Floor.Bounds` (the plane, the island and a relief plane at depths 0 to 5000 m, the kept
+floor equal to the bounds' minimum at each and after a setter, a planet and a block world ignoring it), `VoxelWorlds.Streaming.Floor.Wall`, `VoxelWorlds.Map.Floor.Shading`,
+`VoxelWorlds.LOD.VerticalWindow.Floor` and `VoxelWorlds.Generation.Caves.Fingerprint`.
+
 ---
 
 ## Mode parity
@@ -825,7 +1357,8 @@ local solar clock.
 
 `Shaders/Private/GenerateVoxelDensity.usf` mirrors the CPU generator for every mode (`GPU_PIPELINE.md`):
 
-- **InfinitePlane:** the terrain noise at the chunk's noise origin plus the voxel's offset, continentalness,
+- **InfinitePlane:** the terrain noise at the chunk's noise origin plus the voxel's offset, continentalness, the
+  erosion field's terms and the shape curve ("Relief per region", `TerrainRegions.ush`),
   `NoiseToTerrainHeight` (`WorldModeSDF.ush`), the conditioning lines and zones, then the signed distance to that height. Then, in
   the CPU's order, the biome blend, the caves (`GpuCaveCarve`), materials, height rules, the cave-wall override and
   ores.

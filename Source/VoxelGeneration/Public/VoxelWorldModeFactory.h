@@ -60,6 +60,26 @@ struct VOXELGENERATION_API FVoxelWorldModeFactory
 	static constexpr int32 PlanetGenerationVersion = 6;
 
 	/**
+	 * Version of the ridged sum's gradients, in the fingerprint shape of a world that reaches the ridged form
+	 * ("RidgedNoise=N", ReachesRidgedNoise). 2: the ridged sum of a heightmap world reads the turned gradient table
+	 * (FVoxelNoise::HeightmapGradients; D235, G378), so its crests no longer run in straight lines; the first form, on the
+	 * classic table, was never in a fingerprint. Fingerprints of such a world from before have no term and are refused;
+	 * every other world has no term and keeps its fingerprint.
+	 */
+	static constexpr int32 RidgedNoiseVersion = 2;
+
+	/**
+	 * Whether a world's terrain reaches the ridged sum on the turned gradient table: not a planet (a planet keeps the
+	 * classic table), the noise type Simplex (only Simplex reads a table), and the noise ridged or the biome
+	 * configuration's erosion field blending toward the ridged form somewhere (UVoxelBiomeConfiguration::
+	 * ErosionReachesRidgedForm; the configuration read as the TerrainRegions term reads it, whatever bEnableBiomes).
+	 *
+	 * @param Config World configuration
+	 * @return True when the fingerprint carries the RidgedNoise term
+	 */
+	static bool ReachesRidgedNoise(const UVoxelWorldConfiguration& Config);
+
+	/**
 	 * Terrain params for the heightmap modes (InfinitePlane, IslandBowl).
 	 *
 	 * @param Config World configuration
@@ -102,13 +122,28 @@ struct VOXELGENERATION_API FVoxelWorldModeFactory
 	static TSharedRef<IVoxelWorldMode> Create(const UVoxelWorldConfiguration& Config);
 
 	/**
+	 * How far under the lowest ground a world goes (D228), in uu: the configuration's UndergroundDepth, clamped to
+	 * 0 .. 1000 m (not finite: 0), on the infinite plane and the island meshed smooth; 0 on a planet and on a block world
+	 * (FVoxelBlockSurface::UsesBlockSurface), which ignore it. Create hands it to the world mode (SetUndergroundDepth).
+	 *
+	 * @param Config World configuration
+	 * @return The depth in uu; over 0 the world has a floor at its world mode's GetWorldBounds().MinZ
+	 */
+	static double GetUndergroundDepth(const UVoxelWorldConfiguration& Config);
+
+	/**
 	 * Fill a generation request's world-mode fields: WorldMode, WorldOrigin, the terrain params (the planet's for a
-	 * planet) and the island or planet params. Leaves every other field alone.
+	 * planet), the island or planet params, and the floor (D228): bCaveFloor where the world mode's GetUndergroundDepth()
+	 * is over 0 (GetUndergroundDepth(Config) when no mode is given), with CaveFloorZ the world mode's GetWorldBounds().MinZ;
+	 * false and 0 otherwise. Leaves every other field alone.
 	 *
 	 * @param Config World configuration
 	 * @param Request Generation request to fill
+	 * @param WorldMode The world mode made from Config (Create), whose bounds give the floor; null: a mode is made from
+	 *        Config for its bounds when the world has a floor
 	 */
-	static void FillGenerationRequest(const UVoxelWorldConfiguration& Config, FVoxelNoiseGenerationRequest& Request);
+	static void FillGenerationRequest(const UVoxelWorldConfiguration& Config, FVoxelNoiseGenerationRequest& Request,
+		const IVoxelWorldMode* WorldMode = nullptr);
 
 	/**
 	 * The world's fingerprint for saves (WM-A4, KI7; SP-G9): the world mode, the mode's shape params (island: shape,

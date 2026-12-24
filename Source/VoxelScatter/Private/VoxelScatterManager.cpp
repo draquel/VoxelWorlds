@@ -14,7 +14,9 @@
 #include "VoxelCubeSphere.h"
 #include "InfinitePlaneWorldMode.h"
 #include "VoxelTerrainConditioning.h"
+#include "VoxelRelief3D.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelNoise.h"
 #include "VoxelMaterialRegistry.h"
@@ -2750,8 +2752,12 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 
 	// A chunk whose top sits more than this far below the analytic terrain surface is treated as
 	// buried (its surface points are covered by terrain in the chunk(s) above). ~1.5 voxels absorbs
-	// isosurface-interpolation jitter around the real surface.
+	// isosurface-interpolation jitter around the real surface. On a world with the 3D relief the surface is
+	// the height less the column's relief reach (below).
 	const float CoverThreshold = VoxelSize * 1.5f;
+
+	// The world's 3D relief (the terrain variety plan; null: none, and every column's reach is 0)
+	const FVoxelRelief3DParams* Relief = Context.WorldMode != nullptr ? Context.WorldMode->GetRelief3D() : nullptr;
 
 	// World Z of this chunk's top. The cross-chunk coverage test below compares the CHUNK top (not the
 	// per-point Z) against the analytic surface, so it only fires when the whole chunk is buried under a
@@ -2843,6 +2849,18 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 					ChunkWorldOrigin.X + X * VoxelSize,
 					ChunkWorldOrigin.Y + Y * VoxelSize);
 				bHaveColumnHeight = true;
+			}
+
+			// The 3D relief's reach at the column, once per column: the ground can lie this far under the height (and this
+			// over AboveHeightPull over it), so the buried-chunk test compares the chunk's top with the lowest ground the relief
+			// can make, and an underground point within the reach lies under a roof the relief made (D230 (a)). 0, 0 with
+			// no relief: nothing is sampled and both tests are what they were.
+			float ReliefReachBelow = 0.0f;
+			float ReliefReachAbove = 0.0f;
+			if (bHaveColumnHeight && Relief != nullptr)
+			{
+				ReliefReachBelow = Context.GetReliefReachBelow(ChunkWorldOrigin.X + X * VoxelSize, ChunkWorldOrigin.Y + Y * VoxelSize);
+				ReliefReachAbove = ReliefReachBelow / Relief->AboveHeightPull;
 			}
 
 			// The voxel over the top layer is the chunk above's bottom voxel, which this chunk's data cannot show (world
@@ -2960,6 +2978,34 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 				Point.FaceType = FaceType;
 				Point.AmbientOcclusion = Voxel.GetAO() & 0x03;
 				Point.ComputeSlopeAngle();
+
+				// The column's topmost crossing in this chunk, with air from it to the top face: on a world with the 3D relief
+				// an overhang the relief made can roof it from the chunk above, which this chunk's data cannot show. Look up past
+				// the top face, a voxel at a time to the column's height plus its reach above (a voxel more), with the
+				// single-voxel reader (generation's voxel there). Solid ground there is a roof over the point, read as a roof
+				// inside the chunk is: the column's top is above it (bFoundColumnTop). No relief, no reach in the column, a top
+				// face over the band, or a point underground already (its flag, or a buried chunk): no scan, as a roof would
+				// change nothing there.
+				if (!bFoundColumnTop && ReliefReachBelow > 0.0f && bKnowVoxelAbove && !bAirAboveIsUnderground && !Voxel.HasUndergroundFlag()
+					&& !(ChunkTopWorldZ < ColumnTerrainHeight - ReliefReachBelow - CoverThreshold))
+				{
+					const double ScanTopZ = ColumnTerrainHeight + ReliefReachAbove + VoxelSize;
+					if (ChunkTopWorldZ <= ScanTopZ)
+					{
+						// A crossing in the top layer has already read the voxel on the top face
+						for (int32 ScanZ = Z + 1 < ChunkSize ? ChunkSize : ChunkSize + 1; ChunkWorldOrigin.Z + ScanZ * VoxelSize <= ScanTopZ; ++ScanZ)
+						{
+							const FVoxelData Above = Context.GetVoxelOutsideChunk(FIntVector(X, Y, ScanZ),
+								ChunkWorldOrigin + FVector(X * VoxelSize, Y * VoxelSize, ScanZ * VoxelSize), VoxelSize, Voxel.BiomeID, &ColumnTerrainHeight);
+							if (Above.IsSolid())
+							{
+								bFoundColumnTop = true;
+								break;
+							}
+						}
+					}
+				}
+
 				if (bDrawnMaterial)
 				{
 					// The material the shader draws here: a material's slope rock on steep ground (G106)
@@ -2972,9 +3018,15 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 				// buried beneath the analytic terrain surface — solid terrain covers it from a NEIGHBORING
 				// chunk (the cross-chunk cave floor the flag and column scan miss). The buried-chunk test is
 				// edit-independent (see ChunkTopWorldZ), so carving into a surface chunk reclassifies
-				// exposed floors to surface instead of pinning them underground.
-				const bool bCoveredByTerrain = bHaveColumnHeight && (ChunkTopWorldZ < ColumnTerrainHeight - CoverThreshold);
+				// exposed floors to surface instead of pinning them underground. With the 3D relief the chunk is buried
+				// only under the lowest ground the relief can make in the column (the height less its reach).
+				const bool bCoveredByTerrain = bHaveColumnHeight && (ChunkTopWorldZ < ColumnTerrainHeight - ReliefReachBelow - CoverThreshold);
 				Point.bIsUnderground = bAirAboveIsUnderground || Voxel.HasUndergroundFlag() || bFoundColumnTop || bCoveredByTerrain;
+				// Underground within the column's relief reach of the height (a voxel more): under an overhang or in a hollow
+				// the relief made, not a cave, so nothing grows there (D230 (a)). Never on a world with no relief.
+				Point.bIsUnderRelief = Point.bIsUnderground && ReliefReachBelow > 0.0f
+					&& WorldPos.Z >= ColumnTerrainHeight - ReliefReachBelow - VoxelSize
+					&& WorldPos.Z <= ColumnTerrainHeight + ReliefReachAbove + VoxelSize;
 
 				// Submerged: open water above it (water flag on the air voxel above) OR the point is below
 				// the world water level. The water-level test catches submerged seabeds even where the
@@ -3024,6 +3076,17 @@ float FScatterExtractionContext::GetGeneratedTerrainHeight(double WorldX, double
 		Conditioning.IsValid() ? Conditioning.Get() : nullptr).Position.Z);
 }
 
+float FScatterExtractionContext::GetReliefReachBelow(double X, double Y) const
+{
+	// No relief: nothing sampled, no reach
+	const FVoxelRelief3DParams* Relief = WorldMode != nullptr ? WorldMode->GetRelief3D() : nullptr;
+	if (Relief == nullptr)
+	{
+		return 0.0f;
+	}
+	return FVoxelRelief3D::Reach(*Relief, FVoxelRelief3D::AmplitudeBoundAt(*WorldMode, X, Y, Conditioning.IsValid() ? Conditioning.Get() : nullptr, Water));
+}
+
 FVoxelData FScatterExtractionContext::GetVoxelOutsideChunk(const FIntVector& LocalCoord, const FVector& WorldPos, float VoxelSize, int32 BiomeHint,
 	const float* GeneratedHeight) const
 {
@@ -3038,7 +3101,7 @@ FVoxelData FScatterExtractionContext::GetVoxelOutsideChunk(const FIntVector& Loc
 		Surface = &ColumnSurface;
 	}
 	const FVoxelData Generated = FVoxelSurfaceQuery::GenerateVoxelAt(*WorldMode, WorldPos, VoxelSize, NoiseParams,
-		Conditioning.IsValid() ? Conditioning.Get() : nullptr, CaveConfiguration, Water, bEnableBiomes, BiomeHint, Surface);
+		Conditioning.IsValid() ? Conditioning.Get() : nullptr, CaveConfiguration, Water, bEnableBiomes, BiomeHint, Surface, 0.0f, CaveEntrances.Get());
 	if (OutsideEdits.IsValid())
 	{
 		if (const FVoxelEdit* Edit = OutsideEdits->Find(LocalCoord))
@@ -3047,6 +3110,129 @@ FVoxelData FScatterExtractionContext::GetVoxelOutsideChunk(const FIntVector& Loc
 		}
 	}
 	return Generated;
+}
+
+FScatterEntranceClearSegment FScatterEntranceClearSegment::FromSite(const FVoxelCaveEntranceSite& Site)
+{
+	FScatterEntranceClearSegment Segment;
+	Segment.A = FVector2D(Site.Mouth.X, Site.Mouth.Y);
+	Segment.B = Segment.A;
+	// Along the XY of the tube's first step: the opening lies on the tunnel's side of the mouth (D249). One point, or a
+	// first step with no XY to speak of (a vertical one), leaves the disc about the mouth.
+	if (Site.Points.Num() >= 2)
+	{
+		const FVector Step = Site.Points[1] - Site.Points[0];
+		const FVector2D Heading(Step.X, Step.Y);
+		if (Heading.SizeSquared() > UE_KINDA_SMALL_NUMBER)
+		{
+			Segment.B = Segment.A + Heading.GetSafeNormal() * static_cast<double>(ScatterEntranceClearLength);
+		}
+	}
+	return Segment;
+}
+
+namespace VoxelScatterEntranceClear
+{
+	/** Whether a segment crosses an XY box (an end inside it included): the slab test along the segment */
+	static bool SegmentMeetsBox(const FVector2D& A, const FVector2D& B, const FBox2D& Box)
+	{
+		double TMin = 0.0;
+		double TMax = 1.0;
+		const FVector2D D = B - A;
+		for (int32 Axis = 0; Axis < 2; ++Axis)
+		{
+			const double Start = Axis == 0 ? A.X : A.Y;
+			const double Delta = Axis == 0 ? D.X : D.Y;
+			const double Low = Axis == 0 ? Box.Min.X : Box.Min.Y;
+			const double High = Axis == 0 ? Box.Max.X : Box.Max.Y;
+			if (FMath::IsNearlyZero(Delta))
+			{
+				if (Start < Low || Start > High)
+				{
+					return false;
+				}
+				continue;
+			}
+			double T0 = (Low - Start) / Delta;
+			double T1 = (High - Start) / Delta;
+			if (T0 > T1)
+			{
+				Swap(T0, T1);
+			}
+			TMin = FMath::Max(TMin, T0);
+			TMax = FMath::Min(TMax, T1);
+			if (TMin > TMax)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * The squared XY distance from a segment to a box: 0 when they meet, else the least of the ends' distances to the box
+	 * and the box's corners' distances to the segment (both are convex, so the nearest pair has an end or a corner in it)
+	 */
+	static double SegmentDistSquaredToBox(const FScatterEntranceClearSegment& Segment, const FBox2D& Box)
+	{
+		if (SegmentMeetsBox(Segment.A, Segment.B, Box))
+		{
+			return 0.0;
+		}
+		double Best = FMath::Min(Box.ComputeSquaredDistanceToPoint(Segment.A), Box.ComputeSquaredDistanceToPoint(Segment.B));
+		const FVector2D Corners[4] = { Box.Min, FVector2D(Box.Max.X, Box.Min.Y), Box.Max, FVector2D(Box.Min.X, Box.Max.Y) };
+		for (const FVector2D& Corner : Corners)
+		{
+			Best = FMath::Min(Best, Segment.DistSquaredTo(Corner));
+		}
+		return Best;
+	}
+}
+
+bool FScatterExtractionContext::GatherEntranceMouths(const FVoxelCaveEntrances* Store, const FBox& ChunkBox)
+{
+	EntranceClearSegments.Reset();
+	EntranceClearRadius = 0.0f;
+	EntranceClearFeather = 0.0f;
+	const float Radius = Store ? Store->GetSettings().ClearRadius : 0.0f;
+	if (Radius <= 0.0f)
+	{
+		return false;
+	}
+	// The capsule's outer edge: the radius, and past it the feather's band where scatter thins (G417). With no feather
+	// this is the radius itself (adding 0 changes no float), so the cells read and the sites kept are those of before.
+	const float Feather = Store->GetSettings().ClearFeather;
+	const float Outer = Radius + Feather;
+	// A mouth lies in its own cell (FVoxelCaveEntrances::CellAt) and a segment's far end at most ScatterEntranceClearLength
+	// from it: the stored cells under the chunk's columns grown by the outer edge and that length, and of their sites those
+	// whose capsule (the points under the outer edge from the segment) meets the columns themselves (D249)
+	const FBox2D Columns(FVector2D(ChunkBox.Min.X, ChunkBox.Min.Y), FVector2D(ChunkBox.Max.X, ChunkBox.Max.Y));
+	const FBox2D Reach = Columns.ExpandBy(static_cast<double>(Outer) + ScatterEntranceClearLength);
+	const FIntPoint Low = FVoxelCaveEntrances::CellAt(Store->GetSettings(), Reach.Min.X, Reach.Min.Y);
+	const FIntPoint High = FVoxelCaveEntrances::CellAt(Store->GetSettings(), Reach.Max.X, Reach.Max.Y);
+	const double OuterSquared = FMath::Square(static_cast<double>(Outer));
+	for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+	{
+		for (int32 X = Low.X; X <= High.X; ++X)
+		{
+			const TSharedPtr<const FVoxelCaveEntranceCell> Cell = Store->FindCell(FIntPoint(X, Y));
+			if (!Cell.IsValid() || !Cell->bHasSite)
+			{
+				continue;
+			}
+			const FScatterEntranceClearSegment Segment = FScatterEntranceClearSegment::FromSite(Cell->Site);
+			if (VoxelScatterEntranceClear::SegmentDistSquaredToBox(Segment, Columns) < OuterSquared)
+			{
+				EntranceClearSegments.Add(Segment);
+			}
+		}
+	}
+	if (EntranceClearSegments.Num() > 0)
+	{
+		EntranceClearRadius = Radius;
+		EntranceClearFeather = Feather;
+	}
+	return EntranceClearSegments.Num() > 0;
 }
 
 void UVoxelScatterManager::ExtractChunkSurfacePoints(
@@ -3112,6 +3298,65 @@ void UVoxelScatterManager::ExtractChunkSurfacePoints(
 			{
 				return !Point.bIsUnderground && Conditioning.IsClearedAt(Point.Position.X, Point.Position.Y);
 			});
+		}
+	}
+
+	// A cave entrance's clear area (G396; a capsule along the tunnel's first metres, D249, G428): no surface point on the
+	// ground within the radius of a site's clear segment, in XY, so the mouth and the opening past it read as bare ground;
+	// dropped here for the reason the line's clear width is. Points under the ground (the tunnel's own floor, a cave under
+	// the capsule) are left. Sites exist only on the heightmap worlds with smooth meshing.
+	if (Context.EntranceClearSegments.Num() > 0 && Context.EntranceClearRadius > 0.0f)
+	{
+		const double RadiusSquared = FMath::Square(static_cast<double>(Context.EntranceClearRadius));
+		const TArray<FScatterEntranceClearSegment>& Segments = Context.EntranceClearSegments;
+		OutSurfaceData.SurfacePoints.RemoveAll([&Segments, RadiusSquared](const FVoxelSurfacePoint& Point)
+		{
+			if (Point.bIsUnderground)
+			{
+				return false;
+			}
+			const FVector2D Position(Point.Position.X, Point.Position.Y);
+			for (const FScatterEntranceClearSegment& Segment : Segments)
+			{
+				if (Segment.DistSquaredTo(Position) < RadiusSquared)
+				{
+					return true;
+				}
+			}
+			return false;
+		});
+
+		// The feather (G417): past the radius, within the band, a point on the ground keeps a share of its spawn weight, the
+		// smoothstep of how far into the band it lies, the smallest of the segments in reach, so the ring thins toward its
+		// edge instead of ending at it. Every point kept lies at the radius or further from each segment. With no feather no
+		// weight is touched, and a factor of 1 multiplies none.
+		if (Context.EntranceClearFeather > 0.0f)
+		{
+			const double Radius = static_cast<double>(Context.EntranceClearRadius);
+			const double Feather = static_cast<double>(Context.EntranceClearFeather);
+			const double OuterSquared = FMath::Square(Radius + Feather);
+			for (FVoxelSurfacePoint& Point : OutSurfaceData.SurfacePoints)
+			{
+				if (Point.bIsUnderground)
+				{
+					continue;
+				}
+				const FVector2D Position(Point.Position.X, Point.Position.Y);
+				double Factor = 1.0;
+				for (const FScatterEntranceClearSegment& Segment : Segments)
+				{
+					const double DistSquared = Segment.DistSquaredTo(Position);
+					if (DistSquared < OuterSquared)
+					{
+						const double T = FMath::Clamp((FMath::Sqrt(DistSquared) - Radius) / Feather, 0.0, 1.0);
+						Factor = FMath::Min(Factor, T * T * (3.0 - 2.0 * T));
+					}
+				}
+				if (Factor < 1.0)
+				{
+					Point.SpawnWeight *= static_cast<float>(Factor);
+				}
+			}
 		}
 	}
 }
@@ -3690,6 +3935,24 @@ FScatterExtractionContext UVoxelScatterManager::MakeExtractionContext(const FInt
 		// The voxels a chunk's extraction reads past its own data are carved as generation carves them (G28, G72).
 		Context.CaveConfiguration = Configuration->bEnableCaves ? Configuration->CaveConfiguration.Get() : nullptr;
 		Context.bEnableBiomes = Configuration->bEnableBiomes;
+		// The cave entrances' tunnels in those voxels: the store only where a stored tunnel's rows reach the chunk's columns
+		// grown by two voxels at any height (every voxel the extraction reads past the chunk lies there; the chunk generated
+		// once the cells in that reach were stored), so a chunk no tunnel comes near pays nothing a voxel
+		if (CaveEntrances.IsValid())
+		{
+			const FVector Min = GetChunkWorldOrigin(ChunkCoord);
+			const FVector Margin(2.0 * Configuration->VoxelSize);
+			const FVector Max = Min + FVector(Configuration->GetChunkWorldSize());
+			const FBox Columns(FVector(Min.X - Margin.X, Min.Y - Margin.Y, -UE_LARGE_WORLD_MAX), FVector(Max.X + Margin.X, Max.Y + Margin.Y, UE_LARGE_WORLD_MAX));
+			FVoxelChunkEntranceSegments Rows;
+			FVoxelChunkEntranceSegments::BuildForBox(*CaveEntrances, Min, Columns, Rows, EVoxelCaveEntranceUnstored::Skip);
+			if (Rows.Num() > 0)
+			{
+				Context.CaveEntrances = CaveEntrances;
+			}
+			// The mouths whose clear ring meets the chunk, whether or not a tunnel's rows reach it (G396)
+			Context.GatherEntranceMouths(CaveEntrances.Get(), FBox(Min, Max));
+		}
 		// The conditioning over the chunk, so the analytic surface is the generated one: the buried-chunk test's
 		// height on a heightmap (G23), the voxels past a planet chunk's faces (spherical SP-B10).
 		if (ConditioningGatherer)

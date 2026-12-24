@@ -163,7 +163,7 @@ struct FVoxelEditorField
  * Static registry of built-in + custom fields.
  *
  * Built-ins (Height, Slope, SurfaceMaterial, Biome, Temperature, Moisture, Continentalness,
- * CavePresence) are registered once from module startup. New tools/phases register more via
+ * Erosion, CavePresence) are registered once from module startup. New tools/phases register more via
  * RegisterField — that is the whole cost of adding a new visualization.
  */
 class FVoxelFieldRegistry

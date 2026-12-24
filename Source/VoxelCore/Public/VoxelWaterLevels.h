@@ -115,6 +115,14 @@ struct FVoxelWaterReachSample
 struct VOXELCORE_API FVoxelWaterReach
 {
 	/**
+	 * The steepest fall of a reach's surface along it that the game layer still takes for water: a rise over a run (the
+	 * level's change per unit of length, FVoxelWaterReachSample::Slope). A sample on a segment that falls more steeply, of
+	 * a reach made with the mark (IsSteepMarked), is FVoxelWaterSample::bSteep (D238: the water on a ravine's wall, a
+	 * sheet no one swims in).
+	 */
+	static constexpr double SteepSlope = 1.0;
+
+	/**
 	 * Make a river reach. Consecutive vertices at the same place are merged and a planet reach's directions normalized,
 	 * by the conditioning line's own rule (FVoxelConditioningLine::Make), so a reach and a bed made from the same
 	 * vertices have the same segments. Fewer than two distinct vertices: no segment, and the reach covers nothing.
@@ -122,9 +130,12 @@ struct VOXELCORE_API FVoxelWaterReach
 	 * @param InVertices The polyline, upstream to downstream
 	 * @param bInRadial A planet reach: the positions are directions from the planet centre, the levels distances from it
 	 * @param InFlowSpeed How fast the river runs downstream (world units a second; 0: still)
+	 * @param bInSteepMarked Its stretches steeper than SteepSlope are marked in a sample (FVoxelWaterSample::bSteep): a
+	 *        generated brook whose line comes down a ravine's wall (D238). False: never steep, whatever its slope
 	 * @return The reach
 	 */
-	static TSharedRef<const FVoxelWaterReach> Make(TArray<FVoxelWaterReachVertex> InVertices, bool bInRadial, float InFlowSpeed = 0.0f);
+	static TSharedRef<const FVoxelWaterReach> Make(TArray<FVoxelWaterReachVertex> InVertices, bool bInRadial, float InFlowSpeed = 0.0f,
+		bool bInSteepMarked = false);
 
 	/** @return The vertices (a planet reach's positions are unit directions) */
 	const TArray<FVoxelWaterReachVertex>& GetVertices() const { return Vertices; }
@@ -140,6 +151,9 @@ struct VOXELCORE_API FVoxelWaterReach
 
 	/** @return The river's speed downstream (world units a second) */
 	float GetFlowSpeed() const { return FlowSpeed; }
+
+	/** @return Whether its stretches steeper than SteepSlope are marked in a sample (a brook down a ravine's wall, D238) */
+	bool IsSteepMarked() const { return bSteepMarked; }
 
 	/** @return The lowest and the highest surface level along the reach */
 	double GetMinLevel() const { return MinLevel; }
@@ -186,6 +200,7 @@ private:
 	double MinLevel = 0.0;
 	double MaxLevel = 0.0;
 	float FlowSpeed = 0.0f;
+	bool bSteepMarked = false;
 };
 
 /**
@@ -493,6 +508,14 @@ struct FVoxelWaterSample
 	/** A river reach's current: its direction downstream times its speed; zero for the sea and a lake */
 	FVector Flow = FVector::ZeroVector;
 
+	/**
+	 * A river reach made with its steep stretches marked (FVoxelWaterReach::IsSteepMarked) whose surface falls along it
+	 * more steeply here than FVoxelWaterReach::SteepSlope (a brook coming down a ravine's wall): the game layer takes
+	 * such water for none (no swim, no current, no lift). The mesh, the map and generation's water columns do not read
+	 * it. False for the sea, a lake and a reach made without the mark (a hand-placed river, a valley river).
+	 */
+	bool bSteep = false;
+
 	/** The answering body's minimum cave depth, in voxels (FVoxelWaterBody::MinCaveDepth): a lake's; 0 otherwise */
 	float MinCaveDepth = 0.0f;
 };
@@ -588,6 +611,19 @@ public:
 	{
 		return bSeaAlone ? SampleSea(WorldPos, Out) : SampleBodies(WorldPos, Out);
 	}
+
+	/**
+	 * The horizontal distance from a point to the nearest body's footprint on a heightmap world (a lake, a pond, a river
+	 * reach; not the sea): 0 inside one, MaxDistance where none is nearer. A lake's footprint is its cells (what Sample
+	 * tests), a river reach's the polyline with its half width at the nearest place. Only the bodies whose bounds, grown
+	 * by MaxDistance, hold the point are measured. The 3D relief returns over this distance from a body
+	 * (FVoxelRelief3DParams::WaterMargin).
+	 *
+	 * @param WorldPos World position (its Z is not read)
+	 * @param MaxDistance The farthest distance measured
+	 * @return The distance in [0, MaxDistance]; MaxDistance on a planet, and with the sea alone
+	 */
+	float GetDistanceToBodies(const FVector& WorldPos, float MaxDistance) const;
 
 	/**
 	 * The water levels over a world box, by column: the bodies that lie over or under any part of the box's footprint,

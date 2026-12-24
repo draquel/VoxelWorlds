@@ -31,7 +31,8 @@ public:
 	 * Scan chunk voxel data and build a 2D column mask.
 	 *
 	 * A column is marked true if ANY voxel in it is air + water-flagged
-	 * + not underground (cave interior).
+	 * + not underground (cave interior). The scan is FVoxelChunkFaceSummary::BuildWetColumns (F3: the face summary builds
+	 * the same mask on the generation's worker, with the same test).
 	 *
 	 * @param VoxelData Raw voxel data array (ChunkSize^3 elements)
 	 * @param ChunkSize Number of voxels per chunk axis

@@ -155,6 +155,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelWaterStatsCmd(
 				P.LevelTests, P.Seeds, P.SeedFaces, P.SeededPulls, P.SummariesBuilt, P.SummariesLaunched, P.SummariesInstalled,
 				P.SummariesDiscarded, P.SummaryPendingFaces, P.Verified, P.VerifyMismatches,
 				P.CensusDryUnderFaces, P.CensusWaterFaces, P.CensusBothFaces);
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the water tiles' column masks (F3): %lld from the face summaries, %lld scanned on the game thread; verified %lld, %lld differed"),
+				*TargetWorld->GetName(), P.TileMasksFromSummary, P.TileMasksScanned, P.TileMasksVerified, P.TileMaskVerifyMismatches);
 			const UVoxelChunkManager::FFaceSummaryMemory M = CM->GetFaceSummaryMemory();
 			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.Water.Stats [%s]: the face summaries (G307): %d of %d chunks with voxels hold one, %.2f MB (%.0f B a chunk); masks %lld none, %lld all, %lld bits"),
 				*TargetWorld->GetName(), M.ChunksWithSummary, M.ChunksWithData, M.Bytes / (1024.0 * 1024.0),

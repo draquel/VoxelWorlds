@@ -6,6 +6,7 @@
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelTerrainConditioning.h"
 #include "VoxelChunkValleySegments.h"
+#include "VoxelChunkReliefColumns.h"
 #include "VoxelTerrainShape.h"
 #include "IVoxelWorldMode.h"
 #include "InfinitePlaneWorldMode.h"
@@ -31,28 +32,21 @@ namespace VoxelColumnHeightsPrivate
 		/**
 		 * @param WorldPos The column's world position (its Z is not read)
 		 * @param OutContinentalness The continentalness the height sampled
+		 * @param OutErosion The erosion the height sampled
 		 * @param ValleysAndLines float(float Height): the valleys and the lines applied to the height after the island's falloff
 		 * @return The column's generated height
 		 */
 		template <typename FuncType>
-		FORCEINLINE float Height(const FVector& WorldPos, float& OutContinentalness, FuncType&& ValleysAndLines) const
+		FORCEINLINE float Height(const FVector& WorldPos, float& OutContinentalness, float& OutErosion, FuncType&& ValleysAndLines) const
 		{
-			// Sample 2D noise at X,Y (Z=0 for heightmap)
-			const float NoiseValue = FInfinitePlaneWorldMode::SampleTerrainNoise2D(
-				WorldPos.X, WorldPos.Y, Request.NoiseParams);
-
-			// Continentalness height modulation, shared with the analytic surface query (the modes' own height) so spawn,
-			// nav and POI placement match this generated surface. The sampled continentalness is kept for the biome blend.
-			float Continentalness = 0.0f;
-			const FWorldModeTerrainParams EffectiveParams =
-				FInfinitePlaneWorldMode::ComputeEffectiveTerrainParams(
-					WorldPos.X, WorldPos.Y, TerrainParams,
-					Request.NoiseParams, &BiomeSnapshot, Continentalness);
-
-			// The terrain height from the noise (with the modulated params); the island's edge falloff composes on it
-			// (FIslandBowlWorldMode::ComposeTerrainHeight), as its analytic height does.
-			float TerrainHeight = FInfinitePlaneWorldMode::NoiseToTerrainHeight(
-				NoiseValue, EffectiveParams);
+			// The column's natural height, shared with the analytic surface query (the modes' own height) so spawn,
+			// nav and POI placement match this generated surface. The sampled continentalness and erosion are kept for
+			// the biome blend; the island's edge falloff composes on the height (FIslandBowlWorldMode::ComposeTerrainHeight),
+			// as its analytic height does.
+			const FVoxelTerrainColumnSample Column = FInfinitePlaneWorldMode::SampleTerrainColumn(
+				WorldPos.X, WorldPos.Y, TerrainParams, Request.NoiseParams, &BiomeSnapshot);
+			const float Continentalness = Column.Continentalness;
+			float TerrainHeight = Column.Height;
 			if (IslandParams)
 			{
 				TerrainHeight = FIslandBowlWorldMode::ComposeTerrainHeight(
@@ -68,6 +62,7 @@ namespace VoxelColumnHeightsPrivate
 				TerrainHeight = Request.Conditioning.ApplyZonesToHeight(WorldPos.X, WorldPos.Y, TerrainHeight);
 			}
 			OutContinentalness = Continentalness;
+			OutErosion = Column.Erosion;
 			return TerrainHeight;
 		}
 	};
@@ -80,8 +75,12 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 	Out.ChunkSize = ChunkSize;
 	Out.Heights.Reset();
 	Out.Continentalness.Reset();
+	Out.Erosion.Reset();
 	// Filled at the end with the steep-face density's flag; empty without it, and on every early return.
 	Out.SlopeDivisors.Reset();
+	Out.HeightGradients.Reset();
+	Out.ReliefAmplitudes.Reset();
+	Out.RavineMaterialShift.Reset();
 	Out.MarginHeights.Reset();
 	Out.LineColumns = FVoxelChunkLineColumns();
 
@@ -126,12 +125,21 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 		ValleySegments.EvaluateColumns(ChunkSize, VoxelSize, ValleyColumns);
 	}
 	const bool bValleys = !ValleyColumns.IsEmpty();
+	// A ravine's wall reads the depth under the ground it was cut from (D240): with a ravine entry in any column, each
+	// column keeps the valleys' height, the ravines' cut and the deepest piece's weight, and its shift is worked out from
+	// its height after the zones. A chunk no ravine piece reaches keeps no shift.
+	const bool bRavines = bValleys && ValleyColumns.RavineFirst.Num() > 0;
 	const VoxelColumnHeightsPrivate::FColumnPipeline Pipeline{ Request, TerrainParams, IslandParams, BiomeSnapshot,
 		Request.Conditioning.Zones.Num() > 0 };
 
 	const int32 NumColumns = ChunkSize * ChunkSize;
 	Out.Heights.SetNumUninitialized(NumColumns);
 	Out.Continentalness.SetNumUninitialized(NumColumns);
+	Out.Erosion.SetNumUninitialized(NumColumns);
+	if (bRavines)
+	{
+		Out.RavineMaterialShift.SetNumUninitialized(NumColumns);
+	}
 
 	for (int32 Y = 0; Y < ChunkSize; ++Y)
 	{
@@ -145,10 +153,16 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 			);
 			const int32 Column = X + Y * ChunkSize;
 			float Continentalness = 0.0f;
+			float Erosion = 0.0f;
+			float Carved = 0.0f, RavineCut = 0.0f, RavineWeight = 0.0f;
 			// The valleys' and the lines' per-column tables
-			Out.Heights[Column] = Pipeline.Height(WorldPos, Continentalness, [&](float TerrainHeight)
+			Out.Heights[Column] = Pipeline.Height(WorldPos, Continentalness, Erosion, [&](float TerrainHeight)
 			{
-				if (bValleys)
+				if (bRavines)
+				{
+					TerrainHeight = ValleyColumns.ApplyKeepingRavine(Column, TerrainHeight, Carved, RavineCut, RavineWeight);
+				}
+				else if (bValleys)
 				{
 					TerrainHeight = ValleyColumns.Apply(Column, TerrainHeight);
 				}
@@ -159,6 +173,12 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 				return TerrainHeight;
 			});
 			Out.Continentalness[Column] = Continentalness;
+			Out.Erosion[Column] = Erosion;
+			if (bRavines)
+			{
+				// After the lines and the zones: the part of the cut still open at the column's final height
+				Out.RavineMaterialShift[Column] = VoxelValleyCarve::RavineMaterialShift(RavineWeight, RavineCut, Carved, Out.Heights[Column]);
+			}
 		}
 	}
 
@@ -186,9 +206,10 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 		// The segment lists are in this chunk's frame: the column's offset from its origin, as EvaluateColumns forms it.
 		const FVector3f Point(static_cast<float>(X) * VoxelSize, static_cast<float>(Y) * VoxelSize, 0.0f);
 		float Continentalness = 0.0f;
-		return Pipeline.Height(WorldPos, Continentalness, [&](float TerrainHeight)
+		float Erosion = 0.0f;
+		return Pipeline.Height(WorldPos, Continentalness, Erosion, [&](float TerrainHeight)
 		{
-			if (ValleySegments.Num() > 0)
+			if (!ValleySegments.IsEmpty())
 			{
 				TerrainHeight = ValleySegments.Apply(Point, TerrainHeight);
 			}
@@ -210,6 +231,16 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 	}
 
 	Out.SlopeDivisors.SetNumUninitialized(NumColumns);
+	const bool bRelief = Request.Relief3D.bEnabled;
+	// What stands on the height keeps the relief off it: each column's keep weight, from the line segments and the valley
+	// columns built above for the height
+	FVoxelChunkReliefColumns ReliefKeep;
+	if (bRelief)
+	{
+		Out.HeightGradients.SetNumUninitialized(NumColumns);
+		Out.ReliefAmplitudes.SetNumUninitialized(NumColumns);
+		FVoxelChunkReliefColumns::Build(Request, LineSegments, ValleyColumns, ReliefKeep);
+	}
 	for (int32 Y = 0; Y < ChunkSize; ++Y)
 	{
 		for (int32 X = 0; X < ChunkSize; ++X)
@@ -220,6 +251,19 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 			const float HeightYMinus = Y > 0 ? Out.Heights[Column - ChunkSize] : Out.MarginHeights[Out.MarginIndex(EMargin::YMinus, X)];
 			const float HeightYPlus = Y < ChunkSize - 1 ? Out.Heights[Column + ChunkSize] : Out.MarginHeights[Out.MarginIndex(EMargin::YPlus, X)];
 			Out.SlopeDivisors[Column] = FVoxelTerrainShape::SlopeDivisor(HeightXMinus, HeightXPlus, HeightYMinus, HeightYPlus, VoxelSize);
+			if (bRelief)
+			{
+				// The unclamped central difference; the amplitude is the setting's, weighted by the region, the slope, the sea
+				// and what stands on the height.
+				const FVector2f Gradient((HeightXPlus - HeightXMinus) / (2.0f * VoxelSize), (HeightYPlus - HeightYMinus) / (2.0f * VoxelSize));
+				Out.HeightGradients[Column] = Gradient;
+				const FVector3f Offset(static_cast<float>(X) * VoxelSize, static_cast<float>(Y) * VoxelSize, 0.0f);
+				Out.ReliefAmplitudes[Column] = Request.Relief3D.Amplitude
+					* FVoxelRelief3D::RegionMask(Request.Relief3D, ChunkWorldPos, Offset)
+					* FVoxelRelief3D::SlopeWeight(Request.Relief3D, Gradient.Size())
+					* FVoxelRelief3D::SeaKeep(Request.Relief3D, Out.Heights[Column], Request.bEnableWaterLevel, Request.WaterLevel)
+					* ReliefKeep.Get(Column);
+			}
 		}
 	}
 }

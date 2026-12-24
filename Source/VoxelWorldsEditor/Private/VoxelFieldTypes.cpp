@@ -14,6 +14,7 @@
 
 #include "VoxelSurfaceQuery.h"
 #include "VoxelCaveQuery.h"
+#include "VoxelRelief3D.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelNoise.h"
 
@@ -379,6 +380,25 @@ void FVoxelFieldRegistry::EnsureBuiltinsRegistered()
 		RegisterField(F);
 	}
 
+	// --- Erosion ([-1,1]; flat 0 when the biome config has no erosion field, and on a planet, which has none) ---
+	{
+		FVoxelEditorField F;
+		F.Id = TEXT("Erosion");
+		F.DisplayName = LOCTEXT("FieldErosion", "Erosion");
+		F.Kind = EVoxelFieldKind::Scalar2D;
+		F.DisplayMin = -1.0f;
+		F.DisplayMax = 1.0f;
+		F.RampLow = FLinearColor(0.35f, 0.55f, 0.30f);   // low erosion -> green
+		F.RampHigh = FLinearColor(0.60f, 0.40f, 0.30f);  // high erosion -> rust
+		F.Sample = [](const FVoxelFieldSampleContext& C, double X, double Y, double /*Z*/)
+		{
+			// The value generation reads (FInfinitePlaneWorldMode::SampleErosion; 0 with the field off). A planet generates no erosion.
+			return C.bPlanet ? 0.0f
+				: FInfinitePlaneWorldMode::SampleErosion(static_cast<float>(X), static_cast<float>(Y), C.GetSeed(), C.BiomeSnapshot);
+		};
+		RegisterField(F);
+	}
+
 	// --- Cave presence (3D carve density [0,1] at SampleZ) ---
 	{
 		FVoxelEditorField F;
@@ -405,7 +425,19 @@ void FVoxelFieldRegistry::EnsureBuiltinsRegistered()
 			FVoxelSurfaceQuery::QuerySurfaceConditions(static_cast<float>(X), static_cast<float>(Y), H, C.VoxelSize,
 				C.BiomeSnapshot, C.GetSeed(), bWater, WaterLevelZ, Mat, Biome);
 			const bool bUnderwater = bWater && H < WaterLevelZ;
-			return FVoxelCaveQuery::SampleCaveDensityAt(FVector(X, Y, Z), H, C.VoxelSize, Biome, C.CaveConfig, C.GetSeed(), bUnderwater);
+			// The column's 3D relief amplitude where generation would have the relief (the world mode's GetRelief3D is null on a
+			// block world and a planet): the one formula of generation, with what the preview has, which is no conditioning (no
+			// placed zones or lines) and the configuration's sea alone (no lakes or rivers), so a column near a pad, a road or a
+			// lake can show a deeper cave than the generator there carves (G368).
+			const FVoxelRelief3DParams* Relief = C.WorldMode->GetRelief3D();
+			const float ReliefAmplitude = Relief
+				? FVoxelSurfaceQuery::GetReliefColumnAmplitude(*C.WorldMode, X, Y, C.VoxelSize, C.NoiseParams, nullptr, C.Water)
+				: 0.0f;
+			// The world's floor where it has an underground depth (D228): the caves fade out above it as generation fades them
+			const bool bFloor = C.WorldMode->GetUndergroundDepth() > 0.0;
+			const double FloorZ = bFloor ? static_cast<double>(C.WorldMode->GetWorldBounds().MinZ) : 0.0;
+			return FVoxelCaveQuery::SampleCaveDensityAt(FVector(X, Y, Z), H, C.VoxelSize, Biome, C.CaveConfig, C.GetSeed(), bUnderwater, ReliefAmplitude, Relief,
+				bFloor ? &FloorZ : nullptr);
 		};
 		RegisterField(F);
 	}

@@ -52,7 +52,7 @@ struct VOXELCORE_API FCaveLayerConfig
 	// ==================== Noise Parameters ====================
 
 	/** Base frequency of cave noise (lower = larger caves) */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cave Layer|Noise", meta = (ClampMin = "0.0001", ClampMax = "0.1"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cave Layer|Noise", meta = (ClampMin = "0.00001", ClampMax = "0.1"))
 	float Frequency = 0.005f;
 
 	/** Number of fBm octaves */
@@ -102,8 +102,8 @@ struct VOXELCORE_API FCaveLayerConfig
 	// ==================== Shape Control ====================
 
 	/**
-	 * Vertical scale factor for cave noise sampling.
-	 * Values < 1.0 create more horizontal caves, > 1.0 create more vertical caves.
+	 * Vertical scale factor for cave noise sampling: the noise is sampled at Z * VerticalScale (the altitude scaled so on a
+	 * planet). Values < 1.0 stretch the caves vertically (taller), > 1.0 flatten them (more horizontal).
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cave Layer|Shape", meta = (ClampMin = "0.1", ClampMax = "3.0"))
 	float VerticalScale = 0.5f;
@@ -119,6 +119,122 @@ struct VOXELCORE_API FCaveLayerConfig
 	float SecondNoiseFrequencyScale = 1.2f;
 
 	FCaveLayerConfig() = default;
+};
+
+/**
+ * The settings of cave entrances (D227, D241): seeded tunnels from the surface that end in a cave, one site a cell of a
+ * lattice, placed on the steepest ground the cell offers. Heightmap worlds with smooth meshing and caves on only; a
+ * planet and a block world ignore them. Off by default: a world that has not turned them on generates what it did.
+ * Held on UVoxelCaveConfiguration (Entrances). Every value is read through Sanitized, so an odd setting is held in range
+ * and the fingerprint term hashes the held values.
+ */
+USTRUCT(BlueprintType)
+struct VOXELCORE_API FVoxelCaveEntranceSettings
+{
+	GENERATED_BODY()
+
+	/** Whether the world's caves have entrances: tunnels from the surface down to a cave */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances")
+	bool bEnableEntrances = false;
+
+	/** Side of a lattice cell, in world units: a cell holds at most one entrance (held to 5000 .. 400000) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "5000", ClampMax = "400000", EditCondition = "bEnableEntrances"))
+	float CellSize = 30000.0f;
+
+	/**
+	 * How many places a cell tries for its entrance, the steepest first (held to 1 .. 32). 32 by default: the walk widened
+	 * so that a cell keeps its mouth on its steep ground with the floor rule (D246)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "1", ClampMax = "32", EditCondition = "bEnableEntrances"))
+	int32 Candidates = 32;
+
+	/** Chance that a cell has an entrance at all, 0 to 1 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "1", EditCondition = "bEnableEntrances"))
+	float Probability = 1.0f;
+
+	/** How steeply a tunnel descends, in degrees under the horizontal (held to 10 .. 60) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "10", ClampMax = "60", EditCondition = "bEnableEntrances"))
+	float DescentAngle = 30.0f;
+
+	/** The longest a tunnel may run before it reaches a cave, in world units (held to 600 .. 60000) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "600", ClampMax = "60000", EditCondition = "bEnableEntrances"))
+	float MaxLength = 20000.0f;
+
+	/**
+	 * Width of a tunnel, in world units (held to two voxels .. 1600). 350 by default, a 3.5 m tube: narrowed so that a cell
+	 * keeps its mouth on its steep ground with the floor rule (D246)
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "1600", EditCondition = "bEnableEntrances"))
+	float Width = 350.0f;
+
+	/** The gentlest ground, in degrees, a mouth may open on */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "90", EditCondition = "bEnableEntrances"))
+	float SlopeMin = 0.0f;
+
+	/** The steepest ground, in degrees, a mouth may open on (a range given upside down is swapped) */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "90", EditCondition = "bEnableEntrances"))
+	float SlopeMax = 90.0f;
+
+	/** From this slope, in degrees, a tunnel heads up the slope, into the rising ground, rather than where its seed points */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "90", EditCondition = "bEnableEntrances"))
+	float IntoSlopeMinAngle = 10.0f;
+
+	/**
+	 * The most a cave's floor may lie under or over a tunnel's floor where the tunnel meets it, in world units (held to half
+	 * a voxel .. 400): a tunnel arrives only where its walker can step down into the cave and back up, and a heading whose
+	 * floor opens onto a greater drop on the way is refused (D245). 100 by default, under a pawn's jump
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "400", EditCondition = "bEnableEntrances"))
+	float ArrivalDrop = 100.0f;
+
+	/**
+	 * How many headings a candidate's tunnel is walked on, the arrival that lies deepest kept (D246; held to 1 .. 8): the
+	 * first heading, then turned 40 degrees to one side and the other, then 80, and so on. 8 by default: the walk widened so
+	 * that a cell keeps its mouth on its steep ground with the floor rule
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "1", ClampMax = "8", EditCondition = "bEnableEntrances"))
+	int32 Headings = 8;
+
+	/**
+	 * The radius, in world units on the ground's plane, inside which scatter places nothing on the ground about a mouth:
+	 * the cleared area is a capsule along the tunnel's first 8 m, from the mouth along the tube's first step in XY
+	 * (ScatterEntranceClearLength; D249), so the mouth and the ground over the tunnel's start read as bare ground (held to
+	 * 0 .. 3000; 0 = nothing cleared). Held to MaxLength less 800 uu too, and to at least 0 (G441): scatter finds the
+	 * mouths in the store's cells about a chunk, which are sure to hold only those within the longest tunnel of it, and the
+	 * capsule reaches its radius past its 8 m segment's far end. Scatter's alone:
+	 * it changes no voxel, so it is not in Describe and not in the save fingerprint
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "3000", EditCondition = "bEnableEntrances"))
+	float ClearRadius = 600.0f;
+
+	/**
+	 * The width, in world units on the ground's plane, of a band past ClearRadius in which scatter thins toward the
+	 * capsule's edge instead of stopping at it (G417): a point on the ground at a distance d from the clear segment, with
+	 * ClearRadius <= d < ClearRadius + ClearFeather, keeps its spawn weight times the smoothstep of
+	 * (d - ClearRadius) / ClearFeather, rising from 0 at the radius to 1 at the band's outer edge. 0 by default: the edge is
+	 * hard, as before. Held to 0 .. 3000 and so that ClearRadius plus it is at most MaxLength less 800 uu, for the reason
+	 * ClearRadius is (G441). Nothing is thinned when ClearRadius is 0. Scatter's alone: it changes no voxel, so it is not
+	 * in Describe and not in the save fingerprint
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "3000", EditCondition = "bEnableEntrances"))
+	float ClearFeather = 0.0f;
+
+	/**
+	 * These settings held in their ranges.
+	 *
+	 * @param VoxelSize The world's voxel size in world units (the least width is two voxels)
+	 * @return The settings with every value clamped, the slope range swapped when upside down
+	 */
+	FVoxelCaveEntranceSettings Sanitized(float VoxelSize) const;
+
+	/**
+	 * A text of the values that shape the entrances, for the save fingerprint (not ClearRadius or ClearFeather, which shape
+	 * no voxel).
+	 * Call it on the sanitised settings: two settings that sanitise alike then describe alike.
+	 *
+	 * @return Empty when entrances are off, else the values in a fixed format
+	 */
+	FString Describe() const;
 };
 
 /**

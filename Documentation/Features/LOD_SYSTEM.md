@@ -1,6 +1,7 @@
 # LOD System Architecture
 
-> State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5), with the vertical window under the ground of the terrain variety plan's T5c
+> (2026-12-16). Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelLOD
 **Dependencies**: VoxelCore
@@ -204,7 +205,8 @@ of layers (`FDistanceBandLODStrategy::GetColumnLayerRange`):
 |------|--------|-------|
 | Surface slab | The world mode's surface over the column's footprint (`IVoxelWorldMode::GetSurfaceRange`, five height samples), ± 1.5 chunks, extended up to the water plane | Every column within the horizon, at every distance |
 | Near window | The viewer's own layer ± 2 (`NearLayers`) | Columns within band 0's `MaxDistance` + two chunk widths, horizontally (`GetNearLayersRadius`: 16,600 uu on the demo) |
-| Height bounds | Both parts are clipped to the world mode's `GetTerrainHeightBounds` ± one chunk | Everywhere |
+| Column above | The near window raised to the slab's bottom where the viewer is under it (Load window) | The viewer's column and the eight about it (`ColumnAboveRadiusChunks`, 1) |
+| Height bounds | Both parts are clipped to the world mode's `GetWorldBounds` Z range ± one chunk | Everywhere |
 
 So every column streams its own ground whatever the viewer's altitude: a viewer flying 7,200 uu up or a camera
 48,000 uu up keeps the terrain below it, and the viewer's altitude only adds layers near it (caves, dungeons, digging
@@ -223,8 +225,28 @@ InfinitePlane beyond band 0 only: a viewer above layer 0 lost the ground below i
 of every column (KI5). A planet streams by chunk with the same rules on a sphere (each chunk's surface slab, the
 viewer's altitude ± 2 chunks near it, the horizon along the ground; spherical Phase 6, WM-BP8), below.
 
-**Height Range Calculation**: `IVoxelWorldMode::GetTerrainHeightBounds` (the full noise amplitude and continentalness;
-for an island, also the floor beyond its edge), plus one chunk of buffer on each side.
+**Height Range Calculation**: the world mode's `GetWorldBounds` Z range (the terrain's height bounds with the full
+noise amplitude and continentalness, for an island also the seabed beyond its edge, the 3D relief's reach, and an
+underground depth under the lowest ground), plus one chunk of buffer on each side.
+
+**Under the ground** (the terrain variety plan's T5c, D228; `WORLD_MODES.md`, "The underground depth"). A world's
+underground depth lowers `GetWorldBounds().MinZ`, so the clip follows it with no change to the strategy: a viewer deep
+under the ground holds their own layer and the two either side of it. On the plan's candidate world, the spike's viewer
+350 m down holds their own layer from a depth of 200 m, and a viewer on the surface has the same window at every depth
+(`LOD.VerticalWindow.Floor`). The point measured, Z -36112, is 1.1 m under the 200 m world's floor of -36000, and its
+chunk still holds that floor; at 0 and 100 m the point lies under the world's bound by more than a chunk, and its layer
+is not loaded.
+
+The near window alone left a gap over a viewer deep under the slab: the layers between the near layers' top and the
+slab's bottom were held only where a descent had left them, and a tall run of air over a viewer who arrived by a
+teleport ended at the near layers' top, open to the sky. So in the viewer's column and the eight about it
+(`ColumnAboveRadiusChunks`) the Load window's near layers run up to the slab's bottom when the viewer is under it
+(`GetColumnLayerRange`); the Keep window already holds the whole height there. This holds on every heightmap world, at
+any depth, and never on a planet; a viewer whose nine columns have no gap has the window it had before. At the spike's
+point it adds 18 chunks and 21.5 MB (1278 chunks, 457.0 MB); at the foot of a run of air 221 m tall, 31 chunks
+(`LOD.VerticalWindow.ColumnAbove`, `.ColumnAboveWithoutFloor`). A cavern wider than the nine columns (144 m on the
+demo's chunks) could still meet unloaded rock at its sides; such a cavern was not searched for. `voxel.Stream.ViewerLayers` logs the loaded
+chunks of the nine columns by layer.
 
 ### Island Boundary Culling (Island/Bowl Mode)
 
@@ -466,6 +488,42 @@ below): before, nothing was drawn past the voxel window but an island's far ocea
   than `ZoneGatherMax` take no conditioning, zones or lines. Test `VoxelWorlds.FarField.Plane.ConditioningLineBand`. The build queue's priority offset for non-root patches is 1e12
   (it was 1e30, which a double adds a distance to without change, so with six builds a tick the patches under the
   camera could starve behind thousands of far ones: found on the plane, the planet's six roots and horizon hid it).
+
+**The 3D relief in the far field** (the terrain variety plan's T2b; D224 (a), decided by the user on 2026-12-11 with
+the rock share's default at 0).
+On a plane or an island with the 3D relief (`WORLD_MODES.md`, "The 3D relief") the near field has overhangs, knolls
+and hollows a height field cannot draw. The far field stays a height field: `FVoxelFarFieldSurface::GetFarFieldRelief`
+is the world's relief where its `FarFieldRockShare` is over 0 or its `Bias` is not 0, and null otherwise (a planet, a
+block world, no relief). Where it is set, `FVoxelFarField::BuildPatch` reads a grid vertex's altitude with
+`SampleTerrainAltitude`, the relief's mean surface (`FVoxelRelief3D::MeanSurfaceZ`: the height plus the column's
+amplitude times the bias, over the pull for a positive bias; the height itself at a bias of 0), the column's amplitude
+computed as generation computes it (`FVoxelSurfaceQuery::GetReliefColumnAmplitude`, the slope weight read a voxel either
+way); and its mix with `SampleTerrainMaterialMix`: where the amplitude is over 0 a share of rock, weight =
+`FarFieldRockShare` x min(amplitude / `Amplitude`, 1), the rock being the surface's material read at the relief's
+underside depth (`QuerySurfaceMaterialMix`'s depth read). The rock takes the mix's second place only when that place is
+empty or holds less; a mix whose first material is the rock is left as it is. The patch's water gather grows by the
+relief's `WaterMargin` and its conditioning gather by a voxel, so a vertex has the amplitude its column has in a chunk.
+The share's default is 0: a world that wants the rock sets it. With the share and the bias both 0 (the defaults) the far field computes no
+column amplitude (`FVoxelFarFieldPatchMesh::ReliefColumnSamples` is 0) and builds bit for bit as before. Tests
+`Streaming.Relief3D.FarField.Height`, `.RockWhereStrong`, `.OffIsFree`, `.LakeAndPad` (no rock on a lake or a pad's
+core: their amplitude is 0), `.Gathers`, `.Timing` (logs, asserts no time).
+
+The evidence D224 was decided on (T2b, on the default relief world with the share at 0 and at 0.5, the window reaching 96,639 to 99,462 uu, so the hand-over is at
+about 1 km; the shots in `Documentation/TerrainVariety/` at the project root, `t2b_farfield_*`): approaching from 3 km
+to the ground, the hand-over reads as a change of detail, not a pop of shape, at the share 0 and at 0.5 alike: the
+outline and the colour of the land stay, and trees, grey rock patches and pits appear as the near field takes over
+(`t2b_farfield_sheet_3.png` shows them at 1000 m). The share reaches the pixel but is subtle: from 150,000 uu straight
+down it changes about a fifth of the land (22.9 % of the land's pixels; 21.7 % at another reading), there by about 4
+levels of 255 at 0.5 and about 11 at 1.0, because the mask regions' usual amplitude is 900 of 1,800 (the slope
+weight's floor of 0.5), so the rock's weight is a quarter at 0.5 (`t2b_farfield_share_diff_top.png`). Nothing changes
+on a lake or the sea beyond a uniform exposure shift, nor inside a pad's core. Over 0 the share also paints a trail's
+band partly rock in the far field (6.8 % of the band's pixels over 6 levels at 0.5, 38 % at 1.0), where vertices a
+patch's spacing apart land outside the narrow band; the voxels do not. The relief's water and conditioning gathers
+exist only on the patches that take zones (`TakesZones`, a footprint no wider than `ZoneGatherMax`): a coarser patch
+works out its columns' amplitudes with the sea alone and no conditioning, so at a share over 0 it colours rock over
+lakes, pads and trails; nothing shows at the default share of 0. The share's cost: a patch build +43 % at 0.5 (0.4147 to
+0.5917 ms a patch, `Streaming.Relief3D.FarField.Timing`), on a background worker. Not looked at: the clouds were not
+pinned in the approach frames, and there is no video (the frames and side-by-side sheets instead).
 
 `voxel.World.FarField 0` drops the far field, a development switch (code review CR1, D-CR13: nothing is drawn past the
 voxel window but a small planet's sea sphere or an island's open sea and seabed); `voxel.World.FarFieldStats`, `vox.Planet` / `vox.World` and the bench's `FarFieldMs`, `FarFieldPatchN`,

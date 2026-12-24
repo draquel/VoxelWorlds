@@ -10,6 +10,8 @@
 #include "IVoxelWorldMode.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelNoise.h"
+#include "VoxelBiomeConfiguration.h"
+#include "InfinitePlaneWorldMode.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -76,6 +78,47 @@ bool FVoxelFieldSamplerParityTest::RunTest(const FString& Parameters)
 		const float V = Cave->Sample(Ctx, 1000.0, 1000.0, -5000.0);
 		TestTrue(TEXT("Cave presence within [0,1]"), V >= 0.0f && V <= 1.0f);
 		TestEqual(TEXT("Cave presence is 0 when caves disabled"), V, 0.0f);
+	}
+
+	// The Erosion field is the erosion value generation reads: 0 on a configuration with no erosion field, and
+	// FInfinitePlaneWorldMode::SampleErosion's value where the biome configuration turns the field on.
+	const FVoxelEditorField* Erosion = FVoxelFieldRegistry::FindField(TEXT("Erosion"));
+	if (TestNotNull(TEXT("Erosion field registered"), Erosion))
+	{
+		TestTrue(TEXT("Erosion is a scalar field"), Erosion->Kind == EVoxelFieldKind::Scalar2D);
+		TestEqual(TEXT("Erosion displays from -1"), Erosion->DisplayMin, -1.0f);
+		TestEqual(TEXT("Erosion displays to 1"), Erosion->DisplayMax, 1.0f);
+		TestEqual(TEXT("Erosion is 0 on a configuration with no erosion field"), Erosion->Sample(Ctx, 4242.0, 777.0, 0.0), 0.0f);
+
+		UVoxelBiomeConfiguration* ErosionBiomes = NewObject<UVoxelBiomeConfiguration>(GetTransientPackage());
+		ErosionBiomes->InitializeDefaults();
+		ErosionBiomes->bEnableErosion = true;
+		ErosionBiomes->ErosionNoiseFrequency = 0.0008f;
+		ErosionBiomes->ErosionSeedOffset = 3456;
+		ErosionBiomes->bEqualizeErosion = true;
+		ErosionBiomes->RebuildBakedCurves();
+		ErosionBiomes->BuildGpuData();
+		Config->BiomeConfiguration = ErosionBiomes;
+
+		const FVoxelFieldSampleContext ErosionCtx = FVoxelFieldSampleContext::FromConfiguration(Config);
+		if (TestTrue(TEXT("Erosion context is valid"), ErosionCtx.IsValid()))
+		{
+			int32 NonZero = 0;
+			for (double X : { -123450.0, -1000.0, 0.0, 4242.0, 98765.0 })
+			{
+				for (double Y : { -67890.0, -50.0, 0.0, 777.0, 54321.0 })
+				{
+					const float FieldE = Erosion->Sample(ErosionCtx, X, Y, 0.0);
+					const float RefE = FInfinitePlaneWorldMode::SampleErosion(
+						static_cast<float>(X), static_cast<float>(Y), ErosionCtx.GetSeed(), ErosionCtx.BiomeSnapshot);
+					TestEqual(FString::Printf(TEXT("Erosion parity @ (%.0f, %.0f)"), X, Y), FieldE, RefE);
+					TestTrue(TEXT("Erosion within [-1,1]"), FieldE >= -1.0f && FieldE <= 1.0f);
+					NonZero += FieldE != 0.0f ? 1 : 0;
+				}
+			}
+			TestTrue(TEXT("The erosion field varies across the samples"), NonZero > 0);
+		}
+		Config->BiomeConfiguration = nullptr;
 	}
 
 	// The baker must produce a full Resolution x Resolution image.

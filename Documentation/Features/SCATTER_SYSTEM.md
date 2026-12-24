@@ -267,6 +267,43 @@ What that rule fixed:
   points are dropped and not masked at placement as an exclusion volume's are; points under the ground (a cave's floor
   under a road) are left. A set with no line pays one count test. Test
   `VoxelWorlds.Scatter.ConditioningLine.ClearWidth`.
+- **A cave mouth's cleared area** (G396; the terrain variety plan's T5e, a capsule since its T5f, D249 and G428;
+  `CAVE_SYSTEM.md`, "Entrances"). On a world with cave entrances, `ExtractChunkSurfacePoints` drops the surface points
+  on the ground within the entrance settings' `ClearRadius` (600 uu by default, 0 = nothing cleared) of a capsule along
+  the tunnel's first 8 m: the segment, in X and Y, from the listed mouth point to the point `ScatterEntranceClearLength`
+  (800 uu) along the tube's first step (`FScatterEntranceClearSegment`; the mouth alone when the first step is
+  vertical or the site has one point), after the line's clear width and for the same reason, so the mouth and the
+  ground over the tunnel's start read as bare ground; points under the ground (the tunnel's own floor, a cave under the
+  area) are left. On steep relief the opening can lie 6 to 8 m along the heading from the listed point, which the old
+  disc about the point missed: in the test chunks it left 154 ground points by that end uncleared.
+  `MakeExtractionContext` fills the segments
+  (`FScatterExtractionContext::GatherEntranceMouths`, into `FScatterExtractionContext::EntranceClearSegments`) from the
+  world's store of cave entrance cells, not from the chunk's tunnel rows: a chunk holds rows only where a tube comes
+  within its reach, and the cleared area reaches chunks no row does. It reads the cells within `ClearRadius` and 800 uu
+  of the chunk's columns and keeps a site whose segment comes within `ClearRadius` of them. The cells are stored by
+  then, since the chunk's generation waited for those within `MaxLength`, R and two voxels of it: where `MaxLength` is
+  under about 10 m that is less than the capsule's reach, and a chunk can scatter before the cell of a site whose
+  capsule reaches it is stored, leaving trees in the cleared area at a chunk's border (G441; the default `MaxLength` is
+  200 m). The radius is read from the store's sanitised settings, held to 3000 and to `MaxLength`, so a live edit of it
+  does not re-scatter chunks already scattered. It is not in the save fingerprint (it changes no voxel), and a world
+  without entrances, or with a radius of 0, scatters as before. Not honoured by the PCG surface sampler or the voxel
+  tree injector (G422): neither reads the ring nor its feather, so a PCG point or an injected tree can stand anywhere in
+  either. On grass a hard edge reads as a bald patch at some mouths (G417), so the ring can thin toward its edge: the
+  entrance settings' `ClearFeather` (0 by default, held to 0 .. 3000 and so that `ClearRadius` plus it is at most
+  `MaxLength` less 800 uu, for the reason the radius is) is a band past the radius in which a point on the ground at a
+  distance d from a clear segment keeps its spawn weight (`FVoxelSurfacePoint::SpawnWeight`, which multiplies every
+  definition's probability) times the smoothstep of (d - `ClearRadius`) / `ClearFeather`, 0 at the radius and 1 at the
+  band's edge, the smallest factor of the segments in reach. The gather then reads the cells within the radius, the
+  feather and 800 uu of the chunk's columns and keeps a site whose segment comes within the radius plus the feather
+  (`FScatterExtractionContext::EntranceClearFeather` carries it). With a feather of 0 the reach, the drop and every
+  weight are those of before, so a world that sets none scatters as it did; with a radius of 0 nothing is thinned
+  either. It is not in the save fingerprint. Every scattered type, HISM or skinned, is placed through the weight
+  (`FVoxelScatterPlacement::GenerateSpawnPointsForType`), cached points included; the voxel trees and PCG are not
+  scatter's (G422). Tests `VoxelWorlds.Scatter.CaveEntrances.ClearRing` (at a radius of 1500, with its entrances-off
+  twin), `.ClearCapsule` (the ground by the segment's far end that the disc kept is removed, and the gather on two small
+  boxes finds the site's segment), `.ClearRadiusSetting`, `.ClearFeather` (at 600 and 600: nothing on the ground within
+  the radius, the band's weights in (0, 1) and rising, 0.5 mid-band, 1 past it, the points under the ground untouched,
+  a feather of 0 the ring of before point for point) and `.ClearFeatherSetting`.
 - **The voxel over a heightmap chunk's top layer** (G26, G28). Solid, the chunk's top voxel is no surface (the chunk above
   extracts it) and the column below is covered; air, the crossing interpolates against it. Before G26 it was taken for
   air, which copied the surface onto the chunk's top face up to 1.5 voxels under the ground; before G28 it still was
@@ -291,6 +328,53 @@ What that rule fixed:
   direction when the cave configuration has biome overrides). Before G72 a cave within a voxel past a chunk's max face
   read as rock: the cave floor there got no point, and where the cave met the face the rock made a floor in the air
   (1.3-1.6% of the points missed on `Review_Planet`, up to 7% added). Test: `Scatter.Planet.FaceCaves`.
+
+#### The 3D relief
+
+On a world with the 3D relief (`WORLD_MODES.md`, "The 3D relief") the ground lies up to a column's reach under or over
+the generated height and can overhang. The column scan reads the voxels as everywhere, and the relief enters where the
+scan reads the height or what lies past the chunk:
+
+- **The buried-chunk test** compares the chunk's top with the lowest ground the relief can make in the column: the
+  generated height less the column's reach below (`FScatterExtractionContext::GetReliefReachBelow`,
+  `FVoxelRelief3D::AmplitudeBoundAt` times 1 + |Bias|), less 1.5 voxels. Test `Scatter.Relief3D.TopsAreSurface`: over the
+  relief carving at a bias of -0.5, at least 95 % of the columns' topmost points are not underground (all of them in
+  the run that added it); with the test as it was, under 80 %.
+- **The voxels past the chunk** come from `GenerateVoxelAt`, which takes the relief as the chunk loop does. The
+  extraction's water levels (`FScatterExtractionContext::Water`) are gathered over the chunk's box grown by two voxels
+  and, on a relief world, by the relief's `WaterMargin` (`UVoxelChunkManager::GatherWaterLevelsForChunkReader`), so the
+  reach and the voxels it reads beside a lake, a pond or a river reach weigh the column with the bodies the chunk was
+  generated with (`Streaming.Relief3D.ReaderWaterNearLake`).
+- **Nothing grows under a roof** (D230 (a)). A point that is underground within its column's reach of the height (from
+  the height less the reach below to the height plus the reach above, a voxel more each way) lies under an overhang
+  or in a hollow the relief made, not in a cave: it is flagged `FVoxelSurfacePoint::bIsUnderRelief`, and
+  `FScatterDefinition::CanSpawnAt` refuses it whatever a definition's location mask. A cave floor under the reach is
+  not flagged. A hollow open to the sky is surface, with the surface's scatter.
+- **A roof past the chunk's top face.** A column with a reach, whose topmost crossing has air up to the chunk's top
+  face, in a chunk that is not buried and whose top face lies under the band's top, looks up past the face a voxel at a
+  time, to the column's height plus its reach above and a voxel more, with the single-voxel reader. Solid ground there
+  is a roof: the point is underground and flagged. Test `Scatter.Relief3D.NothingUnderARoof`: at a bias of 0, by brute
+  force over the generated voxels, every point within the reach under a roof is flagged, its roof in its own chunk or
+  past its top face (114 such points, 35 of them with the roof past the face), and no point under open sky is; cave
+  floors under the reach are not flagged. The scan cost a chunk that cuts a band about 0.21 ms of extraction, 0.172 to
+  0.385 ms, measured while it was built (2,819 columns scanned, 24,367 voxels read, 1.2 % of the columns found a roof),
+  about 1.5 % of that chunk's generation; the timing loop was removed afterwards, so no current test reproduces the
+  figure; in the chord bench the game thread's time was no higher on the relief worlds,
+  and the bench's reports carry no scatter timing of their own, so the scan's cost there is not measured. Past the first voxel layer over the face the scan reads
+  generated voxels: only that layer has the chunk above's edits applied (`GatherFaceLayerEdits`), so a roof the player
+  dug away from the second layer up still flags the floor under it (G369).
+- **What the relief does not change here.** A point's normal is still the density's central difference, and the drawn
+  material's slope the height field of the columns' topmost crossings, both from the voxels: scatter's slope and face
+  tests stay on the voxels (the terrain variety plan's D233, 6). Grass on top of a floating rock is the rule as
+  written: its top is the column's topmost crossing, under open sky (`t2_floating_5.png` in
+  `Documentation/TerrainVariety/` at the project root). Plants on a near-vertical relief face
+  (`t2_relief48_gpu_b.png`) were traced in T2b: where the density is saturated one voxel out (255 on a side, the steep
+  faces of a relief at part of its amplitude) the central difference over two voxels tilts the normal toward up, so a
+  few faces read gentler than they are. At the default relief (1800, the slope weight's floor 0.5) on the steep plane,
+  16 of 16,470 points are Top faces under 45 degrees where the field's zero set is over 60 (up to 37 degrees
+  under-read) and 2 of 8,157 grass-eligible points stand on such a face; at `T2_Relief48`'s setting none. Not fixed: a
+  change to the slope moves plants on worlds without the relief and needs its own plan (G373).
+  `Scatter.Relief3D.PlantsOnFaces` pins the counts, so they cannot grow unseen.
 
 #### On a Planet: Radial Rays on the Cube-Sphere Grid (spherical Phase 4, SP-G1; world modes review G31)
 
@@ -1028,6 +1112,8 @@ round its trunk instead, as a skeletal one does (G149):
 renderer starts, for an A/B in one editor; `voxel.Scatter.Stats hism` and the renderer's shutdown line count the trunk
 components, capsules and the time their adds and removals took. Scatter has no net-mode branch: a dedicated server, a
 listen server and a client each build the same capsules from the seed.
+
+Every component the renderer creates that a trace could meet (the HISMs, the collision and trunk capsules) carries the component tag `UVoxelScatterRenderer::GetScatterComponentTag()` (`VoxelScatter`), so a query for the ground alone can skip what stands on it: the spawn's ground trace does (`FVCTerrainQueryHelper::IsSpawnGround`, G480). The skinned instances' own component carries it too, though it is made with no collision (its capsules are the collision component's). A structure's instanced floor does not carry it.
 
 Measured on `VoxelDemo` in the editor, the two sides alternated (`Scripts/qa/tree_collision.py`, two rounds, each run a
 fresh world, the wind calmed; the base on `dev` 55dee9d the same as the 0 side):

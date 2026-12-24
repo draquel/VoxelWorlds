@@ -1,0 +1,48 @@
+// Copyright Daniel Raquel. All Rights Reserved.
+//
+// The cave entrances' tubes on the GPU (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.6; D241): a voxel's distance from
+// the walls of the tunnels that reach the chunk, which the heightmap branch (GenerateVoxelDensity.usf) carves with after
+// the caves. Mirrors VoxelCaveEntranceCarve::SegmentDistance and FVoxelChunkEntranceSegments::DistanceAt
+// (VoxelCaveEntrances.h) operation for operation, in single precision and in the same order: the CPU generator evaluates
+// the same float4s, so GPU and CPU match (VoxelWorlds.Generation.GPUvsCPUCaveEntranceParity). Any change here must be
+// mirrored there.
+//
+// Only the density shader's variant with cave entrances (VOXELGEN_CAVE_ENTRANCES, FGenerateVoxelDensityCS::FCaveEntrances)
+// includes this file: a world without entrances compiles none of it, so its GPU output is the one it had before the
+// entrances existed (code skipped at run time can still move a world's voxels through the compiler's rounding, G379).
+//
+// Include AFTER the cave entrance globals: this file reads CaveEntranceSegmentCount and CaveEntranceData.
+//
+// CaveEntranceData is the chunk's tube rows (FVoxelChunkEntranceSegments::Data): 2 float4s a segment of a tunnel's axis,
+// positions relative to the chunk's origin corner, by cell (Y, then X) and then along the tunnel:
+//   [A, the tunnel's radius] [B, 0]
+
+#pragma once
+
+// The float4 rows a segment (FVoxelChunkEntranceSegments::SegmentStride)
+#define VOXELGEN_CAVE_ENTRANCE_SEGMENT_STRIDE 2
+
+/**
+ * A voxel's least distance from the tubes' walls over the chunk's rows: for each segment AB = B - A;
+ * T = saturate(dot(P - A, AB) / max(dot(AB, AB), 1e-6)); length(P - (A + AB * T)) - R; the least over every row, with no
+ * early out (FVoxelChunkEntranceSegments::DistanceAt).
+ *
+ * @param P The voxel, relative to the chunk's origin corner (its index times the voxel size)
+ * @return The distance, negative inside a tube; the largest float with no row
+ */
+float GpuCaveEntranceDistance(float3 P)
+{
+    float Distance = 3.402823466e+38f;
+    [loop]
+    for (int Segment = 0; Segment < CaveEntranceSegmentCount; ++Segment)
+    {
+        const float4 RowA = CaveEntranceData[Segment * VOXELGEN_CAVE_ENTRANCE_SEGMENT_STRIDE];
+        const float4 RowB = CaveEntranceData[Segment * VOXELGEN_CAVE_ENTRANCE_SEGMENT_STRIDE + 1];
+        const float3 A = RowA.xyz;
+        const float3 B = RowB.xyz;
+        const float3 AB = B - A;
+        const float T = saturate(dot(P - A, AB) / max(dot(AB, AB), 1.0e-6f));
+        Distance = min(Distance, length(P - (A + AB * T)) - RowA.w);
+    }
+    return Distance;
+}
