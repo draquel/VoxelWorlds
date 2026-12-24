@@ -2,7 +2,7 @@
 
 > State as of 2026-11-02 (code review CR5).
 
-A voxel terrain engine for Unreal Engine 5.8, in C++ with Blueprint access. It generates terrain on the GPU (with a
+A voxel terrain engine for Unreal Engine 5.9, in C++ with Blueprint access. It generates terrain on the GPU (with a
 CPU twin held to it by parity tests), meshes it on CPU workers, streams it around the viewer with LOD, collision and
 compression, and draws it through one renderer on UE's `FLocalVertexFactory`, with an analytic far field to the horizon.
 Worlds are an infinite plane, a bounded island or a spherical planet up to about 1,000 km in radius, in smooth or

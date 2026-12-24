@@ -2,7 +2,7 @@
 
 > State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
 
-VoxelWorlds is a voxel terrain engine for Unreal Engine 5.8. Terrain is generated on the GPU (a CPU generator is its
+VoxelWorlds is a voxel terrain engine for Unreal Engine 5.9. Terrain is generated on the GPU (a CPU generator is its
 twin), meshed on CPU workers, streamed around a viewer with LOD, collision and compression, and drawn by one renderer on
 UE's `FLocalVertexFactory`; past the voxel window an analytic far field draws the terrain to the horizon. Worlds are an
 infinite plane, a bounded island or a spherical planet (`EWorldMode`), each smooth (Marching Cubes or Dual Contouring)

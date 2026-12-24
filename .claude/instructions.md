@@ -2,7 +2,7 @@
 
 > State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
 
-VoxelWorlds is the project's voxel terrain engine for Unreal Engine 5.8: generation (noise, world modes, biomes, caves,
+VoxelWorlds is the project's voxel terrain engine for Unreal Engine 5.9: generation (noise, world modes, biomes, caves,
 ore, water, voxel trees), three meshers (cubic, Marching Cubes, Dual Contouring), streaming with LOD, collision and far
 compression, a renderer on `FLocalVertexFactory`, the far field to the horizon, an edit layer, scatter, a map,
 surface navigation and runtime PCG. It depends on no other project plugin, and none of the game plugins' types appear in it.

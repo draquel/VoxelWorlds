@@ -38,7 +38,7 @@ and prints the wall time, the result counts and every failure. The suite is abou
 `VoxelWorlds.Bench.ParseArgs` and `VoxelWorlds.Config.SettingsOverride` to 745, the framework's authority fixes eight,
 VoxelWorlds 8 took four away) and takes about 12 minutes. The filter names `Interaction.Channeled`, `Interaction.Flow`
 and `Interaction.WorldItem` rather than `Interaction` because the bare root also catches an
-engine Metasound test. Use the D: engine (`D:\Program Files\Epic Games\UE_5.8`, or `UE_ENGINE_ROOT`) and never run the
+engine Metasound test. Use the D: engine (`D:\Program Files\Epic Games\UE_5.9`, or `UE_ENGINE_ROOT`) and never run the
 suite during a build. `logwarnings.py <before> <after>` compares two runs' warning kinds.
 
 A single root or test runs the same way with `-Filter` (for example `-Filter VoxelWorlds.Streaming.SeamRegistry`), or
