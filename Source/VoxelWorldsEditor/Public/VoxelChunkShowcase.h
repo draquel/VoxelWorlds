@@ -198,7 +198,6 @@ private:
 	UProceduralMeshComponent* HeightMesh = nullptr;
 	UProceduralMeshComponent* WireMesh = nullptr;
 	UProceduralMeshComponent* BiomeMesh = nullptr;
-	UProceduralMeshComponent* TerrainMesh = nullptr;
 	UProceduralMeshComponent* OutlineMesh = nullptr;
 
 	TArray<FPlantType> PlantTypes;
