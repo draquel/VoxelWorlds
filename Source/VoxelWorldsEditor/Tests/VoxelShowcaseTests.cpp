@@ -1,0 +1,158 @@
+// Copyright Daniel Raquel. All Rights Reserved.
+
+#include "Algo/Count.h"
+#include "CoreMinimal.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/Material.h"
+#include "Misc/AutomationTest.h"
+#include "ProceduralMeshComponent.h"
+#include "Testing/VoxelScatterTestDefinitions.h"
+#include "Testing/VoxelTestChunkWorld.h"
+#include "VoxelBiomeConfiguration.h"
+#include "VoxelChunkShowcase.h"
+#include "VoxelMaterialAtlas.h"
+#include "VoxelScatterConfiguration.h"
+#include "VoxelShowcaseState.h"
+#include "VoxelWorldConfiguration.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+// ---------------------------------------------------------------------------
+// The chunk showcase (the demo videos' plan, P2): what is drawn follows from the stage alone.
+// ---------------------------------------------------------------------------
+
+namespace VoxelShowcaseTestUtils
+{
+	/** A plane with one plant type that has a mesh, for a showcase of 4 x 4 chunks. */
+	void Configure(VoxelTesting::FTestChunkWorld& W)
+	{
+		W.ConfigureCommon(50.0f, 32, 4000.0f);
+		W.Config->HeightScale = 800.0f;
+		UVoxelBiomeConfiguration* Biomes = NewObject<UVoxelBiomeConfiguration>(W.Config);
+		Biomes->InitializeDefaults();
+		W.Config->bEnableBiomes = true;
+		W.Config->BiomeConfiguration = Biomes;
+		UVoxelScatterConfiguration* Plants = NewObject<UVoxelScatterConfiguration>(W.Config);
+		Plants->ScatterDefinitions = VoxelScatterTesting::SmoothDefinitions();
+		Plants->SurfacePointSpacing = 100.0f;
+		for (FScatterDefinition& Def : Plants->ScatterDefinitions)
+		{
+			Def.AllowedMaterials.Reset();
+			Def.AllowedBiomes.Reset();
+			Def.Density = 1.0f;
+			Def.SpawnDistance = 0.0f;
+			Def.Mesh = TSoftObjectPtr<UStaticMesh>(FSoftObjectPath(TEXT("/Engine/BasicShapes/Cube.Cube")));
+		}
+		W.Config->ScatterConfiguration = Plants;
+		W.Config->bEnableScatter = true;
+	}
+
+	AVoxelChunkShowcase* Spawn(VoxelTesting::FTestChunkWorld& W, bool bConfigured = true)
+	{
+		AVoxelChunkShowcase* Actor = W.World->SpawnActor<AVoxelChunkShowcase>();
+		UMaterialInterface* Plain = UMaterial::GetDefaultMaterial(MD_Surface);
+		Actor->Configuration = bConfigured ? W.Config : nullptr;
+		Actor->MaterialAtlas = NewObject<UVoxelMaterialAtlas>(Actor);
+		Actor->TerrainMaterial = Actor->HeightMaterial = Actor->WireMaterial = Actor->BiomeMaterial = Actor->WallMaterial = Actor->LineMaterial = Plain;
+		Actor->TileMin = FIntPoint(-2, -2);
+		Actor->TileChunks = 4;
+		Actor->Rings = 0;
+		Actor->FocusChunk = FIntVector(0, 0, 0);
+		if (!Actor->HasActorBegunPlay())
+		{
+			Actor->DispatchBeginPlay();
+		}
+		return Actor;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelShowcaseStateTest, "VoxelWorlds.Editor.Showcase.State",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelShowcaseStateTest::RunTest(const FString& Parameters)
+{
+	const auto Check = [this](double Stage, double Rise, double Biome, double Terrain, double Plants)
+	{
+		const FVoxelShowcaseState S = FVoxelShowcaseState::At(Stage, 1000.0, 100.0);
+		TestEqual(FString::Printf(TEXT("Stage %.1f: the rise"), Stage), S.Rise, Rise);
+		TestEqual(FString::Printf(TEXT("Stage %.1f: the biomes"), Stage), S.Biome, Biome);
+		TestEqual(FString::Printf(TEXT("Stage %.1f: the terrain"), Stage), S.Terrain, Terrain);
+		TestEqual(FString::Printf(TEXT("Stage %.1f: the plants"), Stage), S.Plants, Plants);
+	};
+	Check(0.0, -100.0, -100.0, -100.0, -100.0);
+	Check(1.0, 1100.0, -100.0, -100.0, -100.0);
+	Check(2.5, 1100.0, 1100.0, 500.0, -100.0);
+	Check(5.0, 1100.0, 1100.0, 1100.0, 1100.0);
+
+	TestEqual(TEXT("A plant the front has just reached"), FVoxelShowcaseState::PlantScale(500.0, 500.0, 100.0), 0.0);
+	TestEqual(TEXT("A plant half a band behind it"), FVoxelShowcaseState::PlantScale(500.0, 550.0, 100.0), 0.5);
+	TestEqual(TEXT("A plant a band behind it"), FVoxelShowcaseState::PlantScale(500.0, 600.0, 100.0), 1.0);
+
+	TestEqual(TEXT("Stage 4.5: ring 1 stands"), FVoxelShowcaseState::RingIn(4.5, 1, 2), 1.0);
+	TestEqual(TEXT("Stage 4.5: ring 2 has not begun"), FVoxelShowcaseState::RingIn(4.5, 2, 2), 0.0);
+	TestEqual(TEXT("Stage 5: ring 1 stands"), FVoxelShowcaseState::RingIn(5.0, 1, 2), 1.0);
+	TestEqual(TEXT("Stage 5: ring 2 stands"), FVoxelShowcaseState::RingIn(5.0, 2, 2), 1.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelShowcaseAnyOrderTest, "VoxelWorlds.Editor.Showcase.AnyOrder",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelShowcaseAnyOrderTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelShowcaseTestUtils;
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("ShowcaseAnyOrder"));
+	Configure(W);
+
+	// 3.5: the plants' front in the middle of the tile. The window half open hides those outside it.
+	AVoxelChunkShowcase* Used = Spawn(W);
+	Used->ShowAt(5.0f, 1.0f, 1.0f);
+	const TArray<float> Full = Used->GetPlantScales();
+	Used->ShowAt(3.5f, 0.5f, 0.2f);
+	AVoxelChunkShowcase* Fresh = Spawn(W);
+	Fresh->ShowAt(3.5f, 0.5f, 0.2f);
+
+	TestTrue(TEXT("There are plants"), Full.Num() > 20);
+	TestTrue(TEXT("At stage 5 every plant stands"), !Full.ContainsByPredicate([](float S) { return S < 1.0f; }));
+	const TArray<float> Half = Fresh->GetPlantScales();
+	TestTrue(TEXT("Set back from stage 5 the plants are a fresh actor's"), Used->GetPlantScales() == Half);
+	TestTrue(TEXT("What the components hold is what was asked for"), Used->GetDrawnPlantScales() == Half);
+
+	// The tile's border is a straight line, so that its sides are flat and its neighbours meet it
+	UProceduralMeshComponent* Ground = FindObject<UProceduralMeshComponent>(Fresh, TEXT("Terrain"));
+	if (TestNotNull(TEXT("The ground is there"), Ground))
+	{
+		const FBox Box = Ground->GetProcMeshSection(0)->SectionLocalBox;
+		TestTrue(TEXT("The ground starts at the tile's corner"), FVector2D(Box.Min).Equals(FVector2D::ZeroVector, 0.01));
+		TestTrue(TEXT("The ground ends at the tile's far corner"), FVector2D(Box.Max).Equals(FVector2D(4 * 1600.0), 0.01));
+	}
+
+	Fresh->ShowAt(3.5f, 1.0f, 1.0f);
+	const TArray<float> Open = Fresh->GetPlantScales();
+	const auto Standing = [](const TArray<float>& Scales) { return Algo::CountIf(Scales, [](float S) { return S > 0.0f; }); };
+	TestTrue(TEXT("At stage 3.5 some stand"), Open.Contains(1.0f));
+	TestTrue(TEXT("At stage 3.5 some do not"), Open.Contains(0.0f));
+	TestTrue(TEXT("A window half open hides some of them"), Standing(Half) > 0 && Standing(Half) < Standing(Open));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelShowcaseFailsTest, "VoxelWorlds.Editor.Showcase.Fails",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelShowcaseFailsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelShowcaseTestUtils;
+	AddExpectedError(TEXT("\\[Showcase\\] FAILED: Configuration is not set"), EAutomationExpectedErrorFlags::Contains, 1);
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("ShowcaseFails"));
+	Configure(W);
+	AVoxelChunkShowcase* Actor = Spawn(W, /*bConfigured=*/false);
+	Actor->ShowAt(2.0f, 1.0f, 1.0f);
+	TArray<UPrimitiveComponent*> Drawn;
+	Actor->GetComponents(Drawn);
+	TestEqual(TEXT("Nothing is drawn"), Drawn.Num(), 0);
+	return true;
+}
+
+#endif // WITH_DEV_AUTOMATION_TESTS
