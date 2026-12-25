@@ -3404,6 +3404,10 @@ FVoxelStreamingBacklog UVoxelChunkManager::GetStreamingBacklog() const
 	Out.Uploads = GetPendingMeshUploadCount();
 	Out.Seams = GetSeamJobsInFlightCount();
 	Out.FarField = GetFarFieldStats().BuildsPending;
+	Out.Water = WaterBodiesToFinish.Num() + WaterRepullQueue.Num()
+		+ (UsesWaterTiles() ? WaterTiles.GetNumQueued() : 0)
+		+ (WaterPropagation && WaterPropagation->HasPendingWork() ? 1 : 0)
+		+ (HydrologyNetwork.IsValid() && (bHydrologyBodiesArrived || HydrologyNetwork->HasWorkInHand()) ? 1 : 0);
 	if (ScatterManager)
 	{
 		Out.Scatter = ScatterManager->GetOutstandingWorkCount();

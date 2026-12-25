@@ -311,6 +311,13 @@ public:
 	 */
 	void GetLoad(int32& OutKept, int32& OutQueued, int32& OutLimit) const;
 
+	/**
+	 * Whether the worker has tiles to work out (the one in hand too, which GetLoad no longer counts) or has finished some
+	 * whose news nobody has taken yet (TakeAnnouncements, TakeBodiesArrived).
+	 * @return Whether anything is still to come from the worker
+	 */
+	bool HasWorkInHand() const;
+
 	/** @return The place of a world position: its column (X, Y, 0), or on a planet the unit direction from the centre */
 	FVector GetPlaceOf(const FVector& WorldPosition) const;
 
