@@ -715,6 +715,14 @@ the sweep need an abstraction over the chunk map first.
 
 ## Diagnostics
 
+**What is left** (`UVoxelChunkManager::GetStreamingBacklog`, `VoxelStreamingBacklog.h`): the work queued or in flight for the view,
+counted by kind: generation, meshing, uploads, seams, the far field, scatter and its instances not yet written, and the water's
+(bodies and tiles to be meshed, second pulls, an edit's spreading water, generated hydrology still being worked out). All zero means
+finished for now: the periodic passes can still find work on a later tick, so a caller that waits wants several quiet ticks. The
+game module's video hold waits on it. Instances held back wait on world time; `UVoxelScatterManager::FlushHeldInstanceWrites` writes
+them at once. Unloads are not counted. Tests: `VoxelWorlds.Streaming.Backlog`, `VoxelWorlds.Streaming.BacklogWater`,
+`VoxelWorlds.Scatter.HISMBatch.ManagerFlush`.
+
 Every command and cvar is in `Documentation/EDITOR_CONSOLE_GUIDE.md` (§3.2 streaming, §3.5 seams and snapshots, §3.6
 far compression, §3.7 collision, §3.8 editing). The ones for this system:
 
