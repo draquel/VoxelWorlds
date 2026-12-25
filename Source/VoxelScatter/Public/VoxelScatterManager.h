@@ -1154,6 +1154,12 @@ protected:
 	 *  Re-queued when async result arrives in ProcessCompletedAsyncScatter(). */
 	TMap<FIntVector, FPendingScatterGeneration> DeferredSupplementalPasses;
 
+	/**
+	 * Queue the pass deferred behind a chunk's extraction, if there is one, now that the extraction's result is in.
+	 * @param Completed the scatter types the chunk has by now: the pass leaves them out, and is dropped if none is left
+	 */
+	void RequeueDeferredPass(const FIntVector& ChunkCoord, const TSet<int32>& Completed);
+
 	/** Per-chunk set of scatter type IDs that have been fully generated.
 	 *  Types are cleared when they go out of SpawnDistance range,
 	 *  allowing regeneration when the player returns. */

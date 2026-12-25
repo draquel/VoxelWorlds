@@ -2582,6 +2582,8 @@ int32 UVoxelScatterManager::ProcessCompletedAsyncScatter(const FVoxelTickBudget*
 			{
 				ScatterRenderer->RemoveChunkInstances(Result.ChunkCoord);
 			}
+			// A pass deferred behind this one has voxels of its own, and would wait on its list until the chunk unloads
+			RequeueDeferredPass(Result.ChunkCoord, TSet<int32>());
 			continue;
 		}
 
@@ -2642,29 +2644,34 @@ int32 UVoxelScatterManager::ProcessCompletedAsyncScatter(const FVoxelTickBudget*
 
 		OnChunkScatterReady.Broadcast(Result.ChunkCoord, SpawnCount);
 
-		// Check for deferred supplemental pass (e.g., LOD 0 defs arrived while LOD > 0 was in-flight)
-		FPendingScatterGeneration DeferredPass;
-		if (DeferredSupplementalPasses.RemoveAndCopyValue(Result.ChunkCoord, DeferredPass))
-		{
-			// Remove any types that were just completed
-			DeferredPass.CapturedDefinitions.RemoveAll([&Completed](const FScatterDefinition& Def)
-			{
-				return Completed.Contains(Def.ScatterID);
-			});
-
-			if (DeferredPass.CapturedDefinitions.Num() > 0)
-			{
-				UE_LOG(LogVoxelScatter, Verbose, TEXT("Chunk (%d,%d,%d): Re-queuing deferred supplemental (%d defs)"),
-					Result.ChunkCoord.X, Result.ChunkCoord.Y, Result.ChunkCoord.Z,
-					DeferredPass.CapturedDefinitions.Num());
-
-				int32 InsertIndex = Algo::LowerBound(PendingGenerationQueue, DeferredPass);
-				PendingGenerationQueue.Insert(MoveTemp(DeferredPass), InsertIndex);
-				PendingQueueSet.Add(Result.ChunkCoord);
-			}
-		}
+		RequeueDeferredPass(Result.ChunkCoord, Completed);
 	}
 	return ReadyScatterResults.Num();
+}
+
+void UVoxelScatterManager::RequeueDeferredPass(const FIntVector& ChunkCoord, const TSet<int32>& Completed)
+{
+	FPendingScatterGeneration DeferredPass;
+	if (!DeferredSupplementalPasses.RemoveAndCopyValue(ChunkCoord, DeferredPass))
+	{
+		return;
+	}
+
+	// Remove any types that were just completed
+	DeferredPass.CapturedDefinitions.RemoveAll([&Completed](const FScatterDefinition& Def)
+	{
+		return Completed.Contains(Def.ScatterID);
+	});
+	if (DeferredPass.CapturedDefinitions.Num() == 0)
+	{
+		return;
+	}
+
+	UE_LOG(LogVoxelScatter, Verbose, TEXT("Chunk (%d,%d,%d): Re-queuing deferred supplemental (%d defs)"),
+		ChunkCoord.X, ChunkCoord.Y, ChunkCoord.Z, DeferredPass.CapturedDefinitions.Num());
+	const int32 InsertIndex = Algo::LowerBound(PendingGenerationQueue, DeferredPass);
+	PendingGenerationQueue.Insert(MoveTemp(DeferredPass), InsertIndex);
+	PendingQueueSet.Add(ChunkCoord);
 }
 
 void UVoxelScatterManager::ExtractSurfacePointsByColumn(

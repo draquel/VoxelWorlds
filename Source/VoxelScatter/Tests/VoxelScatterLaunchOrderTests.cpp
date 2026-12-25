@@ -183,4 +183,43 @@ bool FVoxelScatterLaunchNearestTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// A chunk handed off again while its extraction runs waits as a deferred pass. When that extraction finds no surface, the
+// deferred pass still has to leave the list: it stayed there with its voxels until the chunk unloaded, and whoever waited
+// for the scatter to be finished (a video render's hold) waited in vain.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterDeferredPassNoSurfaceTest, "VoxelWorlds.Scatter.DeferredPassNoSurface",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterDeferredPassNoSurfaceTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelScatterLaunchOrderTestUtils;
+
+	FScatterTestWorld W(TEXT("VoxelScatterDeferredPassWorld"));
+	W.Config->ChunkSize = ChunkSize;
+	W.Config->VoxelSize = VoxelSize;
+	W.Config->ScatterRadius = 4.0f * ChunkWorldSize;
+	W.Config->MeshingMode = EMeshingMode::DualContouring;
+	W.StartManager(/*bSmoothDefinitions=*/true);
+	W.Manager->SetSurfacePointSpacing(VoxelSize);
+	W.UseWorldMode(TiltedPlaneMode());
+
+	// All air: the plane lies far below this chunk
+	const FIntVector Air(0, 0, 3);
+	const FVector Viewer = ChunkCenter(Air);
+	W.Manager->Update(Viewer, 0.05f);
+	W.Manager->HandOffChunkVoxels(Air, MakeChunk(Air), ChunkSize, VoxelSize);
+	W.Manager->Update(Viewer, 0.05f); // launches it; its result is read by a later update
+	TestFalse(TEXT("Scenario: the extraction was launched"), W.Manager->IsChunkQueuedForExtraction(Air));
+	W.Manager->HandOffChunkVoxels(Air, MakeChunk(Air), ChunkSize, VoxelSize);
+	TestEqual(TEXT("Scenario: one extraction in flight and one pass deferred behind it"), W.Manager->GetOutstandingWorkCount(), 2);
+
+	const double Deadline = FPlatformTime::Seconds() + 5.0;
+	while (W.Manager->GetOutstandingWorkCount() > 0 && FPlatformTime::Seconds() < Deadline)
+	{
+		W.Manager->Update(Viewer, 0.05f);
+		FPlatformProcess::Sleep(0.002f);
+	}
+	TestEqual(TEXT("With no surface found, nothing is left waiting"), W.Manager->GetOutstandingWorkCount(), 0);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS
