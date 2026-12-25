@@ -88,6 +88,8 @@ bool FVoxelShowcaseStateTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("A plant half a band behind it"), FVoxelShowcaseState::PlantScale(500.0, 550.0, 100.0), 0.5);
 	TestEqual(TEXT("A plant a band behind it"), FVoxelShowcaseState::PlantScale(500.0, 600.0, 100.0), 1.0);
 
+	TestEqual(TEXT("Stage 4: ring 1 has not begun"), FVoxelShowcaseState::RingIn(4.0, 1, 2), 0.0);
+	TestEqual(TEXT("Stage 4.25: ring 1 is nearly there and slowing"), FVoxelShowcaseState::RingIn(4.25, 1, 2), 0.875);
 	TestEqual(TEXT("Stage 4.5: ring 1 stands"), FVoxelShowcaseState::RingIn(4.5, 1, 2), 1.0);
 	TestEqual(TEXT("Stage 4.5: ring 2 has not begun"), FVoxelShowcaseState::RingIn(4.5, 2, 2), 0.0);
 	TestEqual(TEXT("Stage 5: ring 1 stands"), FVoxelShowcaseState::RingIn(5.0, 1, 2), 1.0);

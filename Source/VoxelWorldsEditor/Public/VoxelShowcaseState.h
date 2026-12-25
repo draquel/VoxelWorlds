@@ -48,10 +48,11 @@ struct FVoxelShowcaseState
 	/**
 	 * @param Ring 1 the tiles around the middle one, 2 those around them
 	 * @param Rings How many rings there are; they come one after another between stages 4 and 5
-	 * @return How far a ring has come, 0 to 1, eased
+	 * @return How far a ring has come, 0 to 1: fast out of the depth, where it is not seen, and slowing into its place
 	 */
 	static double RingIn(double Stage, int32 Ring, int32 Rings)
 	{
-		return FMath::SmoothStep(0.0, 1.0, (Stage - 4.0) * Rings - (Ring - 1));
+		const double Left = 1.0 - FMath::Clamp((Stage - 4.0) * Rings - (Ring - 1), 0.0, 1.0);
+		return 1.0 - Left * Left * Left;
 	}
 };
