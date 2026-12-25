@@ -93,6 +93,25 @@ one saved in a level you intend to ship.**
 
 ---
 
+## The region builder and the chunk showcase
+
+`FVoxelRegionBuilder::Build` (`Public/VoxelRegionBuilder.h`) makes a block of chunks of a configuration outside the streaming: the
+CPU generator, the Dual Contouring mesher and the seam meshes, with the biomes, materials and plants the streamed world has there
+(`VoxelWorlds.Editor.Region` compares the two). It takes smooth flat worlds only and says why it refuses.
+
+`AVoxelChunkShowcase` (`Public/VoxelChunkShowcase.h`) draws such a block in stages, for the demo videos
+(`Documentation/DemoVideos/PIPELINE.md` in the parent repository). One number, `Stage`, says what is seen: 0 the noise as a flat map,
+1 the ground, 2 the biome colours, 3 the terrain's materials, 4 the plants, 5 the `Rings` of tiles around it; between two whole numbers
+a front sweeps across the tile. `Window` 0 leaves one chunk lit and outlined, `Grid` draws the chunk borders. The picture follows from
+the three values alone, so a sequence may play them in any order.
+
+- It builds when play begins, not in the editor's own view, and logs `[Showcase] built ...` or `[Showcase] FAILED: <why>`.
+- Its materials are the parent project's (`Scripts/setup_chunk_video.py`, `/Game/PluginTesting/Video/`). The terrain's is a copy of the
+  master material: run the script again after a change to the master.
+- With 24 tiles of 8 x 8 chunks around it, it has 4.3 million triangles and 226,000 plants, and is built in about 20 to 45 s.
+
+---
+
 ## Verification
 
 - **Correctness (headless):** automation test `VoxelWorlds.Editor.FieldSampler.Parity`
@@ -116,7 +135,6 @@ Adding the module or the actor `UCLASS` cannot Live-Code hot-reload — close th
 
 ## Not built yet (the core is ready for these)
 
-- **Non-streaming 3D "config-test" preview** — CPU generate+mesh a bounded region into a preview mesh.
 - **Edit authoring + authored claims** — editor brushes → `UVoxelEditManager`, persisted with a config.
 - **Claim / edit / scatter / POI visualization** — new registry fields + gizmos (claims read from placed
   `AWorldClaimVolume` actors, present in the editor world).
