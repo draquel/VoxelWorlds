@@ -266,6 +266,12 @@ public:
 	 */
 	const UVoxelScatterRenderer* GetScatterRenderer() const;
 
+	/**
+	 * Apply the renderer's held instance writes now (UVoxelScatterRenderer::FlushHISMWrites). They wait on an interval of
+	 * world time, which never passes for a tool that holds the world's clock still. The same instances, only sooner.
+	 */
+	void FlushHeldInstanceWrites();
+
 	// ==================== Dynamic Materials ====================
 
 	/**

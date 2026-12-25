@@ -3396,6 +3396,26 @@ void UVoxelChunkManager::UpdateGroundWindows(const FLODQueryContext& Context)
 	LastGroundWindowMs = VoxelTickTiming::MsSince(StartTime);
 }
 
+FVoxelStreamingBacklog UVoxelChunkManager::GetStreamingBacklog() const
+{
+	FVoxelStreamingBacklog Out;
+	Out.Generation = GetPendingGenerationCount() + GetAsyncGenerationInProgressCount();
+	Out.Meshing = GetPendingMeshingCount() + GetAsyncMeshingInProgressCount();
+	Out.Uploads = GetPendingMeshUploadCount();
+	Out.Seams = GetSeamJobsInFlightCount();
+	Out.FarField = GetFarFieldStats().BuildsPending;
+	if (ScatterManager)
+	{
+		Out.Scatter = ScatterManager->GetOutstandingWorkCount();
+		if (const UVoxelScatterRenderer* Renderer = ScatterManager->GetScatterRenderer())
+		{
+			Out.Scatter += Renderer->GetPendingDefinitionLoadCount();
+			Out.ScatterWrites = Renderer->GetPendingHISMWriteCount() + Renderer->GetPendingInstanceAddCount();
+		}
+	}
+	return Out;
+}
+
 void UVoxelChunkManager::GetViewersReport(TArray<FString>& OutLines) const
 {
 	OutLines.Reset();

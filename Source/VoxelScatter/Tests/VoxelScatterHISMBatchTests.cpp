@@ -1847,4 +1847,39 @@ bool FVoxelScatterHISMBatchUnseenReleasesTest::RunTest(const FString& Parameters
 	return true;
 }
 
+// Scatter.HISMBatch.ManagerFlush: writes a long batch interval holds are applied by UVoxelScatterManager::FlushHeldInstanceWrites
+// (for a render whose world time stands still, where the interval never passes).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterHISMBatchManagerFlushTest,
+	"VoxelWorlds.Scatter.HISMBatch.ManagerFlush",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelScatterHISMBatchManagerFlushTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelScatterHISMBatchTestUtils;
+
+	FScopedCVars CVars;
+	CVars.Set(TEXT("voxel.Scatter.HISMBatchSeconds"), TEXT("1000"));
+	FHarness Harness(TEXT("VoxelScatterManagerFlush"));
+	Harness.Submit(FIntVector(0, 0, 0));
+	Harness.Settle(FVector::ZeroVector);
+	const int32 DrawnBefore = Harness.Drawn().Num();
+
+	Harness.Submit(FIntVector(1, 0, 0));
+	const UVoxelScatterRenderer* Renderer = Harness.Renderer();
+	const double Start = FPlatformTime::Seconds();
+	while (FPlatformTime::Seconds() < Start + 15.0
+		&& (Harness.Manager->GetOutstandingWorkCount() > 0 || Renderer->GetPendingInstanceAddCount() > 0
+			|| Renderer->GetPendingHISMWriteCount() == 0))
+	{
+		Harness.Update();
+		FPlatformProcess::Sleep(0.005f);
+	}
+	TestTrue(TEXT("The interval holds writes (non-vacuous)"), Renderer->GetPendingHISMWriteCount() > 0);
+
+	Harness.Manager->FlushHeldInstanceWrites();
+	TestEqual(TEXT("Writes held after the flush"), Renderer->GetPendingHISMWriteCount(), 0);
+	TestTrue(TEXT("The second chunk's instances are drawn"), Harness.Drawn().Num() > DrawnBefore);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

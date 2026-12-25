@@ -731,6 +731,14 @@ const UVoxelScatterRenderer* UVoxelScatterManager::GetScatterRenderer() const
 	return ScatterRenderer;
 }
 
+void UVoxelScatterManager::FlushHeldInstanceWrites()
+{
+	if (ScatterRenderer)
+	{
+		ScatterRenderer->FlushHISMWrites();
+	}
+}
+
 TArray<UMaterialInstanceDynamic*> UVoxelScatterManager::GetDynamicMaterials(const FString& DefinitionName) const
 {
 	TArray<FVoxelScatterDynamicMaterial> All;

@@ -24,6 +24,7 @@
 #include "VoxelWaterBodySources.h"
 #include "VoxelWaterLevels.h"
 #include "VoxelTickBudget.h"
+#include "VoxelStreamingBacklog.h"
 #include <atomic>
 #include "VoxelChunkManager.generated.h"
 
@@ -2564,6 +2565,14 @@ public:
 	/** Queue depths for benchmark sampling. */
 	int32 GetPendingUnloadCount() const { return UnloadQueue.Num(); }
 	int32 GetPendingMeshUploadCount() const { return PendingMeshQueue.Num(); }
+
+	/**
+	 * Everything the streaming still has queued or in flight: generation, meshing, uploads, seams, the far field and
+	 * scatter. Reads only; for tools that wait until the world is finished for its view.
+	 *
+	 * @return The counts by kind (Total() is 0 when nothing is left)
+	 */
+	FVoxelStreamingBacklog GetStreamingBacklog() const;
 
 	/** Thrash: chunks re-queued for meshing after they already had a mesh. */
 	int64 GetBenchRemeshCount() const { return BenchCounters.RemeshCount; }
