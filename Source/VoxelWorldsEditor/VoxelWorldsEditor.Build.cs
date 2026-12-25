@@ -37,6 +37,14 @@ public class VoxelWorldsEditor : ModuleRules
 			// Voxel runtime modules the tooling samples through
 			"VoxelCore",
 			"VoxelGeneration",
+
+			// The region builder and the chunk showcase (the demo videos): the same mesher, seams and scatter the streaming uses
+			"VoxelLOD", // the tests' streamed world (VoxelTestChunkWorld.h) makes its LOD strategy
+			"VoxelMeshing",
+			"VoxelRendering",
+			"VoxelScatter",
+			"VoxelStreaming",
+			"ProceduralMeshComponent",
 		});
 	}
 }
