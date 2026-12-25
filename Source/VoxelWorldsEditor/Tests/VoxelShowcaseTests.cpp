@@ -47,7 +47,7 @@ namespace VoxelShowcaseTestUtils
 		W.Config->bEnableScatter = true;
 	}
 
-	AVoxelChunkShowcase* Spawn(VoxelTesting::FTestChunkWorld& W, bool bConfigured = true)
+	AVoxelChunkShowcase* Spawn(VoxelTesting::FTestChunkWorld& W, bool bConfigured = true, int32 Rings = 0)
 	{
 		AVoxelChunkShowcase* Actor = W.World->SpawnActor<AVoxelChunkShowcase>();
 		UMaterialInterface* Plain = UMaterial::GetDefaultMaterial(MD_Surface);
@@ -56,7 +56,7 @@ namespace VoxelShowcaseTestUtils
 		Actor->TerrainMaterial = Actor->HeightMaterial = Actor->WireMaterial = Actor->BiomeMaterial = Actor->WallMaterial = Actor->LineMaterial = Plain;
 		Actor->TileMin = FIntPoint(-2, -2);
 		Actor->TileChunks = 4;
-		Actor->Rings = 0;
+		Actor->Rings = Rings;
 		Actor->FocusChunk = FIntVector(0, 0, 0);
 		if (!Actor->HasActorBegunPlay())
 		{
@@ -134,6 +134,32 @@ bool FVoxelShowcaseAnyOrderTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("At stage 3.5 some stand"), Open.Contains(1.0f));
 	TestTrue(TEXT("At stage 3.5 some do not"), Open.Contains(0.0f));
 	TestTrue(TEXT("A window half open hides some of them"), Standing(Half) > 0 && Standing(Half) < Standing(Open));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelShowcaseRingsTest, "VoxelWorlds.Editor.Showcase.Rings",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelShowcaseRingsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelShowcaseTestUtils;
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("ShowcaseRings"));
+	Configure(W);
+	AVoxelChunkShowcase* Actor = Spawn(W, /*bConfigured=*/true, /*Rings=*/1);
+
+	const auto Lowest = [this, Actor](const TCHAR* Name)
+	{
+		const UProceduralMeshComponent* Mesh = FindObject<UProceduralMeshComponent>(Actor, Name);
+		return TestNotNull(Name, Mesh) ? Mesh->Bounds.GetBox().Min.Z : 0.0;
+	};
+	const TCHAR* Neighbour = TEXT("Tile_2_-2_Terrain");
+	Actor->ShowAt(5.0f, 1.0f, 0.0f);
+	const double Standing = Lowest(Neighbour);
+	Actor->ShowAt(4.001f, 1.0f, 0.0f);
+	const double Rising = Lowest(Neighbour);
+	TestTrue(TEXT("A neighbour comes from below"), Rising < Standing - 1000.0);
+	TestTrue(TEXT("The middle tile's sides hide the hollow under it while the neighbours rise"), Lowest(TEXT("Walls")) < Rising);
 	return true;
 }
 

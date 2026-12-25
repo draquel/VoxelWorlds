@@ -30,8 +30,11 @@ namespace VoxelChunkShowcasePrivate
 	/** How far the walls go under the tile's lowest ground */
 	constexpr double WallDepth = 2000.0;
 
-	/** How far under its place a neighbour starts */
-	constexpr double RiseFrom = 15000.0;
+	/** How far under its place a neighbour starts: so deep that a camera looking down at the tile does not see it appear */
+	constexpr double RiseFrom = 120000.0;
+
+	/** How far the walls go on past their foot, black: a rising neighbour must not show the hollow under a standing tile */
+	constexpr double WallSkirt = RiseFrom + 50000.0;
 
 	/** The second ring leaves out plants that the world itself stops drawing nearer than this (the grass) */
 	constexpr float FarPlantCullDistance = 25000.0f;
@@ -174,7 +177,7 @@ namespace VoxelChunkShowcasePrivate
 
 	/**
 	 * A tile's sides: a quad down from each edge of its ground's border. UV0.X is 1 at the ground and 0 at the foot, so that
-	 * the material raises the top alone.
+	 * the material raises the top alone. Under the foot they go on by WallSkirt.
 	 * @param FootZ Where the walls end, in the mesh's own space
 	 */
 	FSection WallSection(const FChunkMeshData& Mesh, const TArray<FIntPoint>& Border, double Size, double FootZ)
@@ -187,7 +190,8 @@ namespace VoxelChunkShowcasePrivate
 			const FVector Middle = (FVector(A) + FVector(B)) * 0.5 - FVector(Size * 0.5, Size * 0.5, 0.0);
 			const FVector Outward = FMath::Abs(Middle.X) > FMath::Abs(Middle.Y) ? FVector(FMath::Sign(Middle.X), 0.0, 0.0) : FVector(0.0, FMath::Sign(Middle.Y), 0.0);
 			const int32 First = Out.Positions.Num();
-			for (const FVector& P : { FVector(A), FVector(B), FVector(B.X, B.Y, FootZ), FVector(A.X, A.Y, FootZ) })
+			const double SkirtZ = FootZ - WallSkirt;
+			for (const FVector& P : { FVector(A), FVector(B), FVector(B.X, B.Y, FootZ), FVector(A.X, A.Y, FootZ), FVector(B.X, B.Y, SkirtZ), FVector(A.X, A.Y, SkirtZ) })
 			{
 				Out.Positions.Add(P);
 				Out.Normals.Add(Outward);
@@ -195,8 +199,8 @@ namespace VoxelChunkShowcasePrivate
 				Out.Tangents.Add(FProcMeshTangent(FVector::UpVector, false));
 				Out.UV1.Add(FVector2D::ZeroVector);
 			}
-			Out.UV0.Append({ FVector2D(1.0, 0.0), FVector2D(1.0, 0.0), FVector2D(0.0, 0.0), FVector2D(0.0, 0.0) });
-			Out.Triangles.Append({ First, First + 1, First + 2, First, First + 2, First + 3 });
+			Out.UV0.Append({ FVector2D(1.0, 0.0), FVector2D(1.0, 0.0), FVector2D(0.0, 0.0), FVector2D(0.0, 0.0), FVector2D(0.0, 0.0), FVector2D(0.0, 0.0) });
+			Out.Triangles.Append({ First, First + 1, First + 2, First, First + 2, First + 3, First + 3, First + 2, First + 4, First + 3, First + 4, First + 5 });
 		}
 		return Out;
 	}
@@ -435,7 +439,7 @@ void AVoxelChunkShowcase::AddMiddle(const FVoxelRegion& Region, FTotals& Totals)
 	Section.Put(WireMesh, WireInstance);
 
 	WallSection(Ground, Border, TileSize, Region.Ground.Min - WallDepth - Region.Origin.Z)
-		.Put(AddMesh(TEXT("Walls"), RootComponent, Region.Origin, /*bLit=*/true), WallInstance);
+		.Put(AddMesh(TEXT("Walls"), RootComponent, Region.Origin, /*bLit=*/false), WallInstance);
 
 	const FVector FocusMin = Region.Origin + FVector(FocusChunk - FIntVector(TileMin.X, TileMin.Y, 0)) * ChunkWorldSize;
 	OutlineMesh = AddMesh(TEXT("Outline"), RootComponent, FocusMin, /*bLit=*/false);
@@ -486,7 +490,7 @@ void AVoxelChunkShowcase::AddNeighbour(const FVoxelRegion& Region, int32 Ring, F
 	// The walls' window and rise are the middle tile's: a neighbour's stand as they are
 	UMaterialInstanceDynamic* Walls = UMaterialInstanceDynamic::Create(WallMaterial, this);
 	WallSection(Ground, Border, TileSize, Region.Ground.Min - WallDepth - Region.Origin.Z)
-		.Put(AddMesh(*(Name + TEXT("_Walls")), Root, Region.Origin, /*bLit=*/true), Walls);
+		.Put(AddMesh(*(Name + TEXT("_Walls")), Root, Region.Origin, /*bLit=*/false), Walls);
 
 	if (Configuration->bEnableWaterLevel && Configuration->WaterMeshMaterial && Region.Ground.Min < Configuration->WaterLevel)
 	{
