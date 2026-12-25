@@ -1414,6 +1414,12 @@ void FVoxelHydrologyNetwork::GetLoad(int32& OutKept, int32& OutQueued, int32& Ou
 	OutLimit = VoxelHydrologyNetworkPrivate::MaxTiles;
 }
 
+bool FVoxelHydrologyNetwork::HasWorkInHand() const
+{
+	FScopeLock Scope(&Lock);
+	return !bShutdown && (bWorkerRunning || Queue.Num() + PendingDiscs.Num() + PendingRegions.Num() > 0 || Announcements.Num() > 0 || bBodiesArrived);
+}
+
 void FVoxelHydrologyNetwork::TakeAnnouncements(TArray<FVoxelConditioningRegion>& OutRegions)
 {
 	FScopeLock Scope(&Lock);

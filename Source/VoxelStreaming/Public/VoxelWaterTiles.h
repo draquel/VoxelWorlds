@@ -101,6 +101,9 @@ public:
 	/** @return Whether the column's tile is queued for meshing */
 	bool IsQueued(const FIntVector2& Column) const { return DirtySet.Contains(Column); }
 
+	/** @return How many tiles are queued for meshing */
+	int32 GetNumQueued() const { return DirtyQueue.Num(); }
+
 	/** @return How many tiles exist */
 	int32 Num() const { return Tiles.Num(); }
 
