@@ -46,6 +46,16 @@ struct FVoxelShowcaseState
 	}
 
 	/**
+	 * @param Window 0 the one chunk to 1 the whole tile
+	 * @param Dark The brightness outside the window
+	 * @return The brightness of the tile's sides: they light up as a whole, while the window opens over its second half
+	 */
+	static double SideLight(double Window, double Dark)
+	{
+		return FMath::Lerp(Dark, 1.0, FMath::SmoothStep(0.5, 1.0, Window));
+	}
+
+	/**
 	 * @param Ring 1 the tiles around the middle one, 2 those around them
 	 * @param Rings How many rings there are; they come one after another between stages 4 and 5
 	 * @return How far a ring has come, 0 to 1: fast out of the depth, where it is not seen, and slowing into its place

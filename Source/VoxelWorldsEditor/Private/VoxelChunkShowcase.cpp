@@ -49,6 +49,9 @@ namespace VoxelChunkShowcasePrivate
 	/** The plants keep their meshes this much further out: past them come the packs' billboards, black from so far above */
 	constexpr float PlantLODDistanceScale = 4.0f;
 
+	/** The brightness outside the window (the materials' WindowDim) */
+	constexpr double DarkOutside = 0.06;
+
 	/** A front that has passed everything; negated, nothing (the materials' own default) */
 	constexpr float Far = 1.0e7f;
 
@@ -415,8 +418,7 @@ void AVoxelChunkShowcase::AddMiddle(const FVoxelRegion& Region, FTotals& Totals)
 
 	// The four looks: the same triangles
 	FSection Section = TerrainSection(Ground);
-	TerrainMesh = AddMesh(TEXT("Terrain"), RootComponent, Region.Origin, /*bLit=*/true);
-	Section.Put(TerrainMesh, TerrainInstance);
+	Section.Put(AddMesh(TEXT("Terrain"), RootComponent, Region.Origin, /*bLit=*/true), TerrainInstance);
 
 	const TArray<FColor> TerrainColors = Section.Colors;
 	for (int32 i = 0; i < Section.Colors.Num(); ++i)
@@ -550,14 +552,16 @@ void AVoxelChunkShowcase::Apply()
 	Set(BiomeInstance, State.Biome, State.Terrain);
 	Set(TerrainInstance, State.Terrain, -Far);
 	Set(WallInstance, Far, -Far);
+	WallInstance->SetVectorParameterValue(TEXT("WindowRect"), FLinearColor(Far, Far, -Far, -Far));
+	WallInstance->SetScalarParameterValue(TEXT("WindowDim"), FVoxelShowcaseState::SideLight(Open, DarkOutside));
 	OuterInstance->SetScalarParameterValue(TEXT("Grid"), Grid);
 	LineInstance->SetScalarParameterValue(TEXT("GlowScale"), Glow * (1.0 - Open));
 
-	// A look no pixel of which is drawn costs nothing
+	// A look that is over is taken out. One still to come stays in, though its material draws no pixel of it yet: the first
+	// frame the engine draws a material in, it may show a grey stand-in
 	HeightMesh->SetVisibility(State.Biome <= Sweep);
-	WireMesh->SetVisibility(State.Biome <= Sweep && State.Rise > 0.0);
-	BiomeMesh->SetVisibility(State.Biome > 0.0 && State.Terrain <= Sweep);
-	TerrainMesh->SetVisibility(State.Terrain > 0.0);
+	WireMesh->SetVisibility(State.Biome <= Sweep);
+	BiomeMesh->SetVisibility(State.Terrain <= Sweep);
 	OutlineMesh->SetVisibility(Open < 1.0);
 
 	for (FPlantType& Type : PlantTypes)

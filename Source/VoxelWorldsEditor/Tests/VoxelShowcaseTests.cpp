@@ -94,6 +94,16 @@ bool FVoxelShowcaseStateTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Stage 4.5: ring 2 has not begun"), FVoxelShowcaseState::RingIn(4.5, 2, 2), 0.0);
 	TestEqual(TEXT("Stage 5: ring 1 stands"), FVoxelShowcaseState::RingIn(5.0, 1, 2), 1.0);
 	TestEqual(TEXT("Stage 5: ring 2 stands"), FVoxelShowcaseState::RingIn(5.0, 2, 2), 1.0);
+
+	// The sides light up with the window as a whole: its edge would cross them in one frame
+	TestEqual(TEXT("Window shut: the sides are as dark as the rest"), FVoxelShowcaseState::SideLight(0.0, 0.06), 0.06);
+	TestEqual(TEXT("Window open: the sides are lit"), FVoxelShowcaseState::SideLight(1.0, 0.06), 1.0);
+	double Widest = 0.0;
+	for (int32 i = 0; i < 50; ++i)
+	{
+		Widest = FMath::Max(Widest, FVoxelShowcaseState::SideLight((i + 1) / 50.0, 0.06) - FVoxelShowcaseState::SideLight(i / 50.0, 0.06));
+	}
+	TestTrue(TEXT("The sides light up without a jump"), Widest < 0.1);
 	return true;
 }
 
@@ -120,6 +130,14 @@ bool FVoxelShowcaseAnyOrderTest::RunTest(const FString& Parameters)
 	const TArray<float> Half = Fresh->GetPlantScales();
 	TestTrue(TEXT("Set back from stage 5 the plants are a fresh actor's"), Used->GetPlantScales() == Half);
 	TestTrue(TEXT("What the components hold is what was asked for"), Used->GetDrawnPlantScales() == Half);
+
+	// Every look is in the scene from the start: its first frame drawn, the engine shows a stand-in material
+	Fresh->ShowAt(0.0f, 1.0f, 1.0f);
+	for (const TCHAR* Look : { TEXT("Heights"), TEXT("Wire"), TEXT("Biomes"), TEXT("Terrain") })
+	{
+		const UProceduralMeshComponent* Mesh = FindObject<UProceduralMeshComponent>(Fresh, Look);
+		TestTrue(FString::Printf(TEXT("At stage 0 there is already: %s"), Look), Mesh && Mesh->IsVisible());
+	}
 
 	// The tile's border is a straight line, so that its sides are flat and its neighbours meet it
 	UProceduralMeshComponent* Ground = FindObject<UProceduralMeshComponent>(Fresh, TEXT("Terrain"));
