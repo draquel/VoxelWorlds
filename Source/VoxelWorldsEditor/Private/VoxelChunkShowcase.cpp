@@ -348,6 +348,21 @@ bool AVoxelChunkShowcase::Build(FString& OutError)
 			return false;
 		}
 	}
+	// What the configuration switches on and does not have would be left out of the picture without a word
+	const TPair<const TCHAR*, bool> Missing[] = {
+		{ TEXT("the configuration has plants on and no ScatterConfiguration"), Configuration->bEnableScatter && !Configuration->ScatterConfiguration },
+		{ TEXT("the configuration has biomes on and no BiomeConfiguration"), Configuration->bEnableBiomes && !Configuration->BiomeConfiguration },
+		{ TEXT("the configuration has water on and no WaterMeshMaterial"), Configuration->bEnableWaterLevel && !Configuration->WaterMeshMaterial },
+		{ TEXT("MaterialAtlas has no texture arrays"), !MaterialAtlas->EnsureTextureArrays() },
+	};
+	for (const TPair<const TCHAR*, bool>& Pair : Missing)
+	{
+		if (Pair.Value)
+		{
+			OutError = Pair.Key;
+			return false;
+		}
+	}
 	const FIntRect Tile(TileMin, TileMin + FIntPoint(TileChunks));
 	if (!Tile.Contains(FIntPoint(FocusChunk.X, FocusChunk.Y)))
 	{
@@ -698,6 +713,11 @@ UPrimitiveComponent* AVoxelChunkShowcase::AddPlants(const FScatterDefinition& De
 		{
 			Component->SetMaterial(i, Material);
 		}
+		else if (!Definition.OverrideMaterials[i].IsNull())
+		{
+			UE_LOG(LogVoxelShowcase, Warning, TEXT("[Showcase] plant type %d (%s) has no material %s: drawn in its mesh's own"),
+				Definition.ScatterID, *Definition.Name, *Definition.OverrideMaterials[i].ToString());
+		}
 	}
 	Component->SetMobility(EComponentMobility::Movable);
 	Component->SetupAttachment(Parent);
@@ -741,7 +761,6 @@ UMaterialInstanceDynamic* AVoxelChunkShowcase::MakeTerrainInstance()
 	{
 		MaterialAtlas->BuildMaterialLUT();
 	}
-	MaterialAtlas->EnsureTextureArrays();
 	const TPair<FName, UTexture*> Textures[] = {
 		{ FVoxelBiomeLookup::ParameterName, BiomeLookup },
 		{ TEXT("MaterialLUT"), MaterialAtlas->GetMaterialLUT() },

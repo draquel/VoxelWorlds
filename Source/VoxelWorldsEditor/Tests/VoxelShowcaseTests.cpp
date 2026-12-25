@@ -3,6 +3,7 @@
 #include "Algo/Count.h"
 #include "CoreMinimal.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/Texture2D.h"
 #include "Materials/Material.h"
 #include "Misc/AutomationTest.h"
 #include "ProceduralMeshComponent.h"
@@ -47,12 +48,28 @@ namespace VoxelShowcaseTestUtils
 		W.Config->bEnableScatter = true;
 	}
 
-	AVoxelChunkShowcase* Spawn(VoxelTesting::FTestChunkWorld& W, bool bConfigured = true, int32 Rings = 0)
+	/** An atlas of one material with a small white texture: all the texture arrays need to be made. */
+	void AddTexture(UVoxelMaterialAtlas* Atlas)
+	{
+		constexpr int32 Size = 64;
+		UTexture2D* White = NewObject<UTexture2D>(Atlas, NAME_None, RF_Transient);
+		White->Source.Init(Size, Size, 1, 1, TSF_BGRA8);
+		FMemory::Memset(White->Source.LockMip(0), 255, Size * Size * sizeof(FColor));
+		White->Source.UnlockMip(0);
+		Atlas->TextureArraySize = Size;
+		Atlas->MaterialConfigs.AddDefaulted_GetRef().AlbedoTexture = White;
+	}
+
+	AVoxelChunkShowcase* Spawn(VoxelTesting::FTestChunkWorld& W, bool bConfigured = true, int32 Rings = 0, bool bTextures = true)
 	{
 		AVoxelChunkShowcase* Actor = W.World->SpawnActor<AVoxelChunkShowcase>();
 		UMaterialInterface* Plain = UMaterial::GetDefaultMaterial(MD_Surface);
 		Actor->Configuration = bConfigured ? W.Config : nullptr;
 		Actor->MaterialAtlas = NewObject<UVoxelMaterialAtlas>(Actor);
+		if (bTextures)
+		{
+			AddTexture(Actor->MaterialAtlas);
+		}
 		Actor->TerrainMaterial = Actor->HeightMaterial = Actor->WireMaterial = Actor->BiomeMaterial = Actor->WallMaterial = Actor->LineMaterial = Plain;
 		Actor->TileMin = FIntPoint(-2, -2);
 		Actor->TileChunks = 4;
@@ -189,15 +206,48 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelShowcaseFailsTest, "VoxelWorlds.Editor.Sh
 bool FVoxelShowcaseFailsTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelShowcaseTestUtils;
-	AddExpectedError(TEXT("\\[Showcase\\] FAILED: Configuration is not set"), EAutomationExpectedErrorFlags::Contains, 1);
 	VoxelTesting::FTestChunkWorld W;
 	W.Create(TEXT("ShowcaseFails"));
+	const auto Refuses = [&](const TCHAR* Why, bool bConfigured, bool bTextures, TFunctionRef<void()> Spoil)
+	{
+		AddExpectedError(FString::Printf(TEXT("\\[Showcase\\] FAILED: %s"), Why), EAutomationExpectedErrorFlags::Contains, 1);
+		Configure(W);
+		Spoil();
+		AVoxelChunkShowcase* Actor = Spawn(W, bConfigured, /*Rings=*/0, bTextures);
+		Actor->ShowAt(2.0f, 1.0f, 1.0f);
+		TArray<UPrimitiveComponent*> Drawn;
+		Actor->GetComponents(Drawn);
+		TestEqual(FString::Printf(TEXT("Nothing is drawn: %s"), Why), Drawn.Num(), 0);
+	};
+	Refuses(TEXT("Configuration is not set"), false, true, [] {});
+	Refuses(TEXT("the configuration has plants on and no ScatterConfiguration"), true, true, [&] { W.Config->ScatterConfiguration = nullptr; });
+	Refuses(TEXT("the configuration has biomes on and no BiomeConfiguration"), true, true, [&] { W.Config->BiomeConfiguration = nullptr; });
+	Refuses(TEXT("the configuration has water on and no WaterMeshMaterial"), true, true, [&]
+	{
+		W.Config->bEnableWaterLevel = true;
+		W.Config->WaterMeshMaterial = nullptr;
+	});
+	W.Config->bEnableWaterLevel = false;
+	Refuses(TEXT("MaterialAtlas has no texture arrays"), true, false, [] {});
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelShowcaseMissingMaterialTest, "VoxelWorlds.Editor.Showcase.MissingMaterial",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelShowcaseMissingMaterialTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelShowcaseTestUtils;
+	AddExpectedError(TEXT("\\[Showcase\\] plant type .* has no material /Game/NoSuchMaterial.NoSuchMaterial"), EAutomationExpectedErrorFlags::Contains, 0);
+	AddExpectedError(TEXT("(Failed to find object|SkipPackage|LoadPackage|Failed to load).*NoSuchMaterial"), EAutomationExpectedErrorFlags::Contains, -1);
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("ShowcaseMissingMaterial"));
 	Configure(W);
-	AVoxelChunkShowcase* Actor = Spawn(W, /*bConfigured=*/false);
-	Actor->ShowAt(2.0f, 1.0f, 1.0f);
-	TArray<UPrimitiveComponent*> Drawn;
-	Actor->GetComponents(Drawn);
-	TestEqual(TEXT("Nothing is drawn"), Drawn.Num(), 0);
+	for (FScatterDefinition& Def : W.Config->ScatterConfiguration->ScatterDefinitions)
+	{
+		Def.OverrideMaterials = { TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/NoSuchMaterial.NoSuchMaterial"))) };
+	}
+	TestTrue(TEXT("The plants are placed all the same"), Spawn(W)->GetPlantScales().Num() > 0);
 	return true;
 }
 
