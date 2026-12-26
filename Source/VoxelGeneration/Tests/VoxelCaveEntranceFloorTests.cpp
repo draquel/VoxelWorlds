@@ -1180,8 +1180,10 @@ bool FVoxelCaveEntranceFloorFadeAgreesWithChunkTest::RunTest(const FString& Para
 //   the lowest ceiling of those columns there are 200 uu or more (the capsule is 176 uu tall). A sample with a column open
 //   to the sky (no ceiling within 12 voxels) or within a tube's radius of the arrival in XY is left out of that reading; of
 //   the samples with a ceiling over some of their columns and not all, the room of the columns that have one (their highest
-//   floor to their lowest ceiling) is 200 uu or more as well at 75 uu, and logged at 100. The column holding the axis is
-//   air at the axis everywhere. A sample is blocked where a column's voxel nearest the axis' height is solid: none at 75 uu; at 100 uu a few side blocks a corner of which the capsule's circle clips, bounded in depth and number.
+//   floor to their lowest ceiling) is 200 uu or more as well at 75 uu, and less at no more than a small share of them at
+//   100. The column holding the axis is air at the axis everywhere. A sample is blocked where a column's voxel nearest the
+//   axis' height is solid: none at 75 uu; at 100 uu a few side blocks a corner of which the capsule's circle clips, bounded
+//   in depth and number.
 //   Read twice from the same cells, with the tubes alone and with the world's headroom: some ceiling is higher with it, no
 //   floor moves and no sample is blocked by it. "[EntranceHeadroom] ..." logs each reading, the blocked samples and the
 //   greatest overlap among them, and the partly open samples with their least room.
@@ -1203,7 +1205,10 @@ namespace VoxelCaveEntranceHeadroomTestUtil
 	 * tube's radius (175 uu at the default width) and stay solid: a matter of the tube's width, with the headroom or without
 	 */
 	constexpr double MostOverlap = 10.0;
-	/** The most of the samples read that may be blocked so at a voxel of 100 */
+	/**
+	 * The most of the samples read that may be blocked so at a voxel of 100, and the most of the partly open ones that may
+	 * have less than LeastRoom there: the same side block, open at the axis' height alone
+	 */
 	constexpr double MostBlockedShare = 0.001;
 	/** How many voxels a column is searched up and down from the axis */
 	constexpr int32 SearchVoxels = 12;
@@ -1511,12 +1516,15 @@ bool FVoxelCaveEntranceBlockHeadroomTest::RunTest(const FString& Parameters)
 		}
 		TestTrue(FString::Printf(TEXT("the least room with the headroom, %.0f, is at least %.0f"), Raised.Least, LeastRoom), Raised.Least >= LeastRoom);
 		TestTrue(TEXT("not vacuous: partly open samples"), Raised.PartlyOpen > 0);
-		// Logged and not asserted at 100: one sample of 1259 has 100 uu there, under a column its circle clips by 0.2 uu at a
-		// diagonal corner (the side block of MostOverlap's comment, open at the axis' height alone)
 		if (VoxelSize <= 75.0f)
 		{
 			TestTrue(FString::Printf(TEXT("the least room under the ceiling of a partly open sample with the headroom, %.0f, is at least %.0f"), Raised.PartlyOpenLeast, LeastRoom),
 				Raised.PartlyOpenLeast >= LeastRoom);
+		}
+		else
+		{
+			TestTrue(FString::Printf(TEXT("the partly open samples with less than %.0f under their ceiling with the headroom, %d of %d, are at most %.1f %%"), LeastRoom,
+				Raised.PartlyOpenUnder, Raised.PartlyOpen, 100.0 * MostBlockedShare), Raised.PartlyOpenUnder <= MostBlockedShare * Raised.PartlyOpen);
 		}
 		TestTrue(TEXT("a ceiling is higher with the headroom than without it"), Higher > 0);
 		TestEqual(TEXT("ceilings lower with the headroom"), Lower, 0);

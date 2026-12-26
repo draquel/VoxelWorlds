@@ -44,7 +44,7 @@
 //   on the smooth world and on its block world twin, at voxels only the headroom opens too (D435).
 // - Generation.CaveEntrances.HeadroomRows: a smooth world's store has no headroom and its rows are the segments' own, bit
 //   for bit; a block world's (D435) are each segment's and its copies raised a voxel at a time, over chunks the tunnels
-//   cross and over a box above a tube's reach; the raise in voxels at voxel sizes of 50 to 200 stays under ShallowCover.
+//   cross and over a box above a tube's reach; the raise in voxels at voxel sizes of 50 to 1000 stays under ShallowCover.
 // - Generation.CaveEntrances.Off: a store whose cells in reach hold no site changes no byte of a chunk.
 // - Generation.CaveEntrances.Timing: a measure, no time asserted. "[EntranceTiming] <case> ..." lines: the CPU generator's
 //   milliseconds a chunk without and with the store on 64 chunks tunnels cross and on 64 surface chunks no tunnel reaches

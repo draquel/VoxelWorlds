@@ -54,8 +54,9 @@
 //   outside the capsules is planted; at ClearRadius 0 the trees are those of a world with no store. Then the chunks a
 //   mouth's refused trees reach, one of them (the far chunk) past the reach of the request's own two voxels' margin,
 //   streamed one at a time from the mouth's chunk and from the far one: the same bytes, the injector's with the
-//   clearings; the far chunk alone asks for the mouth's cell, and without that cell it would hold other voxels. The tree
-//   queries find no tree at a trunk block written where a refused tree would stand.
+//   clearings; the far chunk alone asks for the mouth's cell, and without that cell it would hold other voxels. Its request
+//   stores every cell a mouth that clears one of its trees could lie in: those within the trees' source reach, ClearRadius
+//   and ClearLength of it. The tree queries find no tree at a trunk block written where a refused tree would stand.
 // - Streaming.CaveEntrances.SyncRequest: on a fresh world the request GetGenerationRequestForChunk gives for a chunk a
 //   tunnel crosses carries the store, and its rows (FVoxelChunkEntranceSegments::Build) are the rows another world's
 //   request gives after the asynchronous path stored the same cells (that request computes no cell itself).
@@ -976,7 +977,29 @@ bool FVoxelCaveEntranceStreamingTreesOffMouthsTest::RunTest(const FString& Param
 		FStreamWorld Alone(MakeWideTreeWorld(), TEXT("CaveEntranceTreesAlone"));
 		FVoxelNoiseGenerationRequest Request;
 		Alone.Manager().GetGenerationRequestForChunk(FarChunk, Request);
-		TestTrue(TEXT("the far chunk's request stores the mouth's cell"), Alone.Manager().GetCaveEntrances()->FindCell(Mouth.Cell).IsValid());
+		const FVoxelCaveEntrances& Store = *Alone.Manager().GetCaveEntrances();
+		TestTrue(TEXT("the far chunk's request stores the mouth's cell"), Store.FindCell(Mouth.Cell).IsValid());
+
+		// The hold itself, whatever trees this world has: a tree that reaches the chunk is planted within the source reach of
+		// it, and the mouth that refuses the tree lies within ClearRadius and ClearLength of the tree
+		const double SourceReach = (FVoxelTreeInjector::GetSourceChunkRadius(Config.TreeTemplates, Config.ChunkSize) + 1) * Alone.ChunkWorldSize();
+		const FBox2D Region = ColumnBox(Alone, FarChunk).ExpandBy(SourceReach + Radius + VoxelCaveEntranceRules::ClearLength);
+		const FIntPoint Low = FVoxelCaveEntrances::CellAt(Store.GetSettings(), Region.Min.X, Region.Min.Y);
+		const FIntPoint High = FVoxelCaveEntrances::CellAt(Store.GetSettings(), Region.Max.X, Region.Max.Y);
+		int32 Needed = 0, PastOwnMargin = 0, NotStored = 0;
+		for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+		{
+			for (int32 X = Low.X; X <= High.X; ++X)
+			{
+				++Needed;
+				PastOwnMargin += AsksForCell(FarChunk, FIntPoint(X, Y)) ? 0 : 1;
+				NotStored += Store.FindCell(FIntPoint(X, Y)).IsValid() ? 0 : 1;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[TreesOffMouths] hold: %d cells within %.0f of the far chunk, %d of them past its own margin's reach, %d not stored after its request"),
+			Needed, SourceReach + Radius + VoxelCaveEntranceRules::ClearLength, PastOwnMargin, NotStored));
+		TestTrue(TEXT("not vacuous: some of those cells are past the reach of the chunk's own margin"), PastOwnMargin > 0);
+		TestEqual(TEXT("cells a mouth clearing the far chunk's trees could lie in that its request does not store"), NotStored, 0);
 	}
 
 	// One chunk at a time (a view of under half a chunk), so that each order's first chunk generates alone
