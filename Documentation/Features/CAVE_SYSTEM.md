@@ -166,16 +166,32 @@ and `.SkipTiming` (the times, logged as `[CaveSkipTiming]` lines; no time assert
 
 ## The floor
 
-On a heightmap world with an underground depth (`UVoxelWorldConfiguration::UndergroundDepth`, D228; `WORLD_MODES.md`,
-"The underground depth") the world's floor is its lowered bound, `GetWorldBounds().MinZ`, and the caves end above it:
-nothing opens under the floor and no layer is cut open at the stream's bottom. A world at a depth of 0 has no floor and
-generates what it did; there a layer with no maximum depth can carve down to the bound and open onto the space under it
-(G400). Two settings warnings since the plan's T5e (`UVoxelWorldConfiguration::CollectSettingsWarnings`): a plane or an
-island without a depth warns of each cave layer it generates that has no greatest depth (G400), and an island that sets
-a depth warns that its caves run under its boundary wall, naming the depth as held (at most 1000 m; G399). No tracked
-world raises either. The class-default cave configuration's Cheese layer sets no greatest depth, so a new world with
-caves on, no depth and a default cave configuration raises the first at load. Test
-`VoxelWorlds.Core.WorldConfiguration.CaveDepthWarnings`.
+On a heightmap world, smooth or block, with an underground depth (`UVoxelWorldConfiguration::UndergroundDepth`, D228;
+`WORLD_MODES.md`, "The underground depth") the world's floor is its lowered bound, `GetWorldBounds().MinZ`, and the
+caves end above it: nothing opens under the floor and no layer is cut open at the stream's bottom.
+
+**At a depth of 0** a world has no floor: a layer that reaches the bound carves through it and opens onto the space under
+it, where nothing is loaded (G400, G575). A player who walks off into such a hole falls through unloaded space, dies as
+out of the world 20,000 uu under the world's lowest terrain and respawns on the surface 5 s later with the items; the
+corpse stays on the ledge it left (seen on a block world: about 130 m in about 5 s; the same on the GPU and the CPU
+generator, and with a dedicated server and a client). Two warnings at a world's start name the layers, on a plane or an
+island, smooth or block:
+
+- **A layer with no greatest depth** (G400): each one the world generates
+  (`UVoxelWorldConfiguration::CollectSettingsWarnings`). No tracked world raises it. The class-default cave
+  configuration's Cheese layer sets no greatest depth, so a new world with caves on, no depth and a default cave
+  configuration raises it at load. Test `VoxelWorlds.Core.WorldConfiguration.CaveDepthWarnings`.
+- **A layer whose greatest depth reaches under the bound** (G575, D444):
+  `FVoxelWorldModeFactory::CollectCaveBoundWarnings`, in VoxelGeneration because VoxelCore cannot ask for the bounds; the
+  chunk manager logs it once its world mode is made. A generated layer warns when
+  `ReferenceZ - (MaxDepth + DepthFadeWidth) x VoxelSize` is under `GetWorldBounds().MinZ`. `ReferenceZ` is the water
+  level where the world has one, else `SeaLevel + BaseHeight`; the fade counts because the layer carves on through it. The
+  ground is taken as standing at `ReferenceZ`, so a layer under lower ground than that can pass the bound with no warning,
+  and one that warns may meet no cave there. `Review_Cubic`, whose caves end 45 m down, raises neither. Test
+  `VoxelWorlds.WorldModes.Floor.CaveBoundWarnings`.
+
+An island that sets a depth warns that its caves run under its boundary wall, naming the depth as held (at most 1000 m;
+G399; `CollectSettingsWarnings`, the same test as the first; no tracked world raises it).
 
 - **The request.** `FVoxelNoiseGenerationRequest::bCaveFloor` and `CaveFloorZ`, filled in one place,
   `FVoxelWorldModeFactory::FillGenerationRequest`, both from the chunk manager's world mode (its
@@ -199,8 +215,8 @@ tested, without cave entrances (on dry ground and under a sea). With entrances o
 entrance walk drops a tunnel whose centreline steps under its context's `FloorZ`, which the chunk manager fills with
 `GetWorldBounds().MinZ`, the lowered bound at a depth and the lowest ground at 0, so a tunnel the world at a depth of 0
 drops can exist at a depth and carve voxels far over the floor. Tests `VoxelWorlds.Generation.Caves.Floor` and
-`.FloorReader` (the single-voxel reader against the chunk in the fade); the parity cases "Caves floor" and "Entrances
-floor"; the extra digest's case `floor`.
+`.FloorReader` (the single-voxel reader against the chunk in the fade), both on a smooth and on a block world; the parity
+cases "Caves floor", "Caves floor blocks" and "Entrances floor"; the extra digest's case `floor`.
 
 ## Entrances
 

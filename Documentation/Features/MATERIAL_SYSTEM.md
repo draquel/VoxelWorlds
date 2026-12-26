@@ -258,7 +258,10 @@ The cubic path samples `PackedAlbedoAtlas` (and the normal and roughness atlases
 `AtlasRows` tiles. Each MaterialID's tile per face comes from the material LUT's face rows (`BuildMaterialLUT`; rows
 0-2 for the top, side and bottom faces): R the atlas column, G the row, B the UV scale x 25.5, A the flags ("LUT
 A-Channel Encoding" below). A config with `bUseFaceVariants` gives each face its own tile (`TopTile`, `SideTile`,
-`BottomTile`), else every face uses `AtlasColumn` / `AtlasRow`. `MF_CubicAtlasSample` reads the LUT by texel with the
+`BottomTile`), else every face uses `AtlasColumn` / `AtlasRow` and the three face tiles are not read.
+`DemoMaterialAtlas` draws its deep rock, material 15, with the tile at column 5, row 7, the plain darker stone
+(`Scripts/setup_deep_rock_tile.py`), and plain stone, material 2, with the one at column 3, row 4; both leave the face
+variants off. Smooth terrain reads no tile. `MF_CubicAtlasSample` reads the LUT by texel with the
 vertex's MaterialID (UV1.x) and face type (UV1.y) and samples the tile with UV0.
 
 The sample is the view's bilinear sampler (`View.MaterialTextureBilinearWrapedSampler`, whatever the atlas texture's own
@@ -644,8 +647,8 @@ Unlike the hardness, an atlas sets it: `FVoxelMaterialTextureConfig::SurfaceClas
 world's table (`FVoxelMaterialTable::FromAtlas`) where it names one and keeps it where it is Unset, so a material the
 atlas adds has its own ground. The demo's road (7) is Stone and its trail (8) Dirt in the three atlases with roads
 (`Scripts/setup_poi_roads.py`). `DemoMaterialAtlas` holds the deep rock at 15, Lava Stone (the terrain variety plan's
-T6b, D258: the `Hawaiian_Lava_Stone_Ripple_tdfkdajr` albedo and normal with the Stone entry's other fields, its class
-Unset; `Scripts/setup_demo_rocks.py`); its ore ids are 10 (Coal), 11 (Iron) and 12 (Gold), and 9 and 16 to 19 stay free. A game reads the class from the world's table, `UVoxelChunkManager::GetMaterialTable`
+T6b, D258: the `Hawaiian_Lava_Stone_Ripple_tdfkdajr` albedo and normal with the Stone entry's other fields but its
+block tile, "Atlas Layout" above, its class Unset; `Scripts/setup_demo_rocks.py`); its ore ids are 10 (Coal), 11 (Iron) and 12 (Gold), and 9 and 16 to 19 stay free. A game reads the class from the world's table, `UVoxelChunkManager::GetMaterialTable`
 (the atlas's, or the defaults without one). A dedicated server binds the world actor's atlas as a client does and holds
 the same table, so both machines read one surface (a net walk on the demo's road and trail, G247). Tests
 `VoxelWorlds.MaterialRegistry.SurfaceClasses`, `VoxelWorlds.Streaming.Cubic.TwoWorldsOwnAtlases`.

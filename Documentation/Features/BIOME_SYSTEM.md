@@ -237,7 +237,9 @@ heightmap worlds (the plane, the island, a block world); a planet ignores it. Th
 band at the depth they read (`FVoxelSurfaceQuery::QuerySurfaceConditions` and the material at a depth of
 `QuerySurfaceMaterialMix`: the far field's underside rock, the map, scatter), from the surface voxel's key; the mix's
 surface shares, read at depth 0, do not apply it (generation gives the deep rock no voxel shallower than
-`DeepRockMinDepth - DeepRockBlendDepth / 2`). Block worlds take the heightmap path and so the deep rock. On the GPU it is
+`DeepRockMinDepth - DeepRockBlendDepth / 2`). Block worlds take the heightmap path and so the deep rock; there it is told
+from plain stone by its material's block tile (`MATERIAL_SYSTEM.md`, "Atlas Layout"), and the demo atlas gives its deep
+rock, material 15, a tile of its own. On the GPU it is
 a variant of the density shader of its own (`FGenerateVoxelDensityCS::FDeepRock`, `GPU_PIPELINE.md`), so a world with it
 off runs the shader's text from before it and keeps its GPU output and the parity record. The setting off changes no
 voxel, so it takes no generation version and no term in the save fingerprint. Tests:

@@ -662,6 +662,9 @@ above the density isosurface that smooth meshing draws. The game systems use the
 | Breaking blocks | Timed by the material's `Hardness` and the tool's mining speed, with an outline, a placement ghost and cracks (`UVCBlockInteractionComponent`) | `VoxelCharacterPlugin` |
 | The far field | Its patches sample the block tops (`FVoxelFarFieldSurface::SampleAltitude` at a heightmap sample: the column's corner height through `BlockTopForHeight`), so past the window the terrain continues at the blocks' level, a voxel under them, with no step at the window's edge | `VoxelFarField` |
 
+A block world takes an underground depth as a smooth one does ("The underground depth"): the lowered bound, the caves'
+fade over the floor and the refused edits.
+
 Cubic forces LOD off (`IsLODEnabled()`, D7) and meshes interiors plus face seams only.
 
 The cubic chunk pass (`FVoxelCPUCubicMesher`: a mesh job's Interior domain and a collision cook's WholeChunk) builds a
@@ -1295,9 +1298,12 @@ can make (with the 3D relief, under its reach too); an underground depth lowers 
 the world's **floor**.
 
 - **The setting.** `UVoxelWorldConfiguration::UndergroundDepth`, in metres, 0 by default.
-  `FVoxelWorldModeFactory::GetUndergroundDepth` turns it into uu, clamped to 0 to 1000 m, on the plane and the island with smooth meshing; on a
-  planet and on a block world it is 0, and a depth set there is ignored with one settings warning. `Create` hands it
-  to the world mode (`SetUndergroundDepth`).
+  `FVoxelWorldModeFactory::GetUndergroundDepth` turns it into uu, clamped to 0 to 1000 m, on the plane and the island,
+  smooth or block (the plan's T7a, D435); on a planet it is 0, and a depth set there is ignored with one settings
+  warning. `Create` hands it to the world mode (`SetUndergroundDepth`).
+- **A depth of 0.** The world has no floor: a cave layer that reaches under the bound opens the bottom, and a player who
+  walks into the hole falls out of the world, dies and respawns on the surface. Two warnings at the world's start name
+  the layers that can do it (`CAVE_SYSTEM.md`, "The floor").
 - **Two bounds.** `GetWorldBounds().MinZ` is lowered by the depth: the streaming window's clip follows it with no
   change to the LOD strategy (`LOD_SYSTEM.md`, "The Vertical Window"), and so do the out-of-world line, the cave
   entrances' walk and the world report's "terrain Z". `GetSurfaceMinZ` is the lowest ground, the bound a world at a
@@ -1316,9 +1322,17 @@ the world's **floor**.
   generator) a viewer on the surface holds 1014 chunks and 615 MB at every depth; a viewer at the spike's point 350 m down holds 1108 chunks
   at a depth of 0 and 1278 chunks, 457 MB, at 200 m, with their own layer loaded from 200 m (the plan's section 9,
   T5c). The point measured, Z -36112, is 1.1 m under the 200 m world's floor of -36000; its chunk still holds the floor. The chord bench on the surface at 200 m is within 1 % of the same world at 0 in frame P95.
+  On a block world (a copy of `Review_Cubic` with VoxelDemo's caves; the plan's T7a spike, one seed, a loaded machine) a
+  viewer on the surface holds the same 981 chunks at 0, 100 and 200 m; at the deepest cave under the start the world at
+  200 m holds 134 to 189 chunks more than the world at 0 (13 to 19 %), by the way the viewer came down, and 206 more
+  after a minute's walk there.
+- **How deep.** 200 m is the deepest measured on blocks; the setting allows 1000 m. A way back up from a deep cave is not
+  promised: on the one deep route checked on blocks there is none by single steps, so a player would dig.
 
-Tests: `VoxelWorlds.WorldModes.Floor.Bounds` (the plane, the island and a relief plane at depths 0 to 5000 m, the kept
-floor equal to the bounds' minimum at each and after a setter, a planet and a block world ignoring it), `VoxelWorlds.Streaming.Floor.Wall`, `VoxelWorlds.Map.Floor.Shading`,
+Tests: `VoxelWorlds.WorldModes.Floor.Bounds` (the plane and the island, smooth and block, and a relief plane at depths 0
+to 5000 m, the kept floor equal to the bounds' minimum at each and after a setter, a planet ignoring it),
+`VoxelWorlds.Generation.Caves.BlockDepthKeepsGround` (with the caves off a block world's voxels over the old bound are
+the same at 0 and 200 m), `VoxelWorlds.Streaming.Floor.Wall`, `VoxelWorlds.Map.Floor.Shading`,
 `VoxelWorlds.LOD.VerticalWindow.Floor` and `VoxelWorlds.Generation.Caves.Fingerprint`.
 
 ---

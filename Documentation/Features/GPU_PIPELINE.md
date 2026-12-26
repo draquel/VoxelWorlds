@@ -422,7 +422,8 @@ floor 3.5 voxels over its bottom); `GPUvsCPUSphericalParity`'s "Planet overrides
 voxel at or under the floor on either generator). Each case's chunk is one its setting
 changes. With the 465 before them unchanged they made the record
 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` (483 lines, 49 tests); the gate's current
-record is the one `TESTING_STRATEGY.md` names.
+record is the one `TESTING_STRATEGY.md` names. The same plan's T7a added `GPUvsCPUCavesParity`'s "Caves floor blocks", the floor
+case on a block world, 3 lines: the request carries the floor there too, and its voxels are the smooth case's (one CRC).
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;

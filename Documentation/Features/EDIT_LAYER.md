@@ -182,10 +182,10 @@ on a planet, so a dig there is a shaft along local up. A tilted axis widens the 
 
 ### A player's edit under the floor
 
-On a world with an underground depth (the terrain variety plan's T5c, D228; `WORLD_MODES.md`, "The underground depth")
-the chunk manager gives the edit manager the world's floor, `GetWorldBounds().MinZ` (`SetWorldFloor`; a world at a
-depth of 0 gives none, `HasWorldFloor` false, and nothing below changes). `IsUnderWorldFloor` is true where a
-position's Z is under it. An edit whose source is `EEditSource::Player` at such a position is refused wherever the
+On a plane or an island with an underground depth, smooth or block (the terrain variety plan's T5c and T7a, D228, D435;
+`WORLD_MODES.md`, "The underground depth"), the chunk manager gives the edit manager the world's floor,
+`GetWorldBounds().MinZ` (`SetWorldFloor`; a world at a depth of 0 gives none, `HasWorldFloor` false, and
+nothing below changes). `IsUnderWorldFloor` is true where a position's Z is under it. An edit whose source is `EEditSource::Player` at such a position is refused wherever the
 validator is asked, before the validator: `CanEditAt`, `ApplyEdit`, `ApplyBrushEdit` a voxel at a time,
 `ApplySetVoxelsInChunk`, and a prepared map (`WouldMovePreparedSet` is false for a player's map that reaches under the
 floor, so it goes through the per-voxel write). A refusal is counted and logged as a validator's veto ("Brush edit: 6
