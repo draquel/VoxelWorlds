@@ -123,8 +123,8 @@ struct VOXELGENERATION_API FVoxelWorldModeFactory
 
 	/**
 	 * How far under the lowest ground a world goes (D228), in uu: the configuration's UndergroundDepth, clamped to
-	 * 0 .. 1000 m (not finite: 0), on the infinite plane and the island meshed smooth; 0 on a planet and on a block world
-	 * (FVoxelBlockSurface::UsesBlockSurface), which ignore it. Create hands it to the world mode (SetUndergroundDepth).
+	 * 0 .. 1000 m (not finite: 0), on a plane or an island, smooth or block; 0 on a planet, which ignores it. Create hands
+	 * it to the world mode (SetUndergroundDepth).
 	 *
 	 * @param Config World configuration
 	 * @return The depth in uu; over 0 the world has a floor at its world mode's GetWorldBounds().MinZ

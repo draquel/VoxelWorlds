@@ -13,12 +13,14 @@
 // ---------------------------------------------------------------------------
 // The world's underground depth (Documentation/TERRAIN_VARIETY_PLAN.md, section 6.7, D228). Pure logic, runs headless.
 //
-// - WorldModes.Floor.Bounds: on a plane, an island and a plane with the 3D relief, at depths of 0, 1, 200, 1000 and 5000 m
-//   (5000 clamped to 1000): GetWorldBounds().MinZ is the depth-0 world's less the clamped depth in uu, MaxZ and the
-//   footprint are the depth-0 world's; GetSurfaceMinZ and both altitude bounds are the depth-0 world's at every depth; a
-//   depth of 0 set on the asset is the asset built without it. The floor the mode keeps (GetFloorZ) is GetWorldBounds().MinZ
-//   at every depth, and again after a setter whose state the bounds read (the depth, the 3D relief) runs. A planet and a block world with a depth of 200 have the
-//   bounds of the same world at 0, a depth of 0 from the factory and one settings warning each; a smooth plane has none.
+// - WorldModes.Floor.Bounds: on a plane, an island and a plane with the 3D relief meshed smooth, and on a block plane
+//   and a block island (cubic meshing), at depths of 0, 1, 200, 1000 and 5000 m (5000 clamped to 1000):
+//   GetWorldBounds().MinZ is the depth-0 world's less the clamped depth in uu, MaxZ and the footprint are the depth-0
+//   world's; GetSurfaceMinZ and both altitude bounds are the depth-0 world's at every depth; a depth of 0 set on the
+//   asset is the asset built without it. The floor the mode keeps (GetFloorZ) is GetWorldBounds().MinZ at every
+//   depth, and again after a setter whose state the bounds read (the depth, the 3D relief) runs. None of these worlds
+//   has a depth warning. A planet with a depth of 200 has the bounds of the same planet at 0, a depth of 0 from the
+//   factory and one settings warning.
 // ---------------------------------------------------------------------------
 
 namespace VoxelWorldFloorTests
@@ -79,12 +81,15 @@ bool FVoxelWorldFloorBoundsTest::RunTest(const FString& Parameters)
 	{
 		const TCHAR* Name;
 		EWorldMode Mode;
+		EMeshingMode Meshing;
 		bool bRelief;
 	};
 	const FCase Cases[] = {
-		{ TEXT("plane"), EWorldMode::InfinitePlane, false },
-		{ TEXT("island"), EWorldMode::IslandBowl, false },
-		{ TEXT("relief plane"), EWorldMode::InfinitePlane, true } };
+		{ TEXT("plane"), EWorldMode::InfinitePlane, EMeshingMode::DualContouring, false },
+		{ TEXT("island"), EWorldMode::IslandBowl, EMeshingMode::DualContouring, false },
+		{ TEXT("relief plane"), EWorldMode::InfinitePlane, EMeshingMode::DualContouring, true },
+		{ TEXT("block plane"), EWorldMode::InfinitePlane, EMeshingMode::Cubic, false },
+		{ TEXT("block island"), EWorldMode::IslandBowl, EMeshingMode::Cubic, false } };
 	const float Depths[] = { 0.0f, 1.0f, 200.0f, 1000.0f, 5000.0f };
 
 	float PlainPlaneMinZ = 0.0f;
@@ -92,7 +97,7 @@ bool FVoxelWorldFloorBoundsTest::RunTest(const FString& Parameters)
 	for (const FCase& Case : Cases)
 	{
 		// The world built without touching the depth: today's bounds
-		UVoxelWorldConfiguration* Config = MakeWorld(Case.Mode, EMeshingMode::DualContouring, Case.bRelief);
+		UVoxelWorldConfiguration* Config = MakeWorld(Case.Mode, Case.Meshing, Case.bRelief);
 		const TSharedRef<IVoxelWorldMode> Base = FVoxelWorldModeFactory::Create(*Config);
 		const FVoxelWorldBounds BaseBounds = Base->GetWorldBounds();
 		float BaseAltMin = 0.0f, BaseAltMax = 0.0f;
@@ -138,7 +143,7 @@ bool FVoxelWorldFloorBoundsTest::RunTest(const FString& Parameters)
 			Mode->GetAltitudeBounds(AltMin, AltMax);
 			TestEqual(At + TEXT(": the lowest altitude is the depth-0 world's"), AltMin, BaseAltMin);
 			TestEqual(At + TEXT(": the highest altitude is the depth-0 world's"), AltMax, BaseAltMax);
-			TestEqual(At + TEXT(": a smooth world has no depth warning"), CountDepthWarnings(*Config, TEXT("")), 0);
+			TestEqual(At + TEXT(": no depth warning"), CountDepthWarnings(*Config, TEXT("")), 0);
 		}
 
 		// A depth of 0 set on the asset is the asset built without it
@@ -184,7 +189,7 @@ bool FVoxelWorldFloorBoundsTest::RunTest(const FString& Parameters)
 		Relief->RemoveFromRoot();
 	}
 
-	// A planet and a block world ignore a depth: the bounds of the same world at 0, a depth of 0, one warning each
+	// A planet ignores a depth: the bounds of the same world at 0, a depth of 0, one warning
 	struct FIgnored
 	{
 		const TCHAR* Name;
@@ -193,9 +198,7 @@ bool FVoxelWorldFloorBoundsTest::RunTest(const FString& Parameters)
 		const TCHAR* Warning;
 	};
 	const FIgnored Ignored[] = {
-		{ TEXT("planet"), EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, TEXT("a planet ignores it") },
-		{ TEXT("block plane"), EWorldMode::InfinitePlane, EMeshingMode::Cubic, TEXT("a block world") },
-		{ TEXT("block island"), EWorldMode::IslandBowl, EMeshingMode::Cubic, TEXT("a block world") } };
+		{ TEXT("planet"), EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, TEXT("a planet ignores it") } };
 	for (const FIgnored& Case : Ignored)
 	{
 		UVoxelWorldConfiguration* Config = MakeWorld(Case.Mode, Case.Meshing);

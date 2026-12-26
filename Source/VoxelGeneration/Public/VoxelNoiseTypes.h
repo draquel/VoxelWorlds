@@ -170,7 +170,8 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	FVoxelRelief3DParams Relief3D;
 
 	/**
-	 * The world has a floor (D228): its world mode's underground depth is over 0 (FVoxelWorldModeFactory::GetUndergroundDepth).
+	 * The world has a floor (D228): its world mode's underground depth is over 0 (FVoxelWorldModeFactory::GetUndergroundDepth:
+	 * a plane or an island, smooth or block; a planet ignores it).
 	 * Set with CaveFloorZ by FVoxelWorldModeFactory::FillGenerationRequest, not a UPROPERTY. With it the caves and the cave
 	 * entrance tubes fade out over the VOXELGEN_CAVE_FLOOR_FADE_VOXELS voxels above CaveFloorZ and carve nothing at or
 	 * under it, on the CPU (FVoxelCPUNoiseGenerator::CalculateCaveDensity, GetCaveFloorFade) and the GPU (GpuCaveCarve,
