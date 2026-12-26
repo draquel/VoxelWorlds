@@ -80,20 +80,20 @@ namespace VoxelCaveEntranceRules
 	}
 	/**
 	 * How far a block world's tunnel is opened over its tube, in world units (D435): blocks round the tube's top down to
-	 * whole steps, which leaves a standing player (176 uu tall) places too low to pass at the default width. Under
-	 * ShallowCover at every voxel size to 200, so a raised ceiling comes out of the ground only over columns the rule tested
-	 * for water and conditioning.
+	 * whole steps, which leaves a standing player (176 uu tall) places too low to pass at the default width.
 	 */
 	inline constexpr float BlockHeadroomLift = 150.0f;
 	/**
-	 * The raise in whole voxels: the least number of them that covers BlockHeadroomLift.
+	 * The raise in whole voxels: the least number of them that covers BlockHeadroomLift, held to those ShallowCover holds.
+	 * A raised ceiling comes out of the ground only over columns the rule tested for water and conditioning, which it did
+	 * to ShallowCover of ground over a step's tube, and a world's voxel may be set up to 1000 uu.
 	 *
 	 * @param VoxelSize The voxel size, world units
-	 * @return The voxels (2 at 75 and 100 uu, 3 at 50, 1 at 200); 0 where the voxel size is not over 0
+	 * @return The voxels (3 at 50 uu, 2 at 75 and 100, 1 from 150 to 500, 0 over that); 0 where the voxel size is not over 0
 	 */
 	inline int32 BlockHeadroomVoxels(float VoxelSize)
 	{
-		return VoxelSize > 0.0f ? FMath::CeilToInt32(BlockHeadroomLift / VoxelSize) : 0;
+		return VoxelSize > 0.0f ? FMath::Min(FMath::CeilToInt32(BlockHeadroomLift / VoxelSize), FMath::FloorToInt32(ShallowCover / VoxelSize)) : 0;
 	}
 }
 

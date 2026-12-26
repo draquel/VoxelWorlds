@@ -1277,7 +1277,8 @@ bool FVoxelCaveEntranceHeadroomRowsTest::RunTest(const FString& Parameters)
 	using namespace VoxelCaveEntranceHeadroomRowsUtil;
 
 	// The raise in voxels, and its bound: under the cover the rule tests a step's column with
-	const TPair<float, int32> Raises[] = { { 50.0f, 3 }, { 75.0f, 2 }, { 100.0f, 2 }, { 200.0f, 1 }, { 0.0f, 0 }, { -75.0f, 0 } };
+	const TPair<float, int32> Raises[] = { { 50.0f, 3 }, { 75.0f, 2 }, { 100.0f, 2 }, { 200.0f, 1 }, { 500.0f, 1 }, { 600.0f, 0 }, { 1000.0f, 0 },
+		{ 0.0f, 0 }, { -75.0f, 0 } };
 	for (const TPair<float, int32>& Raise : Raises)
 	{
 		const int32 Voxels = VoxelCaveEntranceRules::BlockHeadroomVoxels(Raise.Key);

@@ -1059,9 +1059,10 @@ namespace VoxelCaveEntranceParity
 // non-vacuous: the tube carves at least 50 of its chunk's voxels on the CPU (under the level for under_level), the wall
 // case gives at least 20 voxels the wall material, and the ravines change at least 50 of the ravines case's voxels. Held
 // tighter than the thresholds: at each LOD no voxel's density differs by more than 2 steps, and of the voxels the tube
-// changes on the CPU (any byte, against the chunk made without the store) none differs on the GPU in density by more than 2 and at most 32 in any byte. off_demo_a to _f:
-// GPUvsCPURavineParity's six chunks of VoxelDemo's terrain (VoxelGenerationTestRequests::MakeDemoTerrainWorld, no
-// store): the variant without entrances, whose lines are that test's recorded lines for the same chunks.
+// changes on the CPU (any byte, against the chunk made without the store) none differs on the GPU in density by more
+// than 2 and at most 32 in any byte. off_demo_a to _f: GPUvsCPURavineParity's six chunks of VoxelDemo's terrain
+// (VoxelGenerationTestRequests::MakeDemoTerrainWorld, no store): the variant without entrances, whose lines are that
+// test's recorded lines for the same chunks.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUCaveEntranceParityTest, "VoxelWorlds.Generation.GPUvsCPUCaveEntranceParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

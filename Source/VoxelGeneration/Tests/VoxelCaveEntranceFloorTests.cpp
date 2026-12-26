@@ -1178,12 +1178,13 @@ bool FVoxelCaveEntranceFloorFadeAgreesWithChunkTest::RunTest(const FString& Para
 //   of the window, its blocks read by the single-voxel reader with the tunnels. Along each axis from its second point to its
 //   last, every 25 uu, the block columns a standing player's capsule (34 uu radius) touches: between the highest floor and
 //   the lowest ceiling of those columns there are 200 uu or more (the capsule is 176 uu tall). A sample with a column open
-//   to the sky (no ceiling within 12 voxels) or within a tube's radius of the arrival in XY is left out. The column holding
-//   the axis is air at the axis everywhere. A sample is blocked where a column's voxel nearest the axis' height is solid:
-//   none at 75 uu; at 100 uu a few side blocks a corner of which the capsule's circle clips, bounded in depth and number.
+//   to the sky (no ceiling within 12 voxels) or within a tube's radius of the arrival in XY is left out of that reading; of
+//   the samples with a ceiling over some of their columns and not all, the room of the columns that have one (their highest
+//   floor to their lowest ceiling) is 200 uu or more as well at 75 uu, and logged at 100. The column holding the axis is
+//   air at the axis everywhere. A sample is blocked where a column's voxel nearest the axis' height is solid: none at 75 uu; at 100 uu a few side blocks a corner of which the capsule's circle clips, bounded in depth and number.
 //   Read twice from the same cells, with the tubes alone and with the world's headroom: some ceiling is higher with it, no
 //   floor moves and no sample is blocked by it. "[EntranceHeadroom] ..." logs each reading, the blocked samples and the
-//   greatest overlap among them.
+//   greatest overlap among them, and the partly open samples with their least room.
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveEntranceHeadroomTestUtil
@@ -1229,6 +1230,9 @@ namespace VoxelCaveEntranceHeadroomTestUtil
 		ESample Result = ESample::AtArrival;
 		double Floor = 0.0;
 		double Ceiling = 0.0;
+		/** Whether some columns have a ceiling in reach and others none, and the least room of the ones that have (0 with no floor there) */
+		bool bPartlyOpen = false;
+		double CoveredRoom = 0.0;
 		/** How far the deepest solid block at the axis' height reaches into the capsule's circle, where blocked */
 		double Overlap = 0.0;
 		/** Whether the column holding the axis is solid at the axis: in the block holding it or in the voxel nearest its height */
@@ -1297,6 +1301,7 @@ namespace VoxelCaveEntranceHeadroomTestUtil
 				bool bOpen = false;
 				double Floor = -UE_BIG_NUMBER;
 				double Ceiling = UE_BIG_NUMBER;
+				double CoveredFloor = -UE_BIG_NUMBER;
 				for (int32 Y = Low.Y; Y <= High.Y; ++Y)
 				{
 					for (int32 X = Low.X; X <= High.X; ++X)
@@ -1313,14 +1318,16 @@ namespace VoxelCaveEntranceHeadroomTestUtil
 							Sample.Overlap = FMath::Max(Sample.Overlap, Overlap);
 							continue;
 						}
+						double ColumnFloor = -UE_BIG_NUMBER;
 						for (int32 Down = 1; Down <= SearchVoxels; ++Down)
 						{
 							if (IsSolid(FIntVector(X, Y, AxisZ - Down)))
 							{
-								Floor = FMath::Max(Floor, Origin.Z + (AxisZ - Down + 1) * V);
+								ColumnFloor = Origin.Z + (AxisZ - Down + 1) * V;
 								break;
 							}
 						}
+						Floor = FMath::Max(Floor, ColumnFloor);
 						bool bCeiling = false;
 						for (int32 Up = 1; Up <= SearchVoxels && !bCeiling; ++Up)
 						{
@@ -1331,10 +1338,16 @@ namespace VoxelCaveEntranceHeadroomTestUtil
 							}
 						}
 						bOpen |= !bCeiling;
+						if (bCeiling)
+						{
+							CoveredFloor = FMath::Max(CoveredFloor, ColumnFloor);
+						}
 					}
 				}
 				Sample.Floor = Floor;
 				Sample.Ceiling = Ceiling;
+				Sample.bPartlyOpen = !bBlocked && bOpen && Ceiling < UE_BIG_NUMBER && CoveredFloor > -UE_BIG_NUMBER;
+				Sample.CoveredRoom = Sample.bPartlyOpen ? Ceiling - CoveredFloor : 0.0;
 				Sample.Result = bBlocked ? ESample::Blocked : bOpen ? ESample::Open : Floor <= -UE_BIG_NUMBER ? ESample::NoFloor : ESample::Read;
 			}
 		}
@@ -1354,6 +1367,12 @@ namespace VoxelCaveEntranceHeadroomTestUtil
 		/** The cell and the place of the least room */
 		FIntPoint WorstCell = FIntPoint::ZeroValue;
 		FVector Worst = FVector::ZeroVector;
+		/** The partly open samples, those with less than LeastRoom under the ceiling, and the least room there, with its cell and place */
+		int32 PartlyOpen = 0;
+		int32 PartlyOpenUnder = 0;
+		double PartlyOpenLeast = UE_BIG_NUMBER;
+		FIntPoint PartlyOpenCell = FIntPoint::ZeroValue;
+		FVector PartlyOpenAt = FVector::ZeroVector;
 		/** The greatest overlap of a blocked sample, and its cell and place */
 		double Overlap = 0.0;
 		FIntPoint OverlapCell = FIntPoint::ZeroValue;
@@ -1371,6 +1390,17 @@ namespace VoxelCaveEntranceHeadroomTestUtil
 				Out.Open += Sample.Result == ESample::Open ? 1 : 0;
 				Out.NoFloor += Sample.Result == ESample::NoFloor ? 1 : 0;
 				Out.CentreSolid += Sample.bCentreSolid ? 1 : 0;
+				if (Sample.bPartlyOpen)
+				{
+					++Out.PartlyOpen;
+					Out.PartlyOpenUnder += Sample.CoveredRoom < LeastRoom ? 1 : 0;
+					if (Sample.CoveredRoom < Out.PartlyOpenLeast)
+					{
+						Out.PartlyOpenLeast = Sample.CoveredRoom;
+						Out.PartlyOpenCell = Sites[Index]->Cell;
+						Out.PartlyOpenAt = Sample.Axis;
+					}
+				}
 				if (Sample.Result == ESample::Blocked)
 				{
 					++Out.Blocked;
@@ -1442,6 +1472,9 @@ bool FVoxelCaveEntranceBlockHeadroomTest::RunTest(const FString& Parameters)
 				VoxelSize, Reading == &Raised ? S.Store->GetHeadroomVoxels() : 0, Sites.Num(), Reading->Read, Reading->Open, Reading->NoFloor, Reading->Least, LeastRoom,
 				Reading->Under, Reading->WorstCell.X, Reading->WorstCell.Y, Reading->Worst.X, Reading->Worst.Y, Reading->Worst.Z, Reading->CentreSolid, Reading->Blocked,
 				Reading->Overlap, Reading->OverlapCell.X, Reading->OverlapCell.Y, Reading->OverlapAt.X, Reading->OverlapAt.Y, Reading->OverlapAt.Z));
+			AddInfo(FString::Printf(TEXT("[EntranceHeadroom] voxel=%.0f headroom=%d partly_open=%d partly_open_least=%.0f partly_open_under_%.0f=%d cell=(%d,%d) at=(%.0f,%.0f,%.0f)"),
+				VoxelSize, Reading == &Raised ? S.Store->GetHeadroomVoxels() : 0, Reading->PartlyOpen, Reading->PartlyOpen > 0 ? Reading->PartlyOpenLeast : 0.0, LeastRoom, Reading->PartlyOpenUnder,
+				Reading->PartlyOpenCell.X, Reading->PartlyOpenCell.Y, Reading->PartlyOpenAt.X, Reading->PartlyOpenAt.Y, Reading->PartlyOpenAt.Z));
 		}
 		int32 Higher = 0;
 		int32 Lower = 0;
@@ -1477,6 +1510,14 @@ bool FVoxelCaveEntranceBlockHeadroomTest::RunTest(const FString& Parameters)
 				Raised.Blocked <= MostBlockedShare * Raised.Read);
 		}
 		TestTrue(FString::Printf(TEXT("the least room with the headroom, %.0f, is at least %.0f"), Raised.Least, LeastRoom), Raised.Least >= LeastRoom);
+		TestTrue(TEXT("not vacuous: partly open samples"), Raised.PartlyOpen > 0);
+		// Logged and not asserted at 100: one sample of 1259 has 100 uu there, under a column its circle clips by 0.2 uu at a
+		// diagonal corner (the side block of MostOverlap's comment, open at the axis' height alone)
+		if (VoxelSize <= 75.0f)
+		{
+			TestTrue(FString::Printf(TEXT("the least room under the ceiling of a partly open sample with the headroom, %.0f, is at least %.0f"), Raised.PartlyOpenLeast, LeastRoom),
+				Raised.PartlyOpenLeast >= LeastRoom);
+		}
 		TestTrue(TEXT("a ceiling is higher with the headroom than without it"), Higher > 0);
 		TestEqual(TEXT("ceilings lower with the headroom"), Lower, 0);
 		TestEqual(TEXT("floors the headroom moves"), FloorMoved, 0);
