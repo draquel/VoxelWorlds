@@ -664,9 +664,10 @@ above the density isosurface that smooth meshing draws. The game systems use the
 | The far field | Its patches sample the block tops (`FVoxelFarFieldSurface::SampleAltitude` at a heightmap sample: the column's corner height through `BlockTopForHeight`), so past the window the terrain continues at the blocks' level, a voxel under them, with no step at the window's edge | `VoxelFarField` |
 
 A block world takes an underground depth as a smooth one does ("The underground depth"): the lowered bound, the caves'
-fade over the floor and the refused edits. It generates the cave entrances its cave configuration turns on, at the sites
-its smooth twin has, each tunnel's ceiling raised for a standing player by the whole voxels that cover 150 uu (none
-where a voxel is over 500 uu; `CAVE_SYSTEM.md`, "On a block world").
+fade over the floor and the refused edits. It generates the cave entrances its cave configuration turns on, by the
+smooth world's rule (the same sites in the headless fixture; 456 of the smooth twin's 457 in 8 km of a candidate world,
+the one difference not traced), each tunnel's ceiling raised for a standing player by the whole voxels that cover 150 uu
+(none where a voxel is over 500 uu; `CAVE_SYSTEM.md`, "On a block world").
 
 Cubic forces LOD off (`IsLODEnabled()`, D7) and meshes interiors plus face seams only.
 

@@ -290,8 +290,10 @@ version, 2 since the floor rule moved the sites and 3 since T5f part 2's pocket 
 moved them again, and a CRC of the sanitised settings' `Describe`, which holds the bound and the headings but not
 `ClearRadius` or `ClearFeather`), so a save made without them, with other settings or under an earlier version of the
 rule, is refused. On a block world the raise follows the term, `:L<voxels>` (`:L2` at a voxel of 75 uu; nothing where
-the raise is 0), so a save made with another raise is refused too. `ClearRadius` changes no voxel on a smooth world; on
-a block world with voxel trees it changes which trees a chunk plants, and it is still not in the fingerprint, as the
+the raise is 0), so a save made with another raise is refused too. A block world whose cave configuration already had
+entrances on was ignored, with a warning, before T7a and had no term; it has one now, so a save of it made before is
+refused (the file is kept). No tracked block world has entrances on. `ClearRadius` changes no voxel on a smooth world;
+on a block world with voxel trees it changes which trees a chunk plants, and it is still not in the fingerprint, as the
 tree settings (the density, the templates) are not: a save loads over a changed radius, and trees come or go about the
 mouths. A world with entrances off has no term, and its fingerprint is the one it had. The cave layers are not in the
 fingerprint (no cave setting is): a world that changes its layers moves its mouths, as it moves its caves, without the
@@ -525,9 +527,11 @@ the column's depth gives it, which near the mouth is the surface's (G398: the is
 ### On a block world
 
 Since the terrain variety plan's T7a (D435, D445) a plane or an island meshed as blocks generates the entrances its cave
-configuration turns on. The rule, its checks and its values are the smooth world's: a block world has the sites its
-smooth twin has (`Generation.CaveEntrances.BlockSites`: 287 of 287 in the fixture's window, none differing). Three
-things are a block world's own.
+configuration turns on. The rule, its checks and its values are the smooth world's. In the headless fixture the sites
+are the smooth twin's (`Generation.CaveEntrances.BlockSites`: 287 of 287). In a world they may not all be: over
+the candidate's 8 km the plan's spike found 456 of the twin's 457, the one difference likely water and not traced
+(`Documentation/TerrainVariety/T7A_BLOCK_SPIKE.md`, section 4.3); the block world built now has the spike's 456, and was
+not compared with the smooth twin again. Three things are a block world's own.
 
 - **The raise.** Blocks round a tube's top down to whole steps, which leaves places too low for a standing player (176
   uu) at the default width. So the rows of a block world hold each segment again, raised a voxel at a time

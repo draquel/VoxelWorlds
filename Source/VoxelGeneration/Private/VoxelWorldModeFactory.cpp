@@ -301,8 +301,8 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 		Params.Add(FString::Printf(TEXT("RidgedNoise=%d"), RidgedNoiseVersion));
 	}
 	// Cave entrances (the terrain variety plan's D227, D241): a world whose caves have tunnels from the surface has other
-	// voxels, so a save made without them, or with other settings, is refused. A world with them off, a planet and a block
-	// world have no term. The cave layers themselves are not in the fingerprint.
+	// voxels, so a save made without them, or with other settings, is refused. A world with them off and a planet have no
+	// term; a block world's carries its raise too (":L<voxels>", D435). The cave layers are not in the fingerprint.
 	if (const FString Entrances = FVoxelCaveEntrances::GetFingerprintTerm(Config); !Entrances.IsEmpty())
 	{
 		Params.Add(Entrances);
