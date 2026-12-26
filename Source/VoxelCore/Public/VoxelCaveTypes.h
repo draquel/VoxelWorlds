@@ -201,8 +201,9 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 	 * (ScatterEntranceClearLength; D249), so the mouth and the ground over the tunnel's start read as bare ground (held to
 	 * 0 .. 3000; 0 = nothing cleared). Held to MaxLength less 800 uu too, and to at least 0 (G441): scatter finds the
 	 * mouths in the store's cells about a chunk, which are sure to hold only those within the longest tunnel of it, and the
-	 * capsule reaches its radius past its 8 m segment's far end. Scatter's alone:
-	 * it changes no voxel, so it is not in Describe and not in the save fingerprint
+	 * capsule reaches its radius past its 8 m segment's far end. On a block world no voxel tree is planted inside it either
+	 * (D435). It shapes no tunnel, and the voxel trees' settings are not in the save fingerprint, so it is not in Describe
+	 * and not in the fingerprint
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances", meta = (ClampMin = "0", ClampMax = "3000", EditCondition = "bEnableEntrances"))
 	float ClearRadius = 600.0f;
@@ -229,7 +230,7 @@ struct VOXELCORE_API FVoxelCaveEntranceSettings
 
 	/**
 	 * A text of the values that shape the entrances, for the save fingerprint (not ClearRadius or ClearFeather, which shape
-	 * no voxel).
+	 * no tunnel).
 	 * Call it on the sanitised settings: two settings that sanitise alike then describe alike.
 	 *
 	 * @return Empty when entrances are off, else the values in a fixed format

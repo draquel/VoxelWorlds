@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelData.h"
 #include "VoxelTreeTypes.h"
 
@@ -39,6 +40,40 @@ struct FVoxelTreeVoxel
 
 	/** A trunk block (written over anything) rather than a leaf (written only over air or other trees' blocks). */
 	bool bTrunk = false;
+};
+
+/**
+ * Where no voxel tree is planted at the cave entrances of a block world (D435): the capsules scatter clears about the
+ * mouths, gathered from the world's store (FVoxelCaveEntrances::GatherClearSegments).
+ */
+struct FVoxelTreeClearings
+{
+	/** The mouths' clear segments */
+	TArray<FVoxelCaveEntranceClearSegment> Segments;
+
+	/** How far from a segment no tree is planted, in world units: the entrance settings' ClearRadius (their feather is scatter's alone) */
+	float Radius = 0.0f;
+
+	/** @return Whether nothing is cleared */
+	bool IsEmpty() const { return Segments.Num() == 0 || !(Radius > 0.0f); }
+
+	/**
+	 * @param X World X
+	 * @param Y World Y
+	 * @return Whether the position lies within the radius of a segment, the radius included
+	 */
+	bool IsClearedAt(double X, double Y) const
+	{
+		if (IsEmpty())
+		{
+			return false;
+		}
+		const double RadiusSquared = FMath::Square(static_cast<double>(Radius));
+		return Segments.ContainsByPredicate([X, Y, RadiusSquared](const FVoxelCaveEntranceClearSegment& Segment)
+		{
+			return Segment.DistSquaredTo(FVector2D(X, Y)) <= RadiusSquared;
+		});
+	}
 };
 
 /**
@@ -79,6 +114,7 @@ public:
 	 *        each way), or null: its lines and its zones (ComputeTreePositionsForChunk)
 	 * @param WaterOver The water levels gathered over the same chunks where a lake or a river reach lies there, or null:
 	 *        each tree is then tested against the level over its own column (ComputeTreePositionsForChunk)
+	 * @param Clearings The cave entrances' clearings gathered over the same chunks, or null (ComputeTreePositionsForChunk)
 	 */
 	static void InjectTrees(
 		const FIntVector& ChunkCoord,
@@ -92,7 +128,8 @@ public:
 		bool bEnableWaterLevel, float WaterLevel,
 		TArray<FVoxelData>& InOutVoxelData,
 		const struct FVoxelConditioning* Conditioning = nullptr,
-		const class FVoxelWaterLevels* WaterOver = nullptr);
+		const class FVoxelWaterLevels* WaterOver = nullptr,
+		const FVoxelTreeClearings* Clearings = nullptr);
 
 	/**
 	 * How many chunks each way in X and Y a chunk's trees may be planted in: a tree in a neighbouring chunk reaches into
@@ -139,6 +176,9 @@ public:
 	 *        river reach in them a tree is tested against the level over its own column in place of bEnableWaterLevel
 	 *        and WaterLevel (the hydrology plan's section 5.4): no tree stands in a pond, and one beside it does. Null,
 	 *        or the sea alone: the scalar, as before
+	 * @param Clearings The clearings of the cave entrances about the source chunk (complete, so every caller refuses the
+	 *        same trees), or null. A position inside one is skipped after its draws, so the other trees are the ones planted
+	 *        without it
 	 */
 	static void ComputeTreePositionsForChunk(
 		const FIntVector& SourceChunkCoord,
@@ -154,7 +194,8 @@ public:
 		TArray<int32>& OutTemplateIDs,
 		TArray<uint32>& OutSeeds,
 		const struct FVoxelConditioning* Conditioning = nullptr,
-		const class FVoxelWaterLevels* WaterOver = nullptr);
+		const class FVoxelWaterLevels* WaterOver = nullptr,
+		const FVoxelTreeClearings* Clearings = nullptr);
 
 	/**
 	 * Every voxel one tree's stamp writes, in the order the stamp writes them (canopy, then trunk), the trunk's base block
@@ -178,6 +219,7 @@ public:
 	 * @param OutTrees Receives the trees (appended); usually one, two only where trunks touch
 	 * @param Conditioning The conditioning over the voxel's chunk and the source chunks around it, as InjectTrees takes it
 	 * @param WaterOver The water levels over the same chunks, as InjectTrees takes them
+	 * @param Clearings The cave entrances' clearings over the same chunks, as InjectTrees takes them
 	 */
 	static void FindTreesWithTrunkAt(
 		const FIntVector& GlobalVoxel,
@@ -191,7 +233,8 @@ public:
 		bool bEnableWaterLevel, float WaterLevel,
 		TArray<FVoxelTreeInstance>& OutTrees,
 		const struct FVoxelConditioning* Conditioning = nullptr,
-		const class FVoxelWaterLevels* WaterOver = nullptr);
+		const class FVoxelWaterLevels* WaterOver = nullptr,
+		const FVoxelTreeClearings* Clearings = nullptr);
 
 private:
 	/**

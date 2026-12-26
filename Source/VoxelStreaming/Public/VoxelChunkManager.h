@@ -50,6 +50,7 @@ struct FVoxelReliefTop;
 struct FVoxelCaveEntranceContext;
 struct FVoxelCaveEntranceSettings;
 enum class EVoxelSurfaceLayer : uint8;
+struct FVoxelTreeClearings;
 struct FVoxelTreeInstance;
 struct FVoxelTreeVoxel;
 class FVoxelFarField;
@@ -1131,6 +1132,17 @@ public:
 	 * @param OutBlocks Receives the blocks (reset first)
 	 */
 	void GetVoxelTreeBlocks(const FVoxelTreeInstance& Tree, TArray<FVoxelTreeVoxel>& OutBlocks) const;
+
+	/**
+	 * Where the voxel trees over a world XY region are not planted for a cave entrance (D435): the clearings of the world's
+	 * stored entrance cells over the region grown as GatherTreeConditioning grows it. Every reader of the trees gathers
+	 * through here, as it does the conditioning; a chunk is generated only once the cells it needs are stored
+	 * (GetCaveEntranceHoldBox), so it and its neighbours refuse the same trees. Game thread.
+	 *
+	 * @param Region The region whose trees are wanted (a chunk's XY box, a query's)
+	 * @param Out Set to the clearings; empty on a world without entrances or with a ClearRadius of 0
+	 */
+	void GatherTreeClearings(const FBox2D& Region, FVoxelTreeClearings& Out) const;
 
 	/**
 	 * Fell a voxel tree: one edit operation (outside the undo history, the edit source as set by the caller) that empties
@@ -3825,7 +3837,12 @@ private:
 	/** Computes and stores on the calling thread the cells of a list the store does not hold */
 	void ComputeCaveEntranceCellsHere(const TArray<FIntPoint>& Cells) const;
 
-	/** The box whose cells a chunk's generation waits for: the chunk's world box grown by two voxels (the readers' margin) */
+	/**
+	 * The box whose cells a chunk's generation waits for: the chunk's world box grown by two voxels (the readers' margin),
+	 * and on a world with voxel trees grown in X and Y by GetTreeSourceReach as well, so the cells of every mouth whose
+	 * clearing a tree of the chunk could stand in are stored (GatherTreeClearings; a cell's reach, GetCellsInReach, holds
+	 * the tunnel's length, which is at least ClearRadius plus ClearLength)
+	 */
 	FBox GetCaveEntranceHoldBox(const FIntVector& ChunkCoord) const;
 
 	/** Conditioning sources registered after a generation request was built (GetNumLateConditioningSources) */
@@ -3864,6 +3881,12 @@ private:
 
 	/** Append the conditioning (static + dynamic) whose influence overlaps a world-space XY region. */
 	void GatherConditioningForRegion(const FBox2D& Region, EVoxelConditioningGather Need, FVoxelConditioning& Out) const;
+
+	/**
+	 * How far about a region the trees that may reach into it are read: the chunks a tree may be planted in around it
+	 * (FVoxelTreeInjector::GetSourceChunkRadius) and one more, in world units. Asks for a configuration.
+	 */
+	double GetTreeSourceReach() const;
 
 	/**
 	 * The conditioning the voxel trees over a world XY region are planted with (FVoxelTreeInjector): a complete gather,

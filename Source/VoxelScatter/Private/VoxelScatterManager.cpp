@@ -3127,83 +3127,6 @@ FVoxelData FScatterExtractionContext::GetVoxelOutsideChunk(const FIntVector& Loc
 	return Generated;
 }
 
-FScatterEntranceClearSegment FScatterEntranceClearSegment::FromSite(const FVoxelCaveEntranceSite& Site)
-{
-	FScatterEntranceClearSegment Segment;
-	Segment.A = FVector2D(Site.Mouth.X, Site.Mouth.Y);
-	Segment.B = Segment.A;
-	// Along the XY of the tube's first step: the opening lies on the tunnel's side of the mouth (D249). One point, or a
-	// first step with no XY to speak of (a vertical one), leaves the disc about the mouth.
-	if (Site.Points.Num() >= 2)
-	{
-		const FVector Step = Site.Points[1] - Site.Points[0];
-		const FVector2D Heading(Step.X, Step.Y);
-		if (Heading.SizeSquared() > UE_KINDA_SMALL_NUMBER)
-		{
-			Segment.B = Segment.A + Heading.GetSafeNormal() * static_cast<double>(ScatterEntranceClearLength);
-		}
-	}
-	return Segment;
-}
-
-namespace VoxelScatterEntranceClear
-{
-	/** Whether a segment crosses an XY box (an end inside it included): the slab test along the segment */
-	static bool SegmentMeetsBox(const FVector2D& A, const FVector2D& B, const FBox2D& Box)
-	{
-		double TMin = 0.0;
-		double TMax = 1.0;
-		const FVector2D D = B - A;
-		for (int32 Axis = 0; Axis < 2; ++Axis)
-		{
-			const double Start = Axis == 0 ? A.X : A.Y;
-			const double Delta = Axis == 0 ? D.X : D.Y;
-			const double Low = Axis == 0 ? Box.Min.X : Box.Min.Y;
-			const double High = Axis == 0 ? Box.Max.X : Box.Max.Y;
-			if (FMath::IsNearlyZero(Delta))
-			{
-				if (Start < Low || Start > High)
-				{
-					return false;
-				}
-				continue;
-			}
-			double T0 = (Low - Start) / Delta;
-			double T1 = (High - Start) / Delta;
-			if (T0 > T1)
-			{
-				Swap(T0, T1);
-			}
-			TMin = FMath::Max(TMin, T0);
-			TMax = FMath::Min(TMax, T1);
-			if (TMin > TMax)
-			{
-				return false;
-			}
-		}
-		return true;
-	}
-
-	/**
-	 * The squared XY distance from a segment to a box: 0 when they meet, else the least of the ends' distances to the box
-	 * and the box's corners' distances to the segment (both are convex, so the nearest pair has an end or a corner in it)
-	 */
-	static double SegmentDistSquaredToBox(const FScatterEntranceClearSegment& Segment, const FBox2D& Box)
-	{
-		if (SegmentMeetsBox(Segment.A, Segment.B, Box))
-		{
-			return 0.0;
-		}
-		double Best = FMath::Min(Box.ComputeSquaredDistanceToPoint(Segment.A), Box.ComputeSquaredDistanceToPoint(Segment.B));
-		const FVector2D Corners[4] = { Box.Min, FVector2D(Box.Max.X, Box.Min.Y), Box.Max, FVector2D(Box.Min.X, Box.Max.Y) };
-		for (const FVector2D& Corner : Corners)
-		{
-			Best = FMath::Min(Best, Segment.DistSquaredTo(Corner));
-		}
-		return Best;
-	}
-}
-
 bool FScatterExtractionContext::GatherEntranceMouths(const FVoxelCaveEntrances* Store, const FBox& ChunkBox)
 {
 	EntranceClearSegments.Reset();
@@ -3236,7 +3159,7 @@ bool FScatterExtractionContext::GatherEntranceMouths(const FVoxelCaveEntrances* 
 				continue;
 			}
 			const FScatterEntranceClearSegment Segment = FScatterEntranceClearSegment::FromSite(Cell->Site);
-			if (VoxelScatterEntranceClear::SegmentDistSquaredToBox(Segment, Columns) < OuterSquared)
+			if (Segment.DistSquaredToBox(Columns) < OuterSquared)
 			{
 				EntranceClearSegments.Add(Segment);
 			}

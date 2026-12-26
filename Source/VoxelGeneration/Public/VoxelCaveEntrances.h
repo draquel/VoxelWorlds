@@ -79,6 +79,11 @@ namespace VoxelCaveEntranceRules
 		return static_cast<int32>(FMath::Min<int64>(Cells, PocketFillCeiling));
 	}
 	/**
+	 * How far the clear area at a mouth runs along the tunnel's heading, in world units (D249): the capsule of
+	 * FVoxelCaveEntranceClearSegment reaches this far past the mouth, the settings' ClearRadius about it
+	 */
+	inline constexpr float ClearLength = 800.0f;
+	/**
 	 * How far a block world's tunnel is opened over its tube, in world units (D435): blocks round the tube's top down to
 	 * whole steps, which leaves a standing player (176 uu tall) places too low to pass at the default width.
 	 */
@@ -267,6 +272,55 @@ struct FVoxelCaveEntranceSite
 	TArray<FVector> Points;
 	/** Points' box grown by the tunnel's radius */
 	FBox Bounds = FBox(ForceInit);
+};
+
+/**
+ * The clear area at one cave entrance, in XY: a capsule, the points within the entrance settings' ClearRadius of the
+ * segment from A to B (D249, G428). A is the mouth; B is A plus VoxelCaveEntranceRules::ClearLength along the XY of the
+ * tube's first step (the site's Points[1] - Points[0]), so the area covers the opening on the tunnel's side. A site with
+ * one point, or whose first step is vertical, has B = A: the capsule is then the disc about the mouth. Scatter places
+ * nothing on the ground in it (FScatterExtractionContext::GatherEntranceMouths) and a block world's trees are not planted
+ * in it (FVoxelTreeClearings, D435).
+ */
+struct VOXELGENERATION_API FVoxelCaveEntranceClearSegment
+{
+	/** The mouth's XY */
+	FVector2D A = FVector2D::ZeroVector;
+	/** The segment's far end: A, or A plus ClearLength along the tube's first step in XY */
+	FVector2D B = FVector2D::ZeroVector;
+
+	/**
+	 * The segment of a site.
+	 * @param Site A cave entrance site (its Mouth and Points)
+	 * @return A at the mouth's XY, B as the type's comment says
+	 */
+	static FVoxelCaveEntranceClearSegment FromSite(const FVoxelCaveEntranceSite& Site);
+
+	/**
+	 * The squared XY distance from a point to the segment (to A when B = A).
+	 * @param Point A position in XY, world units
+	 * @return The squared distance, in uu^2
+	 */
+	double DistSquaredTo(const FVector2D& Point) const
+	{
+		const FVector2D AB = B - A;
+		const double LengthSquared = AB.SizeSquared();
+		const double T = LengthSquared > 0.0 ? FMath::Clamp(FVector2D::DotProduct(Point - A, AB) / LengthSquared, 0.0, 1.0) : 0.0;
+		return FVector2D::DistSquared(Point, A + AB * T);
+	}
+
+	/**
+	 * The squared XY distance from a box to the segment.
+	 * @param Box A box in XY, world units
+	 * @return The squared distance, in uu^2: 0 where they meet
+	 */
+	double DistSquaredToBox(const FBox2D& Box) const;
+
+	/** Whether both ends are equal, exactly */
+	bool operator==(const FVoxelCaveEntranceClearSegment& Other) const
+	{
+		return A == Other.A && B == Other.B;
+	}
 };
 
 /** What the rule gives for one lattice cell: its site if it has one, and what became of each of its candidates. */
@@ -802,6 +856,16 @@ public:
 	 * @param Out Set to copies of the sites, by cell Y then X
 	 */
 	void ListSites(const FBox2D& Bounds, TArray<FVoxelCaveEntranceSite>& Out) const;
+
+	/**
+	 * The clear segments of the stored cells' sites that lie within the settings' ClearRadius of a region: the ones whose
+	 * capsule holds a point of it. Only the stored cells are read (a cell not computed yet has no site here), so a caller
+	 * that needs every one stores the cells within ClearRadius plus ClearLength of the region first.
+	 *
+	 * @param Region The region in world XY
+	 * @param Out Set to the segments, by cell Y then X; empty where ClearRadius is 0
+	 */
+	void GatherClearSegments(const FBox2D& Region, TArray<FVoxelCaveEntranceClearSegment>& Out) const;
 
 	/**
 	 * @return How many cells are stored

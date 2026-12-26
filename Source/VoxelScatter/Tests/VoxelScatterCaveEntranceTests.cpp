@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "VoxelScatterManager.h"
 #include "VoxelScatterExtraction.h"
 #include "VoxelScatterTypes.h"
@@ -34,7 +35,8 @@
 //   about the far end gathers the site's segment, one past it by more than the radius does not. The chunks about the
 //   segment are generated and extracted: the ground within the radius of the far end and further than it from the mouth
 //   (kept by the old disc) is removed, the ground past the far end by more than the radius is kept, and the twin at
-//   ClearRadius 0 extracts what no gather does, point for point.
+//   ClearRadius 0 extracts what no gather does, point for point. On the smooth world and on its block world twin, by the
+//   extraction each meshing uses (D435).
 // - Scatter.CaveEntrances.ClearRadiusSetting: ClearRadius's default and range (held to MaxLength less 800 uu, as held,
 //   too, and to at least 0), and that
 //   it moves neither the settings' description nor the save fingerprint's entrance term.
@@ -82,16 +84,16 @@ namespace VoxelScatterEntranceTestUtils
 		return Context;
 	}
 
-	/** The surface points of a stack of generated chunks, each extracted with the context Make gives for it */
+	/** The surface points of a stack of generated chunks, each extracted with the context Make gives for it, by the block tops where bCubic */
 	TArray<FVoxelSurfacePoint> ExtractStack(const FGrid& Grid, const FChunks& Chunks, const TArray<FIntVector>& Coords,
-		TFunctionRef<FScatterExtractionContext(const FIntVector&)> Make)
+		TFunctionRef<FScatterExtractionContext(const FIntVector&)> Make, bool bCubic = false)
 	{
 		TArray<FVoxelSurfacePoint> Out;
 		for (const FIntVector& Coord : Coords)
 		{
 			const FScatterExtractionContext Context = Make(Coord);
 			FChunkSurfaceData Surface;
-			UVoxelScatterManager::ExtractChunkSurfacePoints(false, Chunks[Coord], Coord, Grid.ChunkOrigin(Coord), Grid.ChunkSize, Grid.VoxelSize,
+			UVoxelScatterManager::ExtractChunkSurfacePoints(bCubic, Chunks[Coord], Coord, Grid.ChunkOrigin(Coord), Grid.ChunkSize, Grid.VoxelSize,
 				Grid.VoxelSize, {}, Context, Surface);
 			Out.Append(Surface.SurfacePoints);
 		}
@@ -348,180 +350,186 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelScatterCaveEntranceClearCapsuleTest,
 bool FVoxelScatterCaveEntranceClearCapsuleTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelScatterEntranceTestUtils;
-	FHeldWorld Held = MakeEntranceWorld();
-	UVoxelCaveConfiguration* Caves = Held.Config->CaveConfiguration;
-	// The default radius, under ScatterEntranceClearLength: ground within it of the segment's far end and further than it
-	// from the mouth exists, and the old disc about the mouth kept it
-	const float Radius = 600.0f;
-	Caves->Entrances.ClearRadius = Radius;
-	FStoreWorld S(MoveTemp(Held));
-	const TSharedPtr<FVoxelCaveEntrances> Store = S.Store;
-	Caves->Entrances.ClearRadius = 0.0f;
-	const TSharedPtr<FVoxelCaveEntrances> TwinStore = FVoxelCaveEntrances::Create(S.Config());
-	Caves->Entrances.ClearRadius = Radius;
-	if (!TestTrue(TEXT("the entrance world has a store"), Store.IsValid() && TwinStore.IsValid()))
+	for (const EMeshingMode Meshing : BothMeshings)
 	{
-		return false;
-	}
-	TestTrue(TEXT("the clear length is under the radius's reach of the far end (non-vacuous)"), ScatterEntranceClearLength > Radius);
-	const TArray<FCellRef> Cells = MainWindowCells(*this, S.Context);
-	StoreAll(*Store, Cells);
-	StoreAll(*TwinStore, Cells);
-	const FGrid Grid(S.Config());
-
-	// The first site, in the window's order, whose tube's first step leaves the mouth in XY; its segment's far end computed
-	// here from the site, apart from FScatterEntranceClearSegment::FromSite
-	const FVoxelCaveEntranceSite* Site = nullptr;
-	FVector2D A = FVector2D::ZeroVector;
-	FVector2D B = FVector2D::ZeroVector;
-	for (const FCellRef& Cell : Cells)
-	{
-		if (!Cell->bHasSite || Cell->Site.Points.Num() < 2)
+		PushContext(MeshingName(Meshing));
+		ON_SCOPE_EXIT { PopContext(); };
+		const bool bCubic = Meshing == EMeshingMode::Cubic;
+		FHeldWorld Held = MakeMeshedEntranceWorld(Meshing);
+		UVoxelCaveConfiguration* Caves = Held.Config->CaveConfiguration;
+		// The default radius, under ScatterEntranceClearLength: ground within it of the segment's far end and further than it
+		// from the mouth exists, and the old disc about the mouth kept it
+		const float Radius = 600.0f;
+		Caves->Entrances.ClearRadius = Radius;
+		FStoreWorld S(MoveTemp(Held));
+		const TSharedPtr<FVoxelCaveEntrances> Store = S.Store;
+		Caves->Entrances.ClearRadius = 0.0f;
+		const TSharedPtr<FVoxelCaveEntrances> TwinStore = FVoxelCaveEntrances::Create(S.Config());
+		Caves->Entrances.ClearRadius = Radius;
+		if (!TestTrue(TEXT("the entrance world has a store"), Store.IsValid() && TwinStore.IsValid()))
 		{
 			continue;
 		}
-		const FVector Step = Cell->Site.Points[1] - Cell->Site.Points[0];
-		const FVector2D Heading(Step.X, Step.Y);
-		if (Heading.Size() < 1.0)
-		{
-			continue;
-		}
-		Site = &Cell->Site;
-		A = FVector2D(Site->Mouth.X, Site->Mouth.Y);
-		B = A + Heading.GetSafeNormal() * static_cast<double>(ScatterEntranceClearLength);
-		break;
-	}
-	if (!TestNotNull(TEXT("a site's tube leaves its mouth in XY"), Site))
-	{
-		return false;
-	}
-	AddInfo(FString::Printf(TEXT("[EntranceCapsule] %d sites in %d cells; the site at (%.0f, %.0f), its segment's far end at (%.0f, %.0f)"),
-		CountSites(Cells), Cells.Num(), A.X, A.Y, B.X, B.Y));
-	const auto IsSiteSegment = [&A](const FScatterEntranceClearSegment& Segment) { return Segment.A == A; };
+		TestTrue(TEXT("the clear length is under the radius's reach of the far end (non-vacuous)"), ScatterEntranceClearLength > Radius);
+		const TArray<FCellRef> Cells = MainWindowCells(*this, S.Context);
+		StoreAll(*Store, Cells);
+		StoreAll(*TwinStore, Cells);
+		const FGrid Grid(S.Config());
 
-	// The gather alone, on small boxes: one about the far end (further than the radius from the mouth) finds the site's
-	// segment with that far end; one past the far end by more than the radius does not find it
-	{
-		const double Half = 50.0;
-		const FVector2D Past = B + (B - A).GetSafeNormal() * (Radius + 2.0 * Half);
-		FScatterExtractionContext Near;
-		Near.GatherEntranceMouths(Store.Get(), FBox(FVector(B.X - Half, B.Y - Half, 0.0), FVector(B.X + Half, B.Y + Half, 1.0)));
-		const FScatterEntranceClearSegment* Found = Near.EntranceClearSegments.FindByPredicate(IsSiteSegment);
-		TestNotNull(TEXT("a box about the far end, further than the radius from the mouth, gathers the site's segment"), Found);
-		TestTrue(TEXT("... with its far end ScatterEntranceClearLength along the tube's first step"), Found && Found->B.Equals(B, 0.01));
-		FScatterExtractionContext Far;
-		Far.GatherEntranceMouths(Store.Get(), FBox(FVector(Past.X - Half, Past.Y - Half, 0.0), FVector(Past.X + Half, Past.Y + Half, 1.0)));
-		TestFalse(TEXT("a box past the far end by more than the radius does not gather it"), Far.EntranceClearSegments.ContainsByPredicate(IsSiteSegment));
-	}
-
-	// The chunks whose columns meet the segment's box grown by the radius and 700 more, in the mouth's chunk layer and the
-	// layers over and under it
-	FBox2D Area(ForceInit);
-	Area += A;
-	Area += B;
-	Area = Area.ExpandBy(static_cast<double>(Radius) + 700.0);
-	const int32 MouthLayer = Grid.ChunkOfPosition(Site->Mouth).Z;
-	const FIntVector Low = Grid.ChunkOfPosition(FVector(Area.Min.X, Area.Min.Y, Site->Mouth.Z));
-	const FIntVector High = Grid.ChunkOfPosition(FVector(Area.Max.X, Area.Max.Y, Site->Mouth.Z));
-	TArray<FIntVector> Coords;
-	for (int32 Y = Low.Y; Y <= High.Y; ++Y)
-	{
-		for (int32 X = Low.X; X <= High.X; ++X)
+		// The first site, in the window's order, whose tube's first step leaves the mouth in XY; its segment's far end computed
+		// here from the site, apart from FScatterEntranceClearSegment::FromSite
+		const FVoxelCaveEntranceSite* Site = nullptr;
+		FVector2D A = FVector2D::ZeroVector;
+		FVector2D B = FVector2D::ZeroVector;
+		for (const FCellRef& Cell : Cells)
 		{
-			for (int32 DZ = -1; DZ <= 1; ++DZ)
+			if (!Cell->bHasSite || Cell->Site.Points.Num() < 2)
 			{
-				Coords.Add(FIntVector(X, Y, MouthLayer + DZ));
+				continue;
+			}
+			const FVector Step = Cell->Site.Points[1] - Cell->Site.Points[0];
+			const FVector2D Heading(Step.X, Step.Y);
+			if (Heading.Size() < 1.0)
+			{
+				continue;
+			}
+			Site = &Cell->Site;
+			A = FVector2D(Site->Mouth.X, Site->Mouth.Y);
+			B = A + Heading.GetSafeNormal() * static_cast<double>(ScatterEntranceClearLength);
+			break;
+		}
+		if (!TestNotNull(TEXT("a site's tube leaves its mouth in XY"), Site))
+		{
+			continue;
+		}
+		AddInfo(FString::Printf(TEXT("[EntranceCapsule] %d sites in %d cells; the site at (%.0f, %.0f), its segment's far end at (%.0f, %.0f)"),
+			CountSites(Cells), Cells.Num(), A.X, A.Y, B.X, B.Y));
+		const auto IsSiteSegment = [&A](const FScatterEntranceClearSegment& Segment) { return Segment.A == A; };
+
+		// The gather alone, on small boxes: one about the far end (further than the radius from the mouth) finds the site's
+		// segment with that far end; one past the far end by more than the radius does not find it
+		{
+			const double Half = 50.0;
+			const FVector2D Past = B + (B - A).GetSafeNormal() * (Radius + 2.0 * Half);
+			FScatterExtractionContext Near;
+			Near.GatherEntranceMouths(Store.Get(), FBox(FVector(B.X - Half, B.Y - Half, 0.0), FVector(B.X + Half, B.Y + Half, 1.0)));
+			const FScatterEntranceClearSegment* Found = Near.EntranceClearSegments.FindByPredicate(IsSiteSegment);
+			TestNotNull(TEXT("a box about the far end, further than the radius from the mouth, gathers the site's segment"), Found);
+			TestTrue(TEXT("... with its far end ScatterEntranceClearLength along the tube's first step"), Found && Found->B.Equals(B, 0.01));
+			FScatterExtractionContext Far;
+			Far.GatherEntranceMouths(Store.Get(), FBox(FVector(Past.X - Half, Past.Y - Half, 0.0), FVector(Past.X + Half, Past.Y + Half, 1.0)));
+			TestFalse(TEXT("a box past the far end by more than the radius does not gather it"), Far.EntranceClearSegments.ContainsByPredicate(IsSiteSegment));
+		}
+
+		// The chunks whose columns meet the segment's box grown by the radius and 700 more, in the mouth's chunk layer and the
+		// layers over and under it
+		FBox2D Area(ForceInit);
+		Area += A;
+		Area += B;
+		Area = Area.ExpandBy(static_cast<double>(Radius) + 700.0);
+		const int32 MouthLayer = Grid.ChunkOfPosition(Site->Mouth).Z;
+		const FIntVector Low = Grid.ChunkOfPosition(FVector(Area.Min.X, Area.Min.Y, Site->Mouth.Z));
+		const FIntVector High = Grid.ChunkOfPosition(FVector(Area.Max.X, Area.Max.Y, Site->Mouth.Z));
+		TArray<FIntVector> Coords;
+		for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+		{
+			for (int32 X = Low.X; X <= High.X; ++X)
+			{
+				for (int32 DZ = -1; DZ <= 1; ++DZ)
+				{
+					Coords.Add(FIntVector(X, Y, MouthLayer + DZ));
+				}
 			}
 		}
-	}
-	FChunks Chunks;
-	FChunks Unused;
-	GeneratePairs(S, Store, S.Context, Coords, Chunks, Unused, TFunction<void(FVoxelNoiseGenerationRequest&)>(), false);
+		FChunks Chunks;
+		FChunks Unused;
+		GeneratePairs(S, Store, S.Context, Coords, Chunks, Unused, TFunction<void(FVoxelNoiseGenerationRequest&)>(), false);
 
-	// No gather, a gather with no store, the twin (ClearRadius 0) and the clear area
-	const TArray<FVoxelSurfacePoint> Plain = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
-	{
-		return MakeContext(S, Store, Grid, Coord);
-	});
-	bool bAbsentFound = false;
-	const TArray<FVoxelSurfacePoint> Absent = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
-	{
-		FScatterExtractionContext Context = MakeContext(S, Store, Grid, Coord);
-		bAbsentFound |= Context.GatherEntranceMouths(nullptr, Grid.ChunkBox(Coord));
-		return Context;
-	});
-	bool bTwinFound = false;
-	const TArray<FVoxelSurfacePoint> Twin = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
-	{
-		FScatterExtractionContext Context = MakeContext(S, Store, Grid, Coord);
-		bTwinFound |= Context.GatherEntranceMouths(TwinStore.Get(), Grid.ChunkBox(Coord));
-		return Context;
-	});
-	TArray<FScatterEntranceClearSegment> Segments;
-	const TArray<FVoxelSurfacePoint> Clear = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
-	{
-		FScatterExtractionContext Context = MakeContext(S, Store, Grid, Coord);
-		Context.GatherEntranceMouths(Store.Get(), Grid.ChunkBox(Coord));
-		for (const FScatterEntranceClearSegment& Segment : Context.EntranceClearSegments)
+		// No gather, a gather with no store, the twin (ClearRadius 0) and the clear area
+		const TArray<FVoxelSurfacePoint> Plain = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
 		{
-			Segments.AddUnique(Segment);
-		}
-		return Context;
-	});
-	TestFalse(TEXT("a gather with no store finds no segment"), bAbsentFound);
-	TestFalse(TEXT("a gather at ClearRadius 0 finds no segment"), bTwinFound);
-	TestTrue(TEXT("a gather with no store extracts the points with no gather, point for point"), SamePoints(Plain, Absent));
-	TestTrue(TEXT("the twin at ClearRadius 0 (entrances' clear area off) extracts the points with no gather, point for point"), SamePoints(Plain, Twin));
-	const FScatterEntranceClearSegment* Own = Segments.FindByPredicate(IsSiteSegment);
-	TestNotNull(TEXT("the chunks' gathers find the site's segment"), Own);
-	TestTrue(TEXT("... with its far end ScatterEntranceClearLength along the tube's first step"), Own && Own->B.Equals(B, 0.01));
+			return MakeContext(S, Store, Grid, Coord);
+		}, bCubic);
+		bool bAbsentFound = false;
+		const TArray<FVoxelSurfacePoint> Absent = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
+		{
+			FScatterExtractionContext Context = MakeContext(S, Store, Grid, Coord);
+			bAbsentFound |= Context.GatherEntranceMouths(nullptr, Grid.ChunkBox(Coord));
+			return Context;
+		}, bCubic);
+		bool bTwinFound = false;
+		const TArray<FVoxelSurfacePoint> Twin = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
+		{
+			FScatterExtractionContext Context = MakeContext(S, Store, Grid, Coord);
+			bTwinFound |= Context.GatherEntranceMouths(TwinStore.Get(), Grid.ChunkBox(Coord));
+			return Context;
+		}, bCubic);
+		TArray<FScatterEntranceClearSegment> Segments;
+		const TArray<FVoxelSurfacePoint> Clear = ExtractStack(Grid, Chunks, Coords, [&](const FIntVector& Coord)
+		{
+			FScatterExtractionContext Context = MakeContext(S, Store, Grid, Coord);
+			Context.GatherEntranceMouths(Store.Get(), Grid.ChunkBox(Coord));
+			for (const FScatterEntranceClearSegment& Segment : Context.EntranceClearSegments)
+			{
+				Segments.AddUnique(Segment);
+			}
+			return Context;
+		}, bCubic);
+		TestFalse(TEXT("a gather with no store finds no segment"), bAbsentFound);
+		TestFalse(TEXT("a gather at ClearRadius 0 finds no segment"), bTwinFound);
+		TestTrue(TEXT("a gather with no store extracts the points with no gather, point for point"), SamePoints(Plain, Absent));
+		TestTrue(TEXT("the twin at ClearRadius 0 (entrances' clear area off) extracts the points with no gather, point for point"), SamePoints(Plain, Twin));
+		const FScatterEntranceClearSegment* Own = Segments.FindByPredicate(IsSiteSegment);
+		TestNotNull(TEXT("the chunks' gathers find the site's segment"), Own);
+		TestTrue(TEXT("... with its far end ScatterEntranceClearLength along the tube's first step"), Own && Own->B.Equals(B, 0.01));
 
-	// The capsules of every segment the gathers found: exactly the ground inside them removed
-	const FRingCheck Check = Compare(Twin, Clear, Segments, Radius);
-	TestEqual(TEXT("no surface point on the ground inside a capsule"), Check.GroundInRing, 0);
-	TestEqual(TEXT("the points removed are the ones on the ground inside a capsule"), Check.Points, Check.TwinPoints - Check.TwinGroundInRing);
-	TestEqual(TEXT("every point outside the capsules, and under the ground inside them, is kept"), Check.KeptMissing, 0);
+		// The capsules of every segment the gathers found: exactly the ground inside them removed
+		const FRingCheck Check = Compare(Twin, Clear, Segments, Radius);
+		TestEqual(TEXT("no surface point on the ground inside a capsule"), Check.GroundInRing, 0);
+		TestEqual(TEXT("the points removed are the ones on the ground inside a capsule"), Check.Points, Check.TwinPoints - Check.TwinGroundInRing);
+		TestEqual(TEXT("every point outside the capsules, and under the ground inside them, is kept"), Check.KeptMissing, 0);
 
-	// The site's own capsule, from the far end computed here: the ground within the radius of the far end and further than
-	// it from the mouth (the old disc kept it) is removed; the ground past the far end by more than the radius, outside
-	// every other site's capsule, is kept
-	TSet<FIntVector> Kept;
-	for (const FVoxelSurfacePoint& Point : Clear)
-	{
-		Kept.Add(PointKey(Point));
+		// The site's own capsule, from the far end computed here: the ground within the radius of the far end and further than
+		// it from the mouth (the old disc kept it) is removed; the ground past the far end by more than the radius, outside
+		// every other site's capsule, is kept
+		TSet<FIntVector> Kept;
+		for (const FVoxelSurfacePoint& Point : Clear)
+		{
+			Kept.Add(PointKey(Point));
+		}
+		TArray<FScatterEntranceClearSegment> Others = Segments;
+		Others.RemoveAll(IsSiteSegment);
+		const FVector2D Direction = (B - A).GetSafeNormal();
+		int32 NearFarEnd = 0;
+		int32 NearFarEndKept = 0;
+		int32 PastFarEnd = 0;
+		int32 PastFarEndMissing = 0;
+		for (const FVoxelSurfacePoint& Point : Twin)
+		{
+			if (Point.bIsUnderground)
+			{
+				continue;
+			}
+			const FVector2D P(Point.Position.X, Point.Position.Y);
+			const bool bKept = Kept.Contains(PointKey(Point));
+			if (FVector2D::DistSquared(P, B) < FMath::Square(Radius) && FVector2D::DistSquared(P, A) >= FMath::Square(Radius))
+			{
+				++NearFarEnd;
+				NearFarEndKept += bKept ? 1 : 0;
+			}
+			else if (FVector2D::DotProduct(P - B, Direction) > 0.0 && FVector2D::DistSquared(P, B) > FMath::Square(Radius) && !InCapsules(Point, Others, Radius))
+			{
+				++PastFarEnd;
+				PastFarEndMissing += bKept ? 0 : 1;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[EntranceCapsule] %s: %d chunks, %d segments; %d points at ClearRadius 0, %d with the clear area; %d on the ground near the far end and not the mouth (%d kept), %d past the far end (%d missing)"),
+			MeshingName(Meshing), Coords.Num(), Segments.Num(), Check.TwinPoints, Check.Points, NearFarEnd, NearFarEndKept, PastFarEnd, PastFarEndMissing));
+		TestTrue(TEXT("ground lies within the radius of the far end and further than it from the mouth (non-vacuous)"), NearFarEnd > 0);
+		TestEqual(TEXT("that ground, which the disc about the mouth kept, is removed"), NearFarEndKept, 0);
+		TestTrue(TEXT("ground lies past the far end by more than the radius (non-vacuous)"), PastFarEnd > 0);
+		TestEqual(TEXT("that ground is kept"), PastFarEndMissing, 0);
 	}
-	TArray<FScatterEntranceClearSegment> Others = Segments;
-	Others.RemoveAll(IsSiteSegment);
-	const FVector2D Direction = (B - A).GetSafeNormal();
-	int32 NearFarEnd = 0;
-	int32 NearFarEndKept = 0;
-	int32 PastFarEnd = 0;
-	int32 PastFarEndMissing = 0;
-	for (const FVoxelSurfacePoint& Point : Twin)
-	{
-		if (Point.bIsUnderground)
-		{
-			continue;
-		}
-		const FVector2D P(Point.Position.X, Point.Position.Y);
-		const bool bKept = Kept.Contains(PointKey(Point));
-		if (FVector2D::DistSquared(P, B) < FMath::Square(Radius) && FVector2D::DistSquared(P, A) >= FMath::Square(Radius))
-		{
-			++NearFarEnd;
-			NearFarEndKept += bKept ? 1 : 0;
-		}
-		else if (FVector2D::DotProduct(P - B, Direction) > 0.0 && FVector2D::DistSquared(P, B) > FMath::Square(Radius) && !InCapsules(Point, Others, Radius))
-		{
-			++PastFarEnd;
-			PastFarEndMissing += bKept ? 0 : 1;
-		}
-	}
-	AddInfo(FString::Printf(TEXT("[EntranceCapsule] %d chunks, %d segments; %d points at ClearRadius 0, %d with the clear area; %d on the ground near the far end and not the mouth (%d kept), %d past the far end (%d missing)"),
-		Coords.Num(), Segments.Num(), Check.TwinPoints, Check.Points, NearFarEnd, NearFarEndKept, PastFarEnd, PastFarEndMissing));
-	TestTrue(TEXT("ground lies within the radius of the far end and further than it from the mouth (non-vacuous)"), NearFarEnd > 0);
-	TestEqual(TEXT("that ground, which the disc about the mouth kept, is removed"), NearFarEndKept, 0);
-	TestTrue(TEXT("ground lies past the far end by more than the radius (non-vacuous)"), PastFarEnd > 0);
-	TestEqual(TEXT("that ground is kept"), PastFarEndMissing, 0);
 	return true;
 }
 

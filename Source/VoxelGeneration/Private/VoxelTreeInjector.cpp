@@ -31,7 +31,8 @@ void FVoxelTreeInjector::InjectTrees(
 	bool bEnableWaterLevel, float WaterLevel,
 	TArray<FVoxelData>& InOutVoxelData,
 	const FVoxelConditioning* Conditioning,
-	const FVoxelWaterLevels* WaterOver)
+	const FVoxelWaterLevels* WaterOver,
+	const FVoxelTreeClearings* Clearings)
 {
 	if (Templates.Num() == 0 || TreeDensity <= 0.0f)
 	{
@@ -64,7 +65,7 @@ void FVoxelTreeInjector::InjectTrees(
 				NoiseParams, WorldMode,
 				TreeDensity, Templates,
 				BiomeConfig, bEnableWaterLevel, WaterLevel,
-				TreePositions, TemplateIDs, TreeSeeds, Conditioning, WaterOver);
+				TreePositions, TemplateIDs, TreeSeeds, Conditioning, WaterOver, Clearings);
 
 			// Stamp each tree that could overlap this chunk
 			for (int32 i = 0; i < TreePositions.Num(); ++i)
@@ -152,7 +153,8 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 	TArray<int32>& OutTemplateIDs,
 	TArray<uint32>& OutSeeds,
 	const FVoxelConditioning* Conditioning,
-	const FVoxelWaterLevels* WaterOver)
+	const FVoxelWaterLevels* WaterOver,
+	const FVoxelTreeClearings* Clearings)
 {
 	if (Templates.Num() == 0 || TreeDensity <= 0.0f)
 	{
@@ -223,6 +225,12 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 				continue;
 			}
 			TerrainHeight = Conditioning->ApplyToHeight(WorldX, WorldY, TerrainHeight);
+		}
+
+		// Nor inside a cave entrance's clearing, on a world with conditioning or without (D435)
+		if (Clearings && Clearings->IsClearedAt(WorldX, WorldY))
+		{
+			continue;
 		}
 
 		// ==================== Placement Filtering ====================
@@ -443,7 +451,8 @@ void FVoxelTreeInjector::FindTreesWithTrunkAt(
 	bool bEnableWaterLevel, float WaterLevel,
 	TArray<FVoxelTreeInstance>& OutTrees,
 	const FVoxelConditioning* Conditioning,
-	const FVoxelWaterLevels* WaterOver)
+	const FVoxelWaterLevels* WaterOver,
+	const FVoxelTreeClearings* Clearings)
 {
 	if (Templates.Num() == 0 || TreeDensity <= 0.0f || ChunkSize <= 0)
 	{
@@ -473,7 +482,7 @@ void FVoxelTreeInjector::FindTreesWithTrunkAt(
 			TArray<uint32> TreeSeeds;
 			ComputeTreePositionsForChunk(FIntVector(Chunk.X + DX, Chunk.Y + DY, Chunk.Z), ChunkSize, VoxelSize, WorldOrigin, WorldSeed,
 				NoiseParams, WorldMode, TreeDensity, Templates, BiomeConfig, bEnableWaterLevel, WaterLevel,
-				TreePositions, TemplateIDs, TreeSeeds, Conditioning, WaterOver);
+				TreePositions, TemplateIDs, TreeSeeds, Conditioning, WaterOver, Clearings);
 
 			for (int32 i = 0; i < TreePositions.Num(); ++i)
 			{

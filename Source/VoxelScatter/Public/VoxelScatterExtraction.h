@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "VoxelData.h"
+#include "VoxelCaveEntrances.h"
 #include "VoxelCoreTypes.h"
 #include "VoxelWaterLevels.h"
 #include "VoxelEditTypes.h"
@@ -11,56 +12,16 @@
 class IVoxelWorldMode;
 class UVoxelCaveConfiguration;
 class FVoxelMaterialTable;
-class FVoxelCaveEntrances;
-struct FVoxelCaveEntranceSite;
 struct FVoxelConditioning;
 
 /**
- * How far scatter's clear area at a cave entrance runs along the tunnel's heading from the mouth, in world units: the
- * capsule of FScatterEntranceClearSegment reaches this far past the mouth, the entrance settings' ClearRadius about it
- * (D249). Read by FScatterExtractionContext::GatherEntranceMouths.
+ * How far scatter's clear area at a cave entrance runs along the tunnel's heading from the mouth, in world units (D249).
+ * Read by FScatterExtractionContext::GatherEntranceMouths.
  */
-inline constexpr float ScatterEntranceClearLength = 800.0f;
+inline constexpr float ScatterEntranceClearLength = VoxelCaveEntranceRules::ClearLength;
 
-/**
- * Scatter's clear area at one cave entrance, in XY: a capsule, the points within the entrance settings' ClearRadius of
- * the segment from A to B (D249, G428). A is the mouth; B is A plus ScatterEntranceClearLength along the XY of the tube's
- * first step (the site's Points[1] - Points[0]), so the area covers the opening on the tunnel's side. A site with one
- * point, or whose first step is vertical, has B = A: the capsule is then the disc about the mouth.
- */
-struct FScatterEntranceClearSegment
-{
-	/** The mouth's XY */
-	FVector2D A = FVector2D::ZeroVector;
-	/** The segment's far end: A, or A plus ScatterEntranceClearLength along the tube's first step in XY */
-	FVector2D B = FVector2D::ZeroVector;
-
-	/**
-	 * The segment of a stored site.
-	 * @param Site A cave entrance site (its Mouth and Points)
-	 * @return A at the mouth's XY, B as the type's comment says
-	 */
-	static FScatterEntranceClearSegment FromSite(const FVoxelCaveEntranceSite& Site);
-
-	/**
-	 * The squared XY distance from a point to the segment (to A when B = A).
-	 * @param Point A position in XY, world units
-	 * @return The squared distance, in uu^2
-	 */
-	double DistSquaredTo(const FVector2D& Point) const
-	{
-		const FVector2D AB = B - A;
-		const double LengthSquared = AB.SizeSquared();
-		const double T = LengthSquared > 0.0 ? FMath::Clamp(FVector2D::DotProduct(Point - A, AB) / LengthSquared, 0.0, 1.0) : 0.0;
-		return FVector2D::DistSquared(Point, A + AB * T);
-	}
-
-	/** Whether both ends are equal, exactly */
-	bool operator==(const FScatterEntranceClearSegment& Other) const
-	{
-		return A == Other.A && B == Other.B;
-	}
-};
+/** Scatter's clear area at one cave entrance: the store's clear segment, which a block world's trees keep out of as well (D435) */
+using FScatterEntranceClearSegment = FVoxelCaveEntranceClearSegment;
 
 /**
  * Global signals used to classify extracted surface points as underground / underwater — the things a

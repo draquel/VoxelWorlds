@@ -854,6 +854,81 @@ namespace VoxelCaveEntrancesPrivate
 	}
 }
 
+FVoxelCaveEntranceClearSegment FVoxelCaveEntranceClearSegment::FromSite(const FVoxelCaveEntranceSite& Site)
+{
+	FVoxelCaveEntranceClearSegment Segment;
+	Segment.A = FVector2D(Site.Mouth.X, Site.Mouth.Y);
+	Segment.B = Segment.A;
+	// Along the XY of the tube's first step: the opening lies on the tunnel's side of the mouth (D249). One point, or a
+	// first step with no XY to speak of (a vertical one), leaves the disc about the mouth.
+	if (Site.Points.Num() >= 2)
+	{
+		const FVector Step = Site.Points[1] - Site.Points[0];
+		const FVector2D Heading(Step.X, Step.Y);
+		if (Heading.SizeSquared() > UE_KINDA_SMALL_NUMBER)
+		{
+			Segment.B = Segment.A + Heading.GetSafeNormal() * static_cast<double>(VoxelCaveEntranceRules::ClearLength);
+		}
+	}
+	return Segment;
+}
+
+namespace VoxelCaveEntrancesPrivate
+{
+	/** Whether a segment crosses an XY box (an end inside it included): the slab test along the segment */
+	static bool SegmentMeetsBox(const FVector2D& A, const FVector2D& B, const FBox2D& Box)
+	{
+		double TMin = 0.0;
+		double TMax = 1.0;
+		const FVector2D D = B - A;
+		for (int32 Axis = 0; Axis < 2; ++Axis)
+		{
+			const double Start = Axis == 0 ? A.X : A.Y;
+			const double Delta = Axis == 0 ? D.X : D.Y;
+			const double Low = Axis == 0 ? Box.Min.X : Box.Min.Y;
+			const double High = Axis == 0 ? Box.Max.X : Box.Max.Y;
+			if (FMath::IsNearlyZero(Delta))
+			{
+				if (Start < Low || Start > High)
+				{
+					return false;
+				}
+				continue;
+			}
+			double T0 = (Low - Start) / Delta;
+			double T1 = (High - Start) / Delta;
+			if (T0 > T1)
+			{
+				Swap(T0, T1);
+			}
+			TMin = FMath::Max(TMin, T0);
+			TMax = FMath::Min(TMax, T1);
+			if (TMin > TMax)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+}
+
+double FVoxelCaveEntranceClearSegment::DistSquaredToBox(const FBox2D& Box) const
+{
+	if (VoxelCaveEntrancesPrivate::SegmentMeetsBox(A, B, Box))
+	{
+		return 0.0;
+	}
+	// The least of the ends' distances to the box and the box's corners' distances to the segment: both are convex, so the
+	// nearest pair has an end or a corner in it
+	double Best = FMath::Min(Box.ComputeSquaredDistanceToPoint(A), Box.ComputeSquaredDistanceToPoint(B));
+	const FVector2D Corners[4] = { Box.Min, FVector2D(Box.Max.X, Box.Min.Y), Box.Max, FVector2D(Box.Min.X, Box.Max.Y) };
+	for (const FVector2D& Corner : Corners)
+	{
+		Best = FMath::Min(Best, DistSquaredTo(Corner));
+	}
+	return Best;
+}
+
 bool FVoxelCaveEntrances::AppliesToWorld(const UVoxelWorldConfiguration& Config)
 {
 	// The same test as CollectSettingsWarnings makes from the configuration's own fields (VoxelCore cannot call this)
@@ -1876,6 +1951,36 @@ void FVoxelCaveEntrances::ListSites(const FBox2D& Bounds, TArray<FVoxelCaveEntra
 	for (const TSharedRef<const FVoxelCaveEntranceCell>& Cell : Found)
 	{
 		Out.Add(Cell->Site);
+	}
+}
+
+void FVoxelCaveEntrances::GatherClearSegments(const FBox2D& Region, TArray<FVoxelCaveEntranceClearSegment>& Out) const
+{
+	Out.Reset();
+	const double Radius = Settings.ClearRadius;
+	if (Radius <= 0.0 || !Region.bIsValid)
+	{
+		return;
+	}
+	// A mouth lies in its own cell (CellAt) and a segment's far end at most ClearLength from it
+	const FBox2D Reach = Region.ExpandBy(Radius + VoxelCaveEntranceRules::ClearLength);
+	const FIntPoint Low = CellAt(Settings, Reach.Min.X, Reach.Min.Y);
+	const FIntPoint High = CellAt(Settings, Reach.Max.X, Reach.Max.Y);
+	for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+	{
+		for (int32 X = Low.X; X <= High.X; ++X)
+		{
+			const TSharedPtr<const FVoxelCaveEntranceCell> Cell = FindCell(FIntPoint(X, Y));
+			if (!Cell.IsValid() || !Cell->bHasSite)
+			{
+				continue;
+			}
+			const FVoxelCaveEntranceClearSegment Segment = FVoxelCaveEntranceClearSegment::FromSite(Cell->Site);
+			if (Segment.DistSquaredToBox(Region) <= Radius * Radius)
+			{
+				Out.Add(Segment);
+			}
+		}
 	}
 }
 
