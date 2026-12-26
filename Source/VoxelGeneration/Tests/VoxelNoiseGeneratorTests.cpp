@@ -1055,11 +1055,11 @@ namespace VoxelCaveEntranceParity
 // material on), relief (MakeEntranceReliefWorld(), a mouth on a column the relief reaches), ravines
 // (GPUvsCPURavineParity's valley and ravine settings added: both variants' bits, on a chunk a ravine cuts) and far (the
 // plane's grid origin at (1,000,037.5, -1,999,887.5)) and blocks (the plane's block world twin, meshed cubic, at the
-// chunk of VoxelGenerationTestRequests::MakeEntrances; no voxel is solid on one generator and air on the other). Each is non-vacuous: the tube carves at least 50 of its chunk's
-// voxels on the CPU (under the level for under_level), the wall case gives at least 20 voxels the wall material, and the
-// ravines change at least 50 of the ravines case's voxels. Held tighter than the thresholds: at each LOD no voxel's density
-// differs by more than 2 steps, and of the voxels the tube changes on the CPU (any byte, against the chunk made without
-// the store) none differs on the GPU in density by more than 2 and at most 32 in any byte. off_demo_a to _f:
+// chunk of VoxelGenerationTestRequests::MakeEntrances; no voxel is solid on one generator and air on the other). Each is
+// non-vacuous: the tube carves at least 50 of its chunk's voxels on the CPU (under the level for under_level), the wall
+// case gives at least 20 voxels the wall material, and the ravines change at least 50 of the ravines case's voxels. Held
+// tighter than the thresholds: at each LOD no voxel's density differs by more than 2 steps, and of the voxels the tube
+// changes on the CPU (any byte, against the chunk made without the store) none differs on the GPU in density by more than 2 and at most 32 in any byte. off_demo_a to _f:
 // GPUvsCPURavineParity's six chunks of VoxelDemo's terrain (VoxelGenerationTestRequests::MakeDemoTerrainWorld, no
 // store): the variant without entrances, whose lines are that test's recorded lines for the same chunks.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPUCaveEntranceParityTest, "VoxelWorlds.Generation.GPUvsCPUCaveEntranceParity",

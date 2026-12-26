@@ -78,6 +78,23 @@ namespace VoxelCaveEntranceRules
 		const int64 Cells = (2 * N + 1) * (2 * N * N + 2 * N + 3) / 3;
 		return static_cast<int32>(FMath::Min<int64>(Cells, PocketFillCeiling));
 	}
+	/**
+	 * How far a block world's tunnel is opened over its tube, in world units (D435): blocks round the tube's top down to
+	 * whole steps, which leaves a standing player (176 uu tall) places too low to pass at the default width. Under
+	 * ShallowCover at every voxel size to 200, so a raised ceiling comes out of the ground only over columns the rule tested
+	 * for water and conditioning.
+	 */
+	inline constexpr float BlockHeadroomLift = 150.0f;
+	/**
+	 * The raise in whole voxels: the least number of them that covers BlockHeadroomLift.
+	 *
+	 * @param VoxelSize The voxel size, world units
+	 * @return The voxels (2 at 75 and 100 uu, 3 at 50, 1 at 200); 0 where the voxel size is not over 0
+	 */
+	inline int32 BlockHeadroomVoxels(float VoxelSize)
+	{
+		return VoxelSize > 0.0f ? FMath::CeilToInt32(BlockHeadroomLift / VoxelSize) : 0;
+	}
 }
 
 /**
@@ -421,8 +438,8 @@ struct FVoxelCaveEntranceShallowProbe
 
 /**
  * Cave entrances (D227, D241): seeded tunnels from the surface that end in a cave, on the heightmap worlds (the infinite
- * plane and the island, meshed smooth or as blocks, D435) whose caves are on with an enabled layer. The settings are on the cave
- * configuration (FVoxelCaveEntranceSettings); this is where the worlds they apply to are decided, the save
+ * plane and the island, meshed smooth or as blocks, D435) whose caves are on with an enabled layer. The settings are on
+ * the cave configuration (FVoxelCaveEntranceSettings); this is where the worlds they apply to are decided, the save
  * fingerprint's term, and the rule that gives a lattice cell its site (ComputeCell). A world that has not turned them
  * on generates what it did and has no term.
  *
@@ -431,6 +448,11 @@ struct FVoxelCaveEntranceShallowProbe
  * (FVoxelChunkEntranceSegments) and the single-voxel reader carves from them. Every member is thread-safe: the store is
  * read and written from the game thread, the generation workers and the render thread. Cells are never removed during
  * the world's life.
+ *
+ * On a block world the store also holds the headroom (GetHeadroomVoxels, D435): the rows open each tunnel that many voxels
+ * over its tube, so that a standing player passes under the stepped ceiling. The rule and its checks (ComputeCell, the
+ * floor, the pocket, VoxelCaveEntranceCarve::CarvesToAir) read the tube without the raise: the sites are the ones a smooth
+ * world gets, and the floor does not move.
  */
 class VOXELGENERATION_API FVoxelCaveEntrances : public TSharedFromThis<FVoxelCaveEntrances>
 {
@@ -457,7 +479,8 @@ public:
 	 *
 	 * @param Config The world's configuration
 	 * @return "CaveEntrances=%d:%08X" (the version and the hash of the sanitised settings' description) when AppliesToWorld
-	 *         and the entrances are on, else empty
+	 *         and the entrances are on, else empty; on a block world ":L%d" follows, the headroom in voxels (D435), so that
+	 *         a save made with another raise is refused
 	 */
 	static FString GetFingerprintTerm(const UVoxelWorldConfiguration& Config);
 
@@ -715,6 +738,16 @@ public:
 	static TSharedPtr<FVoxelCaveEntrances> Create(const UVoxelWorldConfiguration& Config);
 
 	/**
+	 * A world's store with a given headroom in place of the world's own: for a test that compares a block world's tunnels
+	 * with and without the raise.
+	 *
+	 * @param Config The world's configuration
+	 * @param HeadroomVoxels The voxels each tunnel is opened over its tube (held to 0 or more); 0 for the tube alone
+	 * @return The store, or null as Create above
+	 */
+	static TSharedPtr<FVoxelCaveEntrances> Create(const UVoxelWorldConfiguration& Config, int32 HeadroomVoxels);
+
+	/**
 	 * @return The world's entrance settings, sanitised
 	 */
 	const FVoxelCaveEntranceSettings& GetSettings() const { return Settings; }
@@ -723,6 +756,12 @@ public:
 	 * @return The world's voxel size
 	 */
 	float GetVoxelSize() const { return VoxelSize; }
+
+	/**
+	 * @return How many voxels each tunnel is opened over its tube (D435): VoxelCaveEntranceRules::BlockHeadroomVoxels of the
+	 *         voxel size on a block world, 0 on a smooth one (or the value the store was made with)
+	 */
+	int32 GetHeadroomVoxels() const { return HeadroomVoxels; }
 
 	/**
 	 * The cells whose tunnels can reach a box: those whose square grown by the longest tunnel, the radius and two voxels
@@ -777,12 +816,14 @@ public:
 private:
 	friend struct FVoxelChunkEntranceSegments;
 
-	FVoxelCaveEntrances(const FVoxelCaveEntranceSettings& InSettings, float InVoxelSize);
+	FVoxelCaveEntrances(const FVoxelCaveEntranceSettings& InSettings, float InVoxelSize, int32 InHeadroomVoxels);
 
 	/** The world's entrance settings, sanitised */
 	FVoxelCaveEntranceSettings Settings;
 	/** The world's voxel size */
 	float VoxelSize = 100.0f;
+	/** The voxels each tunnel is opened over its tube: 0 on a smooth world */
+	int32 HeadroomVoxels = 0;
 	/** Guards Cells: read by every reader, written by StoreCell (the valley network's tile cache's rule) */
 	mutable FRWLock Lock;
 	/** The stored cells */
@@ -804,7 +845,7 @@ enum class EVoxelCaveEntranceUnstored : uint8
  * The tube's carve (D241): one formula for the CPU generator, the density shader and the single-voxel reader. A row pair
  * is a segment of a tunnel's axis, [A - Origin, R] and [B - Origin, 0], in single precision relative to an origin (a
  * chunk's GetChunkWorldPosition, or a reader's point); the voxel's P is relative to the same origin. The operations are
- * written in the order the shader repeats them.
+ * written in the order the shader repeats them. A block world's headroom is more rows, not another formula (D435).
  * The wall: after the carve, a voxel still solid (density at the surface threshold or over) within 1.5 voxels of the
  * tube takes the cave configuration's wall material when the request has caves on (bEnableCaves) and its cave
  * configuration overrides the wall material (bOverrideCaveWallMaterial), with no minimum depth, except a voxel an ore vein
@@ -849,7 +890,8 @@ namespace VoxelCaveEntranceCarve
 	 * Whether one tunnel's tube carves a solid voxel to air: the voxel's least SegmentDistance over the segments of the
 	 * axis, in single precision relative to the axis's first point, then Apply to a full density at the floor's fade given
 	 * (LeavesAir; G426). A check for tests and surveys of a tunnel's own carve, not the carve itself (the generators' rows
-	 * are relative to a chunk's origin, so a voxel within a rounding of the wall may differ).
+	 * are relative to a chunk's origin, so a voxel within a rounding of the wall may differ). It reads the tube alone, as
+	 * the rule does: a voxel only a block world's headroom opens is not carved here.
 	 *
 	 * @param Points The tube's axis (FVoxelCaveEntranceSite::Points)
 	 * @param Radius The tube's radius
@@ -879,13 +921,18 @@ namespace VoxelCaveEntranceCarve
  * A chunk's tube rows (D241): the segments of the stored tunnels that can reach the chunk, two FVector4f a segment
  * relative to the chunk's origin, as the conditioning lines' FVoxelChunkLineSegments are a chunk's line rows. Built by
  * each generator from the request's store (Build); empty without a store, and the voxel loop then does what it did.
+ * With a store that has headroom (a block world's, D435) each segment is followed by its copies raised one voxel at a
+ * time: the tube swept upward, so every column it opens gains that many voxels over its top and the floor stays.
  */
 struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 {
 	/** The FVector4f rows a segment */
 	static constexpr int32 SegmentStride = 2;
 
-	/** The rows: [A - Origin, R], [B - Origin, 0] a segment, by cell (Y, then X) and then along the tunnel */
+	/**
+	 * The rows: [A - Origin, R], [B - Origin, 0] a segment, by cell (Y, then X) and then along the tunnel, each segment's
+	 * raised copies straight after it
+	 */
 	TArray<FVector4f> Data;
 
 	/**
@@ -901,7 +948,7 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 	static constexpr float BoxMargin = 1.0f;
 
 	/**
-	 * @return How many segments
+	 * @return How many segments, raised copies counted
 	 */
 	int32 Num() const { return Data.Num() / SegmentStride; }
 
@@ -926,6 +973,8 @@ struct VOXELGENERATION_API FVoxelChunkEntranceSegments
 	/**
 	 * The rows of the stored tunnels whose segment box grown by the radius and two of the store's voxels meets a box,
 	 * relative to an origin. Boxes is left empty: a caller that reads many voxels fills it (FillBoxes), as Build does.
+	 * Where the store has headroom (D435) the segment's box reaches that many voxels higher, and a kept segment's rows are
+	 * followed by those of its copies raised by 1, 2, ... voxels.
 	 *
 	 * @param Entrances The store
 	 * @param Origin The rows' origin (a chunk's, or a reader's point)

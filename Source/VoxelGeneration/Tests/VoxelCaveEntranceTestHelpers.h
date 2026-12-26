@@ -743,6 +743,29 @@ namespace VoxelCaveEntranceCarveTestUtil
 		double R() const { return 0.5 * Context.Settings.Width; }
 	};
 
+	/** The meshing modes a test runs the entrance world with: its own, and its block world twin (D435) */
+	inline constexpr EMeshingMode BothMeshings[] = { EMeshingMode::DualContouring, EMeshingMode::Cubic };
+
+	/** The mode's name in a test's messages */
+	inline const TCHAR* MeshingName(EMeshingMode Meshing)
+	{
+		return Meshing == EMeshingMode::Cubic ? TEXT("Blocks") : TEXT("Smooth");
+	}
+
+	/**
+	 * MakeEntranceWorld() meshed in a given way
+	 * @param Meshing The world's meshing mode; EMeshingMode::Cubic makes the block world twin
+	 * @param VoxelSize The world's voxel size (the fixture's own by default)
+	 * @return The world and its biomes and caves, rooted
+	 */
+	inline FHeldWorld MakeMeshedEntranceWorld(EMeshingMode Meshing, float VoxelSize = 75.0f)
+	{
+		FHeldWorld Held = MakeEntranceWorld();
+		Held.Config->MeshingMode = Meshing;
+		Held.Config->VoxelSize = VoxelSize;
+		return Held;
+	}
+
 	/** The world's voxel grid: chunks from the grid's origin, voxels at the chunk's origin plus the index times the voxel size */
 	struct FGrid
 	{
@@ -1001,6 +1024,22 @@ namespace VoxelCaveEntranceCarveTestUtil
 			{
 				Best = FMath::Min(Best, SegmentDistance3D(P, Site->Points[Index], Site->Points[Index + 1]));
 			}
+		}
+		return Best;
+	}
+
+	/**
+	 * AxisDistance where a block world's headroom opens each tunnel over its tube (D435): the least distance to the axes
+	 * and to their copies raised one voxel at a time.
+	 * @param HeadroomVoxels The store's headroom (FVoxelCaveEntrances::GetHeadroomVoxels); 0 gives AxisDistance
+	 * @param VoxelSize The voxel size
+	 */
+	inline double RaisedAxisDistance(const FSiteList& Sites, const FVector& P, double Reach, int32 HeadroomVoxels, double VoxelSize)
+	{
+		double Best = AxisDistance(Sites, P, Reach);
+		for (int32 Raise = 1; Raise <= HeadroomVoxels; ++Raise)
+		{
+			Best = FMath::Min(Best, AxisDistance(Sites, P - FVector(0.0, 0.0, Raise * VoxelSize), Reach));
 		}
 		return Best;
 	}

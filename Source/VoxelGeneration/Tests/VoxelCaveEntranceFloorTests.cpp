@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "VoxelCaveEntrances.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1167,6 +1168,319 @@ bool FVoxelCaveEntranceFloorFadeAgreesWithChunkTest::RunTest(const FString& Para
 	TestTrue(TEXT("voxels in the fade are read"), InFade > 0);
 	TestEqual(TEXT("voxels where CarvesToAir with the voxel's fade and the chunk disagree"), Disagree, 0);
 	TestTrue(TEXT("without the fade CarvesToAir disagrees with the chunk somewhere (the test reads the fade)"), DisagreeWithoutFade > 0);
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Cave entrances: the room over a block tunnel's floor for a standing player (D435).
+//
+// - Generation.CaveEntrances.BlockHeadroom: the entrance fixture's block world twin at voxel sizes of 75 and 100, every site
+//   of the window, its blocks read by the single-voxel reader with the tunnels. Along each axis from its second point to its
+//   last, every 25 uu, the block columns a standing player's capsule (34 uu radius) touches: between the highest floor and
+//   the lowest ceiling of those columns there are 200 uu or more (the capsule is 176 uu tall). A sample with a column open
+//   to the sky (no ceiling within 12 voxels) or within a tube's radius of the arrival in XY is left out. The column holding
+//   the axis is air at the axis everywhere. A sample is blocked where a column's voxel nearest the axis' height is solid:
+//   none at 75 uu; at 100 uu a few side blocks a corner of which the capsule's circle clips, bounded in depth and number.
+//   Read twice from the same cells, with the tubes alone and with the world's headroom: some ceiling is higher with it, no
+//   floor moves and no sample is blocked by it. "[EntranceHeadroom] ..." logs each reading, the blocked samples and the
+//   greatest overlap among them.
+// ---------------------------------------------------------------------------
+
+namespace VoxelCaveEntranceHeadroomTestUtil
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+
+	/** The player's capsule radius (its height is 176) */
+	constexpr double CapsuleRadius = 34.0;
+	/** The least room between floor and ceiling the test asks for: the capsule's height and a margin */
+	constexpr double LeastRoom = 200.0;
+	/** The distance between two samples along an axis, in XY */
+	constexpr double SampleStep = 25.0;
+	/**
+	 * The deepest a solid side block may reach into the capsule's circle at a voxel of 100. A block is carved by its lower
+	 * corner, so on a voxel over about 99 uu a block touching the circle by a diagonal corner can have its own corner at the
+	 * tube's radius (175 uu at the default width) and stay solid: a matter of the tube's width, with the headroom or without
+	 */
+	constexpr double MostOverlap = 10.0;
+	/** The most of the samples read that may be blocked so at a voxel of 100 */
+	constexpr double MostBlockedShare = 0.001;
+	/** How many voxels a column is searched up and down from the axis */
+	constexpr int32 SearchVoxels = 12;
+
+	/** What one sample along an axis found */
+	enum class ESample : uint8
+	{
+		/** Within a radius of the arrival: not read */
+		AtArrival,
+		/** A column's voxel nearest the axis' height is solid */
+		Blocked,
+		/** A column with no ceiling in reach: the cutting, open to the sky */
+		Open,
+		/** No column has a floor in reach */
+		NoFloor,
+		/** Floor and ceiling read */
+		Read,
+	};
+
+	/** One sample: its place on the axis, and the highest floor and the lowest ceiling over its columns */
+	struct FSample
+	{
+		FVector Axis = FVector::ZeroVector;
+		ESample Result = ESample::AtArrival;
+		double Floor = 0.0;
+		double Ceiling = 0.0;
+		/** How far the deepest solid block at the axis' height reaches into the capsule's circle, where blocked */
+		double Overlap = 0.0;
+		/** Whether the column holding the axis is solid at the axis: in the block holding it or in the voxel nearest its height */
+		bool bCentreSolid = false;
+	};
+
+	/**
+	 * @param Axis The sample
+	 * @param Corner The lower corner of a block
+	 * @param V The voxel size
+	 * @return How far the block's square reaches into the capsule's circle about the sample, in XY (0 or less: not at all)
+	 */
+	double CapsuleOverlap(const FVector& Axis, const FVector& Corner, double V)
+	{
+		const FVector2D Nearest(FMath::Clamp(Axis.X, Corner.X, Corner.X + V), FMath::Clamp(Axis.Y, Corner.Y, Corner.Y + V));
+		return CapsuleRadius - FVector2D::Distance(Nearest, FVector2D(Axis.X, Axis.Y));
+	}
+
+	/**
+	 * One site's samples with a store's tunnels carved
+	 * @param S The block world
+	 * @param Store The store the blocks are read with
+	 * @param Site The site
+	 * @return The samples, from the axis' second point to its last: the same places whatever the store
+	 */
+	TArray<FSample> ReadSite(const FStoreWorld& S, const FVoxelCaveEntrances& Store, const FVoxelCaveEntranceSite& Site)
+	{
+		const FVoxelCaveEntranceContext& Context = S.Context;
+		const double V = S.V();
+		const FVector Origin = Context.GridOrigin;
+		TMap<FIntVector, bool> Known;
+		auto IsSolid = [&](const FIntVector& Voxel)
+		{
+			if (const bool* Found = Known.Find(Voxel))
+			{
+				return *Found;
+			}
+			const bool bSolid = FVoxelSurfaceQuery::GenerateVoxelAt(*Context.WorldMode, VoxelCaveEntranceLattice::PositionOf(Origin, V, Voxel), Context.VoxelSize, Context.Noise,
+				ConditioningOf(Context), Context.Caves, Context.Water, Context.bEnableBiomes, -1, nullptr, 0.0f, &Store).IsSolid();
+			Known.Add(Voxel, bSolid);
+			return bSolid;
+		};
+
+		TArray<FSample> Samples;
+		for (int32 Index = 1; Index + 1 < Site.Points.Num(); ++Index)
+		{
+			const FVector& A = Site.Points[Index];
+			const FVector& B = Site.Points[Index + 1];
+			const int32 Steps = FMath::Max(1, FMath::CeilToInt32(FVector::Dist2D(A, B) / SampleStep));
+			const int32 Last = Index + 2 == Site.Points.Num() ? Steps : Steps - 1;
+			for (int32 Step = 0; Step <= Last; ++Step)
+			{
+				FSample& Sample = Samples.AddDefaulted_GetRef();
+				Sample.Axis = FMath::Lerp(A, B, static_cast<double>(Step) / Steps);
+				if (FVector::Dist2D(Sample.Axis, Site.Arrival) <= S.R())
+				{
+					continue;
+				}
+				// A block is the cell over its voxel's lattice point: from the point to the next on each axis
+				const FIntVector Low = VoxelCaveEntranceLattice::Lower(Origin, V, Sample.Axis - FVector(CapsuleRadius));
+				const FIntVector High = VoxelCaveEntranceLattice::Lower(Origin, V, Sample.Axis + FVector(CapsuleRadius));
+				const int32 AxisZ = VoxelCaveEntranceLattice::Nearest(Origin, V, Sample.Axis).Z;
+				const FIntVector Holding = VoxelCaveEntranceLattice::Lower(Origin, V, Sample.Axis);
+				Sample.bCentreSolid = IsSolid(Holding) || IsSolid(FIntVector(Holding.X, Holding.Y, AxisZ));
+				bool bBlocked = false;
+				bool bOpen = false;
+				double Floor = -UE_BIG_NUMBER;
+				double Ceiling = UE_BIG_NUMBER;
+				for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+				{
+					for (int32 X = Low.X; X <= High.X; ++X)
+					{
+						const FVector Corner = VoxelCaveEntranceLattice::PositionOf(Origin, V, FIntVector(X, Y, AxisZ));
+						const double Overlap = CapsuleOverlap(Sample.Axis, Corner, V);
+						if (Overlap <= 0.0)
+						{
+							continue;
+						}
+						if (IsSolid(FIntVector(X, Y, AxisZ)))
+						{
+							bBlocked = true;
+							Sample.Overlap = FMath::Max(Sample.Overlap, Overlap);
+							continue;
+						}
+						for (int32 Down = 1; Down <= SearchVoxels; ++Down)
+						{
+							if (IsSolid(FIntVector(X, Y, AxisZ - Down)))
+							{
+								Floor = FMath::Max(Floor, Origin.Z + (AxisZ - Down + 1) * V);
+								break;
+							}
+						}
+						bool bCeiling = false;
+						for (int32 Up = 1; Up <= SearchVoxels && !bCeiling; ++Up)
+						{
+							if (IsSolid(FIntVector(X, Y, AxisZ + Up)))
+							{
+								Ceiling = FMath::Min(Ceiling, Origin.Z + (AxisZ + Up) * V);
+								bCeiling = true;
+							}
+						}
+						bOpen |= !bCeiling;
+					}
+				}
+				Sample.Floor = Floor;
+				Sample.Ceiling = Ceiling;
+				Sample.Result = bBlocked ? ESample::Blocked : bOpen ? ESample::Open : Floor <= -UE_BIG_NUMBER ? ESample::NoFloor : ESample::Read;
+			}
+		}
+		return Samples;
+	}
+
+	/** One store's reading of every site: the counts and the lowest place */
+	struct FReading
+	{
+		int32 Read = 0;
+		int32 Open = 0;
+		int32 NoFloor = 0;
+		int32 Blocked = 0;
+		int32 Under = 0;
+		int32 CentreSolid = 0;
+		double Least = UE_BIG_NUMBER;
+		/** The cell and the place of the least room */
+		FIntPoint WorstCell = FIntPoint::ZeroValue;
+		FVector Worst = FVector::ZeroVector;
+		/** The greatest overlap of a blocked sample, and its cell and place */
+		double Overlap = 0.0;
+		FIntPoint OverlapCell = FIntPoint::ZeroValue;
+		FVector OverlapAt = FVector::ZeroVector;
+	};
+
+	/** Counts every site's samples */
+	FReading Tally(const FSiteList& Sites, const TArray<TArray<FSample>>& Samples)
+	{
+		FReading Out;
+		for (int32 Index = 0; Index < Sites.Num(); ++Index)
+		{
+			for (const FSample& Sample : Samples[Index])
+			{
+				Out.Open += Sample.Result == ESample::Open ? 1 : 0;
+				Out.NoFloor += Sample.Result == ESample::NoFloor ? 1 : 0;
+				Out.CentreSolid += Sample.bCentreSolid ? 1 : 0;
+				if (Sample.Result == ESample::Blocked)
+				{
+					++Out.Blocked;
+					if (Sample.Overlap > Out.Overlap)
+					{
+						Out.Overlap = Sample.Overlap;
+						Out.OverlapCell = Sites[Index]->Cell;
+						Out.OverlapAt = Sample.Axis;
+					}
+				}
+				else if (Sample.Result == ESample::Read)
+				{
+					++Out.Read;
+					const double Room = Sample.Ceiling - Sample.Floor;
+					Out.Under += Room < LeastRoom ? 1 : 0;
+					if (Room < Out.Least)
+					{
+						Out.Least = Room;
+						Out.WorstCell = Sites[Index]->Cell;
+						Out.Worst = Sample.Axis;
+					}
+				}
+			}
+		}
+		return Out;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceBlockHeadroomTest,
+	"VoxelWorlds.Generation.CaveEntrances.BlockHeadroom",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceBlockHeadroomTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceHeadroomTestUtil;
+	for (const float VoxelSize : { 75.0f, 100.0f })
+	{
+		PushContext(FString::Printf(TEXT("voxel %.0f"), VoxelSize));
+		ON_SCOPE_EXIT { PopContext(); };
+		FStoreWorld S(MakeMeshedEntranceWorld(EMeshingMode::Cubic, VoxelSize));
+		const TSharedPtr<FVoxelCaveEntrances> Tube = FVoxelCaveEntrances::Create(S.Config(), 0);
+		if (!TestTrue(TEXT("the block world makes a store"), S.Store.IsValid() && Tube.IsValid()))
+		{
+			continue;
+		}
+		const TArray<FCellRef> Cells = ComputeWindow(S.Context, WindowMin, WindowCells, WindowCells);
+		StoreAll(*S.Store, Cells);
+		StoreAll(*Tube, Cells);
+		const FSiteList Sites = FirstSites(Cells, Cells.Num(), 3);
+		if (!TestTrue(TEXT("not vacuous: sites in the window"), Sites.Num() >= MinSites))
+		{
+			continue;
+		}
+		TArray<TArray<FSample>> Without;
+		TArray<TArray<FSample>> With;
+		Without.SetNum(Sites.Num());
+		With.SetNum(Sites.Num());
+		ParallelFor(2 * Sites.Num(), [&](int32 Index)
+		{
+			const int32 Site = Index / 2;
+			(Index % 2 == 0 ? Without : With)[Site] = ReadSite(S, Index % 2 == 0 ? *Tube : *S.Store, *Sites[Site]);
+		}, EParallelForFlags::Unbalanced);
+
+		const FReading TubeAlone = Tally(Sites, Without);
+		const FReading Raised = Tally(Sites, With);
+		for (const FReading* Reading : { &TubeAlone, &Raised })
+		{
+			AddInfo(FString::Printf(TEXT("[EntranceHeadroom] voxel=%.0f headroom=%d sites=%d read=%d open=%d no_floor=%d least=%.0f under_%.0f=%d worst_cell=(%d,%d) worst_at=(%.0f,%.0f,%.0f) centre_solid=%d blocked=%d greatest_overlap=%.1f overlap_cell=(%d,%d) overlap_at=(%.0f,%.0f,%.0f)"),
+				VoxelSize, Reading == &Raised ? S.Store->GetHeadroomVoxels() : 0, Sites.Num(), Reading->Read, Reading->Open, Reading->NoFloor, Reading->Least, LeastRoom,
+				Reading->Under, Reading->WorstCell.X, Reading->WorstCell.Y, Reading->Worst.X, Reading->Worst.Y, Reading->Worst.Z, Reading->CentreSolid, Reading->Blocked,
+				Reading->Overlap, Reading->OverlapCell.X, Reading->OverlapCell.Y, Reading->OverlapAt.X, Reading->OverlapAt.Y, Reading->OverlapAt.Z));
+		}
+		int32 Higher = 0;
+		int32 Lower = 0;
+		int32 FloorMoved = 0;
+		int32 NewlyBlocked = 0;
+		for (int32 Site = 0; Site < Sites.Num(); ++Site)
+		{
+			for (int32 Index = 0; Index < With[Site].Num(); ++Index)
+			{
+				const FSample& A = Without[Site][Index];
+				const FSample& B = With[Site][Index];
+				NewlyBlocked += B.Result == ESample::Blocked && A.Result != ESample::Blocked ? 1 : 0;
+				if (A.Result == ESample::Read && B.Result == ESample::Read)
+				{
+					Higher += B.Ceiling > A.Ceiling ? 1 : 0;
+					Lower += B.Ceiling < A.Ceiling ? 1 : 0;
+					FloorMoved += B.Floor != A.Floor ? 1 : 0;
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[EntranceHeadroom] voxel=%.0f ceilings_higher=%d ceilings_lower=%d floors_moved=%d newly_blocked=%d"), VoxelSize, Higher, Lower, FloorMoved, NewlyBlocked));
+		TestTrue(TEXT("not vacuous: samples read"), Raised.Read > 0);
+		TestEqual(TEXT("samples whose centre line is in a solid block"), Raised.CentreSolid, 0);
+		TestEqual(TEXT("samples blocked with the headroom and not without it"), NewlyBlocked, 0);
+		if (VoxelSize <= 75.0f)
+		{
+			TestEqual(TEXT("samples blocked with the headroom"), Raised.Blocked, 0);
+		}
+		else
+		{
+			TestTrue(FString::Printf(TEXT("the greatest overlap of a side block, %.1f, is at most %.0f"), Raised.Overlap, MostOverlap), Raised.Overlap <= MostOverlap);
+			TestTrue(FString::Printf(TEXT("the blocked samples, %d of %d read, are at most %.1f %%"), Raised.Blocked, Raised.Read, 100.0 * MostBlockedShare),
+				Raised.Blocked <= MostBlockedShare * Raised.Read);
+		}
+		TestTrue(FString::Printf(TEXT("the least room with the headroom, %.0f, is at least %.0f"), Raised.Least, LeastRoom), Raised.Least >= LeastRoom);
+		TestTrue(TEXT("a ceiling is higher with the headroom than without it"), Higher > 0);
+		TestEqual(TEXT("ceilings lower with the headroom"), Lower, 0);
+		TestEqual(TEXT("floors the headroom moves"), FloorMoved, 0);
+	}
 	return true;
 }
 
