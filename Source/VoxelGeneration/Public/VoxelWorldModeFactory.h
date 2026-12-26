@@ -132,6 +132,22 @@ struct VOXELGENERATION_API FVoxelWorldModeFactory
 	static double GetUndergroundDepth(const UVoxelWorldConfiguration& Config);
 
 	/**
+	 * The warnings for cave layers that reach under the world's lower bound on a plane or an island, smooth or block, with
+	 * caves on and no underground depth (G575). A generated layer with a greatest depth warns when, under ground standing
+	 * at the water's level (WaterLevel where the world has water, else SeaLevel + BaseHeight), its greatest depth lies
+	 * under the bound. A layer with no greatest depth has the settings warning of CollectSettingsWarnings instead. Lives
+	 * here because VoxelCore cannot ask for the bounds; the chunk manager logs the sentences at a world's start.
+	 *
+	 * @param Config World configuration
+	 * @param WorldMode The world mode made from Config (Create), whose bounds and depth are read; null: a mode is made from
+	 *        Config for its bounds
+	 * @return One sentence per layer that reaches under the bound, in the layers' order; empty when none does, or the world
+	 *         is a planet, has a depth, or has no caves
+	 */
+	static TArray<FString> CollectCaveBoundWarnings(const UVoxelWorldConfiguration& Config,
+		const IVoxelWorldMode* WorldMode = nullptr);
+
+	/**
 	 * Fill a generation request's world-mode fields: WorldMode, WorldOrigin, the terrain params (the planet's for a
 	 * planet), the island or planet params, and the floor (D228): bCaveFloor where the world mode's GetUndergroundDepth()
 	 * is over 0 (GetUndergroundDepth(Config) when no mode is given), with CaveFloorZ the world mode's GetWorldBounds().MinZ;

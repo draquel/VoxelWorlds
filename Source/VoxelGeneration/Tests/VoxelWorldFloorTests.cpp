@@ -7,6 +7,7 @@
 #include "VoxelWorldModeFactory.h"
 #include "VoxelRelief3D.h"
 #include "VoxelTerrainShapeConfiguration.h"
+#include "VoxelCaveConfiguration.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -21,6 +22,10 @@
 //   depth, and again after a setter whose state the bounds read (the depth, the 3D relief) runs. None of these worlds
 //   has a depth warning. A planet with a depth of 200 has the bounds of the same planet at 0, a depth of 0 from the
 //   factory and one settings warning.
+// - WorldModes.Floor.CaveBoundWarnings: CollectCaveBoundWarnings on a smooth plane, a block plane and an island with one
+//   cave layer of a greatest depth computed from the world's bounds: a layer one voxel past the bound warns once; one
+//   that stays at or above it, one with no greatest depth, a world with a depth, caves off and a planet do not. The
+//   reference is the water's level where the world has water, else SeaLevel + BaseHeight (G575).
 // ---------------------------------------------------------------------------
 
 namespace VoxelWorldFloorTests
@@ -67,6 +72,38 @@ namespace VoxelWorldFloorTests
 			Count += Warning.Contains(TEXT("underground depth")) && Warning.Contains(Text) ? 1 : 0;
 		}
 		return Count;
+	}
+
+	/**
+	 * Give a world caves with one enabled layer.
+	 * @param Config The world
+	 * @param MaxDepth The layer's greatest depth in voxels (0: none)
+	 * @return The cave configuration
+	 */
+	UVoxelCaveConfiguration* AddCaveLayer(UVoxelWorldConfiguration* Config, float MaxDepth)
+	{
+		UVoxelCaveConfiguration* Caves = NewObject<UVoxelCaveConfiguration>(Config);
+		Caves->bEnableCaves = true;
+		Caves->CaveLayers.Reset();
+		FCaveLayerConfig Layer;
+		Layer.bEnabled = true;
+		Layer.MaxDepth = MaxDepth;
+		Caves->CaveLayers.Add(Layer);
+		Config->bEnableCaves = true;
+		Config->CaveConfiguration = Caves;
+		return Caves;
+	}
+
+	/**
+	 * The greatest whole MaxDepth (voxels) that, under ground at a Z, stays at or above the world's lower bound.
+	 * @param Config The world
+	 * @param ReferenceZ The ground's Z
+	 * @return The voxels
+	 */
+	int32 VoxelsAboveBound(const UVoxelWorldConfiguration& Config, double ReferenceZ)
+	{
+		const double MinZ = FVoxelWorldModeFactory::Create(Config)->GetWorldBounds().MinZ;
+		return FMath::FloorToInt32((ReferenceZ - MinZ) / Config.VoxelSize);
 	}
 }
 
@@ -214,6 +251,123 @@ bool FVoxelWorldFloorBoundsTest::RunTest(const FString& Parameters)
 			Bounds.MinZ == AtZero.MinZ && Bounds.MaxZ == AtZero.MaxZ);
 		TestEqual(FString::Printf(TEXT("%s at 200 m: one depth warning"), Case.Name), CountDepthWarnings(*Config, TEXT("")), 1);
 		TestEqual(FString::Printf(TEXT("%s at 200 m: the warning says why"), Case.Name), CountDepthWarnings(*Config, Case.Warning), 1);
+		Config->RemoveFromRoot();
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelWorldFloorCaveBoundWarningsTest, "VoxelWorlds.WorldModes.Floor.CaveBoundWarnings",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelWorldFloorCaveBoundWarningsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelWorldFloorTests;
+
+	struct FCase
+	{
+		const TCHAR* Name;
+		EWorldMode Mode;
+		EMeshingMode Meshing;
+	};
+	const FCase Cases[] = {
+		{ TEXT("smooth plane"), EWorldMode::InfinitePlane, EMeshingMode::DualContouring },
+		{ TEXT("block plane"), EWorldMode::InfinitePlane, EMeshingMode::Cubic },
+		{ TEXT("island"), EWorldMode::IslandBowl, EMeshingMode::DualContouring } };
+	for (const FCase& Case : Cases)
+	{
+		UVoxelWorldConfiguration* Config = MakeWorld(Case.Mode, Case.Meshing);
+		Config->BaseHeight = 400.0f; // off zero, so the reference is not the sea level
+		const double ReferenceZ = static_cast<double>(Config->SeaLevel) + Config->BaseHeight;
+		const double MinZ = FVoxelWorldModeFactory::Create(*Config)->GetWorldBounds().MinZ;
+		const int32 Short = VoxelsAboveBound(*Config, ReferenceZ);
+		const int32 Past = Short + 1;
+		const FString Name = Case.Name;
+		TestTrue(Name + TEXT(": the bound leaves room for a layer (non-vacuous)"), Short > 1);
+
+		UVoxelCaveConfiguration* Caves = AddCaveLayer(Config, static_cast<float>(Past));
+		const TArray<FString> Warnings = FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config);
+		if (TestEqual(Name + TEXT(": a layer one voxel past the bound: one warning"), Warnings.Num(), 1))
+		{
+			TestEqual(Name + TEXT(": the sentence"), Warnings[0], FString::Printf(
+				TEXT("cave layer 0 of %s reaches %d voxels under the ground and the world has no underground depth: under ground at Z %.0f it carves below the world's bound (Z %.0f), where a cave can open onto the space under it"),
+				*Caves->GetName(), Past, ReferenceZ, MinZ));
+		}
+
+		Caves->CaveLayers[0].MaxDepth = static_cast<float>(Short);
+		TestEqual(Name + TEXT(": a layer one voxel short of passing the bound: none"),
+			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+
+		Caves->CaveLayers[0].MaxDepth = 0.0f;
+		TestEqual(Name + TEXT(": a layer with no greatest depth: none from this function"),
+			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+
+		// The water's level is the reference where the world has water, and ignored where it has none
+		Caves->CaveLayers[0].MaxDepth = static_cast<float>(Short);
+		Config->WaterLevel = static_cast<float>(ReferenceZ - 3000.0);
+		Config->bEnableWaterLevel = false;
+		TestEqual(Name + TEXT(": a low water level with water off: none"),
+			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+		Config->bEnableWaterLevel = true;
+		const TArray<FString> UnderWater = FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config);
+		if (TestEqual(Name + TEXT(": the same layer under a low water level: one warning"), UnderWater.Num(), 1))
+		{
+			TestTrue(Name + TEXT(": it names the water's level as the ground"),
+				UnderWater[0].Contains(FString::Printf(TEXT("under ground at Z %.0f "), ReferenceZ - 3000.0)));
+		}
+		Config->bEnableWaterLevel = false;
+
+		// A world with a depth is not warned, even of a layer that passes its lowered bound
+		Config->UndergroundDepth = 200.0f;
+		Caves->CaveLayers[0].MaxDepth = static_cast<float>(VoxelsAboveBound(*Config, ReferenceZ) + 1);
+		TestEqual(Name + TEXT(": a depth of 200 m: none"), FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+		Config->UndergroundDepth = 0.0f;
+
+		// Caves off, at each switch
+		Caves->CaveLayers[0].MaxDepth = static_cast<float>(Past);
+		Config->bEnableCaves = false;
+		TestEqual(Name + TEXT(": the world's caves off: none"), FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+		Config->bEnableCaves = true;
+		Caves->bEnableCaves = false;
+		TestEqual(Name + TEXT(": the cave configuration's caves off: none"), FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+		Caves->bEnableCaves = true;
+		Config->CaveConfiguration = nullptr;
+		TestEqual(Name + TEXT(": no cave configuration: none"), FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+		Config->CaveConfiguration = Caves;
+
+		// The bounds are the given world mode's: with the relief the bound is lower and the layer stays above it
+		const TSharedRef<IVoxelWorldMode> Lower = FVoxelWorldModeFactory::Create(*Config);
+		FVoxelRelief3DParams Relief;
+		Relief.bEnabled = true;
+		Relief.Amplitude = 1500.0f;
+		Lower->SetRelief3D(Relief);
+		if (Case.Mode == EWorldMode::InfinitePlane)
+		{
+			TestEqual(Name + TEXT(": a given world mode with a lower bound: none"),
+				FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config, &Lower.Get()).Num(), 0);
+		}
+		const TSharedRef<IVoxelWorldMode> Same = FVoxelWorldModeFactory::Create(*Config);
+		TestEqual(Name + TEXT(": the world's own mode given: one warning"),
+			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config, &Same.Get()).Num(), 1);
+
+		// A fractional depth prints as it is, a disabled layer is skipped and the index is the layer's own
+		FCaveLayerConfig Disabled = Caves->CaveLayers[0];
+		Disabled.bEnabled = false;
+		Caves->CaveLayers.Insert(Disabled, 0);
+		Caves->CaveLayers[1].MaxDepth = static_cast<float>(Past) + 0.5f;
+		const TArray<FString> Second = FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config);
+		if (TestEqual(Name + TEXT(": a disabled layer first: one warning"), Second.Num(), 1))
+		{
+			TestTrue(Name + TEXT(": it names layer 1 and its voxels"), Second[0].Contains(
+				FString::Printf(TEXT("cave layer 1 of %s reaches %d.5 voxels"), *Caves->GetName(), Past)));
+		}
+		Config->RemoveFromRoot();
+	}
+
+	// A planet has no bound of this kind
+	{
+		UVoxelWorldConfiguration* Config = MakeWorld(EWorldMode::SphericalPlanet, EMeshingMode::DualContouring);
+		AddCaveLayer(Config, 100000.0f);
+		TestEqual(TEXT("planet: none"), FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
 		Config->RemoveFromRoot();
 	}
 	return true;

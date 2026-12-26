@@ -130,6 +130,47 @@ double FVoxelWorldModeFactory::GetUndergroundDepth(const UVoxelWorldConfiguratio
 	return VoxelWorldModeFactoryPrivate::GetSanitizedUndergroundMetres(Config) * 100.0;
 }
 
+TArray<FString> FVoxelWorldModeFactory::CollectCaveBoundWarnings(const UVoxelWorldConfiguration& Config,
+	const IVoxelWorldMode* WorldMode)
+{
+	TArray<FString> Warnings;
+	const UVoxelCaveConfiguration* Caves = Config.CaveConfiguration;
+	if (Config.WorldMode == EWorldMode::SphericalPlanet || !Config.bEnableCaves || !Caves || !Caves->bEnableCaves)
+	{
+		return Warnings;
+	}
+	TSharedPtr<IVoxelWorldMode> Made;
+	if (!WorldMode)
+	{
+		Made = MakeFactoryWorldMode(Config, true);
+		WorldMode = Made.Get();
+	}
+	// A world with a depth has a floor its caves end above (D228)
+	if (WorldMode->GetUndergroundDepth() > 0.0)
+	{
+		return Warnings;
+	}
+
+	// The ground the rule stands on: the water's level, or the middle of the terrain's height on a dry world
+	const double ReferenceZ = Config.bEnableWaterLevel ? static_cast<double>(Config.WaterLevel)
+		: static_cast<double>(Config.SeaLevel) + Config.BaseHeight;
+	const double BoundZ = WorldMode->GetWorldBounds().MinZ;
+
+	TArray<int32, TInlineAllocator<4>> Generated;
+	Caves->GetGeneratedLayers(Generated);
+	for (const int32 LayerIndex : Generated)
+	{
+		const FCaveLayerConfig& Layer = Caves->CaveLayers[LayerIndex];
+		if (Layer.MaxDepth > 0.0f && ReferenceZ - static_cast<double>(Layer.MaxDepth) * Config.VoxelSize < BoundZ)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("cave layer %d of %s reaches %s voxels under the ground and the world has no underground depth: under ground at Z %.0f it carves below the world's bound (Z %.0f), where a cave can open onto the space under it"),
+				LayerIndex, *Caves->GetName(), *FString::SanitizeFloat(Layer.MaxDepth, 0), ReferenceZ, BoundZ));
+		}
+	}
+	return Warnings;
+}
+
 namespace VoxelWorldModeFactoryPrivate
 {
 	FString Num(double Value)
