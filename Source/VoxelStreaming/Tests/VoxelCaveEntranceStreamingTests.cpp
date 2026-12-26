@@ -10,12 +10,17 @@
 #include "VoxelChunkManager.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelSurfaceQuery.h"
+#include "VoxelTreeInjector.h"
+#include "VoxelTreeQuery.h"
+#include "VoxelEditManager.h"
+#include "VoxelBlockSurface.h"
 #include "VoxelWaterLevels.h"
 #include "VoxelTerrainConditioning.h"
 #include "IVoxelWorldMode.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "Algo/Reverse.h"
+#include "Misc/ScopeExit.h"
 // The generation suite's requests (header only): the entrance world and its context
 #include "../../VoxelGeneration/Tests/VoxelGenerationTestRequests.h"
 
@@ -34,6 +39,7 @@
 //   with the world's sea, bit for bit (its sites, its rejects and slopes). Vacuous under 20 cells or 5 sites.
 // The streamed tests run the entrance world headless (CPU generation, no collision, scatter or LOD, a view of one chunk
 // width, the surface slab off) and take their tunnels from the cells MakeEntranceContext gives with the world's sea.
+// Wait, Order and Readers run twice, on the smooth world and on its block world twin (the same world meshed cubic).
 // - Streaming.CaveEntrances.Wait: with the cell jobs held (SetCaveEntranceJobsHeldForTest), ten ticks with the viewer on
 //   a tunnel's chunk build no generation request in the world (the count unchanged: with no cell stored no chunk may
 //   generate), the chunk is PendingGeneration from the tick it is queued on, the put-back count rises, jobs are gathered and no cell
@@ -42,12 +48,23 @@
 // - Streaming.CaveEntrances.Order: the chunks along the window's first 5 tunnels that cross a chunk border, streamed in two
 //   worlds, one visiting the tunnels' chunks in order and one in the reverse order, hold the same voxels byte for byte;
 //   every chunk is captured in both, and at least 5 of them are carved by a tunnel.
+// - Streaming.CaveEntrances.TreesOffMouths: block worlds with voxel trees (D435). At the default settings, the chunk columns
+//   about every mouth of the window: with the manager's clearings (GatherTreeClearings, over the cells the chunk's own
+//   request stored) no tree lies within ClearRadius of a mouth's segment, where some do without them, and every tree
+//   outside the capsules is planted; at ClearRadius 0 the trees are those of a world with no store. Then the chunks a
+//   mouth's refused trees reach, one of them (the far chunk) past the reach of the request's own two voxels' margin,
+//   streamed one at a time from the mouth's chunk and from the far one: the same bytes, the injector's with the
+//   clearings; the far chunk alone asks for the mouth's cell, and without that cell it would hold other voxels. Its request
+//   stores every cell a mouth that clears one of its trees could lie in: those within the trees' source reach, ClearRadius
+//   and ClearLength of it. The tree queries find no tree at a trunk block written where a refused tree would stand.
 // - Streaming.CaveEntrances.SyncRequest: on a fresh world the request GetGenerationRequestForChunk gives for a chunk a
 //   tunnel crosses carries the store, and its rows (FVoxelChunkEntranceSegments::Build) are the rows another world's
 //   request gives after the asynchronous path stored the same cells (that request computes no cell itself).
 // - Streaming.CaveEntrances.Readers: once a tunnel's chunks have generated, IsUnderGeneratedGround is false at 50 points on
 //   its axis from the second step down, and true at points R + 3V beside the axis where the ground without the tunnel is
-//   solid (at least 20). Not vacuous: some axis points are solid without the tunnel.
+//   solid (at least 20). Not vacuous: some axis points are solid without the tunnel. On a block world the reader answers
+//   for the block holding a position (the voxel at its lower corner on the grid), so "solid without the tunnel" is read
+//   of that block too; the points where the block and the position itself differ are counted and logged.
 // - Streaming.CaveEntrances.List: ListCaveEntrances over 2 by 2 km about the origin on a fresh world gives the sites
 //   ComputeCell gives from the manager's contexts for the cells whose mouth lies there, in the store's order (cell Y,
 //   then X), and computes those cells on the calling thread. Vacuous under 20 sites.
@@ -67,6 +84,23 @@
 namespace VoxelCaveEntranceStreamingTest
 {
 	using namespace VoxelGenerationTestRequests;
+
+	/** The meshing modes Wait, Order and Readers run on: a smooth world, and the same world as a block world */
+	const EMeshingMode BothMeshings[] = { EMeshingMode::DualContouring, EMeshingMode::Cubic };
+
+	/** MakeEntranceWorld meshed as given */
+	FHeldWorld MakeMeshedEntranceWorld(EMeshingMode Meshing)
+	{
+		FHeldWorld Held = MakeEntranceWorld();
+		Held.Config->MeshingMode = Meshing;
+		return Held;
+	}
+
+	/** The mode's name in a test's messages and in its worlds' names */
+	const TCHAR* MeshingName(EMeshingMode Meshing)
+	{
+		return Meshing == EMeshingMode::Cubic ? TEXT("Blocks") : TEXT("Smooth");
+	}
 
 	/** Whether two cells are the same bit for bit: their rejects, slopes, and their sites' values and points */
 	bool SameCell(const FVoxelCaveEntranceCell& A, const FVoxelCaveEntranceCell& B)
@@ -149,13 +183,13 @@ namespace VoxelCaveEntranceStreamingTest
 		return MakeEntranceContext(Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(Config));
 	}
 
-	/** The sites of the window's cells with at least MinPoints points, in Y then X order */
-	TArray<FVoxelCaveEntranceSite> WindowSites(const FVoxelCaveEntranceContext& Context, int32 MinPoints = 6)
+	/** The sites of the cells of a window (the main one) with at least MinPoints points, in Y then X order */
+	TArray<FVoxelCaveEntranceSite> WindowSites(const FVoxelCaveEntranceContext& Context, int32 MinPoints = 6, const FIntPoint& Min = WindowMin, int32 Cells = WindowCells)
 	{
 		TArray<FVoxelCaveEntranceSite> Sites;
-		for (int32 Y = WindowMin.Y; Y < WindowMin.Y + WindowCells; ++Y)
+		for (int32 Y = Min.Y; Y < Min.Y + Cells; ++Y)
 		{
-			for (int32 X = WindowMin.X; X < WindowMin.X + WindowCells; ++X)
+			for (int32 X = Min.X; X < Min.X + Cells; ++X)
 			{
 				const TSharedRef<const FVoxelCaveEntranceCell> Cell = FVoxelCaveEntrances::ComputeCell(Context, FIntPoint(X, Y));
 				if (Cell->bHasSite && Cell->Site.Points.Num() >= MinPoints)
@@ -438,81 +472,86 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceStreamingWaitTest,
 bool FVoxelCaveEntranceStreamingWaitTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveEntranceStreamingTest;
-	FStreamWorld S(MakeEntranceWorld(), TEXT("CaveEntranceWaitTest"));
-	UVoxelChunkManager& Manager = S.Manager();
-	if (!TestTrue(TEXT("the entrance world has a store"), Manager.GetCaveEntrances().IsValid()))
+	for (const EMeshingMode Meshing : BothMeshings)
 	{
-		return false;
-	}
-	const TArray<FVoxelCaveEntranceSite> Sites = WindowSites(SeaContext(S.Config()));
-	FIntVector Chunk = FIntVector::ZeroValue;
-	bool bFound = false;
-	for (int32 Index = 0; Index < Sites.Num() && !bFound; ++Index)
-	{
-		bFound = FindCarvedChunk(S, Sites[Index], Chunk);
-	}
-	if (!TestTrue(TEXT("a tunnel carves a chunk"), bFound))
-	{
-		return false;
-	}
-
-	// Held: the jobs are gathered and queued, not started. No cell is stored, and every chunk's box lies in the reach of
-	// its own cell, so no chunk of this world may generate: the requests built stay as they were, exactly
-	Manager.SetCaveEntranceJobsHeldForTest(true);
-	const int64 BuiltBefore = Manager.GetNumGenerationRequestsBuilt();
-	const int64 PutBackBefore = Manager.GetCaveEntranceStats().RequestsHeld;
-	S.ViewChunk(Chunk);
-	// The streaming decides the chunk's load in a few ticks; from the first tick it is PendingGeneration it must stay so
-	int32 FirstPending = INDEX_NONE, TicksLeftPending = 0;
-	for (int32 Tick = 0; Tick < 10; ++Tick)
-	{
-		S.World.Tick();
-		const bool bPending = Manager.GetChunkState(Chunk) == EChunkState::PendingGeneration;
-		if (bPending && FirstPending == INDEX_NONE)
+		PushContext(MeshingName(Meshing));
+		ON_SCOPE_EXIT { PopContext(); };
+		FStreamWorld S(MakeMeshedEntranceWorld(Meshing), *FString::Printf(TEXT("CaveEntranceWaitTest%s"), MeshingName(Meshing)));
+		UVoxelChunkManager& Manager = S.Manager();
+		if (!TestTrue(TEXT("the entrance world has a store"), Manager.GetCaveEntrances().IsValid()))
 		{
-			FirstPending = Tick;
+			continue;
 		}
-		TicksLeftPending += FirstPending != INDEX_NONE && !bPending ? 1 : 0;
-	}
-	const FVoxelCaveEntranceStats Held = Manager.GetCaveEntranceStats();
-	const int64 BuiltWhileHeld = Manager.GetNumGenerationRequestsBuilt() - BuiltBefore;
-	AddInfo(FString::Printf(TEXT("Wait: chunk %s; held for 10 ticks: %lld requests built (%lld before), the chunk PendingGeneration from tick %d (left it %d times), %lld requests put back (%lld before), %lld cell jobs started, %lld cells stored, %d in flight"),
-		*Chunk.ToString(), BuiltWhileHeld, BuiltBefore, FirstPending, TicksLeftPending, Held.RequestsHeld, PutBackBefore, Held.CellJobsStarted, Held.CellsStored, Held.CellJobsInFlight));
-	TestEqual(TEXT("no generation request is built while the cells are held"), BuiltWhileHeld, static_cast<int64>(0));
-	TestTrue(TEXT("the tunnel's chunk is queued (PendingGeneration) within the held ticks"), FirstPending != INDEX_NONE);
-	TestEqual(TEXT("once queued, the tunnel's chunk stays PendingGeneration through every held tick"), TicksLeftPending, 0);
-	TestTrue(TEXT("requests are put back for their cells while held"), Held.RequestsHeld > PutBackBefore);
-	TestTrue(TEXT("cell jobs are gathered"), Held.CellJobsStarted > 0);
-	TestTrue(TEXT("no more cell jobs than voxel.World.CaveEntrances.MaxCellJobs's default"), Held.CellJobsInFlight <= 4 && Held.MaxCellJobsInFlight <= 4);
-	TestEqual(TEXT("no cell is stored while the jobs are held"), Manager.GetCaveEntrances()->NumCells(), 0);
+		const TArray<FVoxelCaveEntranceSite> Sites = WindowSites(SeaContext(S.Config()));
+		FIntVector Chunk = FIntVector::ZeroValue;
+		bool bFound = false;
+		for (int32 Index = 0; Index < Sites.Num() && !bFound; ++Index)
+		{
+			bFound = FindCarvedChunk(S, Sites[Index], Chunk);
+		}
+		if (!TestTrue(TEXT("a tunnel carves a chunk"), bFound))
+		{
+			continue;
+		}
 
-	// Released: the chunk generates with its tunnel
-	Manager.SetCaveEntranceJobsHeldForTest(false);
-	TestTrue(TEXT("the world settles"), S.World.Settle(120.0));
-	const TSharedPtr<const TArray<FVoxelData>> Streamed = Manager.GetVoxelSnapshot(Chunk);
-	if (!TestTrue(TEXT("the tunnel's chunk generated"), Streamed.IsValid()))
-	{
-		return false;
+		// Held: the jobs are gathered and queued, not started. No cell is stored, and every chunk's box lies in the reach of
+		// its own cell, so no chunk of this world may generate: the requests built stay as they were, exactly
+		Manager.SetCaveEntranceJobsHeldForTest(true);
+		const int64 BuiltBefore = Manager.GetNumGenerationRequestsBuilt();
+		const int64 PutBackBefore = Manager.GetCaveEntranceStats().RequestsHeld;
+		S.ViewChunk(Chunk);
+		// The streaming decides the chunk's load in a few ticks; from the first tick it is PendingGeneration it must stay so
+		int32 FirstPending = INDEX_NONE, TicksLeftPending = 0;
+		for (int32 Tick = 0; Tick < 10; ++Tick)
+		{
+			S.World.Tick();
+			const bool bPending = Manager.GetChunkState(Chunk) == EChunkState::PendingGeneration;
+			if (bPending && FirstPending == INDEX_NONE)
+			{
+				FirstPending = Tick;
+			}
+			TicksLeftPending += FirstPending != INDEX_NONE && !bPending ? 1 : 0;
+		}
+		const FVoxelCaveEntranceStats Held = Manager.GetCaveEntranceStats();
+		const int64 BuiltWhileHeld = Manager.GetNumGenerationRequestsBuilt() - BuiltBefore;
+		AddInfo(FString::Printf(TEXT("Wait: chunk %s; held for 10 ticks: %lld requests built (%lld before), the chunk PendingGeneration from tick %d (left it %d times), %lld requests put back (%lld before), %lld cell jobs started, %lld cells stored, %d in flight"),
+			*Chunk.ToString(), BuiltWhileHeld, BuiltBefore, FirstPending, TicksLeftPending, Held.RequestsHeld, PutBackBefore, Held.CellJobsStarted, Held.CellsStored, Held.CellJobsInFlight));
+		TestEqual(TEXT("no generation request is built while the cells are held"), BuiltWhileHeld, static_cast<int64>(0));
+		TestTrue(TEXT("the tunnel's chunk is queued (PendingGeneration) within the held ticks"), FirstPending != INDEX_NONE);
+		TestEqual(TEXT("once queued, the tunnel's chunk stays PendingGeneration through every held tick"), TicksLeftPending, 0);
+		TestTrue(TEXT("requests are put back for their cells while held"), Held.RequestsHeld > PutBackBefore);
+		TestTrue(TEXT("cell jobs are gathered"), Held.CellJobsStarted > 0);
+		TestTrue(TEXT("no more cell jobs than voxel.World.CaveEntrances.MaxCellJobs's default"), Held.CellJobsInFlight <= 4 && Held.MaxCellJobsInFlight <= 4);
+		TestEqual(TEXT("no cell is stored while the jobs are held"), Manager.GetCaveEntrances()->NumCells(), 0);
+
+		// Released: the chunk generates with its tunnel
+		Manager.SetCaveEntranceJobsHeldForTest(false);
+		TestTrue(TEXT("the world settles"), S.World.Settle(120.0));
+		const TSharedPtr<const TArray<FVoxelData>> Streamed = Manager.GetVoxelSnapshot(Chunk);
+		if (!TestTrue(TEXT("the tunnel's chunk generated"), Streamed.IsValid()))
+		{
+			continue;
+		}
+		FVoxelNoiseGenerationRequest Request;
+		Manager.GetGenerationRequestForChunk(Chunk, Request);
+		const TSharedPtr<FVoxelCaveEntrances> Direct = FVoxelCaveEntrances::Create(S.Config());
+		FillStore(*Direct, SeaContext(S.Config()), S.ChunkBox(Chunk));
+		Request.CaveEntrances = Direct;
+		FVoxelCPUNoiseGenerator Generator;
+		Generator.Initialize();
+		TArray<FVoxelData> Expected;
+		Generator.GenerateChunkCPU(Request, Expected);
+		Request.CaveEntrances.Reset();
+		TArray<FVoxelData> WithoutTunnel;
+		Generator.GenerateChunkCPU(Request, WithoutTunnel);
+		Generator.Shutdown();
+		TestTrue(TEXT("the streamed chunk is the CPU generator's with a store filled directly, byte for byte"), SameVoxels(*Streamed, Expected));
+		TestFalse(TEXT("the tunnel carves the chunk"), SameVoxels(*Streamed, WithoutTunnel));
+		const FVoxelCaveEntranceStats After = Manager.GetCaveEntranceStats();
+		AddInfo(FString::Printf(TEXT("Wait: released: %lld cell jobs started, %lld cells stored, most in flight %d, %lld requests put back; context ms max %.3f total %.3f"),
+			After.CellJobsStarted, After.CellsStored, After.MaxCellJobsInFlight, After.RequestsHeld, After.ContextMsMax, After.ContextMsTotal));
+		TestTrue(TEXT("the jobs' cells are stored"), After.CellsStored > 0);
 	}
-	FVoxelNoiseGenerationRequest Request;
-	Manager.GetGenerationRequestForChunk(Chunk, Request);
-	const TSharedPtr<FVoxelCaveEntrances> Direct = FVoxelCaveEntrances::Create(S.Config());
-	FillStore(*Direct, SeaContext(S.Config()), S.ChunkBox(Chunk));
-	Request.CaveEntrances = Direct;
-	FVoxelCPUNoiseGenerator Generator;
-	Generator.Initialize();
-	TArray<FVoxelData> Expected;
-	Generator.GenerateChunkCPU(Request, Expected);
-	Request.CaveEntrances.Reset();
-	TArray<FVoxelData> WithoutTunnel;
-	Generator.GenerateChunkCPU(Request, WithoutTunnel);
-	Generator.Shutdown();
-	TestTrue(TEXT("the streamed chunk is the CPU generator's with a store filled directly, byte for byte"), SameVoxels(*Streamed, Expected));
-	TestFalse(TEXT("the tunnel carves the chunk"), SameVoxels(*Streamed, WithoutTunnel));
-	const FVoxelCaveEntranceStats After = Manager.GetCaveEntranceStats();
-	AddInfo(FString::Printf(TEXT("Wait: released: %lld cell jobs started, %lld cells stored, most in flight %d, %lld requests put back; context ms max %.3f total %.3f"),
-		After.CellJobsStarted, After.CellsStored, After.MaxCellJobsInFlight, After.RequestsHeld, After.ContextMsMax, After.ContextMsTotal));
-	TestTrue(TEXT("the jobs' cells are stored"), After.CellsStored > 0);
 	return true;
 }
 
@@ -523,70 +562,505 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceStreamingOrderTest,
 bool FVoxelCaveEntranceStreamingOrderTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveEntranceStreamingTest;
-	FStreamWorld Forward(MakeEntranceWorld(), TEXT("CaveEntranceOrderForward"));
-	FStreamWorld Backward(MakeEntranceWorld(), TEXT("CaveEntranceOrderBackward"));
-	if (!TestTrue(TEXT("the entrance world has a store"), Forward.Manager().GetCaveEntrances().IsValid()))
+	for (const EMeshingMode Meshing : BothMeshings)
 	{
-		return false;
-	}
-	// The window's first 5 tunnels that cross a chunk's border (two chunks or more along them)
-	const TArray<FVoxelCaveEntranceSite> Sites = WindowSites(SeaContext(Forward.Config()));
-	TArray<FIntVector> Order;
-	int32 Tunnels = 0;
-	for (int32 Index = 0; Index < Sites.Num() && Tunnels < 5; ++Index)
-	{
-		const TArray<FIntVector> Chunks = ChunksAlong(Forward, Sites[Index]);
-		if (Chunks.Num() < 2)
+		PushContext(MeshingName(Meshing));
+		ON_SCOPE_EXIT { PopContext(); };
+		FStreamWorld Forward(MakeMeshedEntranceWorld(Meshing), *FString::Printf(TEXT("CaveEntranceOrderForward%s"), MeshingName(Meshing)));
+		FStreamWorld Backward(MakeMeshedEntranceWorld(Meshing), *FString::Printf(TEXT("CaveEntranceOrderBackward%s"), MeshingName(Meshing)));
+		if (!TestTrue(TEXT("the entrance world has a store"), Forward.Manager().GetCaveEntrances().IsValid()))
 		{
 			continue;
 		}
-		++Tunnels;
-		for (const FIntVector& Chunk : Chunks)
+		// The window's first 5 tunnels that cross a chunk's border (two chunks or more along them)
+		const TArray<FVoxelCaveEntranceSite> Sites = WindowSites(SeaContext(Forward.Config()));
+		TArray<FIntVector> Order;
+		int32 Tunnels = 0;
+		for (int32 Index = 0; Index < Sites.Num() && Tunnels < 5; ++Index)
 		{
-			Order.AddUnique(Chunk);
+			const TArray<FIntVector> Chunks = ChunksAlong(Forward, Sites[Index]);
+			if (Chunks.Num() < 2)
+			{
+				continue;
+			}
+			++Tunnels;
+			for (const FIntVector& Chunk : Chunks)
+			{
+				Order.AddUnique(Chunk);
+			}
+		}
+		if (!TestEqual(TEXT("not vacuous: 5 tunnels across chunk borders"), Tunnels, 5))
+		{
+			continue;
+		}
+		TArray<FIntVector> Reversed = Order;
+		Algo::Reverse(Reversed);
+
+		FCaptured A, B;
+		StreamInOrder(Forward, Order, A);
+		StreamInOrder(Backward, Reversed, B);
+		int32 Differ = 0, Missing = 0, Carved = 0;
+		FVoxelCPUNoiseGenerator Generator;
+		Generator.Initialize();
+		for (const FIntVector& Chunk : Order)
+		{
+			const TArray<FVoxelData>* InA = A.Find(Chunk);
+			const TArray<FVoxelData>* InB = B.Find(Chunk);
+			if (!InA || !InB)
+			{
+				if (++Missing <= 10)
+				{
+					AddError(FString::Printf(TEXT("chunk %s was not captured in %s"), *Chunk.ToString(), !InA ? TEXT("the forward world") : TEXT("the backward world")));
+				}
+				continue;
+			}
+			if (!SameVoxels(*InA, *InB) && ++Differ <= 10)
+			{
+				AddError(FString::Printf(TEXT("chunk %s differs between the two orders"), *Chunk.ToString()));
+			}
+			// The tunnels are in the chunks: the chunk without a store differs
+			FVoxelNoiseGenerationRequest Plain = MakeWorldRequest(Forward.Config(), Chunk);
+			TArray<FVoxelData> Without;
+			Generator.GenerateChunkCPU(Plain, Without);
+			Carved += SameVoxels(*InA, Without) ? 0 : 1;
+		}
+		Generator.Shutdown();
+		AddInfo(FString::Printf(TEXT("Order: 5 tunnels, %d chunks; %d differ, %d missing, %d carved by a tunnel; forward %lld requests put back, backward %lld"),
+			Order.Num(), Differ, Missing, Carved, Forward.Manager().GetCaveEntranceStats().RequestsHeld, Backward.Manager().GetCaveEntranceStats().RequestsHeld));
+		TestEqual(TEXT("chunks differing between the two orders"), Differ, 0);
+		TestEqual(TEXT("chunks not captured in both"), Missing, 0);
+		TestTrue(TEXT("not vacuous: the tunnels carve the chunks"), Carved >= 5);
+	}
+	return true;
+}
+
+namespace VoxelCaveEntranceTreesTest
+{
+	using namespace VoxelCaveEntranceStreamingTest;
+
+	/**
+	 * The entrance fixture's block world with voxel trees
+	 * @param Template The one tree template, planted on any slope
+	 * @param Density Trees a chunk
+	 */
+	FHeldWorld MakeTreeWorld(FVoxelTreeTemplate Template, float Density)
+	{
+		FHeldWorld Held = MakeMeshedEntranceWorld(EMeshingMode::Cubic);
+		Template.MaxSlopeDegrees = 90.0f;
+		Held.Config->TreeMode = EVoxelTreeMode::VoxelData;
+		Held.Config->TreeTemplates = { Template };
+		Held.Config->TreeDensity = Density;
+		return Held;
+	}
+
+	/**
+	 * The world the two orders are streamed in: the widest clear radius a short tunnel allows, the widest canopy, small
+	 * cells of which few have a mouth (many mouths near their cell's side, and few trees that two mouths refuse) and small
+	 * chunks (many borders), so that a tree a mouth's clearing refuses reaches a chunk whose own two voxels' margin does not
+	 * ask for the mouth's cell
+	 */
+	FHeldWorld MakeWideTreeWorld()
+	{
+		FVoxelTreeTemplate Wide;
+		Wide.TrunkHeight = 20;
+		Wide.TrunkHeightVariance = 0;
+		Wide.CanopyRadius = 16;
+		Wide.CanopyRadiusVariance = 4;
+		FHeldWorld Held = MakeTreeWorld(Wide, 16.0f);
+		Held.Config->VoxelSize = 100.0f;
+		Held.Config->ChunkSize = 32;
+		FVoxelCaveEntranceSettings& Settings = Held.Config->CaveConfiguration->Entrances;
+		Settings.CellSize = 5000.0f;
+		Settings.Probability = 0.1f;
+		Settings.MaxLength = 3800.0f;
+		Settings.Width = 200.0f;
+		Settings.ClearRadius = 3000.0f;
+		Settings.DescentAngle = 60.0f;
+		return Held;
+	}
+
+	/** One column of chunks' trees, as the injector places them on a world with no conditioning and the sea alone */
+	void TreesOf(const FStreamWorld& S, const FIntPoint& Column, const FVoxelTreeClearings* Clearings, TArray<FVoxelTreeInstance>& Out)
+	{
+		const UVoxelWorldConfiguration& Config = S.Config();
+		const FVoxelWaterLevelRange Water = S.Manager().GetWaterLevels().GetRange(S.ChunkBox(FIntVector(Column.X, Column.Y, 0)));
+		TArray<FIntVector> Positions;
+		TArray<int32> Templates;
+		TArray<uint32> Seeds;
+		FVoxelTreeInjector::ComputeTreePositionsForChunk(FIntVector(Column.X, Column.Y, 0), Config.ChunkSize, Config.VoxelSize, Config.WorldOrigin, Config.WorldSeed,
+			Config.GetNoiseParams(), *S.Manager().GetWorldMode(), Config.TreeDensity, Config.TreeTemplates, Config.BiomeConfiguration, Water.bAny,
+			static_cast<float>(Water.GetLevel()), Positions, Templates, Seeds, nullptr, nullptr, Clearings);
+		Out.Reset();
+		for (int32 Index = 0; Index < Positions.Num(); ++Index)
+		{
+			FVoxelTreeInstance& Tree = Out.AddDefaulted_GetRef();
+			Tree.BaseVoxel = Positions[Index];
+			Tree.TemplateIndex = Templates[Index];
+			Tree.Seed = Seeds[Index];
 		}
 	}
-	if (!TestEqual(TEXT("not vacuous: 5 tunnels across chunk borders"), Tunnels, 5))
+
+	bool SameTrees(const TArray<FVoxelTreeInstance>& A, const TArray<FVoxelTreeInstance>& B)
+	{
+		bool bSame = A.Num() == B.Num();
+		for (int32 Index = 0; bSame && Index < A.Num(); ++Index)
+		{
+			bSame = A[Index].BaseVoxel == B[Index].BaseVoxel && A[Index].TemplateIndex == B[Index].TemplateIndex && A[Index].Seed == B[Index].Seed;
+		}
+		return bSame;
+	}
+
+	/** Where the injector judges a tree: its base block's lower corner in XY */
+	FVector2D TreeAt(const UVoxelWorldConfiguration& Config, const FVoxelTreeInstance& Tree)
+	{
+		return FVector2D(Config.WorldOrigin.X + Tree.BaseVoxel.X * static_cast<double>(Config.VoxelSize), Config.WorldOrigin.Y + Tree.BaseVoxel.Y * static_cast<double>(Config.VoxelSize));
+	}
+
+	/** The chunk columns that meet a segment's box grown by a distance */
+	TArray<FIntPoint> ColumnsAbout(const FStreamWorld& S, const FVoxelCaveEntranceClearSegment& Segment, double Distance)
+	{
+		FBox2D Area(ForceInit);
+		Area += Segment.A;
+		Area += Segment.B;
+		Area = Area.ExpandBy(Distance);
+		const FIntVector Low = S.ChunkAt(FVector(Area.Min.X, Area.Min.Y, 0.0));
+		const FIntVector High = S.ChunkAt(FVector(Area.Max.X, Area.Max.Y, 0.0));
+		TArray<FIntPoint> Out;
+		for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+		{
+			for (int32 X = Low.X; X <= High.X; ++X)
+			{
+				Out.Add(FIntPoint(X, Y));
+			}
+		}
+		return Out;
+	}
+
+	/** A chunk's columns in XY */
+	FBox2D ColumnBox(const FStreamWorld& S, const FIntVector& Chunk)
+	{
+		const FBox Box = S.ChunkBox(Chunk);
+		return FBox2D(FVector2D(Box.Min.X, Box.Min.Y), FVector2D(Box.Max.X, Box.Max.Y));
+	}
+
+	/** The voxels the streaming should give a chunk: the CPU generator's for the manager's request, then its trees with a set of clearings */
+	TArray<FVoxelData> GenerateWithTrees(const FStreamWorld& S, const FIntVector& Chunk, const FVoxelTreeClearings& Clearings)
+	{
+		const UVoxelWorldConfiguration& Config = S.Config();
+		FVoxelNoiseGenerationRequest Request;
+		S.Manager().GetGenerationRequestForChunk(Chunk, Request);
+		TArray<FVoxelData> Voxels;
+		FVoxelCPUNoiseGenerator Generator;
+		Generator.Initialize();
+		Generator.GenerateChunkCPU(Request, Voxels);
+		Generator.Shutdown();
+		const FVoxelWaterLevelRange Water = S.Manager().GetWaterLevels().GetRange(S.ChunkBox(Chunk));
+		FVoxelTreeInjector::InjectTrees(Chunk, Config.ChunkSize, Config.VoxelSize, Config.WorldOrigin, Config.WorldSeed, Config.TreeTemplates, Config.GetNoiseParams(),
+			*S.Manager().GetWorldMode(), Config.TreeDensity, Config.BiomeConfiguration, Water.bAny, static_cast<float>(Water.GetLevel()), Voxels, nullptr, nullptr, &Clearings);
+		return Voxels;
+	}
+
+	int32 CountDifferent(const TArray<FVoxelData>& A, const TArray<FVoxelData>& B)
+	{
+		int32 Count = 0;
+		for (int32 Index = 0; Index < A.Num() && Index < B.Num(); ++Index)
+		{
+			Count += A[Index].Density != B[Index].Density || A[Index].MaterialID != B[Index].MaterialID ? 1 : 0;
+		}
+		return Count;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceStreamingTreesOffMouthsTest,
+	"VoxelWorlds.Streaming.CaveEntrances.TreesOffMouths",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceStreamingTreesOffMouthsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceTreesTest;
+
+	// Every mouth of the window at the default settings, by the manager's gathers
+	{
+		constexpr float Density = 40.0f;
+		FStreamWorld S(MakeTreeWorld(FVoxelTreeTemplate(), Density), TEXT("CaveEntranceTrees"));
+		FHeldWorld ZeroHeld = MakeTreeWorld(FVoxelTreeTemplate(), Density);
+		ZeroHeld.Config->CaveConfiguration->Entrances.ClearRadius = 0.0f;
+		FStreamWorld Zero(MoveTemp(ZeroHeld), TEXT("CaveEntranceTreesZero"));
+		FHeldWorld OffHeld = MakeTreeWorld(FVoxelTreeTemplate(), Density);
+		OffHeld.Config->CaveConfiguration->Entrances.bEnableEntrances = false;
+		FStreamWorld Off(MoveTemp(OffHeld), TEXT("CaveEntranceTreesOff"));
+		TestTrue(TEXT("the worlds plant voxel trees"), S.Manager().HasVoxelTrees() && Zero.Manager().HasVoxelTrees() && Off.Manager().HasVoxelTrees());
+		TestTrue(TEXT("the stores: two worlds have one, the third has none"), S.Manager().GetCaveEntrances().IsValid() && Zero.Manager().GetCaveEntrances().IsValid()
+			&& !Off.Manager().GetCaveEntrances().IsValid());
+
+		const double Radius = S.Config().CaveConfiguration->Entrances.Sanitized(S.Config().VoxelSize).ClearRadius;
+		TArray<FVoxelCaveEntranceClearSegment> Segments;
+		for (const FVoxelCaveEntranceSite& Site : WindowSites(SeaContext(S.Config()), 1))
+		{
+			Segments.Add(FVoxelCaveEntranceClearSegment::FromSite(Site));
+		}
+		int32 MouthsWithTrees = 0, Without = 0, With = 0, Kept = 0, Lost = 0, ZeroDiffers = 0, Columns = 0;
+		TSet<FIntPoint> Seen;
+		for (const FVoxelCaveEntranceClearSegment& Segment : Segments)
+		{
+			int32 Here = 0;
+			for (const FIntPoint& Column : ColumnsAbout(S, Segment, Radius))
+			{
+				// The cells a chunk's generation waits for, and no more: what the manager stores before it gathers
+				const FIntVector Chunk(Column.X, Column.Y, 0);
+				FVoxelNoiseGenerationRequest Request;
+				S.Manager().GetGenerationRequestForChunk(Chunk, Request);
+				FVoxelTreeClearings Clearings;
+				S.Manager().GatherTreeClearings(ColumnBox(S, Chunk), Clearings);
+				TArray<FVoxelTreeInstance> Natural, Cleared;
+				TreesOf(S, Column, nullptr, Natural);
+				TreesOf(S, Column, &Clearings, Cleared);
+				for (const FVoxelTreeInstance& Tree : Natural)
+				{
+					Here += Segment.DistSquaredTo(TreeAt(S.Config(), Tree)) <= Radius * Radius ? 1 : 0;
+				}
+				for (const FVoxelTreeInstance& Tree : Cleared)
+				{
+					With += Segment.DistSquaredTo(TreeAt(S.Config(), Tree)) <= Radius * Radius ? 1 : 0;
+				}
+				bool bSeen = false;
+				Seen.Add(Column, &bSeen);
+				if (bSeen)
+				{
+					continue;
+				}
+				++Columns;
+				// Every tree outside every mouth's capsule is still planted
+				for (const FVoxelTreeInstance& Tree : Natural)
+				{
+					const FVector2D P = TreeAt(S.Config(), Tree);
+					if (!Segments.ContainsByPredicate([&](const FVoxelCaveEntranceClearSegment& Other) { return Other.DistSquaredTo(P) <= Radius * Radius; }))
+					{
+						++Kept;
+						Lost += Cleared.ContainsByPredicate([&Tree](const FVoxelTreeInstance& Other) { return Other.BaseVoxel == Tree.BaseVoxel && Other.Seed == Tree.Seed; }) ? 0 : 1;
+					}
+				}
+				// ClearRadius 0: the trees of a world without a store
+				FVoxelTreeClearings ZeroClearings, OffClearings;
+				Zero.Manager().GetGenerationRequestForChunk(Chunk, Request);
+				Zero.Manager().GatherTreeClearings(ColumnBox(Zero, Chunk), ZeroClearings);
+				Off.Manager().GatherTreeClearings(ColumnBox(Off, Chunk), OffClearings);
+				TArray<FVoxelTreeInstance> ZeroTrees, OffTrees;
+				TreesOf(Zero, Column, &ZeroClearings, ZeroTrees);
+				TreesOf(Off, Column, &OffClearings, OffTrees);
+				ZeroDiffers += ZeroClearings.IsEmpty() && OffClearings.IsEmpty() && SameTrees(ZeroTrees, OffTrees) && SameTrees(ZeroTrees, Natural) ? 0 : 1;
+			}
+			Without += Here;
+			MouthsWithTrees += Here > 0 ? 1 : 0;
+		}
+		AddInfo(FString::Printf(TEXT("[TreesOffMouths] %d mouths, %d chunk columns about them; trees within %.0f of a mouth's segment: %d without the clearings (at %d mouths), %d with them; %d trees outside every capsule, %d of them lost; %d columns where ClearRadius 0 differs from no store"),
+			Segments.Num(), Columns, Radius, Without, MouthsWithTrees, With, Kept, Lost, ZeroDiffers));
+		TestTrue(TEXT("not vacuous: without the clearings trees stand within the radius of mouths"), Without > 0);
+		TestEqual(TEXT("trees within the radius of a mouth's segment with the manager's clearings"), With, 0);
+		TestTrue(TEXT("not vacuous: trees stand outside the capsules"), Kept > 0);
+		TestEqual(TEXT("trees outside every capsule that are not planted"), Lost, 0);
+		TestEqual(TEXT("columns whose trees at ClearRadius 0 are not those of a world without a store"), ZeroDiffers, 0);
+	}
+
+	// The chunks about one mouth in two orders. The mouth: one whose clearing refuses a tree that reaches a chunk (the far
+	// chunk) from which the chunk's own margin of two voxels does not ask for the mouth's cell
+	FStreamWorld Fresh(MakeWideTreeWorld(), TEXT("CaveEntranceTreesFresh"));
+	const UVoxelWorldConfiguration& Config = Fresh.Config();
+	const double V = Config.VoxelSize;
+	const double Radius = Config.CaveConfiguration->Entrances.Sanitized(Config.VoxelSize).ClearRadius;
+	const int32 N = Config.ChunkSize;
+	const auto ChunkOfVoxel = [N](const FIntVector& Voxel)
+	{
+		return FIntVector(FMath::FloorToInt32(static_cast<double>(Voxel.X) / N), FMath::FloorToInt32(static_cast<double>(Voxel.Y) / N), FMath::FloorToInt32(static_cast<double>(Voxel.Z) / N));
+	};
+	const FVoxelCaveEntranceContext Context = SeaContext(Config);
+	const TArray<FVoxelCaveEntranceSite> Sites = WindowSites(Context, 1, FIntPoint(-50, -50), 100);
+	const TSharedPtr<FVoxelCaveEntrances> Reaches = FVoxelCaveEntrances::Create(Config);
+	// A chunk's clearings from a store of its own that holds the cells in the reach of the chunk's box grown by a margin
+	const auto ClearingsWithin = [&](const FIntVector& Chunk, double Margin)
+	{
+		const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(Config);
+		FillStore(*Store, Context, Fresh.ChunkBox(Chunk).ExpandBy(Margin));
+		FVoxelTreeClearings Out;
+		Out.Radius = Store->GetSettings().ClearRadius;
+		Store->GatherClearSegments(ColumnBox(Fresh, Chunk).ExpandBy(2.0 * Fresh.ChunkWorldSize()), Out.Segments);
+		return Out;
+	};
+	const auto AsksForCell = [&](const FIntVector& Chunk, const FIntPoint& Cell)
+	{
+		TArray<FIntPoint> Cells;
+		Reaches->GetCellsInReach(Fresh.ChunkBox(Chunk).ExpandBy(2.0 * V), Cells);
+		return Cells.Contains(Cell);
+	};
+	FVoxelCaveEntranceSite Mouth;
+	FIntVector MouthChunk = FIntVector::ZeroValue;
+	FIntVector FarChunk = FIntVector::ZeroValue;
+	int32 FarDiffers = 0;
+	int32 MouthsReachingFar = 0;
+	TArray<FIntVector> Order;
+	TArray<FVoxelTreeInstance> Refused;
+	for (const FVoxelCaveEntranceSite& Site : Sites)
+	{
+		const FVoxelCaveEntranceClearSegment Segment = FVoxelCaveEntranceClearSegment::FromSite(Site);
+		TArray<FVoxelTreeInstance> Near;
+		bool bReachesFar = false;
+		for (const FIntPoint& Column : ColumnsAbout(Fresh, Segment, Radius))
+		{
+			TArray<FVoxelTreeInstance> Trees;
+			TreesOf(Fresh, Column, nullptr, Trees);
+			for (const FVoxelTreeInstance& Tree : Trees)
+			{
+				if (Segment.DistSquaredTo(TreeAt(Config, Tree)) > Radius * Radius)
+				{
+					continue;
+				}
+				Near.Add(Tree);
+				const int32 Extent = Config.TreeTemplates[Tree.TemplateIndex].GetMaxHorizontalExtent();
+				for (const FIntVector& Side : { FIntVector(Extent, 0, 0), FIntVector(-Extent, 0, 0), FIntVector(0, Extent, 0), FIntVector(0, -Extent, 0) })
+				{
+					bReachesFar |= !AsksForCell(ChunkOfVoxel(Tree.BaseVoxel + Side), Site.Cell);
+				}
+			}
+		}
+		if (!bReachesFar)
+		{
+			continue;
+		}
+		++MouthsReachingFar;
+		// The chunks the refused trees' blocks lie in, the mouth's first
+		MouthChunk = Fresh.ChunkAt(Site.Mouth);
+		TSet<FIntVector> Touched;
+		for (const FVoxelTreeInstance& Tree : Near)
+		{
+			TArray<FVoxelTreeVoxel> Stamp;
+			FVoxelTreeInjector::CollectTreeVoxels(Tree.BaseVoxel, Config.TreeTemplates[Tree.TemplateIndex], Tree.Seed, Stamp);
+			for (const FVoxelTreeVoxel& Block : Stamp)
+			{
+				Touched.Add(ChunkOfVoxel(Block.GlobalVoxel));
+			}
+		}
+		Order = Touched.Array();
+		Order.Remove(MouthChunk);
+		Order.Sort([&](const FIntVector& A, const FIntVector& B)
+		{
+			const double DA = (Fresh.ChunkBox(A).GetCenter() - Site.Mouth).SizeSquared();
+			const double DB = (Fresh.ChunkBox(B).GetCenter() - Site.Mouth).SizeSquared();
+			return DA != DB ? DA < DB : (A.Z != B.Z ? A.Z < B.Z : (A.Y != B.Y ? A.Y < B.Y : A.X < B.X));
+		});
+		Order.Insert(MouthChunk, 0);
+		// The far chunk: with the clearings of the cells its own two voxels' margin asks for it holds other voxels than with all of them
+		for (int32 Index = Order.Num() - 1; Index > 0 && FarDiffers == 0; --Index)
+		{
+			if (AsksForCell(Order[Index], Site.Cell))
+			{
+				continue;
+			}
+			FarDiffers = CountDifferent(GenerateWithTrees(Fresh, Order[Index], ClearingsWithin(Order[Index], 3.0 * Fresh.ChunkWorldSize())),
+				GenerateWithTrees(Fresh, Order[Index], ClearingsWithin(Order[Index], 2.0 * V)));
+			FarChunk = Order[Index];
+		}
+		if (FarDiffers > 0)
+		{
+			Mouth = Site;
+			Refused = Near;
+			break;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("[TreesOffMouths] %d mouths looked for the order's, %d of them refuse a tree that reaches past a chunk's own margin"), Sites.Num(), MouthsReachingFar));
+	if (!TestTrue(TEXT("not vacuous: a mouth refuses a tree that reaches a chunk whose own margin does not ask for the mouth's cell, and the chunk differs without it"), FarDiffers > 0))
 	{
 		return false;
 	}
+
+	// What a chunk's generation waits for holds the mouth's cell: the synchronous request computes the hold box's cells and no more
+	{
+		FStreamWorld Alone(MakeWideTreeWorld(), TEXT("CaveEntranceTreesAlone"));
+		FVoxelNoiseGenerationRequest Request;
+		Alone.Manager().GetGenerationRequestForChunk(FarChunk, Request);
+		const FVoxelCaveEntrances& Store = *Alone.Manager().GetCaveEntrances();
+		TestTrue(TEXT("the far chunk's request stores the mouth's cell"), Store.FindCell(Mouth.Cell).IsValid());
+
+		// The hold itself, whatever trees this world has: a tree that reaches the chunk is planted within the source reach of
+		// it, and the mouth that refuses the tree lies within ClearRadius and ClearLength of the tree
+		const double SourceReach = (FVoxelTreeInjector::GetSourceChunkRadius(Config.TreeTemplates, Config.ChunkSize) + 1) * Alone.ChunkWorldSize();
+		const FBox2D Region = ColumnBox(Alone, FarChunk).ExpandBy(SourceReach + Radius + VoxelCaveEntranceRules::ClearLength);
+		const FIntPoint Low = FVoxelCaveEntrances::CellAt(Store.GetSettings(), Region.Min.X, Region.Min.Y);
+		const FIntPoint High = FVoxelCaveEntrances::CellAt(Store.GetSettings(), Region.Max.X, Region.Max.Y);
+		int32 Needed = 0, PastOwnMargin = 0, NotStored = 0;
+		for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+		{
+			for (int32 X = Low.X; X <= High.X; ++X)
+			{
+				++Needed;
+				PastOwnMargin += AsksForCell(FarChunk, FIntPoint(X, Y)) ? 0 : 1;
+				NotStored += Store.FindCell(FIntPoint(X, Y)).IsValid() ? 0 : 1;
+			}
+		}
+		AddInfo(FString::Printf(TEXT("[TreesOffMouths] hold: %d cells within %.0f of the far chunk, %d of them past its own margin's reach, %d not stored after its request"),
+			Needed, SourceReach + Radius + VoxelCaveEntranceRules::ClearLength, PastOwnMargin, NotStored));
+		TestTrue(TEXT("not vacuous: some of those cells are past the reach of the chunk's own margin"), PastOwnMargin > 0);
+		TestEqual(TEXT("cells a mouth clearing the far chunk's trees could lie in that its request does not store"), NotStored, 0);
+	}
+
+	// One chunk at a time (a view of under half a chunk), so that each order's first chunk generates alone
+	FStreamWorld Forward(MakeWideTreeWorld(), TEXT("CaveEntranceTreesForward"), 0.4f);
+	FStreamWorld Backward(MakeWideTreeWorld(), TEXT("CaveEntranceTreesBackward"), 0.4f);
 	TArray<FIntVector> Reversed = Order;
 	Algo::Reverse(Reversed);
-
+	Reversed.Remove(FarChunk);
+	Reversed.Insert(FarChunk, 0);
 	FCaptured A, B;
+	StreamInOrder(Backward, { FarChunk }, B);
+	TestTrue(TEXT("the backward world generates the far chunk first, and not the mouth's"), B.Contains(FarChunk) && !Backward.Manager().HasChunkVoxelData(MouthChunk));
+	const int32 FirstCells = Backward.Manager().GetCaveEntrances()->NumCells();
+	StreamInOrder(Forward, { MouthChunk }, A);
+	TestTrue(TEXT("the forward world generates the mouth's chunk first, and not the far one"), A.Contains(MouthChunk) && !Forward.Manager().HasChunkVoxelData(FarChunk));
 	StreamInOrder(Forward, Order, A);
 	StreamInOrder(Backward, Reversed, B);
-	int32 Differ = 0, Missing = 0, Carved = 0;
-	FVoxelCPUNoiseGenerator Generator;
-	Generator.Initialize();
+
+	int32 Missing = 0, Differ = 0, NotExpected = 0, ChangedByClearing = 0;
 	for (const FIntVector& Chunk : Order)
 	{
 		const TArray<FVoxelData>* InA = A.Find(Chunk);
 		const TArray<FVoxelData>* InB = B.Find(Chunk);
 		if (!InA || !InB)
 		{
-			if (++Missing <= 10)
-			{
-				AddError(FString::Printf(TEXT("chunk %s was not captured in %s"), *Chunk.ToString(), !InA ? TEXT("the forward world") : TEXT("the backward world")));
-			}
+			++Missing;
 			continue;
 		}
 		if (!SameVoxels(*InA, *InB) && ++Differ <= 10)
 		{
-			AddError(FString::Printf(TEXT("chunk %s differs between the two orders"), *Chunk.ToString()));
+			AddError(FString::Printf(TEXT("chunk %s differs between the two orders in %d voxels"), *Chunk.ToString(), CountDifferent(*InA, *InB)));
 		}
-		// The tunnels are in the chunks: the chunk without a store differs
-		FVoxelNoiseGenerationRequest Plain = MakeWorldRequest(Forward.Config(), Chunk);
-		TArray<FVoxelData> Without;
-		Generator.GenerateChunkCPU(Plain, Without);
-		Carved += SameVoxels(*InA, Without) ? 0 : 1;
+		// Against the injector called here, with the clearings of every cell about the chunk, and with none
+		NotExpected += CountDifferent(*InA, GenerateWithTrees(Fresh, Chunk, ClearingsWithin(Chunk, 3.0 * Fresh.ChunkWorldSize()))) > 0 ? 1 : 0;
+		ChangedByClearing += CountDifferent(*InA, GenerateWithTrees(Fresh, Chunk, FVoxelTreeClearings())) > 0 ? 1 : 0;
 	}
-	Generator.Shutdown();
-	AddInfo(FString::Printf(TEXT("Order: 5 tunnels, %d chunks; %d differ, %d missing, %d carved by a tunnel; forward %lld requests put back, backward %lld"),
-		Order.Num(), Differ, Missing, Carved, Forward.Manager().GetCaveEntranceStats().RequestsHeld, Backward.Manager().GetCaveEntranceStats().RequestsHeld));
+	AddInfo(FString::Printf(TEXT("[TreesOffMouths] order: %d sites; the mouth of cell (%d, %d) in chunk %s, %d trees refused, %d chunks; the far chunk %s differs in %d voxels without the cells past its own margin (%d cells stored when it generated first); %d chunks differ between the orders, %d missing, %d not as the injector gives them, %d changed by the clearings"),
+		Sites.Num(), Mouth.Cell.X, Mouth.Cell.Y, *MouthChunk.ToString(), Refused.Num(), Order.Num(), *FarChunk.ToString(), FarDiffers, FirstCells, Differ, Missing, NotExpected, ChangedByClearing));
+	TestEqual(TEXT("chunks not captured in both orders"), Missing, 0);
 	TestEqual(TEXT("chunks differing between the two orders"), Differ, 0);
-	TestEqual(TEXT("chunks not captured in both"), Missing, 0);
-	TestTrue(TEXT("not vacuous: the tunnels carve the chunks"), Carved >= 5);
+	TestEqual(TEXT("chunks whose voxels are not the injector's with the clearings"), NotExpected, 0);
+	TestTrue(TEXT("not vacuous: the clearings change the chunks"), ChangedByClearing > 0);
+
+	// The tree queries refuse the same trees: a trunk block written by hand where a refused tree's would stand is no tree's,
+	// though the query without the clearings names one
+	const FVoxelTreeInstance& Gone = Refused[0];
+	const FIntVector TrunkBlock = Gone.BaseVoxel + FIntVector(0, 0, 2);
+	const FVector TrunkAt = Forward.Manager().GlobalVoxelToWorldCentre(TrunkBlock);
+	Forward.ViewChunk(ChunkOfVoxel(TrunkBlock));
+	Forward.World.Settle(60.0);
+	const uint8 TrunkMaterial = Config.TreeTemplates[Gone.TemplateIndex].TrunkMaterialID;
+	FVoxelTreeInstance Hit;
+	TestFalse(TEXT("FindVoxelTreeAt finds no tree where one is refused"), Forward.Manager().FindVoxelTreeAt(TrunkAt, Hit));
+	TestTrue(TEXT("a trunk block is written there"), Forward.Manager().GetEditManager()->ApplyEdit(TrunkAt, FVoxelData::Solid(TrunkMaterial), EEditMode::Set));
+	TestTrue(TEXT("the block reads back"), Forward.Manager().GetVoxelAt(TrunkAt).MaterialID == TrunkMaterial);
+	TestFalse(TEXT("FindVoxelTreeAt finds no tree at a trunk block written there"), Forward.Manager().FindVoxelTreeAt(TrunkAt, Hit));
+	TestTrue(TEXT("not vacuous: the query without the clearings names the refused tree"), FVoxelTreeQuery::FindAt(Forward.Config(), *Forward.Manager().GetWorldMode(),
+		Forward.Manager().GetWaterLevels(), TrunkAt, [&Forward](const FVector& P) { return Forward.Manager().GetVoxelAt(P); }, Hit) && Hit.BaseVoxel == Gone.BaseVoxel);
+	TArray<FVoxelTreeInstance> Standing;
+	Forward.Manager().FindVoxelTreesNear(TrunkAt, static_cast<float>(V), Standing);
+	TestFalse(TEXT("FindVoxelTreesNear does not list it"), Standing.ContainsByPredicate([&Gone](const FVoxelTreeInstance& Tree) { return Tree.BaseVoxel == Gone.BaseVoxel; }));
 	return true;
 }
 
@@ -644,84 +1118,110 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceStreamingReadersTest,
 bool FVoxelCaveEntranceStreamingReadersTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveEntranceStreamingTest;
-	FStreamWorld S(MakeEntranceWorld(), TEXT("CaveEntranceReadersTest"));
-	UVoxelChunkManager& Manager = S.Manager();
-	const UVoxelWorldConfiguration& Config = S.Config();
-	const TArray<FVoxelCaveEntranceSite> Sites = WindowSites(SeaContext(Config), 8);
-	if (!TestTrue(TEXT("not vacuous: a tunnel of 8 points"), Sites.Num() > 0))
+	for (const EMeshingMode Meshing : BothMeshings)
 	{
-		return false;
-	}
-	const FVoxelCaveEntranceSite& Site = Sites[0];
-	for (const FIntVector& Chunk : ChunksAlong(S, Site))
-	{
-		if (!Manager.HasChunkVoxelData(Chunk))
+		PushContext(MeshingName(Meshing));
+		ON_SCOPE_EXIT { PopContext(); };
+		FStreamWorld S(MakeMeshedEntranceWorld(Meshing), *FString::Printf(TEXT("CaveEntranceReadersTest%s"), MeshingName(Meshing)));
+		UVoxelChunkManager& Manager = S.Manager();
+		if (!TestTrue(TEXT("the entrance world has a store"), Manager.GetCaveEntrances().IsValid()))
 		{
-			S.ViewChunk(Chunk);
-			S.World.Settle(60.0);
+			continue;
 		}
-	}
-
-	const double V = Config.VoxelSize;
-	const double R = 0.5 * Config.CaveConfiguration->Entrances.Sanitized(V).Width;
-	const IVoxelWorldMode& Mode = *Manager.GetWorldMode();
-	const FVoxelWaterLevels Sea = FVoxelWaterLevels::FromConfig(Config);
-	const auto SolidWithoutTunnel = [&](const FVector& P)
-	{
-		return FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, Config.VoxelSize, Config.GetNoiseParams(), nullptr, Config.CaveConfiguration.Get(), Sea,
-			Config.bEnableBiomes).IsSolid();
-	};
-
-	// 50 points on the axis from the second step to the arrival, evenly by length
-	TArray<double> Lengths;
-	double Total = 0.0;
-	for (int32 Index = 2; Index + 1 < Site.Points.Num(); ++Index)
-	{
-		Total += FVector::Distance(Site.Points[Index], Site.Points[Index + 1]);
-		Lengths.Add(Total);
-	}
-	int32 AxisSolid = 0, AxisWrong = 0, Beside = 0, BesideWrong = 0;
-	for (int32 Sample = 0; Sample < 50; ++Sample)
-	{
-		const double At = Total * Sample / 49.0;
-		int32 Segment = 0;
-		while (Segment + 1 < Lengths.Num() && Lengths[Segment] < At)
+		const UVoxelWorldConfiguration& Config = S.Config();
+		const TArray<FVoxelCaveEntranceSite> Sites = WindowSites(SeaContext(Config), 8);
+		if (!TestTrue(TEXT("not vacuous: a tunnel of 8 points"), Sites.Num() > 0))
 		{
-			++Segment;
+			continue;
 		}
-		const FVector A = Site.Points[2 + Segment];
-		const FVector B = Site.Points[3 + Segment];
-		const double SegmentLength = FVector::Distance(A, B);
-		const double Start = Lengths[Segment] - SegmentLength;
-		const FVector P = FMath::Lerp(A, B, SegmentLength > 0.0 ? FMath::Clamp((At - Start) / SegmentLength, 0.0, 1.0) : 0.0);
-		AxisSolid += SolidWithoutTunnel(P) ? 1 : 0;
-		if (Manager.IsUnderGeneratedGround(P) && ++AxisWrong <= 10)
+		const FVoxelCaveEntranceSite& Site = Sites[0];
+		for (const FIntVector& Chunk : ChunksAlong(S, Site))
 		{
-			AddError(FString::Printf(TEXT("the axis point %s is under the generated ground"), *P.ToString()));
-		}
-		// Beside the axis, horizontally across the segment, R + 3V out
-		const FVector Along = (B - A).GetSafeNormal2D();
-		const FVector Across(-Along.Y, Along.X, 0.0);
-		for (const double Side : { -1.0, 1.0 })
-		{
-			const FVector Q = P + Across * Side * (R + 3.0 * V);
-			if (!SolidWithoutTunnel(Q))
+			if (!Manager.HasChunkVoxelData(Chunk))
 			{
-				continue;
-			}
-			++Beside;
-			if (!Manager.IsUnderGeneratedGround(Q) && ++BesideWrong <= 10)
-			{
-				AddError(FString::Printf(TEXT("the point %s beside the axis, in rock, is not under the generated ground"), *Q.ToString()));
+				S.ViewChunk(Chunk);
+				S.World.Settle(60.0);
 			}
 		}
+
+		const double V = Config.VoxelSize;
+		const double R = 0.5 * Config.CaveConfiguration->Entrances.Sanitized(V).Width;
+		const IVoxelWorldMode& Mode = *Manager.GetWorldMode();
+		const FVoxelWaterLevels Sea = FVoxelWaterLevels::FromConfig(Config);
+		const auto SolidAt = [&](const FVector& P)
+		{
+			return FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, Config.VoxelSize, Config.GetNoiseParams(), nullptr, Config.CaveConfiguration.Get(), Sea,
+				Config.bEnableBiomes).IsSolid();
+		};
+		// The ground without the tunnel where IsUnderGeneratedGround reads it: the point itself, or on a block world the
+		// block holding it
+		int32 BlockDiffers = 0;
+		const auto SolidWithoutTunnel = [&](const FVector& P)
+		{
+			if (!FVoxelBlockSurface::UsesBlockSurface(Config))
+			{
+				return SolidAt(P);
+			}
+			const FVector& Origin = Config.WorldOrigin;
+			const bool bBlock = SolidAt(FVector(FVoxelBlockSurface::ColumnCorner(P.X, Origin.X, Config.VoxelSize),
+				FVoxelBlockSurface::ColumnCorner(P.Y, Origin.Y, Config.VoxelSize), FVoxelBlockSurface::ColumnCorner(P.Z, Origin.Z, Config.VoxelSize)));
+			BlockDiffers += bBlock != SolidAt(P) ? 1 : 0;
+			return bBlock;
+		};
+
+		// 50 points on the axis from the second step to the arrival, evenly by length
+		TArray<double> Lengths;
+		double Total = 0.0;
+		for (int32 Index = 2; Index + 1 < Site.Points.Num(); ++Index)
+		{
+			Total += FVector::Distance(Site.Points[Index], Site.Points[Index + 1]);
+			Lengths.Add(Total);
+		}
+		int32 AxisSolid = 0, AxisWrong = 0, Beside = 0, BesideWrong = 0;
+		for (int32 Sample = 0; Sample < 50; ++Sample)
+		{
+			const double At = Total * Sample / 49.0;
+			int32 Segment = 0;
+			while (Segment + 1 < Lengths.Num() && Lengths[Segment] < At)
+			{
+				++Segment;
+			}
+			const FVector A = Site.Points[2 + Segment];
+			const FVector B = Site.Points[3 + Segment];
+			const double SegmentLength = FVector::Distance(A, B);
+			const double Start = Lengths[Segment] - SegmentLength;
+			const FVector P = FMath::Lerp(A, B, SegmentLength > 0.0 ? FMath::Clamp((At - Start) / SegmentLength, 0.0, 1.0) : 0.0);
+			AxisSolid += SolidWithoutTunnel(P) ? 1 : 0;
+			if (Manager.IsUnderGeneratedGround(P) && ++AxisWrong <= 10)
+			{
+				AddError(FString::Printf(TEXT("the axis point %s is under the generated ground"), *P.ToString()));
+			}
+			// Beside the axis, horizontally across the segment, R + 3V out
+			const FVector Along = (B - A).GetSafeNormal2D();
+			const FVector Across(-Along.Y, Along.X, 0.0);
+			for (const double Side : { -1.0, 1.0 })
+			{
+				const FVector Q = P + Across * Side * (R + 3.0 * V);
+				if (!SolidWithoutTunnel(Q))
+				{
+					continue;
+				}
+				++Beside;
+				if (!Manager.IsUnderGeneratedGround(Q) && ++BesideWrong <= 10)
+				{
+					AddError(FString::Printf(TEXT("the point %s beside the axis, in rock, is not under the generated ground"), *Q.ToString()));
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("Readers: cell (%d, %d), %d points; 50 axis points, %d solid without the tunnel, %d under the ground; %d points beside in rock, %d not under the ground"),
+			Site.Cell.X, Site.Cell.Y, Site.Points.Num(), AxisSolid, AxisWrong, Beside, BesideWrong));
+		AddInfo(FString::Printf(TEXT("Readers: %d of the axis and beside points where the block holding the point and the point itself differ without the tunnel"),
+			BlockDiffers));
+		TestTrue(TEXT("not vacuous: axis points solid without the tunnel"), AxisSolid > 0);
+		TestTrue(TEXT("not vacuous: 20 points beside in rock"), Beside >= 20);
+		TestEqual(TEXT("axis points under the generated ground"), AxisWrong, 0);
+		TestEqual(TEXT("points beside in rock not under the generated ground"), BesideWrong, 0);
 	}
-	AddInfo(FString::Printf(TEXT("Readers: cell (%d, %d), %d points; 50 axis points, %d solid without the tunnel, %d under the ground; %d points beside in rock, %d not under the ground"),
-		Site.Cell.X, Site.Cell.Y, Site.Points.Num(), AxisSolid, AxisWrong, Beside, BesideWrong));
-	TestTrue(TEXT("not vacuous: axis points solid without the tunnel"), AxisSolid > 0);
-	TestTrue(TEXT("not vacuous: 20 points beside in rock"), Beside >= 20);
-	TestEqual(TEXT("axis points under the generated ground"), AxisWrong, 0);
-	TestEqual(TEXT("points beside in rock not under the generated ground"), BesideWrong, 0);
 	return true;
 }
 

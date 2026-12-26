@@ -12,6 +12,7 @@
 #include "Async/ParallelFor.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/Crc.h"
+#include "Misc/ScopeExit.h"
 #include <cmath>
 #include "IVoxelWorldMode.h"
 #include "VoxelBiomeConfiguration.h"
@@ -29,7 +30,8 @@
 // - Generation.CaveEntrances.Carve: with the store on the request the CPU generator's chunks along 20 tunnels are air
 //   well inside the tube, the chunk without the store in all four bytes well outside it, and open at the mouth.
 // - Generation.CaveEntrances.Dry: under a sea level the test chooses (the most tunnels partly under it) the tube's voxels
-//   carry no water after the fill, and the chunks without the store hold the water they held.
+//   carry no water after the fill, and the chunks without the store hold the water they held; on the smooth world and on
+//   its block world twin, where the tube is the one the headroom raises (D435).
 // - Generation.CaveEntrances.WallMaterial: with the cave wall override every solid voxel within 1.5 voxels of the tube
 //   takes the wall material, at the mouth too, except an ore voxel, which keeps its ore; a solid voxel past the band keeps
 //   its own; without it no material moves.
@@ -38,13 +40,18 @@
 // - Generation.Caves.WallOres: the noise caves' twin, a pin of the order (the ores run after the caves' wall override).
 // - Generation.CaveEntrances.Border: at 10 segments crossing a chunk's face each chunk's facing layer is carved by the
 //   tube's formula, and voxels well inside the tube are air on both sides.
-// - Generation.CaveEntrances.Reader: the single-voxel reader with the store is solid where the chunk is, near 10 tunnels.
+// - Generation.CaveEntrances.Reader: the single-voxel reader with the store is solid where the chunk is, near 10 tunnels,
+//   on the smooth world and on its block world twin, at voxels only the headroom opens too (D435).
+// - Generation.CaveEntrances.HeadroomRows: a smooth world's store has no headroom and its rows are the segments' own, bit
+//   for bit; a block world's (D435) are each segment's and its copies raised a voxel at a time, over chunks the tunnels
+//   cross and over a box above a tube's reach; the raise in voxels at voxel sizes of 50 to 1000 stays under ShallowCover.
 // - Generation.CaveEntrances.Off: a store whose cells in reach hold no site changes no byte of a chunk.
 // - Generation.CaveEntrances.Timing: a measure, no time asserted. "[EntranceTiming] <case> ..." lines: the CPU generator's
 //   milliseconds a chunk without and with the store on 64 chunks tunnels cross and on 64 surface chunks no tunnel reaches
 //   (five passes, the median pass), ComputeCell's milliseconds over 100 cells (and over the same cells without the pocket
 //   refusal and with it, alternated in pairs, the first discarded and eight kept: pockets=0|1, D247), and the single-voxel reader's
-//   microseconds a call without and with the store near tunnels and far from them. It asserts that the crossed chunks
+//   microseconds a call without and with the store near tunnels and far from them, and on the block world twin the crossed
+//   chunks without a store, with the tubes alone and with the headroom (crossed_blocks, D435). It asserts that the crossed chunks
 //   generated with the store differ from those without (the measure is not of a store that carves nothing).
 // - Generation.CaveEntrances.ChunkHash: on the timing fixture's 64 crossed chunks and 8 chunks no tunnel reaches, one
 //   "[EntranceHash] ..." line with the CRC32 over every chunk's voxel bytes generated with the store (a change to the
@@ -260,19 +267,36 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("a setting held to the same value gives the same term"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), Many);
 	Caves->Entrances.Candidates = FVoxelCaveEntranceSettings().Candidates;
 
-	// A planet and a block world ignore them: no term, one warning each
+	// A planet ignores them: no term, one warning
 	Config->WorldMode = EWorldMode::SphericalPlanet;
 	TestFalse(TEXT("a planet does not apply"), FVoxelCaveEntrances::AppliesToWorld(*Config));
 	TestTrue(TEXT("a planet has no term"), !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
 	TestEqual(TEXT("a planet has one warning"), CountWarnings(TEXT("a planet ignores them")), 1);
 	TestEqual(TEXT("... and no other entrance warning"), CountWarnings(TEXT("")), 1);
 
+	// A block world (cubic meshing) takes them as a smooth world does (D435): the smooth world's term for the same
+	// settings and its headroom in voxels after it, and no warning while the caves have an enabled layer
 	Config->WorldMode = EWorldMode::InfinitePlane;
 	Config->MeshingMode = EMeshingMode::Cubic;
-	TestFalse(TEXT("a block world does not apply"), FVoxelCaveEntrances::AppliesToWorld(*Config));
-	TestTrue(TEXT("a block world has no term"), !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
-	TestEqual(TEXT("a block world has one warning"), CountWarnings(TEXT("a block world")), 1);
-	TestEqual(TEXT("... and no other entrance warning"), CountWarnings(TEXT("")), 1);
+	TestTrue(TEXT("a block world applies"), FVoxelCaveEntrances::AppliesToWorld(*Config));
+	const float OwnVoxelSize = Config->VoxelSize;
+	Config->VoxelSize = 75.0f;
+	TestEqual(TEXT("a block world's term is the smooth world's and the headroom"), FVoxelCaveEntrances::GetFingerprintTerm(*Config),
+		FString(TEXT("CaveEntrances=3:")) + Digits + TEXT(":L2"));
+	TestTrue(TEXT("... and its fingerprint ends with it"), FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.EndsWith(TEXT(";CaveEntrances=3:") + Digits + TEXT(":L2")));
+	Config->VoxelSize = 50.0f;
+	TestTrue(TEXT("... of its own voxel size"), FVoxelCaveEntrances::GetFingerprintTerm(*Config).EndsWith(TEXT(":L3")));
+	Config->MeshingMode = EMeshingMode::DualContouring;
+	Config->VoxelSize = 75.0f;
+	TestEqual(TEXT("the smooth world at that voxel size has no headroom in its term"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
+	Config->MeshingMode = EMeshingMode::Cubic;
+	Config->VoxelSize = OwnVoxelSize;
+	TestEqual(TEXT("a block world has no entrance warning"), CountWarnings(TEXT("")), 0);
+	Caves->Entrances.bEnableEntrances = false;
+	TestTrue(TEXT("a block world with entrances off has no term"), FVoxelCaveEntrances::GetFingerprintTerm(*Config).IsEmpty()
+		&& !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
+	TestEqual(TEXT("... and no warning"), CountWarnings(TEXT("")), 0);
+	Caves->Entrances.bEnableEntrances = true;
 
 	// An island with smooth meshing applies
 	Config->WorldMode = EWorldMode::IslandBowl;
@@ -281,31 +305,37 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("... and has the term"), FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances=3:")));
 	Config->WorldMode = EWorldMode::InfinitePlane;
 
-	// No enabled layer, caves off in the world, caves off in the asset: no term, the second warning
-	for (int32 Case = 0; Case < 3; ++Case)
+	// No enabled layer, caves off in the world, caves off in the asset: no term, the second warning, on a smooth world and
+	// on a block world
+	for (const EMeshingMode Meshing : { EMeshingMode::DualContouring, EMeshingMode::Cubic })
 	{
-		TArray<FCaveLayerConfig> Layers = Caves->CaveLayers;
-		if (Case == 0)
+		Config->MeshingMode = Meshing;
+		const TCHAR* World = Meshing == EMeshingMode::Cubic ? TEXT("block world") : TEXT("smooth world");
+		for (int32 Case = 0; Case < 3; ++Case)
 		{
-			for (FCaveLayerConfig& Layer : Caves->CaveLayers)
+			TArray<FCaveLayerConfig> Layers = Caves->CaveLayers;
+			if (Case == 0)
 			{
-				Layer.bEnabled = false;
+				for (FCaveLayerConfig& Layer : Caves->CaveLayers)
+				{
+					Layer.bEnabled = false;
+				}
 			}
+			else if (Case == 1)
+			{
+				Config->bEnableCaves = false;
+			}
+			else
+			{
+				Caves->bEnableCaves = false;
+			}
+			TestFalse(FString::Printf(TEXT("%s case %d does not apply"), World, Case), FVoxelCaveEntrances::AppliesToWorld(*Config));
+			TestTrue(FString::Printf(TEXT("%s case %d has no term"), World, Case), !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
+			TestEqual(FString::Printf(TEXT("%s case %d has the warning"), World, Case), CountWarnings(TEXT("no tunnel can reach a cave")), 1);
+			Caves->CaveLayers = Layers;
+			Config->bEnableCaves = true;
+			Caves->bEnableCaves = true;
 		}
-		else if (Case == 1)
-		{
-			Config->bEnableCaves = false;
-		}
-		else
-		{
-			Caves->bEnableCaves = false;
-		}
-		TestFalse(FString::Printf(TEXT("case %d does not apply"), Case), FVoxelCaveEntrances::AppliesToWorld(*Config));
-		TestTrue(FString::Printf(TEXT("case %d has no term"), Case), !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
-		TestEqual(FString::Printf(TEXT("case %d has the warning"), Case), CountWarnings(TEXT("no tunnel can reach a cave")), 1);
-		Caves->CaveLayers = Layers;
-		Config->bEnableCaves = true;
-		Caves->bEnableCaves = true;
 	}
 	TestEqual(TEXT("the warning goes with the setting restored"), CountWarnings(TEXT("")), 0);
 	return true;
@@ -425,144 +455,153 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceDryTest,
 bool FVoxelCaveEntranceDryTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveEntranceCarveTestUtil;
-	FStoreWorld S(MakeEntranceWorld());
-	if (!S.Store.IsValid())
+	for (const EMeshingMode Meshing : BothMeshings)
 	{
-		AddError(TEXT("the entrance world makes no store"));
-		return false;
-	}
-	const double R = S.R();
-	const double V = S.V();
+		PushContext(MeshingName(Meshing));
+		ON_SCOPE_EXIT { PopContext(); };
+		FStoreWorld S(MakeMeshedEntranceWorld(Meshing));
+		if (!S.Store.IsValid())
+		{
+			AddError(TEXT("the entrance world makes no store"));
+			return false;
+		}
+		const double R = S.R();
+		const double V = S.V();
+		const int32 Raise = S.Store->GetHeadroomVoxels();
 
-	// The sea level that puts the most tunnels of the window (at the world's own sea) partly under it with their mouths
-	// over it by the margin: each site allows the levels from its arrival plus two radii to its mouth less 400. The level
-	// is chosen, not raised: it may lie under the world's own
-	const TArray<FCellRef> Natural = MainWindowCells(*this, S.Context);
-	TArray<TPair<double, int32>> Events;
-	for (const FCellRef& Cell : Natural)
-	{
-		if (Cell->bHasSite && Cell->Site.Arrival.Z + 2.0 * R < Cell->Site.Mouth.Z - 400.0)
+		// The sea level that puts the most tunnels of the window (at the world's own sea) partly under it with their mouths
+		// over it by the margin: each site allows the levels from its arrival plus two radii to its mouth less 400. The level
+		// is chosen, not raised: it may lie under the world's own
+		const TArray<FCellRef> Natural = MainWindowCells(*this, S.Context);
+		TArray<TPair<double, int32>> Events;
+		for (const FCellRef& Cell : Natural)
 		{
-			Events.Add({ Cell->Site.Arrival.Z + 2.0 * R, 1 });
-			Events.Add({ Cell->Site.Mouth.Z - 400.0, -1 });
-		}
-	}
-	Events.Sort([](const TPair<double, int32>& A, const TPair<double, int32>& B) { return A.Key < B.Key || (A.Key == B.Key && A.Value > B.Value); });
-	double Level = 0.0;
-	int32 Best = 0;
-	int32 Running = 0;
-	for (const TPair<double, int32>& Event : Events)
-	{
-		Running += Event.Value;
-		if (Running > Best)
-		{
-			Best = Running;
-			Level = Event.Key;
-		}
-	}
-
-	// The cells computed again under the chosen sea, the chunks made with it. The requests carry no water bodies
-	// (FillGenerationRequest attaches none), so the water fill uses the request's one level, this one
-	const FVoxelCaveEntranceContext Chosen = MakeEntranceContext(S.Config(), FVoxelConditioning(), FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(Level)));
-	const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(S.Config());
-	const TArray<FCellRef> Cells = ComputeWindow(Chosen, WindowMin, WindowCells, WindowCells);
-	StoreAll(*Store, Cells);
-	const float WaterLevel = static_cast<float>(Level);
-	std::atomic<int32> WithBodies{0};
-	std::atomic<int32> Requests{0};
-	const TFunction<void(FVoxelNoiseGenerationRequest&)> Sea = [WaterLevel, &WithBodies, &Requests](FVoxelNoiseGenerationRequest& Request)
-	{
-		Request.bEnableWaterLevel = true;
-		Request.WaterLevel = WaterLevel;
-		++Requests;
-		WithBodies += Request.WaterBodies.IsValid() ? 1 : 0;
-	};
-
-	const FGrid Grid(S.Config());
-	FFailures Failures(*this);
-	int32 SitesUnder = 0;
-	int32 ChunksUnder = 0;
-	int64 TubeUnder = 0;
-	int64 WaterWithout = 0;
-	int64 Compared = 0;
-	for (const FCellRef& Cell : Cells)
-	{
-		if (!Cell->bHasSite)
-		{
-			continue;
-		}
-		const FVoxelCaveEntranceSite& Site = Cell->Site;
-		Failures.Expect(Site.Mouth.Z >= Level + VoxelCaveEntranceRules::WaterMargin, FString::Printf(TEXT("cell (%d, %d): the mouth %.0f is not over the chosen sea %.0f"),
-			Site.Cell.X, Site.Cell.Y, Site.Mouth.Z, Level));
-		if (Site.Bounds.Min.Z + R >= Level)
-		{
-			continue;
-		}
-		// The chunks the tube reaches that lie at or under the water level
-		TSet<FIntVector> Set;
-		AddChunksAlong(Site, Grid, R + 2.0 * V, Set);
-		TArray<FIntVector> Coords;
-		for (const FIntVector& Coord : Set)
-		{
-			if (Grid.ChunkOrigin(Coord).Z <= Level)
+			if (Cell->bHasSite && Cell->Site.Arrival.Z + 2.0 * R < Cell->Site.Mouth.Z - 400.0)
 			{
-				Coords.Add(Coord);
+				Events.Add({ Cell->Site.Arrival.Z + 2.0 * R, 1 });
+				Events.Add({ Cell->Site.Mouth.Z - 400.0, -1 });
 			}
 		}
-		FChunks With;
-		FChunks Without;
-		GeneratePairs(S, Store, Chosen, Coords, With, Without, Sea);
-		const TArray<FVoxelCaveEntranceSite> All = AllSites(*Store);
-		int64 SiteUnder = 0;
-		for (const FIntVector& Coord : Coords)
+		Events.Sort([](const TPair<double, int32>& A, const TPair<double, int32>& B) { return A.Key < B.Key || (A.Key == B.Key && A.Value > B.Value); });
+		double Level = 0.0;
+		int32 Best = 0;
+		int32 Running = 0;
+		for (const TPair<double, int32>& Event : Events)
 		{
-			const TArray<FVoxelData>& A = With[Coord];
-			const TArray<FVoxelData>& B = Without[Coord];
-			const FSiteList Near = SitesNear(All, Grid.ChunkBox(Coord), 3.0 * V);
-			int64 ChunkUnder = 0;
-			for (int32 Z = 0; Z < Grid.ChunkSize; ++Z)
+			Running += Event.Value;
+			if (Running > Best)
 			{
-				for (int32 Y = 0; Y < Grid.ChunkSize; ++Y)
+				Best = Running;
+				Level = Event.Key;
+			}
+		}
+
+		// The cells computed again under the chosen sea, the chunks made with it. The requests carry no water bodies
+		// (FillGenerationRequest attaches none), so the water fill uses the request's one level, this one
+		const FVoxelCaveEntranceContext Chosen = MakeEntranceContext(S.Config(), FVoxelConditioning(), FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(Level)));
+		const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(S.Config());
+		const TArray<FCellRef> Cells = ComputeWindow(Chosen, WindowMin, WindowCells, WindowCells);
+		StoreAll(*Store, Cells);
+		const float WaterLevel = static_cast<float>(Level);
+		std::atomic<int32> WithBodies{0};
+		std::atomic<int32> Requests{0};
+		const TFunction<void(FVoxelNoiseGenerationRequest&)> Sea = [WaterLevel, &WithBodies, &Requests](FVoxelNoiseGenerationRequest& Request)
+		{
+			Request.bEnableWaterLevel = true;
+			Request.WaterLevel = WaterLevel;
+			++Requests;
+			WithBodies += Request.WaterBodies.IsValid() ? 1 : 0;
+		};
+
+		const FGrid Grid(S.Config());
+		FFailures Failures(*this);
+		int32 SitesUnder = 0;
+		int32 ChunksUnder = 0;
+		int64 TubeUnder = 0;
+		int64 RaisedUnder = 0;
+		int64 WaterWithout = 0;
+		int64 Compared = 0;
+		for (const FCellRef& Cell : Cells)
+		{
+			if (!Cell->bHasSite)
+			{
+				continue;
+			}
+			const FVoxelCaveEntranceSite& Site = Cell->Site;
+			Failures.Expect(Site.Mouth.Z >= Level + VoxelCaveEntranceRules::WaterMargin, FString::Printf(TEXT("cell (%d, %d): the mouth %.0f is not over the chosen sea %.0f"),
+				Site.Cell.X, Site.Cell.Y, Site.Mouth.Z, Level));
+			if (Site.Bounds.Min.Z + R >= Level)
+			{
+				continue;
+			}
+			// The chunks the tube reaches that lie at or under the water level
+			TSet<FIntVector> Set;
+			AddChunksAlong(Site, Grid, R + 2.0 * V, Set);
+			TArray<FIntVector> Coords;
+			for (const FIntVector& Coord : Set)
+			{
+				if (Grid.ChunkOrigin(Coord).Z <= Level)
 				{
-					for (int32 X = 0; X < Grid.ChunkSize; ++X)
+					Coords.Add(Coord);
+				}
+			}
+			FChunks With;
+			FChunks Without;
+			GeneratePairs(S, Store, Chosen, Coords, With, Without, Sea);
+			const TArray<FVoxelCaveEntranceSite> All = AllSites(*Store);
+			int64 SiteUnder = 0;
+			for (const FIntVector& Coord : Coords)
+			{
+				const TArray<FVoxelData>& A = With[Coord];
+				const TArray<FVoxelData>& B = Without[Coord];
+				const FSiteList Near = SitesNear(All, Grid.ChunkBox(Coord), (3.0 + Raise) * V);
+				int64 ChunkUnder = 0;
+				for (int32 Z = 0; Z < Grid.ChunkSize; ++Z)
+				{
+					for (int32 Y = 0; Y < Grid.ChunkSize; ++Y)
 					{
-						const FIntVector Local(X, Y, Z);
-						const int32 Index = Grid.Index(Local);
-						const FVector P = Grid.Position(Coord, Local);
-						const double D = AxisDistance(Near, P, 3.0 * V);
-						WaterWithout += B[Index].HasWaterFlag() ? 1 : 0;
-						if (D < R)
+						for (int32 X = 0; X < Grid.ChunkSize; ++X)
 						{
-							ChunkUnder += P.Z < Level ? 1 : 0;
-							if (A[Index].HasWaterFlag())
+							const FIntVector Local(X, Y, Z);
+							const int32 Index = Grid.Index(Local);
+							const FVector P = Grid.Position(Coord, Local);
+							const double D = RaisedAxisDistance(Near, P, 3.0 * V, Raise, V);
+							WaterWithout += B[Index].HasWaterFlag() ? 1 : 0;
+							if (D < R)
 							{
-								Failures.Add(FString::Printf(TEXT("cell (%d, %d): chunk %s voxel %s, %.1f from the axis, holds water"),
-									Site.Cell.X, Site.Cell.Y, *Coord.ToString(), *Local.ToString(), D));
+								ChunkUnder += P.Z < Level ? 1 : 0;
+								RaisedUnder += Raise > 0 && P.Z < Level && B[Index].IsSolid() && !A[Index].IsSolid() && AxisDistance(Near, P, 3.0 * V) > R + V ? 1 : 0;
+								if (A[Index].HasWaterFlag())
+								{
+									Failures.Add(FString::Printf(TEXT("cell (%d, %d): chunk %s voxel %s, %.1f from the axis, holds water"),
+										Site.Cell.X, Site.Cell.Y, *Coord.ToString(), *Local.ToString(), D));
+								}
 							}
-						}
-						else if (D > R + 2.0 * V)
-						{
-							++Compared;
-							if (A[Index].HasWaterFlag() != B[Index].HasWaterFlag())
+							else if (D > R + 2.0 * V)
 							{
-								Failures.Add(FString::Printf(TEXT("cell (%d, %d): chunk %s voxel %s, %.1f from the axis, has water %d with the store and %d without"),
-									Site.Cell.X, Site.Cell.Y, *Coord.ToString(), *Local.ToString(), D, A[Index].HasWaterFlag(), B[Index].HasWaterFlag()));
+								++Compared;
+								if (A[Index].HasWaterFlag() != B[Index].HasWaterFlag())
+								{
+									Failures.Add(FString::Printf(TEXT("cell (%d, %d): chunk %s voxel %s, %.1f from the axis, has water %d with the store and %d without"),
+										Site.Cell.X, Site.Cell.Y, *Coord.ToString(), *Local.ToString(), D, A[Index].HasWaterFlag(), B[Index].HasWaterFlag()));
+								}
 							}
 						}
 					}
 				}
+				ChunksUnder += ChunkUnder > 0 ? 1 : 0;
+				SiteUnder += ChunkUnder;
 			}
-			ChunksUnder += ChunkUnder > 0 ? 1 : 0;
-			SiteUnder += ChunkUnder;
+			SitesUnder += SiteUnder > 0 ? 1 : 0;
+			TubeUnder += SiteUnder;
 		}
-		SitesUnder += SiteUnder > 0 ? 1 : 0;
-		TubeUnder += SiteUnder;
+		AddInfo(FString::Printf(TEXT("Dry: the sea set to %.0f, the level the water fill used (the world's own at %.0f; %d sites of the window at the world's sea fit it); %d of %d requests carried water bodies; %d sites' tubes cross %d chunks under the level (%lld tube voxels under it, %lld of them opened by the headroom alone); %lld voxels compared away from the tubes, %lld with water without the store"),
+			Level, S.Config().WaterLevel, Best, WithBodies.load(), Requests.load(), SitesUnder, ChunksUnder, TubeUnder, RaisedUnder, Compared, WaterWithout));
+		TestEqual(TEXT("requests carrying water bodies (the fill would use their levels, not the one set)"), WithBodies.load(), 0);
+		TestTrue(TEXT("at least 3 sites' tunnels cross chunks under the water level"), SitesUnder >= 3);
+		TestEqual(TEXT("the headroom opens voxels under the water level on a block world alone"), RaisedUnder > 0, Meshing == EMeshingMode::Cubic);
+		TestEqual(TEXT("tube voxels holding water, or water moved away from the tubes"), Failures.Count, 0);
 	}
-	AddInfo(FString::Printf(TEXT("Dry: the sea set to %.0f, the level the water fill used (the world's own at %.0f; %d sites of the window at the world's sea fit it); %d of %d requests carried water bodies; %d sites' tubes cross %d chunks under the level (%lld tube voxels under it); %lld voxels compared away from the tubes, %lld with water without the store"),
-		Level, S.Config().WaterLevel, Best, WithBodies.load(), Requests.load(), SitesUnder, ChunksUnder, TubeUnder, Compared, WaterWithout));
-	TestEqual(TEXT("requests carrying water bodies (the fill would use their levels, not the one set)"), WithBodies.load(), 0);
-	TestTrue(TEXT("at least 3 sites' tunnels cross chunks under the water level"), SitesUnder >= 3);
-	TestEqual(TEXT("tube voxels holding water, or water moved away from the tubes"), Failures.Count, 0);
 	return true;
 }
 
@@ -1088,92 +1127,258 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceReaderTest,
 bool FVoxelCaveEntranceReaderTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveEntranceCarveTestUtil;
-	FStoreWorld S(MakeEntranceWorld());
-	if (!S.Store.IsValid())
+	for (const EMeshingMode Meshing : BothMeshings)
 	{
-		AddError(TEXT("the entrance world makes no store"));
+		PushContext(MeshingName(Meshing));
+		ON_SCOPE_EXIT { PopContext(); };
+		FStoreWorld S(MakeMeshedEntranceWorld(Meshing));
+		if (!S.Store.IsValid())
+		{
+			AddError(TEXT("the entrance world makes no store"));
+			return false;
+		}
+		const TArray<FCellRef> Cells = MainWindowCells(*this, S.Context);
+		StoreAll(*S.Store, Cells);
+		const FSiteList Tunnels = FirstSites(Cells, 10);
+		if (Tunnels.Num() < 10)
+		{
+			AddError(FString::Printf(TEXT("vacuous: %d tunnels in the window"), Tunnels.Num()));
+			return false;
+		}
+		const FGrid Grid(S.Config());
+		const double R = S.R();
+		const double V = S.V();
+		const int32 Raise = S.Store->GetHeadroomVoxels();
+
+		// 2,000 points within R + 3V of the tunnels' axes, seeded; each read at its nearest voxel
+		FRandomStream Random(9182);
+		TArray<FIntVector> Points;
+		TSet<FIntVector> Set;
+		for (int32 Index = 0; Index < 2000; ++Index)
+		{
+			const FVoxelCaveEntranceSite& Site = *Tunnels[Index % Tunnels.Num()];
+			const int32 Segment = Random.RandRange(0, Site.Points.Num() - 2);
+			const FVector OnAxis = FMath::Lerp(Site.Points[Segment], Site.Points[Segment + 1], static_cast<double>(Random.FRand()));
+			const FVector Point = OnAxis + Random.GetUnitVector() * (Random.FRand() * (R + 3.0 * V));
+			const FIntVector Global = Grid.Nearest(Point);
+			Points.Add(Global);
+			Set.Add(Grid.ChunkOfVoxel(Global));
+		}
+		FChunks With;
+		FChunks Without;
+		GeneratePairs(S, S.Store, S.Context, Set.Array(), With, Without);
+		const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
+		const IVoxelWorldMode& Mode = *S.Context.WorldMode;
+		const FVoxelWaterLevels Water = FVoxelWaterLevels::FromConfig(S.Config());
+
+		FFailures Failures(*this);
+		int32 Compared = 0;
+		int32 NearWall = 0;
+		int32 NearThreshold = 0;
+		int32 InTube = 0;
+		int32 RaisedOnly = 0;
+		int32 Today = 0;
+		for (const FIntVector& Global : Points)
+		{
+			const FIntVector Chunk = Grid.ChunkOfVoxel(Global);
+			const FIntVector Local = Global - Chunk * Grid.ChunkSize;
+			const FVector P = Grid.Position(Chunk, Local);
+			const FVoxelData& A = With[Chunk][Grid.Index(Local)];
+			const FVoxelData& B = Without[Chunk][Grid.Index(Local)];
+
+			// Without the store: the function as it was (the argument left out), solid where the chunk without the store is
+			const FVoxelData Plain = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, S.V(), S.Context.Noise, nullptr, S.Context.Caves, Water, S.Context.bEnableBiomes, 0);
+			const FVoxelData NoStore = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, S.V(), S.Context.Noise, nullptr, S.Context.Caves, Water, S.Context.bEnableBiomes, 0,
+				nullptr, 0.0f, nullptr);
+			Today += FMemory::Memcmp(&Plain, &NoStore, sizeof(FVoxelData)) == 0 ? 1 : 0;
+
+			const FSiteList Near = SitesNear(All, FBox(P, P), (3.0 + Raise) * V);
+			const double Distance = RaisedAxisDistance(Near, P, 3.0 * V, Raise, V) - R;
+			if (FMath::Abs(Distance) < 0.5 * V)
+			{
+				++NearWall;
+				continue;
+			}
+			// Away from the threshold's own rounding, as the other readers' tests compare
+			if (FMath::Abs(static_cast<int32>(A.Density) - static_cast<int32>(VOXEL_SURFACE_THRESHOLD)) <= 6
+				|| FMath::Abs(static_cast<int32>(B.Density) - static_cast<int32>(VOXEL_SURFACE_THRESHOLD)) <= 6)
+			{
+				++NearThreshold;
+				continue;
+			}
+			++Compared;
+			InTube += Distance < 0.0 ? 1 : 0;
+			// Open in the chunk by the headroom alone: rock without the tunnels, air with them, half a voxel or more off the tube
+			RaisedOnly += B.IsSolid() && !A.IsSolid() && AxisDistance(Near, P, 3.0 * V) - R > 0.5 * V ? 1 : 0;
+			const FVoxelData Read = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, S.V(), S.Context.Noise, nullptr, S.Context.Caves, Water, S.Context.bEnableBiomes, 0,
+				nullptr, 0.0f, S.Store.Get());
+			Failures.Expect(Read.IsSolid() == A.IsSolid(), FString::Printf(TEXT("voxel %s, %.1f from the tube: the reader with the store is solid %d, the chunk %d"),
+				*Global.ToString(), Distance, Read.IsSolid(), A.IsSolid()));
+			Failures.Expect(NoStore.IsSolid() == B.IsSolid(), FString::Printf(TEXT("voxel %s, %.1f from the tube: the reader without the store is solid %d, the chunk without it %d"),
+				*Global.ToString(), Distance, NoStore.IsSolid(), B.IsSolid()));
+		}
+		AddInfo(FString::Printf(TEXT("Reader: %d points near %d tunnels; %d compared (%d inside a tube, %d opened by the headroom alone), %d within half a voxel of a wall and %d at the threshold left out; %d of %d read without the store as the function's own default"),
+			Points.Num(), Tunnels.Num(), Compared, InTube, RaisedOnly, NearWall, NearThreshold, Today, Points.Num()));
+		TestTrue(TEXT("points inside the tubes were compared"), InTube > 0);
+		TestEqual(TEXT("the headroom opens points over the tubes on a block world alone"), RaisedOnly > 0, Meshing == EMeshingMode::Cubic);
+		TestEqual(TEXT("without the store the reader is the function as it was"), Today, Points.Num());
+		TestEqual(TEXT("points where the reader and the chunk differ"), Failures.Count, 0);
+	}
+	return true;
+}
+
+namespace VoxelCaveEntranceHeadroomRowsUtil
+{
+	using namespace VoxelCaveEntranceCarveTestUtil;
+
+	/**
+	 * The rows as the store's rule gives them, written apart from FVoxelChunkEntranceSegments: with no raise, what every
+	 * world's rows were before a block world had headroom.
+	 * @param Raise The voxels each segment is copied upward
+	 */
+	TArray<FVector4f> ExpectedRows(const FVoxelCaveEntrances& Store, const FVector& Origin, const FBox& Box, int32 Raise)
+	{
+		TArray<FVector4f> Rows;
+		TArray<FIntPoint> InReach;
+		Store.GetCellsInReach(Box, InReach);
+		const double V = Store.GetVoxelSize();
+		const double R = 0.5 * Store.GetSettings().Width;
+		for (const FIntPoint& Coord : InReach)
+		{
+			const TSharedPtr<const FVoxelCaveEntranceCell> Cell = Store.FindCell(Coord);
+			for (int32 Index = 0; Cell.IsValid() && Cell->bHasSite && Index + 1 < Cell->Site.Points.Num(); ++Index)
+			{
+				const FVector& A = Cell->Site.Points[Index];
+				const FVector& B = Cell->Site.Points[Index + 1];
+				FBox Segment = FBox(A.ComponentMin(B), A.ComponentMax(B)).ExpandBy(R + 2.0 * V);
+				Segment.Max.Z += Raise * V;
+				if (!Segment.Intersect(Box))
+				{
+					continue;
+				}
+				for (int32 Copy = 0; Copy <= Raise; ++Copy)
+				{
+					const FVector Up(0.0, 0.0, Copy * V);
+					Rows.Add(FVector4f(FVector3f(A + Up - Origin), static_cast<float>(R)));
+					Rows.Add(FVector4f(FVector3f(B + Up - Origin), 0.0f));
+				}
+			}
+		}
+		return Rows;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceHeadroomRowsTest,
+	"VoxelWorlds.Generation.CaveEntrances.HeadroomRows",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceHeadroomRowsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceHeadroomRowsUtil;
+
+	// The raise in voxels, and its bound: under the cover the rule tests a step's column with
+	const TPair<float, int32> Raises[] = { { 50.0f, 3 }, { 75.0f, 2 }, { 100.0f, 2 }, { 200.0f, 1 }, { 500.0f, 1 }, { 600.0f, 0 }, { 1000.0f, 0 },
+		{ 0.0f, 0 }, { -75.0f, 0 } };
+	for (const TPair<float, int32>& Raise : Raises)
+	{
+		const int32 Voxels = VoxelCaveEntranceRules::BlockHeadroomVoxels(Raise.Key);
+		TestEqual(FString::Printf(TEXT("the headroom at a voxel of %.0f"), Raise.Key), Voxels, Raise.Value);
+		TestTrue(FString::Printf(TEXT("... is at most ShallowCover at %.0f"), Raise.Key), Voxels * Raise.Key <= VoxelCaveEntranceRules::ShallowCover);
+	}
+
+	FStoreWorld Smooth(MakeMeshedEntranceWorld(EMeshingMode::DualContouring));
+	FStoreWorld Block(MakeMeshedEntranceWorld(EMeshingMode::Cubic));
+	if (!Smooth.Store.IsValid() || !Block.Store.IsValid())
+	{
+		AddError(TEXT("an entrance world makes no store"));
 		return false;
 	}
-	const TArray<FCellRef> Cells = MainWindowCells(*this, S.Context);
-	StoreAll(*S.Store, Cells);
-	const FSiteList Tunnels = FirstSites(Cells, 10);
-	if (Tunnels.Num() < 10)
+	const TSharedPtr<FVoxelCaveEntrances> Tube = FVoxelCaveEntrances::Create(Block.Config(), 0);
+	constexpr int32 K = 2;
+	TestEqual(TEXT("a smooth world's store has no headroom"), Smooth.Store->GetHeadroomVoxels(), 0);
+	TestEqual(TEXT("a block world's store has its voxel size's"), Block.Store->GetHeadroomVoxels(), K);
+	TestEqual(TEXT("a store made with no headroom has none"), Tube->GetHeadroomVoxels(), 0);
+	TestEqual(TEXT("a headroom under 0 is none"), FVoxelCaveEntrances::Create(Block.Config(), -3)->GetHeadroomVoxels(), 0);
+
+	// The same cells in the three stores
+	const TArray<FCellRef> Cells = MainWindowCells(*this, Smooth.Context);
+	for (const FVoxelCaveEntrances* Store : { Smooth.Store.Get(), Block.Store.Get(), Tube.Get() })
 	{
-		AddError(FString::Printf(TEXT("vacuous: %d tunnels in the window"), Tunnels.Num()));
+		StoreAll(*Store, Cells);
+	}
+	const FSiteList Sites = FirstSites(Cells, MinSites);
+	if (Sites.Num() < MinSites)
+	{
+		AddError(FString::Printf(TEXT("vacuous: %d sites in the window"), Sites.Num()));
 		return false;
 	}
-	const FGrid Grid(S.Config());
-	const double R = S.R();
-	const double V = S.V();
 
-	// 2,000 points within R + 3V of the tunnels' axes, seeded; each read at its nearest voxel
-	FRandomStream Random(9182);
-	TArray<FIntVector> Points;
-	TSet<FIntVector> Set;
-	for (int32 Index = 0; Index < 2000; ++Index)
+	// The chunks along the tunnels and over them: the smooth rows are the segments' own, the block rows those with the copies
+	const FGrid Grid(Smooth.Config());
+	const double V = Smooth.V();
+	const double R = Smooth.R();
+	TSet<FIntVector> Chunks;
+	for (const FVoxelCaveEntranceSite* Site : Sites)
 	{
-		const FVoxelCaveEntranceSite& Site = *Tunnels[Index % Tunnels.Num()];
-		const int32 Segment = Random.RandRange(0, Site.Points.Num() - 2);
-		const FVector OnAxis = FMath::Lerp(Site.Points[Segment], Site.Points[Segment + 1], static_cast<double>(Random.FRand()));
-		const FVector Point = OnAxis + Random.GetUnitVector() * (Random.FRand() * (R + 3.0 * V));
-		const FIntVector Global = Grid.Nearest(Point);
-		Points.Add(Global);
-		Set.Add(Grid.ChunkOfVoxel(Global));
+		AddChunksAlong(*Site, Grid, R + (2.0 + K) * V, Chunks);
 	}
-	FChunks With;
-	FChunks Without;
-	GeneratePairs(S, S.Store, S.Context, Set.Array(), With, Without);
-	const TArray<FVoxelCaveEntranceSite> All = AllSites(*S.Store);
-	const IVoxelWorldMode& Mode = *S.Context.WorldMode;
-	const FVoxelWaterLevels Water = FVoxelWaterLevels::FromConfig(S.Config());
-
-	FFailures Failures(*this);
-	int32 Compared = 0;
-	int32 NearWall = 0;
-	int32 NearThreshold = 0;
-	int32 InTube = 0;
-	int32 Today = 0;
-	for (const FIntVector& Global : Points)
+	int32 SmoothSegments = 0;
+	int32 BlockSegments = 0;
+	int32 SmoothDiffer = 0;
+	int32 TubeDiffer = 0;
+	int32 BlockDiffer = 0;
+	for (const FIntVector& Chunk : Chunks)
 	{
-		const FIntVector Chunk = Grid.ChunkOfVoxel(Global);
-		const FIntVector Local = Global - Chunk * Grid.ChunkSize;
-		const FVector P = Grid.Position(Chunk, Local);
-		const FVoxelData& A = With[Chunk][Grid.Index(Local)];
-		const FVoxelData& B = Without[Chunk][Grid.Index(Local)];
-
-		// Without the store: the function as it was (the argument left out), solid where the chunk without the store is
-		const FVoxelData Plain = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, S.V(), S.Context.Noise, nullptr, S.Context.Caves, Water, S.Context.bEnableBiomes, 0);
-		const FVoxelData NoStore = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, S.V(), S.Context.Noise, nullptr, S.Context.Caves, Water, S.Context.bEnableBiomes, 0,
-			nullptr, 0.0f, nullptr);
-		Today += FMemory::Memcmp(&Plain, &NoStore, sizeof(FVoxelData)) == 0 ? 1 : 0;
-
-		const double Distance = AxisDistance(SitesNear(All, FBox(P, P), 3.0 * V), P, 3.0 * V) - R;
-		if (FMath::Abs(Distance) < 0.5 * V)
-		{
-			++NearWall;
-			continue;
-		}
-		// Away from the threshold's own rounding, as the other readers' tests compare
-		if (FMath::Abs(static_cast<int32>(A.Density) - static_cast<int32>(VOXEL_SURFACE_THRESHOLD)) <= 6
-			|| FMath::Abs(static_cast<int32>(B.Density) - static_cast<int32>(VOXEL_SURFACE_THRESHOLD)) <= 6)
-		{
-			++NearThreshold;
-			continue;
-		}
-		++Compared;
-		InTube += Distance < 0.0 ? 1 : 0;
-		const FVoxelData Read = FVoxelSurfaceQuery::GenerateVoxelAt(Mode, P, S.V(), S.Context.Noise, nullptr, S.Context.Caves, Water, S.Context.bEnableBiomes, 0,
-			nullptr, 0.0f, S.Store.Get());
-		Failures.Expect(Read.IsSolid() == A.IsSolid(), FString::Printf(TEXT("voxel %s, %.1f from the tube: the reader with the store is solid %d, the chunk %d"),
-			*Global.ToString(), Distance, Read.IsSolid(), A.IsSolid()));
-		Failures.Expect(NoStore.IsSolid() == B.IsSolid(), FString::Printf(TEXT("voxel %s, %.1f from the tube: the reader without the store is solid %d, the chunk without it %d"),
-			*Global.ToString(), Distance, NoStore.IsSolid(), B.IsSolid()));
+		const FBox Box = Grid.ChunkBox(Chunk);
+		FVoxelChunkEntranceSegments Rows;
+		FVoxelChunkEntranceSegments::BuildForBox(*Smooth.Store, Box.Min, Box, Rows);
+		SmoothSegments += Rows.Num();
+		SmoothDiffer += Rows.Data == ExpectedRows(*Smooth.Store, Box.Min, Box, 0) ? 0 : 1;
+		FVoxelChunkEntranceSegments TubeRows;
+		FVoxelChunkEntranceSegments::BuildForBox(*Tube, Box.Min, Box, TubeRows);
+		TubeDiffer += TubeRows.Data == Rows.Data ? 0 : 1;
+		FVoxelChunkEntranceSegments BlockRows;
+		FVoxelChunkEntranceSegments::BuildForBox(*Block.Store, Box.Min, Box, BlockRows);
+		BlockSegments += BlockRows.Num();
+		BlockDiffer += BlockRows.Data == ExpectedRows(*Block.Store, Box.Min, Box, K) ? 0 : 1;
 	}
-	AddInfo(FString::Printf(TEXT("Reader: %d points near %d tunnels; %d compared (%d inside a tube), %d within half a voxel of a wall and %d at the threshold left out; %d of %d read without the store as the function's own default"),
-		Points.Num(), Tunnels.Num(), Compared, InTube, NearWall, NearThreshold, Today, Points.Num()));
-	TestTrue(TEXT("points inside the tubes were compared"), InTube > 0);
-	TestEqual(TEXT("without the store the reader is the function as it was"), Today, Points.Num());
-	TestEqual(TEXT("points where the reader and the chunk differ"), Failures.Count, 0);
+	TestTrue(TEXT("the chunks have rows"), SmoothSegments > 0);
+	TestEqual(TEXT("chunks whose smooth rows are not the segments' own, bit for bit"), SmoothDiffer, 0);
+	TestEqual(TEXT("chunks whose block rows with no headroom are not the smooth world's"), TubeDiffer, 0);
+	TestEqual(TEXT("chunks whose block rows are not the segments and their raised copies"), BlockDiffer, 0);
+
+	// A box about a whole tunnel keeps the same segments with the headroom and without it: k + 1 times the rows. A box a
+	// voxel past the tube's own reach (its top and two voxels) has rows with the headroom alone, and one past the raised
+	// reach has none
+	int32 CountDiffer = 0;
+	int32 OverMissing = 0;
+	int32 OverWithout = 0;
+	int32 Past = 0;
+	for (const FVoxelCaveEntranceSite* Site : Sites)
+	{
+		const FBox Whole = Site->Bounds.ExpandBy(FVector(0.0, 0.0, 10.0 * V));
+		FVoxelChunkEntranceSegments Rows;
+		FVoxelChunkEntranceSegments::BuildForBox(*Smooth.Store, Whole.Min, Whole, Rows);
+		FVoxelChunkEntranceSegments BlockRows;
+		FVoxelChunkEntranceSegments::BuildForBox(*Block.Store, Whole.Min, Whole, BlockRows);
+		CountDiffer += Rows.Num() > 0 && BlockRows.Num() == (K + 1) * Rows.Num() ? 0 : 1;
+
+		const FVector Top(Site->Bounds.GetCenter().X, Site->Bounds.GetCenter().Y, Site->Bounds.Max.Z);
+		const FVector Half(0.5 * Site->Bounds.GetSize().X, 0.5 * Site->Bounds.GetSize().Y, 0.1 * V);
+		const FBox Over = FBox::BuildAABB(Top + FVector(0.0, 0.0, 3.0 * V), Half);
+		const FBox PastRaised = FBox::BuildAABB(Top + FVector(0.0, 0.0, (3.0 + K) * V), Half);
+		FVoxelChunkEntranceSegments::BuildForBox(*Smooth.Store, Over.Min, Over, Rows);
+		OverWithout += Rows.Num();
+		FVoxelChunkEntranceSegments::BuildForBox(*Block.Store, Over.Min, Over, BlockRows);
+		OverMissing += BlockRows.Num() > 0 ? 0 : 1;
+		FVoxelChunkEntranceSegments::BuildForBox(*Block.Store, PastRaised.Min, PastRaised, BlockRows);
+		Past += BlockRows.Num();
+	}
+	AddInfo(FString::Printf(TEXT("HeadroomRows: %d sites, %d chunks; %d smooth segments, %d block segments"), Sites.Num(), Chunks.Num(), SmoothSegments, BlockSegments));
+	TestEqual(TEXT("tunnels whose block rows are not k + 1 times the smooth rows"), CountDiffer, 0);
+	TestEqual(TEXT("smooth rows a voxel past a tube's reach"), OverWithout, 0);
+	TestEqual(TEXT("tunnels with no block row there"), OverMissing, 0);
+	TestEqual(TEXT("block rows a voxel past the raised reach"), Past, 0);
 	return true;
 }
 
@@ -1460,6 +1665,61 @@ bool FVoxelCaveEntranceTimingTest::RunTest(const FString& Parameters)
 	int32 UnreachedDiffer = 0;
 	int32 UnreachedRows = 0;
 	TimeSet(TEXT("unreached"), Unreached, UnreachedDiffer, UnreachedRows);
+
+	// The block world twin's headroom (D435): the same crossed chunks with no store, with the tubes alone and with the
+	// headroom, the same cells in both stores, the three arms' order turned by chunk and pass; the median pass's
+	// milliseconds a chunk
+	{
+		FStoreWorld Blocks(MakeMeshedEntranceWorld(EMeshingMode::Cubic));
+		const TSharedPtr<FVoxelCaveEntrances> Stores[3] = { nullptr, FVoxelCaveEntrances::Create(Blocks.Config(), 0), Blocks.Store };
+		int32 Rows[3] = {};
+		TArray<double> PassMs[3];
+		bool bGenerated = true;
+		for (const FIntVector& Coord : Crossed)
+		{
+			for (int32 Arm = 0; Arm < 3; ++Arm)
+			{
+				FVoxelNoiseGenerationRequest Request = MakeWorldRequest(Blocks.Config(), Coord);
+				Request.CaveEntrances = Stores[Arm];
+				if (Stores[Arm].IsValid())
+				{
+					EnsureCells(Blocks.Context, *Stores[Arm], Grid.ChunkBox(Coord));
+				}
+				FVoxelChunkEntranceSegments Segments;
+				FVoxelChunkEntranceSegments::Build(Request, Segments);
+				Rows[Arm] += Segments.Num();
+				TArray<FVoxelData> Voxels;
+				bGenerated &= Blocks.Generator.GenerateChunkCPU(Request, Voxels);
+			}
+		}
+		for (int32 Pass = 0; Pass < Passes; ++Pass)
+		{
+			double Seconds[3] = {};
+			for (int32 Index = 0; Index < Crossed.Num(); ++Index)
+			{
+				for (int32 Turn = 0; Turn < 3; ++Turn)
+				{
+					const int32 Arm = (Index + Pass + Turn) % 3;
+					FVoxelNoiseGenerationRequest Request = MakeWorldRequest(Blocks.Config(), Crossed[Index]);
+					Request.CaveEntrances = Stores[Arm];
+					TArray<FVoxelData> Voxels;
+					const double Start = FPlatformTime::Seconds();
+					bGenerated &= Blocks.Generator.GenerateChunkCPU(Request, Voxels);
+					Seconds[Arm] += FPlatformTime::Seconds() - Start;
+				}
+			}
+			for (int32 Arm = 0; Arm < 3; ++Arm)
+			{
+				PassMs[Arm].Add(1000.0 * Seconds[Arm] / Crossed.Num());
+			}
+		}
+		TestTrue(TEXT("crossed_blocks: every chunk generated"), bGenerated);
+		TestTrue(TEXT("crossed_blocks: the headroom adds rows"), Rows[2] > Rows[1] && Rows[1] > 0);
+		const double Tube = Median(PassMs[1]);
+		const double Raised = Median(PassMs[2]);
+		AddInfo(FString::Printf(TEXT("[EntranceTiming] crossed_blocks chunks=%d headroom=%d rows_tube=%d rows_headroom=%d without_ms=%.3f tube_ms=%.3f headroom_ms=%.3f change=%+.2f%%"),
+			Crossed.Num(), Blocks.Store->GetHeadroomVoxels(), Rows[1], Rows[2], Median(PassMs[0]), Tube, Raised, Tube > 0.0 ? 100.0 * (Raised / Tube - 1.0) : 0.0));
+	}
 
 	// The single-voxel reader (GenerateVoxelAt, as IsUnderGeneratedGround and scatter call it) a call, in microseconds:
 	// ReaderPoints points within R + 3V of the tunnels' axes and as many far from every tunnel (no row in reach),

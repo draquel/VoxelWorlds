@@ -4,6 +4,7 @@
 #include "IVoxelWorldMode.h"
 #include "InfinitePlaneWorldMode.h"
 #include "Misc/Crc.h"
+#include "VoxelBlockSurface.h"
 #include "VoxelCaveConfiguration.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelGeneration.h"
@@ -845,13 +846,93 @@ namespace VoxelCaveEntrancesPrivate
 			return EVoxelCaveEntranceReject::TooLong;
 		}
 	};
+
+	/** The voxels a world's tunnels are opened over their tubes (D435): a block world's headroom, none on a smooth world */
+	int32 WorldHeadroomVoxels(const UVoxelWorldConfiguration& Config)
+	{
+		return FVoxelBlockSurface::UsesBlockSurface(Config) ? VoxelCaveEntranceRules::BlockHeadroomVoxels(Config.VoxelSize) : 0;
+	}
+}
+
+FVoxelCaveEntranceClearSegment FVoxelCaveEntranceClearSegment::FromSite(const FVoxelCaveEntranceSite& Site)
+{
+	FVoxelCaveEntranceClearSegment Segment;
+	Segment.A = FVector2D(Site.Mouth.X, Site.Mouth.Y);
+	Segment.B = Segment.A;
+	// Along the XY of the tube's first step: the opening lies on the tunnel's side of the mouth (D249). One point, or a
+	// first step with no XY to speak of (a vertical one), leaves the disc about the mouth.
+	if (Site.Points.Num() >= 2)
+	{
+		const FVector Step = Site.Points[1] - Site.Points[0];
+		const FVector2D Heading(Step.X, Step.Y);
+		if (Heading.SizeSquared() > UE_KINDA_SMALL_NUMBER)
+		{
+			Segment.B = Segment.A + Heading.GetSafeNormal() * static_cast<double>(VoxelCaveEntranceRules::ClearLength);
+		}
+	}
+	return Segment;
+}
+
+namespace VoxelCaveEntrancesPrivate
+{
+	/** Whether a segment crosses an XY box (an end inside it included): the slab test along the segment */
+	static bool SegmentMeetsBox(const FVector2D& A, const FVector2D& B, const FBox2D& Box)
+	{
+		double TMin = 0.0;
+		double TMax = 1.0;
+		const FVector2D D = B - A;
+		for (int32 Axis = 0; Axis < 2; ++Axis)
+		{
+			const double Start = Axis == 0 ? A.X : A.Y;
+			const double Delta = Axis == 0 ? D.X : D.Y;
+			const double Low = Axis == 0 ? Box.Min.X : Box.Min.Y;
+			const double High = Axis == 0 ? Box.Max.X : Box.Max.Y;
+			if (FMath::IsNearlyZero(Delta))
+			{
+				if (Start < Low || Start > High)
+				{
+					return false;
+				}
+				continue;
+			}
+			double T0 = (Low - Start) / Delta;
+			double T1 = (High - Start) / Delta;
+			if (T0 > T1)
+			{
+				Swap(T0, T1);
+			}
+			TMin = FMath::Max(TMin, T0);
+			TMax = FMath::Min(TMax, T1);
+			if (TMin > TMax)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+}
+
+double FVoxelCaveEntranceClearSegment::DistSquaredToBox(const FBox2D& Box) const
+{
+	if (VoxelCaveEntrancesPrivate::SegmentMeetsBox(A, B, Box))
+	{
+		return 0.0;
+	}
+	// The least of the ends' distances to the box and the box's corners' distances to the segment: both are convex, so the
+	// nearest pair has an end or a corner in it
+	double Best = FMath::Min(Box.ComputeSquaredDistanceToPoint(A), Box.ComputeSquaredDistanceToPoint(B));
+	const FVector2D Corners[4] = { Box.Min, FVector2D(Box.Max.X, Box.Min.Y), Box.Max, FVector2D(Box.Min.X, Box.Max.Y) };
+	for (const FVector2D& Corner : Corners)
+	{
+		Best = FMath::Min(Best, DistSquaredTo(Corner));
+	}
+	return Best;
 }
 
 bool FVoxelCaveEntrances::AppliesToWorld(const UVoxelWorldConfiguration& Config)
 {
 	// The same test as CollectSettingsWarnings makes from the configuration's own fields (VoxelCore cannot call this)
 	return (Config.WorldMode == EWorldMode::InfinitePlane || Config.WorldMode == EWorldMode::IslandBowl)
-		&& Config.MeshingMode != EMeshingMode::Cubic
 		&& Config.bEnableCaves
 		&& Config.CaveConfiguration != nullptr
 		&& Config.CaveConfiguration->bEnableCaves
@@ -869,7 +950,13 @@ FString FVoxelCaveEntrances::GetFingerprintTerm(const UVoxelWorldConfiguration& 
 	{
 		return FString();
 	}
-	return FString::Printf(TEXT("CaveEntrances=%d:%08X"), Version, FCrc::StrCrc32(*Described));
+	FString Term = FString::Printf(TEXT("CaveEntrances=%d:%08X"), Version, FCrc::StrCrc32(*Described));
+	// A block world's headroom shapes its voxels and no setting gives it: a save made with another raise is refused (D435)
+	if (const int32 Headroom = VoxelCaveEntrancesPrivate::WorldHeadroomVoxels(Config); Headroom > 0)
+	{
+		Term += FString::Printf(TEXT(":L%d"), Headroom);
+	}
+	return Term;
 }
 
 FIntPoint FVoxelCaveEntrances::CellAt(const FVoxelCaveEntranceSettings& Settings, double X, double Y)
@@ -1755,9 +1842,10 @@ FVoxelCaveEntranceFloorWidth FVoxelCaveEntrances::ProbeFloorWidth(const FVoxelCa
 	return Out;
 }
 
-FVoxelCaveEntrances::FVoxelCaveEntrances(const FVoxelCaveEntranceSettings& InSettings, float InVoxelSize)
+FVoxelCaveEntrances::FVoxelCaveEntrances(const FVoxelCaveEntranceSettings& InSettings, float InVoxelSize, int32 InHeadroomVoxels)
 	: Settings(InSettings)
 	, VoxelSize(InVoxelSize)
+	, HeadroomVoxels(FMath::Max(InHeadroomVoxels, 0))
 {
 }
 
@@ -1768,11 +1856,16 @@ float FVoxelCaveEntrances::GetFloorFadeAt(const IVoxelWorldMode* WorldMode, floa
 
 TSharedPtr<FVoxelCaveEntrances> FVoxelCaveEntrances::Create(const UVoxelWorldConfiguration& Config)
 {
+	return Create(Config, VoxelCaveEntrancesPrivate::WorldHeadroomVoxels(Config));
+}
+
+TSharedPtr<FVoxelCaveEntrances> FVoxelCaveEntrances::Create(const UVoxelWorldConfiguration& Config, int32 HeadroomVoxels)
+{
 	if (!AppliesToWorld(Config) || !Config.CaveConfiguration->Entrances.bEnableEntrances)
 	{
 		return nullptr;
 	}
-	return MakeShareable(new FVoxelCaveEntrances(Config.CaveConfiguration->Entrances.Sanitized(Config.VoxelSize), Config.VoxelSize));
+	return MakeShareable(new FVoxelCaveEntrances(Config.CaveConfiguration->Entrances.Sanitized(Config.VoxelSize), Config.VoxelSize, HeadroomVoxels));
 }
 
 void FVoxelCaveEntrances::GetCellsInReach(const FBox& Box, TArray<FIntPoint>& Out) const
@@ -1861,6 +1954,36 @@ void FVoxelCaveEntrances::ListSites(const FBox2D& Bounds, TArray<FVoxelCaveEntra
 	}
 }
 
+void FVoxelCaveEntrances::GatherClearSegments(const FBox2D& Region, TArray<FVoxelCaveEntranceClearSegment>& Out) const
+{
+	Out.Reset();
+	const double Radius = Settings.ClearRadius;
+	if (Radius <= 0.0 || !Region.bIsValid)
+	{
+		return;
+	}
+	// A mouth lies in its own cell (CellAt) and a segment's far end at most ClearLength from it
+	const FBox2D Reach = Region.ExpandBy(Radius + VoxelCaveEntranceRules::ClearLength);
+	const FIntPoint Low = CellAt(Settings, Reach.Min.X, Reach.Min.Y);
+	const FIntPoint High = CellAt(Settings, Reach.Max.X, Reach.Max.Y);
+	for (int32 Y = Low.Y; Y <= High.Y; ++Y)
+	{
+		for (int32 X = Low.X; X <= High.X; ++X)
+		{
+			const TSharedPtr<const FVoxelCaveEntranceCell> Cell = FindCell(FIntPoint(X, Y));
+			if (!Cell.IsValid() || !Cell->bHasSite)
+			{
+				continue;
+			}
+			const FVoxelCaveEntranceClearSegment Segment = FVoxelCaveEntranceClearSegment::FromSite(Cell->Site);
+			if (Segment.DistSquaredToBox(Region) <= Radius * Radius)
+			{
+				Out.Add(Segment);
+			}
+		}
+	}
+}
+
 int32 FVoxelCaveEntrances::NumCells() const
 {
 	FReadScopeLock ReadLock(Lock);
@@ -1944,6 +2067,12 @@ void FVoxelChunkEntranceSegments::BuildForBox(const FVoxelCaveEntrances& Entranc
 	Entrances.GetCellsInReach(Box, InReach);
 	const double Radius = 0.5 * Entrances.GetSettings().Width;
 	const double Keep = Radius + 2.0 * Entrances.GetVoxelSize();
+	// A block world's headroom (D435): blocks round the tube's top down to whole steps, so each segment is added again raised
+	// a voxel at a time and a standing player passes along the centre line. The copies stay over the tube's floor, and the
+	// rule and its checks read the tube without them. The keep tests grow the site's and the segment's box upward by the
+	// headroom, not the queried box: a raised copy belongs to every box the raised segment reaches, those over the tunnel
+	const int32 HeadroomVoxels = Entrances.GetHeadroomVoxels();
+	const double Headroom = static_cast<double>(HeadroomVoxels) * Entrances.GetVoxelSize();
 	for (const FIntPoint& CellCoord : InReach)
 	{
 		const TSharedPtr<const FVoxelCaveEntranceCell> Cell = Entrances.FindCell(CellCoord);
@@ -1960,9 +2089,12 @@ void FVoxelChunkEntranceSegments::BuildForBox(const FVoxelCaveEntrances& Entranc
 		{
 			continue;
 		}
-		// The site's bounds hold its points grown by the radius: a tunnel whose bounds miss the box by two voxels has no row
+		// The site's bounds hold its points grown by the radius: a tunnel whose bounds, with the headroom
+		// over them, miss the box by two voxels has no row
 		const FVoxelCaveEntranceSite& Site = Cell->Site;
-		if (!Site.Bounds.ExpandBy(Keep - Radius).Intersect(Box))
+		FBox Reach = Site.Bounds.ExpandBy(Keep - Radius);
+		Reach.Max.Z += Headroom;
+		if (!Reach.Intersect(Box))
 		{
 			continue;
 		}
@@ -1971,13 +2103,21 @@ void FVoxelChunkEntranceSegments::BuildForBox(const FVoxelCaveEntrances& Entranc
 		{
 			const FVector& A = Site.Points[Index];
 			const FVector& B = Site.Points[Index + 1];
-			const FBox Segment = FBox(A.ComponentMin(B), A.ComponentMax(B)).ExpandBy(Keep);
+			FBox Segment = FBox(A.ComponentMin(B), A.ComponentMax(B)).ExpandBy(Keep);
+			Segment.Max.Z += Headroom;
 			if (!Segment.Intersect(Box))
 			{
 				continue;
 			}
 			Out.Data.Add(FVector4f(FVector3f(A - Origin), RowRadius));
 			Out.Data.Add(FVector4f(FVector3f(B - Origin), 0.0f));
+			for (int32 Raise = 1; Raise <= HeadroomVoxels; ++Raise)
+			{
+				// Raised in double precision, as the segment itself is placed, then cast
+				const FVector Up(0.0, 0.0, static_cast<double>(Raise) * Entrances.GetVoxelSize());
+				Out.Data.Add(FVector4f(FVector3f(A + Up - Origin), RowRadius));
+				Out.Data.Add(FVector4f(FVector3f(B + Up - Origin), 0.0f));
+			}
 		}
 	}
 }

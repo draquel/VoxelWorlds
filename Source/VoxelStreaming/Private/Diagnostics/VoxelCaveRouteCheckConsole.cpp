@@ -234,7 +234,7 @@ namespace VoxelCaveRouteCheckConsole
 		const bool bWalk = Root->HasField(TEXT("cliff"));
 		if (bWalk ? (Config.WorldMode != EWorldMode::InfinitePlane && Config.WorldMode != EWorldMode::IslandBowl) : !FVoxelCaveEntrances::AppliesToWorld(Config))
 		{
-			Refuse(bWalk ? FString(TEXT("a walk file needs a plane or an island")) : FString(TEXT("a route file needs a plane or an island meshed smooth with caves on")));
+			Refuse(bWalk ? FString(TEXT("a walk file needs a plane or an island")) : FString(TEXT("a route file needs a plane or an island with caves on")));
 			return;
 		}
 
@@ -575,7 +575,8 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCheckCmd(
 	TEXT("was searched with (a difference is logged); hold= given takes support, stand, gap and margin to that hold's ")
 	TEXT("(hold=1 the hold rule set's 1.25, 0.5, 0.5 and 0.34; hold=0 the route's defaults 1.5, the support, 1.5 and no edge rule), and each key given ")
 	TEXT("takes its own value, as voxel.World.Caves.Route takes them (stand over support refused, no edge rule at fall=0). The world is read as the ")
-	TEXT("command that wrote the file read it: a route file by the route's open rule with the file's dry (every closed cell a floor), a walk file by ")
+	TEXT("command that wrote the file read it: a route file by the route's open rule with the file's dry (every closed cell a floor; on a block world that rule ")
+	TEXT("reads the smooth density there, not the blocks), a walk file by ")
 	TEXT("the terrain's field with no caves and no entrances, a cell under a water surface neither open nor a floor. Each path cell's position (x, y, z) ")
 	TEXT("is turned back into its cell: a route file's on the lattice of its grid from the world's origin, a walk file's from its foot's top read again ")
 	TEXT("(half a cell over it); a position off a cell's centre, a file whose path does not hold its cells count, a foot off the relief's top or ")

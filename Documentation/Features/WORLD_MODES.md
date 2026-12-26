@@ -1,7 +1,8 @@
 # World Modes
 
 > State as of 2026-11-02 (code review CR5), with the underground depth of the terrain variety plan's T5c (2026-12-16)
-> and T7a (2026-12-25, block worlds) and the sections dated where they are described. Terms: `Documentation/GLOSSARY.md`.
+> and T7a (2026-12-25, block worlds; the cave entrances there 2026-12-26) and the sections dated where they are
+> described. Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
 **Dependencies**: VoxelCore
@@ -658,12 +659,15 @@ above the density isosurface that smooth meshing draws. The game systems use the
 | Pads | Generation unchanged (a pad zone's target is still the pad height); the pad's walking surface is `SnapToBlockTop(PadAltitude)` (`FPOIPlacement::GetPadSurfaceAltitude`): the claim, the structures and a dungeon's mouth stand there | `VoxelWorldPOI` |
 | Steps | Players and NPCs step one block (`UVCMovementComponent::MaxStepHeight` = V + 5, `bStepUpOneBlock`); two blocks are a wall; the camera eases a block step | `VoxelCharacterPlugin` |
 | Navigation | One cell per block column on the voxel grid, a step of at most one block (no √2 on diagonals, no corner cut past a pillar), the node budget scaled by the cell area (`FVoxelSurfaceNavParams::bBlockSteps`) | `SURFACE_NAVIGATION.md` |
-| Voxel trees | Recomputed from the injector's seeded positions (`FVoxelTreeInjector::FindTreesWithTrunkAt`, `CollectTreeVoxels`; `UVoxelChunkManager::FindVoxelTreeAt`, `GetVoxelTreeBlocks`, `FellVoxelTree`); chopped like a scatter tree, felled to a stump at the third hit | VoxelWorlds, `VoxelCharacterPlugin` |
+| Voxel trees | Recomputed from the injector's seeded positions (`FVoxelTreeInjector::FindTreesWithTrunkAt`, `CollectTreeVoxels`; `UVoxelChunkManager::FindVoxelTreeAt`, `GetVoxelTreeBlocks`, `FellVoxelTree`); chopped like a scatter tree, felled to a stump at the third hit; none is planted at a cave mouth (`SCATTER_SYSTEM.md`, "Voxel Tree Injection") | VoxelWorlds, `VoxelCharacterPlugin` |
 | Breaking blocks | Timed by the material's `Hardness` and the tool's mining speed, with an outline, a placement ghost and cracks (`UVCBlockInteractionComponent`) | `VoxelCharacterPlugin` |
 | The far field | Its patches sample the block tops (`FVoxelFarFieldSurface::SampleAltitude` at a heightmap sample: the column's corner height through `BlockTopForHeight`), so past the window the terrain continues at the blocks' level, a voxel under them, with no step at the window's edge | `VoxelFarField` |
 
 A block world takes an underground depth as a smooth one does ("The underground depth"): the lowered bound, the caves'
-fade over the floor and the refused edits.
+fade over the floor and the refused edits. It generates the cave entrances its cave configuration turns on, by the
+smooth world's rule (the same sites in the headless fixture; 456 of the smooth twin's 457 in 8 km of a candidate world,
+the one difference not traced), each tunnel's ceiling raised for a standing player by the whole voxels that cover 150 uu
+(none where a voxel is over 500 uu; `CAVE_SYSTEM.md`, "On a block world").
 
 Cubic forces LOD off (`IsLODEnabled()`, D7) and meshes interiors plus face seams only.
 
