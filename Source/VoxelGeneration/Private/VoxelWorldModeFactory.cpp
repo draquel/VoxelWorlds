@@ -161,7 +161,9 @@ TArray<FString> FVoxelWorldModeFactory::CollectCaveBoundWarnings(const UVoxelWor
 	for (const int32 LayerIndex : Generated)
 	{
 		const FCaveLayerConfig& Layer = Caves->CaveLayers[LayerIndex];
-		if (Layer.MaxDepth > 0.0f && ReferenceZ - static_cast<double>(Layer.MaxDepth) * Config.VoxelSize < BoundZ)
+		// The layer's fade carves on under its greatest depth, down to their sum (CalculateCaveDensity's depth test)
+		const double ReachVoxels = static_cast<double>(Layer.MaxDepth) + Layer.DepthFadeWidth;
+		if (Layer.MaxDepth > 0.0f && ReferenceZ - ReachVoxels * Config.VoxelSize < BoundZ)
 		{
 			Warnings.Add(FString::Printf(
 				TEXT("cave layer %d of %s reaches %s voxels under the ground and the world has no underground depth: under ground at Z %.0f it carves below the world's bound (Z %.0f), where a cave can open onto the space under it"),

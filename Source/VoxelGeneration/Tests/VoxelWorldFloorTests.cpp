@@ -23,9 +23,10 @@
 //   has a depth warning. A planet with a depth of 200 has the bounds of the same planet at 0, a depth of 0 from the
 //   factory and one settings warning.
 // - WorldModes.Floor.CaveBoundWarnings: CollectCaveBoundWarnings on a smooth plane, a block plane and an island with one
-//   cave layer of a greatest depth computed from the world's bounds: a layer one voxel past the bound warns once; one
-//   that stays at or above it, one with no greatest depth, a world with a depth, caves off and a planet do not. The
-//   reference is the water's level where the world has water, else SeaLevel + BaseHeight (G575).
+//   cave layer of a greatest depth computed from the world's bounds and the layer's fade: a layer whose greatest depth
+//   plus its fade is one voxel past the bound warns once, its greatest depth alone being above it; one that ends on the
+//   bound or above it, one with no greatest depth, a world with a depth, caves off and a planet do not. The reference is
+//   the water's level where the world has water, else SeaLevel + BaseHeight (G575).
 // ---------------------------------------------------------------------------
 
 namespace VoxelWorldFloorTests
@@ -74,8 +75,11 @@ namespace VoxelWorldFloorTests
 		return Count;
 	}
 
+	/** The fade width the tests' cave layers set, in voxels */
+	constexpr int32 LayerFade = 4;
+
 	/**
-	 * Give a world caves with one enabled layer.
+	 * Give a world caves with one enabled layer, of a fade width of LayerFade.
 	 * @param Config The world
 	 * @param MaxDepth The layer's greatest depth in voxels (0: none)
 	 * @return The cave configuration
@@ -88,6 +92,7 @@ namespace VoxelWorldFloorTests
 		FCaveLayerConfig Layer;
 		Layer.bEnabled = true;
 		Layer.MaxDepth = MaxDepth;
+		Layer.DepthFadeWidth = static_cast<float>(LayerFade);
 		Caves->CaveLayers.Add(Layer);
 		Config->bEnableCaves = true;
 		Config->CaveConfiguration = Caves;
@@ -95,7 +100,7 @@ namespace VoxelWorldFloorTests
 	}
 
 	/**
-	 * The greatest whole MaxDepth (voxels) that, under ground at a Z, stays at or above the world's lower bound.
+	 * The greatest whole depth (voxels) that, under ground at a Z, stays at or above the world's lower bound.
 	 * @param Config The world
 	 * @param ReferenceZ The ground's Z
 	 * @return The voxels
@@ -279,7 +284,8 @@ bool FVoxelWorldFloorCaveBoundWarningsTest::RunTest(const FString& Parameters)
 		Config->BaseHeight = 400.0f; // off zero, so the reference is not the sea level
 		const double ReferenceZ = static_cast<double>(Config->SeaLevel) + Config->BaseHeight;
 		const double MinZ = FVoxelWorldModeFactory::Create(*Config)->GetWorldBounds().MinZ;
-		const int32 Short = VoxelsAboveBound(*Config, ReferenceZ);
+		const int32 Reach = VoxelsAboveBound(*Config, ReferenceZ);
+		const int32 Short = Reach - LayerFade; // its fade ends at or above the bound
 		const int32 Past = Short + 1;
 		const FString Name = Case.Name;
 		TestTrue(Name + TEXT(": the bound leaves room for a layer (non-vacuous)"), Short > 1);
@@ -297,9 +303,32 @@ bool FVoxelWorldFloorCaveBoundWarningsTest::RunTest(const FString& Parameters)
 		TestEqual(Name + TEXT(": a layer one voxel short of passing the bound: none"),
 			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
 
+		// The fade carves under the greatest depth: the depth alone stays above the bound, depth and fade pass it
+		Caves->CaveLayers[0].MaxDepth = static_cast<float>(Reach);
+		TestTrue(Name + TEXT(": the greatest depth alone stays above the bound (non-vacuous)"),
+			ReferenceZ - static_cast<double>(Reach) * Config->VoxelSize >= MinZ);
+		TestEqual(Name + TEXT(": only the fade passes the bound: one warning"),
+			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 1);
+
 		Caves->CaveLayers[0].MaxDepth = 0.0f;
 		TestEqual(Name + TEXT(": a layer with no greatest depth: none from this function"),
 			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+		// With the ground under the bound, any depth and fade would pass it: the greatest depth of 0 alone holds it back
+		Config->bEnableWaterLevel = true;
+		Config->WaterLevel = static_cast<float>(MinZ - 1000.0);
+		TestEqual(Name + TEXT(": a layer with no greatest depth, the ground under the bound: none"),
+			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+
+		// A layer whose fade ends exactly on the bound does not reach under it
+		Caves->CaveLayers[0].MaxDepth = static_cast<float>(Short);
+		const double Total = static_cast<double>(Short + LayerFade) * Config->VoxelSize;
+		Config->WaterLevel = static_cast<float>(MinZ + Total);
+		TestTrue(Name + TEXT(": the fade ends exactly on the bound (non-vacuous)"),
+			static_cast<double>(Config->WaterLevel) - Total
+				== static_cast<double>(FVoxelWorldModeFactory::Create(*Config)->GetWorldBounds().MinZ));
+		TestEqual(Name + TEXT(": a layer whose fade ends on the bound: none"),
+			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config).Num(), 0);
+		Config->bEnableWaterLevel = false;
 
 		// The water's level is the reference where the world has water, and ignored where it has none
 		Caves->CaveLayers[0].MaxDepth = static_cast<float>(Short);
