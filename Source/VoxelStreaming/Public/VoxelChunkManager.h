@@ -943,7 +943,8 @@ public:
 
 	/**
 	 * Whether this world's generated rung reads the 3D relief: the world mode has the relief (a plane or an island with a
-	 * terrain shape asset whose relief is on; never a block world or a planet, D220) and, outside Shipping, the
+	 * terrain shape asset whose relief is on, never a planet), the world is not a block world (it generates the relief,
+	 * D435, but its readers answer with the height) and, outside Shipping, the
 	 * development switch voxel.Relief.ReadersOnHeight is 0. Every reader that chooses between the relief's top and the
 	 * height asks this, never the switch. Any thread while the manager is initialised: it reads the configuration and the
 	 * world mode without a lock, and the switch with GetValueOnAnyThread.
@@ -3865,8 +3866,8 @@ private:
 	/**
 	 * Collect the conditioning over a chunk into Out (game thread): its XY footprint on a heightmap world, the cap its
 	 * box subtends on a planet. Complete: a chunk's voxels are generated once, so it takes every line. With the steep-face
-	 * density (the world mode's UsesSlopeCorrectedDensity) the footprint is grown by a voxel each way, for the columns
-	 * just outside the chunk its divisors read.
+	 * density or the 3D relief (the world mode's UsesSlopeCorrectedDensity or GetRelief3D) the footprint is grown by a
+	 * voxel each way, for the columns just outside the chunk its divisors and height gradients read.
 	 */
 	void GatherConditioningForChunk(const FIntVector& ChunkCoord, FVoxelConditioning& Out) const;
 

@@ -426,7 +426,7 @@ void FVoxelFieldRegistry::EnsureBuiltinsRegistered()
 				C.BiomeSnapshot, C.GetSeed(), bWater, WaterLevelZ, Mat, Biome);
 			const bool bUnderwater = bWater && H < WaterLevelZ;
 			// The column's 3D relief amplitude where generation would have the relief (the world mode's GetRelief3D is null on a
-			// block world and a planet): the one formula of generation, with what the preview has, which is no conditioning (no
+			// planet and a world with no relief): the one formula of generation, with what the preview has, which is no conditioning (no
 			// placed zones or lines) and the configuration's sea alone (no lakes or rivers), so a column near a pad, a road or a
 			// lake can show a deeper cave than the generator there carves (G368).
 			const FVoxelRelief3DParams* Relief = C.WorldMode->GetRelief3D();

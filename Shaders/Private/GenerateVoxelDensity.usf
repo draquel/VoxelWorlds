@@ -159,11 +159,12 @@ StructuredBuffer<float4> CaveEntranceData;
 #endif
 // The steep-face density (FVoxelNoiseGenerationRequest::bSlopeCorrectedDensity), 1 or 0: on a heightmap world, within
 // VOXELGEN_DENSITY_REACH_VOXELS of the surface, the signed distance over the slope divisor of the column's four
-// neighbours' heights (SlopeDensityDivisor). With it the line and valley segment lists reach one voxel past the chunk.
+// neighbours' heights (SlopeDensityDivisor). With it, or with the relief, the line and valley segment lists reach one
+// voxel past the chunk.
 uint SlopeCorrectedDensity;
 // The 3D relief (FVoxelRelief3DParams; Relief3D.ush): one parameter per member the shader reads. Relief3DEnabled 1 on a
-// heightmap world with the relief and the steep-face density, as the CPU generator reads it; 0 leaves every voxel as
-// without it and the others unread.
+// heightmap world with the relief, with or without the steep-face density (a block world has the relief alone), as the
+// CPU generator reads it; 0 leaves every voxel as without it and the others unread.
 uint Relief3DEnabled;
 float ReliefAmplitude;
 float ReliefFrequency;

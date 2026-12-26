@@ -5303,6 +5303,53 @@ namespace VoxelRelief3DParity
 	}
 
 	/**
+	 * The chunk whose columns read both weights most: of every other chunk, X and Y -16 to 14, the one with the most
+	 * columns where the region mask is strictly between 0 and 1 or the slope weight strictly between its floor and 1, and
+	 * the relief has an amplitude, at the Z of the chunk that holds the median height of those columns.
+	 * @param Base The plane request with the mask and the slope weight on
+	 * @param OutRequest The request found
+	 * @return Whether a chunk with at least 100 such columns was found
+	 */
+	static bool FindWeightedChunk(const FVoxelNoiseGenerationRequest& Base, FVoxelNoiseGenerationRequest& OutRequest)
+	{
+		const double ChunkWorldSize = Base.ChunkSize * Base.VoxelSize;
+		int32 Most = 99;
+		for (int32 Y = -16; Y < 16; Y += 2)
+		{
+			for (int32 X = -16; X < 16; X += 2)
+			{
+				FVoxelNoiseGenerationRequest Request = Base;
+				Request.ChunkCoord = FIntVector(X, Y, 0);
+				FVoxelColumnHeights Columns;
+				BuildPlaneColumns(Request, Columns);
+				int32 Count = 0;
+				TArray<float> Heights;
+				for (int32 Column = 0; Column < Columns.HeightGradients.Num(); ++Column)
+				{
+					const FVector3f Offset((Column % Base.ChunkSize) * Base.VoxelSize, (Column / Base.ChunkSize) * Base.VoxelSize, 0.0f);
+					const float Mask = FVoxelRelief3D::RegionMask(Request.Relief3D, Request.GetChunkWorldPosition(), Offset);
+					const float Weight = FVoxelRelief3D::SlopeWeight(Request.Relief3D, Columns.HeightGradients[Column].Size());
+					const bool bBetween = (Mask > 0.01f && Mask < 0.99f) || (Weight > Request.Relief3D.MinSlopeWeight + 0.01f && Weight < 0.99f);
+					if (bBetween && Columns.ReliefAmplitudes[Column] > 0.0f)
+					{
+						++Count;
+						Heights.Add(Columns.Heights[Column]);
+					}
+				}
+				if (Count <= Most)
+				{
+					continue;
+				}
+				Most = Count;
+				Heights.Sort();
+				Request.ChunkCoord.Z = FMath::FloorToInt32((Heights[Heights.Num() / 2] - Request.WorldOrigin.Z) / ChunkWorldSize);
+				OutRequest = Request;
+			}
+		}
+		return Most >= 100;
+	}
+
+	/**
 	 * The nearest chunk to a request's, X and Y within 3 chunks of it, whose keep table holds a column at 0 and one over
 	 * 0.5, at the Z of the chunk that holds the median height of its columns with the relief (the valley's floor chunk keeps
 	 * nothing: the floor's keep is 0 on every column).
@@ -5370,8 +5417,11 @@ namespace VoxelRelief3DParity
 // with the harness's default thresholds. The cases: the material request's plane 1,000 km out at a voxel size of 75, the
 // region mask's edge, a zone and a line, a zone of strength 0 (a POI with no pad), a valley's floor, a lake, the steep
 // plane with caves and water, the island's edge, and the plane with a negative bias, a pull, a vertical scale and the
-// slope weight at a voxel size of 100. A CPU run without the relief shows each case's relief changes at least 2 % of its
-// voxels (non-vacuous); the zone and line, the strength-0 zone, the valley and the lake cases' keep tables hold a column
+// slope weight at a voxel size of 100. Two block cases (T7a: the relief with the steep-face density off, "Relief blocks"
+// with the region mask and the slope weight on, "Relief blocks lines" with a line and a valley through the chunk) are held
+// to no voxel more than 2 density steps apart, no material difference and at most 8 voxels a chunk that differ in being
+// solid; both take the biome blend (G363). A CPU run without the relief shows each case's relief changes at least 2 % of its
+// voxels (non-vacuous); the zone and line, the strength-0 zone, the valley, the lake and the block lines cases' keep tables hold a column
 // at 0 and one over 0.5.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPURelief3DParityTest, "VoxelWorlds.Generation.GPUvsCPURelief3DParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -5393,6 +5443,8 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 		FVoxelNoiseGenerationRequest Request;
 		/** The case's keep table must hold a column at 0 and one over 0.5 */
 		bool bCheckKeep = false;
+		/** A block world's case: no steep-face density, held to the block bound */
+		bool bBlocks = false;
 	};
 	TArray<FCase> Cases;
 
@@ -5606,6 +5658,91 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 		Case.Request.bSlopeCorrectedDensity = true;
 	}
 
+	// The two block cases (T7a): the relief with the steep-face density off, as a block world's request has it, so they are
+	// added after the loop that turns the flag on. A voxel on the other side of the surface threshold there is a whole
+	// block, so these are held to the block bound below rather than to the harness's defaults alone.
+	{
+		FVoxelNoiseGenerationRequest Base = Requests::MakeReliefBlockPlane();
+		const FVoxelRelief3DSettings Defaults;
+		Base.Relief3D.bRegionMask = true;
+		// With the biome blend: without it the two generators' material bands differ at any voxel size but 100 (G363)
+		Base.bEnableBiomes = true;
+		Base.BiomeConfiguration = DefaultBiomes;
+		Base.Relief3D.bSlopeWeight = true;
+		Base.Relief3D.MinSlopeWeight = Defaults.MinSlopeWeight;
+		FVoxelNoiseGenerationRequest Weighted;
+		const bool bWeightedFound = VoxelRelief3DParity::FindWeightedChunk(Base, Weighted);
+		TestTrue(TEXT("Relief blocks: a chunk where the region mask or the slope weight varies"), bWeightedFound);
+		if (bWeightedFound)
+		{
+			Cases.Add({ TEXT("Relief blocks"), Weighted, false, true });
+		}
+	}
+	{
+		// A valley and a conditioning line through the chunk, so the gathers widened for the relief are read
+		const Requests::FValleyParityWorld ValleyWorld(DefaultBiomes);
+		FVoxelNoiseGenerationRequest Floor;
+		bool bLinesFound = Requests::MakeValleyParityFloorRequest(ValleyWorld, Floor);
+		FVoxelNoiseGenerationRequest Blocks;
+		if (bLinesFound)
+		{
+			Floor.Relief3D = Relief;
+			bLinesFound = VoxelRelief3DParity::FindKeepChunk(Floor, Blocks);
+		}
+		TestTrue(TEXT("Relief blocks lines: a chunk beside a valley floor"), bLinesFound);
+		if (bLinesFound)
+		{
+			// Along the chunk's side whose columns the valley keeps the least relief on, so the line leaves the relief the
+			// other side has; at the height of that side's middle column
+			FVoxelColumnHeights Columns;
+			VoxelRelief3DParity::BuildPlaneColumns(Blocks, Columns);
+			FVoxelChunkReliefColumns ValleyKeep;
+			FVoxelChunkReliefColumns::Build(Blocks, ValleyKeep);
+			const int32 N = Blocks.ChunkSize;
+			const FIntPoint SideStarts[4] = { FIntPoint(0, 0), FIntPoint(0, N - 1), FIntPoint(0, 0), FIntPoint(N - 1, 0) };
+			const FIntPoint SideSteps[4] = { FIntPoint(1, 0), FIntPoint(1, 0), FIntPoint(0, 1), FIntPoint(0, 1) };
+			int32 Side = 0;
+			float Least = TNumericLimits<float>::Max();
+			for (int32 Candidate = 0; Candidate < 4 && ValleyKeep.Keep.Num() == N * N; ++Candidate)
+			{
+				float Sum = 0.0f;
+				for (int32 I = 0; I < N; ++I)
+				{
+					const FIntPoint Column = SideStarts[Candidate] + SideSteps[Candidate] * I;
+					Sum += ValleyKeep.Keep[Column.X + Column.Y * N];
+				}
+				if (Sum < Least)
+				{
+					Least = Sum;
+					Side = Candidate;
+				}
+			}
+			const FIntPoint Middle = SideStarts[Side] + SideSteps[Side] * (N / 2);
+			const float Target = Columns.Heights[Middle.X + Middle.Y * N];
+			const FVector Corner = Blocks.GetChunkWorldPosition();
+			const double Size = N * Blocks.VoxelSize;
+			const FVector2D Start(Corner.X + SideStarts[Side].X * Blocks.VoxelSize, Corner.Y + SideStarts[Side].Y * Blocks.VoxelSize);
+			FVoxelConditioningLineParams Params;
+			Params.FalloffWidth = 300.0f;
+			Params.Blend = EVoxelConditioningLineBlend::Level;
+			Params.Id = 1;
+			for (int32 Step = -1; Step <= 9; ++Step)
+			{
+				const double T = Step / 8.0;
+				Params.Vertices.Add(FVoxelConditioningLineVertex(FVector(Start.X + T * Size * SideSteps[Side].X,
+					Start.Y + T * Size * SideSteps[Side].Y, 0.0), Target, 150.0f));
+			}
+			Blocks.Conditioning.Lines.Add(FVoxelConditioningLine::Make(Params));
+			FVoxelChunkLineSegments LineList;
+			FVoxelChunkLineSegments::Build(Blocks, LineList);
+			FVoxelChunkValleySegments ValleyList;
+			FVoxelChunkValleySegments::Build(Blocks, ValleyList);
+			AddInfo(FString::Printf(TEXT("Relief blocks lines: %d line segments, %d valley segments"), LineList.Num(), ValleyList.Num()));
+			TestTrue(TEXT("Relief blocks lines: the chunk takes the line and a valley"), LineList.Num() > 0 && ValleyList.Num() > 0);
+			Cases.Add({ TEXT("Relief blocks lines"), Blocks, true, true });
+		}
+	}
+
 	// CPU with the relief against CPU with T1's flag alone: the case exercises the term; the keep tables
 	for (const FCase& Case : Cases)
 	{
@@ -5648,8 +5785,35 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 	bool bAllPass = true;
 	for (const FCase& Case : Cases)
 	{
+		if (!Case.bBlocks)
+		{
+			bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Case.Request, *FString::Printf(TEXT("Relief3D %s"), Case.Label),
+				VoxelParityHarness::FParityThresholds(), { 0, 1, 2 });
+			continue;
+		}
+		// A block world (D435): no voxel more than 2 density steps apart, no material difference, and the voxels solid on
+		// one generator and air on the other, each a block one machine has and the other has not, counted: 8 a chunk at most
+		VoxelParityHarness::FParityThresholds Thresholds;
+		Thresholds.DensityClose = 100.0f;
+		Thresholds.Mat = 100.0f;
+		Thresholds.MatWhenDensEq = 100.0f;
+		const auto CountSolidity = [this, &Case](int32 LOD, const TArray<FVoxelData>& CPUData, const TArray<FVoxelData>& GPUData)
+		{
+			int32 Differ = 0;
+			for (int32 Index = 0; Index < CPUData.Num() && Index < GPUData.Num(); ++Index)
+			{
+				Differ += (CPUData[Index].Density >= VOXEL_SURFACE_THRESHOLD) != (GPUData[Index].Density >= VOXEL_SURFACE_THRESHOLD) ? 1 : 0;
+			}
+			AddInfo(FString::Printf(TEXT("%s LOD%d: %d voxels solid on one generator and air on the other"), Case.Label, LOD, Differ));
+			if (Differ > 8)
+			{
+				AddError(FString::Printf(TEXT("%s LOD%d: %d voxels differ in being solid, over 8 a chunk"), Case.Label, LOD, Differ));
+				return false;
+			}
+			return true;
+		};
 		bAllPass &= VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Case.Request, *FString::Printf(TEXT("Relief3D %s"), Case.Label),
-			VoxelParityHarness::FParityThresholds(), { 0, 1, 2 });
+			Thresholds, { 0, 1, 2 }, nullptr, nullptr, CountSolidity);
 	}
 	GPUGenerator.Shutdown();
 	DefaultBiomes->RemoveFromRoot();

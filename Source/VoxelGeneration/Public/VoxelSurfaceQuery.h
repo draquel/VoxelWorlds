@@ -413,7 +413,7 @@ public:
 	 * @param OutHeight Optional: the generated height (GetGeneratedSurface's Position.Z); on a planet the surface point's world Z
 	 * @param OutHeightGradient Optional: the generated height's central-difference gradient over one voxel on a heightmap
 	 *        world (sampled for it when the amplitude did not need it); zero on a planet
-	 * @return The amplitude in uu; 0 on a world with no relief (no relief setting, a planet, a block world) and on a column
+	 * @return The amplitude in uu; 0 on a world with no relief (no relief setting, a planet) and on a column
 	 *         the relief is kept off (a pad, a road, a water body, a valley floor, outside the region mask)
 	 */
 	static float GetReliefColumnAmplitude(

@@ -6,6 +6,7 @@
 #include "VoxelChunkManager.h"
 #include "VoxelStreaming.h"
 #include "Diagnostics/VoxelConsoleHelpers.h"
+#include "VoxelRelief3D.h"
 #include "VoxelTerrainShape.h"
 #include "VoxelValleyNetwork.h"
 #include "VoxelWorldConfiguration.h"
@@ -276,9 +277,10 @@ namespace VoxelValleyConsole
 
 		// The most ravine rows (one a piece) an LOD 0 chunk's list holds, over the chunks along each kept ravine's line: its
 		// pieces sampled every half chunk, each chunk's box as the chunk's list takes it (a voxel more each way with the
-		// steep face's density)
+		// steep face's density or the 3D relief)
 		const double ChunkWorldSize = Config.GetChunkWorldSize();
-		const double Margin = FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config) ? Config.VoxelSize : 0.0;
+		const double Margin = FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config) || FVoxelRelief3D::UsesRelief3D(Config)
+			? Config.VoxelSize : 0.0;
 		const FVector2D Origin(Config.WorldOrigin);
 		TSet<FIntPoint> Chunks;
 		for (const FSurveyRavine* Each : List)

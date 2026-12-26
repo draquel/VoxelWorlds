@@ -2854,8 +2854,8 @@ FVector UVoxelChunkManager::GetChunkLocalUp(const FIntVector& ChunkCoord) const
 bool UVoxelChunkManager::HasGeneratedRelief() const
 {
 	const IVoxelWorldMode* WM = GetWorldMode();
-	// The world mode carries the relief only on a plane or an island that is not a block world (D220); the block-surface
-	// test stands in case a mode ever carries it on one
+	// The world mode carries the relief on a plane or an island, block worlds included (D435); the readers of a block world
+	// still answer with the height
 	if (!bIsInitialized || !WM || !Configuration || !WM->GetRelief3D() || FVoxelBlockSurface::UsesBlockSurface(*Configuration))
 	{
 		return false;
@@ -4207,8 +4207,8 @@ TSharedPtr<const FVoxelWaterLevels> UVoxelChunkManager::GatherTreeWater(const FB
 	}
 	// The chunks a tree may be planted in around the region, as GatherTreeConditioning: each tree is tested against the
 	// level over its own column, so the levels must hold over every source chunk. Not grown by the 3D relief's water
-	// margin: the trees root at the generated height, never at the relief's top, because voxel trees are injected only on
-	// a block world and the relief applies only off one (D220; Streaming.Relief3D.Readers.TreesAndReliefExclusive).
+	// margin: the trees root at the generated height, never at the relief's top. Voxel trees are injected only on a block
+	// world, which has the relief too where its asset turns it on (D435): the trees do not read it there.
 	const FBox2D Grown = Region.ExpandBy(GetTreeSourceReach());
 	FVoxelWaterLevels Levels = GatherWaterLevels(FBox(FVector(Grown.Min.X, Grown.Min.Y, -UE_LARGE_WORLD_MAX), FVector(Grown.Max.X, Grown.Max.Y, UE_LARGE_WORLD_MAX)),
 		EVoxelConditioningGather::Complete);
@@ -5991,11 +5991,11 @@ void UVoxelChunkManager::GatherConditioningForChunk(const FIntVector& ChunkCoord
 	FBox2D ChunkRegion(
 		FVector2D(ChunkOrigin.X, ChunkOrigin.Y),
 		FVector2D(ChunkOrigin.X + ChunkWorldSize, ChunkOrigin.Y + ChunkWorldSize));
-	if (WorldMode.IsValid() && WorldMode->UsesSlopeCorrectedDensity())
+	if (WorldMode.IsValid() && (WorldMode->UsesSlopeCorrectedDensity() || WorldMode->GetRelief3D() != nullptr))
 	{
-		// The steep-face density reads the height one voxel outside the chunk (FVoxelColumnHeights' margin columns): the
-		// zones and lines that reach only those columns are the chunk's too. Only with the flag: a world without it gathers
-		// the set it had.
+		// The steep-face density and the 3D relief read the height one voxel outside the chunk (FVoxelColumnHeights' margin
+		// columns): the zones and lines that reach only those columns are the chunk's too. Only with one of them: a world with
+		// neither gathers the set it had.
 		ChunkRegion = ChunkRegion.ExpandBy(Configuration->VoxelSize);
 	}
 

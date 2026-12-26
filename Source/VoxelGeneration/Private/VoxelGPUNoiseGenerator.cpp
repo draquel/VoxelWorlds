@@ -360,14 +360,14 @@ static void AddVoxelPostPassDispatches(
 }
 
 /**
- * Whether the density shader reads a request's 3D relief, as the CPU generator does: the relief on, the steep-face density
- * on (the CPU builds the columns' amplitudes only with it, FVoxelColumnHeights::Build) and a heightmap world.
+ * Whether the density shader reads a request's 3D relief, as the CPU generator does: the relief on and a heightmap world,
+ * with or without the steep-face density (a block world has the relief alone, D435; FVoxelColumnHeights::Build).
  * @param Request The chunk's generation request
  * @return Whether the relief applies to the chunk
  */
 static bool UsesGpuRelief3D(const FVoxelNoiseGenerationRequest& Request)
 {
-	return Request.Relief3D.bEnabled && Request.bSlopeCorrectedDensity
+	return Request.Relief3D.bEnabled
 		&& (Request.WorldMode == EWorldMode::InfinitePlane || Request.WorldMode == EWorldMode::IslandBowl);
 }
 
@@ -1002,8 +1002,9 @@ static FGenerateVoxelDensityCS::FParameters* BuildDensityShaderParameters(
 	Parameters->CaveEntranceSegmentCount = EntranceSegments.Num();
 	Parameters->CaveEntranceData = UsesGpuCaveEntrances(Request) ? CreateFloat4StructuredSRV(GraphBuilder, EntranceSegments.Data, TEXT("VoxelCaveEntranceData")) : nullptr;
 
-	// The steep-face density, as the CPU generator reads it (FVoxelColumnHeights::Build): with the flag the line and valley
-	// segment lists above were gathered one voxel wider, so a column one voxel outside the chunk sees what reaches it.
+	// The steep-face density, as the CPU generator reads it (FVoxelColumnHeights::Build): with the flag or the relief the
+	// line and valley segment lists above were gathered one voxel wider, so a column one voxel outside the chunk sees what
+	// reaches it.
 	Parameters->SlopeCorrectedDensity = Request.bSlopeCorrectedDensity ? 1u : 0u;
 
 	// The 3D relief (Relief3D.ush), read as the CPU generator reads it (UsesGpuRelief3D): its settings, and the chunk's keep

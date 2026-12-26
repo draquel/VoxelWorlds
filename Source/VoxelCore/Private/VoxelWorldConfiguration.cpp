@@ -7,6 +7,7 @@
 #include "VoxelCaveConfiguration.h"
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelTreeTypes.h"
+#include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelValleyConfiguration.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInterface.h"
@@ -284,6 +285,27 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 			Warnings.Add(FString::Printf(
 				TEXT("the valley configuration %s turns on ravines, but a planet ignores ravines: the terrain generates without them"),
 				*ValleyConfiguration->GetName()));
+		}
+	}
+
+	// The terrain shape (D220, D435): a planet reads none of it, and a block world reads the 3D relief but not the
+	// steep-face density (the same tests as FVoxelRelief3D::UsesRelief3D and FVoxelTerrainShape::AppliesToWorld, which
+	// VoxelCore cannot call). A warning changes no generation.
+	if (TerrainShapeConfiguration)
+	{
+		const bool bFlag = TerrainShapeConfiguration->Settings.bSlopeCorrectedDensity;
+		const bool bRelief = TerrainShapeConfiguration->Settings.Relief3D.IsActive();
+		if (WorldMode == EWorldMode::SphericalPlanet && (bFlag || bRelief))
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the terrain shape configuration %s turns on the steep-face density or the 3D relief, but a planet ignores the terrain shape: the terrain generates without them"),
+				*TerrainShapeConfiguration->GetName()));
+		}
+		else if (WorldMode != EWorldMode::SphericalPlanet && MeshingMode == EMeshingMode::Cubic && bFlag)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("the terrain shape configuration %s turns on the steep-face density (bSlopeCorrectedDensity), but a block world ignores the steep-face density: the terrain generates without it"),
+				*TerrainShapeConfiguration->GetName()));
 		}
 	}
 

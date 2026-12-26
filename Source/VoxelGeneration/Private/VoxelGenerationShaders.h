@@ -187,8 +187,8 @@ public:
 		// four neighbours' heights (SlopeDensityDivisor); 0 leaves the density the vertical distance
 		SHADER_PARAMETER(uint32, SlopeCorrectedDensity)
 		// The 3D relief (FVoxelRelief3DParams, Relief3D.ush): one parameter per member the shader reads. Relief3DEnabled 1
-		// on a heightmap world with the relief and the steep-face density (as the CPU generator reads it), else 0 and the
-		// others unread.
+		// on a heightmap world with the relief, with or without the steep-face density (as the CPU generator reads it),
+		// else 0 and the others unread.
 		SHADER_PARAMETER(uint32, Relief3DEnabled)
 		SHADER_PARAMETER(float, ReliefAmplitude)
 		SHADER_PARAMETER(float, ReliefFrequency)

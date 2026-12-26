@@ -634,8 +634,9 @@ struct VOXELSTREAMING_API FVoxelFarFieldSurface
 
 	/**
 	 * The 3D relief the terrain patches read: the world mode's relief on a heightmap world whose relief has a far-field rock
-	 * share or a bias other than 0. Null on a planet, a block world (no relief there, D220), a world with no relief, and a
-	 * relief whose share and bias are both 0: the patches then compute no column amplitude and build as with no relief.
+	 * share or a bias other than 0. Null on a planet, a block world (its patches stay on the height), a world with no relief,
+	 * and a relief whose share and bias are both 0: the patches then compute no column amplitude and build as with no
+	 * relief.
 	 *
 	 * @return The relief's parameters, or null
 	 */

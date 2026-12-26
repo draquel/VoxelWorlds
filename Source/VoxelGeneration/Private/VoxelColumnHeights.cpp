@@ -76,7 +76,8 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 	Out.Heights.Reset();
 	Out.Continentalness.Reset();
 	Out.Erosion.Reset();
-	// Filled at the end with the steep-face density's flag; empty without it, and on every early return.
+	// Filled at the end with the steep-face density's flag (the gradients and amplitudes with the relief); empty without,
+	// and on every early return.
 	Out.SlopeDivisors.Reset();
 	Out.HeightGradients.Reset();
 	Out.ReliefAmplitudes.Reset();
@@ -182,14 +183,17 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 		}
 	}
 
-	if (!Request.bSlopeCorrectedDensity)
+	// The margin columns are read by the steep-face density's divisors and by the relief's height gradient: a block world has
+	// the relief without the density (D435)
+	if (!Request.bSlopeCorrectedDensity && !Request.Relief3D.bEnabled)
 	{
 		return;
 	}
 
-	// The steep-face density: each column's slope divisor from its four neighbours' heights. A chunk's border columns read
-	// the columns one voxel outside it (the margin), worked out by the same pipeline, with the valleys' and the lines'
-	// point forms at the column's offset from this chunk's origin (their lists were gathered one voxel wider with the flag).
+	// The steep-face density: each column's slope divisor from its four neighbours' heights, and the relief's gradient from
+	// the same. A chunk's border columns read the columns one voxel outside it (the margin), worked out by the same
+	// pipeline, with the valleys' and the lines' point forms at the column's offset from this chunk's origin (their lists
+	// were gathered one voxel wider with the flag or the relief).
 	const float ChunkWorldSize = ChunkSize * VoxelSize;
 	auto MarginHeight = [&](const FIntVector& NeighbourOffset, int32 NeighbourX, int32 NeighbourY, int32 X, int32 Y) -> float
 	{
@@ -230,7 +234,13 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 		Out.MarginHeights[Out.MarginIndex(EMargin::YPlus, I)] = MarginHeight(FIntVector(0, 1, 0), I, 0, I, ChunkSize);
 	}
 
-	Out.SlopeDivisors.SetNumUninitialized(NumColumns);
+	// The divisors are the steep-face density's alone: without the flag they stay empty and the voxel loop takes the
+	// vertical distance
+	const bool bSlopeDivisors = Request.bSlopeCorrectedDensity;
+	if (bSlopeDivisors)
+	{
+		Out.SlopeDivisors.SetNumUninitialized(NumColumns);
+	}
 	const bool bRelief = Request.Relief3D.bEnabled;
 	// What stands on the height keeps the relief off it: each column's keep weight, from the line segments and the valley
 	// columns built above for the height
@@ -250,7 +260,10 @@ void FVoxelColumnHeights::Build(const FVoxelNoiseGenerationRequest& Request, con
 			const float HeightXPlus = X < ChunkSize - 1 ? Out.Heights[Column + 1] : Out.MarginHeights[Out.MarginIndex(EMargin::XPlus, Y)];
 			const float HeightYMinus = Y > 0 ? Out.Heights[Column - ChunkSize] : Out.MarginHeights[Out.MarginIndex(EMargin::YMinus, X)];
 			const float HeightYPlus = Y < ChunkSize - 1 ? Out.Heights[Column + ChunkSize] : Out.MarginHeights[Out.MarginIndex(EMargin::YPlus, X)];
-			Out.SlopeDivisors[Column] = FVoxelTerrainShape::SlopeDivisor(HeightXMinus, HeightXPlus, HeightYMinus, HeightYPlus, VoxelSize);
+			if (bSlopeDivisors)
+			{
+				Out.SlopeDivisors[Column] = FVoxelTerrainShape::SlopeDivisor(HeightXMinus, HeightXPlus, HeightYMinus, HeightYPlus, VoxelSize);
+			}
 			if (bRelief)
 			{
 				// The unclamped central difference; the amplitude is the setting's, weighted by the region, the slope, the sea

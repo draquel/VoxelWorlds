@@ -146,9 +146,8 @@ public:
 	 * Positions are filtered by per-template placement rules.
 	 *
 	 * A tree roots at the generated height (the natural height with the conditioning; its slope is the height's). The 3D
-	 * relief is not in it because voxel trees are injected only on a block world and the relief applies only off one
-	 * (D220); the test VoxelWorlds.Streaming.Relief3D.Readers.TreesAndReliefExclusive fails if that stops being true, and a
-	 * world with both would root its trees at FVoxelSurfaceQuery::GetReliefTop.
+	 * relief is not in it: voxel trees are injected only on a block world, which generates the relief where its asset turns
+	 * it on (D435), and there a tree still roots at the height, not at FVoxelSurfaceQuery::GetReliefTop.
 	 *
 	 * @param SourceChunkCoord The chunk to compute tree positions for
 	 * @param ChunkSize Voxels per chunk edge

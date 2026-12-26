@@ -752,7 +752,7 @@ float FVoxelSurfaceQuery::GetReliefColumnAmplitude(
 		*OutHeightGradient = HeightGradient();
 	}
 
-	// GetRelief3D is null on a world with no relief, a block world included (FVoxelRelief3D::UsesRelief3D)
+	// GetRelief3D is null on a world with no relief, a planet included (FVoxelRelief3D::UsesRelief3D)
 	const FVoxelRelief3DParams* Relief = WorldMode.GetRelief3D();
 	if (!Relief)
 	{

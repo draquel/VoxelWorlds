@@ -10,6 +10,11 @@
 #include "IslandBowlWorldMode.h"
 #include "VoxelTerrainShape.h"
 #include "VoxelTerrainConditioning.h"
+#include "VoxelChunkLineSegments.h"
+#include "VoxelChunkValleySegments.h"
+#include "VoxelConditioningLine.h"
+#include "VoxelRelief3D.h"
+#include "VoxelValleyNetwork.h"
 #include "VoxelGenerationTestRequests.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -30,6 +35,10 @@
 //   whose multiples round in float, with a zone that reaches only the margin, and with the valleys; with a line (whose
 //   segment list is in each chunk's own frame) within 0.001 uu. The zone, the line and the valleys each move some
 //   margin column, so each case compares columns they reach.
+// - Generation.Relief3D.BlockColumns: on the block relief plane (the 3D relief, no steep-face density) Build fills the
+//   margin heights, the gradients and the amplitudes, the same as the smooth relief plane's, and no slope divisor; with
+//   the relief off it fills none of them. A line and a valley that reach only the margin columns are in the chunk's
+//   segment lists with the relief and not without.
 // ---------------------------------------------------------------------------
 
 namespace VoxelColumnHeightsTest
@@ -224,6 +233,95 @@ bool FVoxelColumnHeightsDivisorsTest::RunTest(const FString& Parameters)
 	{
 		const FHeldRequest Held = Requests::MakeIsland();
 		Check(TEXT("island"), Held.Request);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelColumnHeightsBlockReliefTest, "VoxelWorlds.Generation.Relief3D.BlockColumns",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FVoxelColumnHeightsBlockReliefTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelColumnHeightsTest;
+	namespace Requests = VoxelGenerationTestRequests;
+
+	const FVoxelNoiseGenerationRequest Block = Requests::MakeReliefBlockPlane();
+	const int32 N = Block.ChunkSize;
+
+	// With the relief: the margin, the gradients and the amplitudes, no slope divisor, and the smooth plane's own values
+	FVoxelColumnHeights Columns, Smooth;
+	BuildFor(Block, Columns);
+	BuildFor(Requests::MakeReliefPlane(), Smooth);
+	TestEqual(TEXT("relief: four sides of margin columns"), Columns.MarginHeights.Num(), 4 * N);
+	TestEqual(TEXT("relief: a gradient a column"), Columns.HeightGradients.Num(), N * N);
+	TestEqual(TEXT("relief: an amplitude a column"), Columns.ReliefAmplitudes.Num(), N * N);
+	TestEqual(TEXT("relief: no slope divisor"), Columns.SlopeDivisors.Num(), 0);
+	TestTrue(TEXT("relief: the margin's heights are the smooth relief plane's"), Columns.MarginHeights == Smooth.MarginHeights);
+	TestTrue(TEXT("relief: the gradients are the smooth relief plane's"), Columns.HeightGradients == Smooth.HeightGradients);
+	TestTrue(TEXT("relief: the amplitudes are the smooth relief plane's"), Columns.ReliefAmplitudes == Smooth.ReliefAmplitudes);
+
+	// With the relief off: what a block world had
+	FVoxelNoiseGenerationRequest Off = Block;
+	Off.Relief3D = FVoxelRelief3DParams();
+	FVoxelColumnHeights Plain;
+	BuildFor(Off, Plain);
+	TestEqual(TEXT("off: a height a column"), Plain.Heights.Num(), N * N);
+	TestEqual(TEXT("off: no margin column"), Plain.MarginHeights.Num(), 0);
+	TestEqual(TEXT("off: no gradient"), Plain.HeightGradients.Num(), 0);
+	TestEqual(TEXT("off: no amplitude"), Plain.ReliefAmplitudes.Num(), 0);
+	TestEqual(TEXT("off: no slope divisor"), Plain.SlopeDivisors.Num(), 0);
+
+	// A line that reaches the margin column at X = -1 (x = -75) and no column of the chunk: from x = -230 to -30
+	{
+		FVoxelNoiseGenerationRequest Lined = Block;
+		FVoxelConditioningLineParams Params;
+		Params.FalloffWidth = 50.0f;
+		Params.Blend = EVoxelConditioningLineBlend::Level;
+		Params.Id = 1;
+		for (int32 Step = -2; Step <= 14; ++Step)
+		{
+			Params.Vertices.Add(FVoxelConditioningLineVertex(FVector(-130.0, Step * 200.0, 0.0), 900.0f, 50.0f));
+		}
+		Lined.Conditioning.Lines.Add(FVoxelConditioningLine::Make(Params));
+
+		FVoxelChunkLineSegments With;
+		FVoxelChunkLineSegments::Build(Lined, With);
+		TestTrue(TEXT("line: the relief's list holds what reaches the margin"), With.Num() > 0);
+		FVoxelNoiseGenerationRequest LinedOff = Lined;
+		LinedOff.Relief3D = FVoxelRelief3DParams();
+		FVoxelChunkLineSegments Without;
+		FVoxelChunkLineSegments::Build(LinedOff, Without);
+		TestEqual(TEXT("line: without the relief the list is the chunk's own"), Without.Num(), 0);
+
+		FVoxelColumnHeights LinedColumns;
+		BuildFor(Lined, LinedColumns);
+		TestTrue(TEXT("line: it moves no column of the chunk"), LinedColumns.Heights == Columns.Heights);
+		TestTrue(TEXT("line: it moves a margin column"), LinedColumns.MarginHeights != Columns.MarginHeights);
+	}
+
+	// A valley that reaches only past the chunk: the first chunk beside a valley floor whose list is longer with the
+	// relief than without it
+	{
+		UVoxelBiomeConfiguration* Biomes = Requests::MakeDefaultParityBiomes();
+		const Requests::FValleyParityWorld World(Biomes);
+		FVoxelNoiseGenerationRequest Floor;
+		const bool bFloor = Requests::MakeValleyParityFloorRequest(World, Floor);
+		TestTrue(TEXT("valley: a floor was found"), bFloor);
+		bool bWider = false;
+		for (int32 DY = -40; DY <= 40 && bFloor && !bWider; ++DY)
+		{
+			for (int32 DX = -40; DX <= 40 && !bWider; ++DX)
+			{
+				FVoxelNoiseGenerationRequest Request = Floor;
+				Request.ChunkCoord += FIntVector(DX, DY, 0);
+				FVoxelChunkValleySegments Without, With;
+				FVoxelChunkValleySegments::Build(Request, Without);
+				Request.Relief3D = Block.Relief3D;
+				FVoxelChunkValleySegments::Build(Request, With);
+				bWider = With.Num() > Without.Num();
+			}
+		}
+		TestTrue(TEXT("valley: the relief's list holds what reaches the margin"), bWider);
+		Biomes->RemoveFromRoot();
 	}
 	return true;
 }

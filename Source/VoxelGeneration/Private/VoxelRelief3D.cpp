@@ -1,7 +1,6 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelRelief3D.h"
-#include "VoxelTerrainShape.h"
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelGenerationShared.ush"
@@ -23,9 +22,11 @@ float FVoxelRelief3DParams::ReachAbove() const
 
 bool FVoxelRelief3D::UsesRelief3D(const UVoxelWorldConfiguration& Config)
 {
+	// The relief's own world test: a plane or an island in any meshing mode, a block world included (D435). It is wider
+	// than FVoxelTerrainShape::AppliesToWorld, which the steep-face density keeps.
 	return Config.TerrainShapeConfiguration != nullptr
 		&& Config.TerrainShapeConfiguration->Settings.Relief3D.IsActive()
-		&& FVoxelTerrainShape::AppliesToWorld(Config);
+		&& (Config.WorldMode == EWorldMode::InfinitePlane || Config.WorldMode == EWorldMode::IslandBowl);
 }
 
 FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& Config, bool* bOutAmplitudeClamped)

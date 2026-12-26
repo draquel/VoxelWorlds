@@ -74,8 +74,8 @@ struct VOXELGENERATION_API FVoxelRelief3D
 {
 	/**
 	 * @param Config The world's configuration
-	 * @return True when an asset is named with Relief3D.bEnabled and Amplitude > 0, on a world the terrain shape applies to
-	 *         (FVoxelTerrainShape::AppliesToWorld: InfinitePlane or IslandBowl, MeshingMode not Cubic)
+	 * @return True when an asset is named with Relief3D.bEnabled and Amplitude > 0, on an InfinitePlane or an IslandBowl in
+	 *         any meshing mode (a block world has the relief without the steep-face density, D435); false on a planet
 	 */
 	static bool UsesRelief3D(const UVoxelWorldConfiguration& Config);
 
