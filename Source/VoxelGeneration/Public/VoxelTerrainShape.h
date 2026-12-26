@@ -18,7 +18,8 @@ struct VOXELGENERATION_API FVoxelTerrainShape
 	static constexpr int32 FingerprintVersion = 1;
 
 	/**
-	 * The worlds the terrain shape settings apply to (D220): the one copy of that rule.
+	 * The worlds the steep-face density applies to (D220): the one copy of that rule. The 3D relief has its own, wider
+	 * world test, block worlds included (FVoxelRelief3D::UsesRelief3D, D435).
 	 * @param Config The world's configuration
 	 * @return True when the world is an InfinitePlane or an IslandBowl and the meshing mode is not Cubic
 	 */

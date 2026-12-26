@@ -5743,7 +5743,8 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 		}
 	}
 
-	// CPU with the relief against CPU with T1's flag alone: the case exercises the term; the keep tables
+	// CPU with the relief against CPU without it (T1's flag alone; for the two block cases neither flag nor relief): the
+	// case exercises the term; the keep tables
 	for (const FCase& Case : Cases)
 	{
 		const TCHAR* Label = Case.Label;

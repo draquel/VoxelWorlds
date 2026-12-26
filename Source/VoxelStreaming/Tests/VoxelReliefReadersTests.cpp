@@ -38,7 +38,8 @@
 // water margin of 800 (Streaming.Relief3D.ReaderWaterNearLake's world).
 //
 // - Streaming.Relief3D.Readers.OffIsFree: on a plane with no relief, a block world and a planet (both with the relief's
-//   asset named, which neither applies), GetGeneratedSurfacePoint is GetGeneratedHeightPoint bit for bit at 1,000
+//   asset named: the planet has no relief; the block world generates it (D435), and its readers in the chunk manager
+//   still answer with the height), GetGeneratedSurfacePoint is GetGeneratedHeightPoint bit for bit at 1,000
 //   positions each, HasGeneratedRelief is false and GetGeneratedReliefTop is the height with amplitude 0. On the relief
 //   world with voxel.Relief.ReadersOnHeight at 1 the same holds (restored on every exit path); at 0 the relief is read.
 // - Streaming.Relief3D.Readers.TopThroughManager: on the relief world with a lake, at 1,000 columns,
@@ -73,8 +74,9 @@
 //   relief the Generated and Natural samples are the same.
 // - Streaming.Relief3D.Readers.TreesAndReliefExclusive: on every world mode (plane, island, planet) and meshing mode, each
 //   with the relief's asset and voxel trees configured, a manager never has both HasVoxelTrees and HasGeneratedRelief
-//   (voxel trees are block-world only and the relief applies off block worlds, D220: the tree injector roots its trees at
-//   the generated height and GatherTreeWater gathers without the relief's water margin); at least one has each.
+//   (voxel trees are block-world only; a block world generates the relief (D435), and its readers in the chunk manager
+//   still answer with the height: the tree injector roots its trees at the generated height and GatherTreeWater gathers
+//   without the relief's water margin); at least one has each.
 // - Streaming.Relief3D.Readers.SurfaceOrSea: on the relief world with its sea at the median of the height over a 8,000 uu
 //   square (the settings of the world above, no suppression under the sea), found by search over the columns of a 50 uu
 //   grid: the columns the relief carved under the sea's level where the height is over it answer GetSurfaceOrSeaLevel with
@@ -350,7 +352,8 @@ bool FVoxelReliefReadersOffIsFreeTest::RunTest(const FString& Parameters)
 		CheckOff(*this, TEXT("plane, no relief"), *W.Manager, CompareOff(*W.Manager, EOffWorld::Smooth, 101));
 		W.Stop();
 	}
-	// ---- A block world naming the relief's asset (the relief is not read on a block world, D220)
+	// ---- A block world naming the relief's asset (it generates the relief, D435; its readers in the chunk manager still
+	// answer with the height)
 	{
 		VoxelTesting::FTestChunkWorld W;
 		W.Create(TEXT("VoxelReliefReadersOffBlocks"));
@@ -1123,9 +1126,9 @@ bool FVoxelReliefReadersTreesAndReliefExclusiveTest::RunTest(const FString& Para
 	using namespace VoxelReliefReadersTest;
 
 	// The tree injector roots a voxel tree at the generated height (FVoxelTreeInjector::ComputeTreePositionsForChunk) and
-	// the tree readers gather their water without the relief's margin (UVoxelChunkManager::GatherTreeWater). That is right
-	// only while no world has both voxel trees and the 3D relief: trees are injected on block worlds alone and the relief
-	// applies off them (D220). Every world mode and meshing mode, each with the relief's asset and voxel trees configured.
+	// the tree readers gather their water without the relief's margin (UVoxelChunkManager::GatherTreeWater). Trees are
+	// injected on block worlds alone, and a block world generates the relief (D435), but its readers in the chunk manager
+	// still answer with the height: no manager has both HasVoxelTrees and HasGeneratedRelief. Every world mode and meshing mode, each with the relief's asset and voxel trees configured.
 	VoxelTesting::FScopedCVar ReliefRead(ReadersOnHeightCVar, 0);
 	const EWorldMode WorldModes[] = { EWorldMode::InfinitePlane, EWorldMode::IslandBowl, EWorldMode::SphericalPlanet };
 	const EMeshingMode MeshingModes[] = { EMeshingMode::Cubic, EMeshingMode::MarchingCubes, EMeshingMode::DualContouring };
@@ -2051,7 +2054,8 @@ bool FVoxelReliefFarFieldOffIsFreeTest::RunTest(const FString& Parameters)
 	};
 	const auto WithRelief = [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; S.Bias = 0.25f; };
 
-	// A plane with no relief; a block world with the relief's asset named (D220: none there)
+	// A plane with no relief; a block world with the relief's asset named (it generates the relief, D435; its patches
+	// stay on the height)
 	for (const bool bBlocks : { false, true })
 	{
 		const TCHAR* Case = bBlocks ? TEXT("block world with the relief's asset") : TEXT("plane with no relief");
