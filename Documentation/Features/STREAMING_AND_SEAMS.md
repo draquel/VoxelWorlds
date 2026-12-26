@@ -1,7 +1,8 @@
 # Streaming and Seams
 
 > State as of 2026-11-02 (code review CR5), with later changes dated where they are described (a chunk held for its cave
-> entrance cells: 2026-12-15, on a block world with trees 2026-12-26; a viewer under the ground: 2026-12-16). Terms: `Documentation/GLOSSARY.md`.
+> entrance cells: 2026-12-15, on a block world with trees 2026-12-26; a viewer under the ground: 2026-12-16). Terms:
+> `Documentation/GLOSSARY.md`.
 
 How `UVoxelChunkManager` (module `VoxelStreaming`) takes a chunk from the LOD strategy's request to a drawn mesh with
 collision, and back out; how the boundaries between chunks are meshed; and how workers read voxels. The voxel window
@@ -149,12 +150,12 @@ every job started stores its cell. The tick sweeps the finished jobs (`UpdateCav
 runs. On a world with voxel trees (a block world) the box is grown in X and Y by the trees' source reach as well
 (`GetCaveEntranceHoldBox`: the chunks a tree that reaches this one may be planted in, and one more), so that every mouth
 that clears one of the chunk's trees is known before it generates (D435; test `Streaming.CaveEntrances.TreesOffMouths`);
-what the wider box costs was not measured by itself. The same box at every LOD, so a request at any LOD waits for the cells its rows read. The synchronous
-`GetGenerationRequestForChunk` computes the missing cells on its own thread instead. On a world without entrances none
-of this runs (one test of a null store a frame). Its cost after a far teleport is G394: 179 to 282 requests put back a
-teleport, the landing about 0.1 s later in the median over four pairs (not significant), and one context of 25 to 50 ms
-after three of the far teleports. Tests `Streaming.CaveEntrances.Wait`, `.Order`, `.SyncRequest`, `.Teardown` and
-`.LateSource`.
+what the wider box costs was not measured by itself. The same box at every LOD, so a request at any LOD waits for the
+cells its rows read. The synchronous `GetGenerationRequestForChunk` computes the missing cells on its own thread
+instead. On a world without entrances none of this runs (one test of a null store a frame). Its cost after a far
+teleport is G394: 179 to 282 requests put back a teleport, the landing about 0.1 s later in the median over four pairs
+(not significant), and one context of 25 to 50 ms after three of the far teleports. Tests
+`Streaming.CaveEntrances.Wait`, `.Order`, `.SyncRequest`, `.Teardown` and `.LateSource`.
 
 Either path scans the result for a uniform chunk (all air, all rock, open sea) as it is made (`bUniform`); the chunk
 is then stored collapsed (`FChunkDescriptor::CollapseToUniform`), its readers take a shared array and a point query

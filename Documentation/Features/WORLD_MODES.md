@@ -1,7 +1,8 @@
 # World Modes
 
 > State as of 2026-11-02 (code review CR5), with the underground depth of the terrain variety plan's T5c (2026-12-16)
-> and T7a (2026-12-25, block worlds; the cave entrances there 2026-12-26) and the sections dated where they are described. Terms: `Documentation/GLOSSARY.md`.
+> and T7a (2026-12-25, block worlds; the cave entrances there 2026-12-26) and the sections dated where they are
+> described. Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
 **Dependencies**: VoxelCore
@@ -664,7 +665,8 @@ above the density isosurface that smooth meshing draws. The game systems use the
 
 A block world takes an underground depth as a smooth one does ("The underground depth"): the lowered bound, the caves'
 fade over the floor and the refused edits. It generates the cave entrances its cave configuration turns on, at the sites
-its smooth twin has, each tunnel opened up to 150 uu higher for a standing player (`CAVE_SYSTEM.md`, "On a block world").
+its smooth twin has, each tunnel's ceiling raised for a standing player by the whole voxels that cover 150 uu (none
+where a voxel is over 500 uu; `CAVE_SYSTEM.md`, "On a block world").
 
 Cubic forces LOD off (`IsLODEnabled()`, D7) and meshes interiors plus face seams only.
 

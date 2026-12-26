@@ -206,14 +206,15 @@ the CPU). Per voxel, in the CPU generator's order:
    a segment of a tunnel's axis relative to the chunk's origin: `[A, radius] [B, 0]`. After the caves and the material
    (both material paths) and before the flags, `GpuCaveEntranceDistance` takes the least distance over the rows with the
    CPU's operations in the CPU's order (`VoxelCaveEntranceCarve::SegmentDistance`) at the voxel's offset from the chunk's
-   origin (a block world's rows hold each segment's raised copies too, D435: more rows, about three times as many at a voxel of
-   75 uu, and the same shader); under two voxels the density becomes the lesser of itself and `SignedDistanceToDensity` of the distance, and a
-   voxel still solid within 1.5 voxels takes `CaveWallMaterialID` where `CaveWallOverrideEnabled` is set (the CPU's
-   condition: caves on and the configuration's override), or the deep rock where its rule holds (G407), except a voxel
-   an ore vein gave its material (`bOreVoxel`, set where the ore is written and declared only in the variant with
-   entrances), which keeps its ore as on the CPU: an ore is never replaced by a cave wall material. The voxel size is the base voxel size at every LOD
-   (`EffectiveVoxelSize`). The cave and underground flags then follow from the density before the caves, so the
-   post-passes keep a tunnel under the water level dry.
+   origin (a block world's rows hold each segment's raised copies too, D435: more rows, about three times as many at a
+   voxel of 75 uu, and the same shader); under two voxels the density becomes the lesser of itself and
+   `SignedDistanceToDensity` of the distance, and a voxel still solid within 1.5 voxels takes `CaveWallMaterialID` where
+   `CaveWallOverrideEnabled` is set (the CPU's condition: caves on and the configuration's override), or the deep rock
+   where its rule holds (G407), except a voxel an ore vein gave its material (`bOreVoxel`, set where the ore is written
+   and declared only in the variant with entrances), which keeps its ore as on the CPU: an ore is never replaced by a
+   cave wall material. The voxel size is the base voxel size at every LOD (`EffectiveVoxelSize`). The cave and
+   underground flags then follow from the density before the caves, so the post-passes keep a tunnel under the water
+   level dry.
    - **The variant.** The carve is a permutation of its own, `FGenerateVoxelDensityCS::FCaveEntrances`
      (`VOXELGEN_CAVE_ENTRANCES`), beside `FTerrainRegions` and `FRavines`: eight variants. The dispatch takes the true
      variant for every chunk of a world whose requests carry a store (`UsesGpuCaveEntrances`), whether a tunnel reaches

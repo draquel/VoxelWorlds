@@ -159,40 +159,43 @@ GPU against the CPU:
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's T7a, its second piece, `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-26_t7a_entrances.txt` in
-   the parent repository (498 lines: the 495 of the first piece's record unchanged and `GPUvsCPUCaveEntranceParity`'s
-   "Entrances blocks" at three LODs added). The first piece's, `gpu_parity_lines_2026-12-25_t7a.txt`, had 495 lines (the 492 of `gpu_parity_lines_2026-12-24_ue59.txt`, taken when UE 5.9's shader compiler moved
-   the GPU's rounding, unchanged, and `GPUvsCPUCavesParity`'s "Caves floor blocks" at three LODs added). On UE 5.8 it was
-   T6c's `gpu_parity_lines_2026-12-22_before_save.txt` (492 lines: T6b's with the 3 lines of `Ravine brook down the wall` at three LODs moved in the GPU's CRC,
-   G390's banks on a wall; T6b's record, `gpu_parity_lines_2026-12-21_t6b.txt`, 492 lines: T5f part 2's 486 with the 3 lines of `Entrances wall` at three LODs moved in the GPU's CRC, the
-   ores being drawn over the entrance tube's wall rule, and `GPUvsCPUDeepRockParity`'s `DeepRock entrances` and
-   `DeepRock relief` at three LODs added; T5f part 2's record, `gpu_parity_lines_2026-12-19_t5f2.txt`, had 486 lines: D235's with the 9 lines of the cave entrance cases `Entrances border_a`, `Entrances border_b`
-   and `Entrances floor` at three LODs moved, the fixture's sites having moved with the entrance rule's version 3;
-   D235's record, `gpu_parity_lines_2026-12-18_d235.txt`, had 486 lines: T5e's 483 with the 27 lines of the nine cases that reach the ridged sum's turned gradient table moved, and
-   `GPUvsCPUTerrainRegionsParity`'s `ridged_world` case at three LODs added; T5e's record,
-   `gpu_parity_lines_2026-12-17_t5e.txt`, moved the cave entrance cases' 33 lines). T5c's record,
-   `gpu_parity_lines_2026-12-15_t5c.txt`, had 483 lines: T5b's 465 unchanged and T5c's 18, six cases at three LODs: `GPUvsCPUCavesParity`'s "Caves five layers",
-   "Caves overrides deepen", "Caves deepen under the sea" and "Caves floor", `GPUvsCPUSphericalParity`'s "Planet
-   overrides deepen" and `GPUvsCPUCaveEntranceParity`'s "Entrances floor". T5b's record,
-   `gpu_parity_lines_2026-12-15_t5b.txt`, had 465 lines: T4c's 417 unchanged and `GPUvsCPUCaveEntranceParity`'s 48, 16
-   cases at three LODs. T4c's record,
-   `gpu_parity_lines_2026-12-14_t4c.txt`, had 417 lines: T3's 360, `GPUvsCPURavineParity`'s 51, 17 cases at three LODs, which today give one result per case,
-   the same crc at each: G382, and `GPUvsCPURavineBrookParity`'s 6; T4b's record,
-   `gpu_parity_lines_2026-12-13_t4b.txt`, had 408, and T4c's wall material moved the GPU crc of its 30 ravine lines
-   alone. The lines cover their own
-   cases only. In T3 the code of the region terms moved VoxelDemo's GPU density by one step in a few voxels with every
-   setting off. The parity lines passed, and VoxelDemo's scatter digest (`digest_gate.py`) caught it. That test's
-   `off_demo` cases now hold the chunks that moved. At the hydrology plan's H2
-   it compared **210** with `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-11-15_h2.txt` (`parity_lines.py`;
-   the 132 of `gpu_parity_lines_2026-11-06_g132.txt` unchanged, the conditioning lines' 39, `GPUvsCPULineParity`'s
-   13 chunks at three LODs, the 15 of the surface under a line, that test's five more chunks, and the water bodies' 24,
-   `GPUvsCPUWaterBodiesParity`'s 8 chunks; before that:
-   CR2's 114 less the three `BlendDither off` cases, gone with `voxel.Biome.BlendDither` in VoxelWorlds 8, 24 lines moved
-   by the shader cleanup of G97 and G88, `Features/GPU_PIPELINE.md`, the climate shaping's 15 since VoxelWorlds#263, and
-   G129's three: the water parity's chunk under the level, with the three `Caves under the sea` CRCs moved because that
-   chunk, wholly under its sea, now holds its own water; every agreement figure unchanged), and G132's three: the planet
-   parity's `Open sea`, a chunk wholly under the sea holding its seabed and water). A changed line is a finding to
-   explain, not a tolerance to widen: a change that should not touch generation leaves every line identical.
+   variety plan's T7a, its second piece,
+   `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-26_t7a_entrances.txt` in the parent repository (498
+   lines: the 495 of the first piece's record unchanged and `GPUvsCPUCaveEntranceParity`'s "Entrances blocks" at three
+   LODs added). The first piece's, `gpu_parity_lines_2026-12-25_t7a.txt`, had 495 lines (the 492 of
+   `gpu_parity_lines_2026-12-24_ue59.txt`, taken when UE 5.9's shader compiler moved the GPU's rounding, unchanged, and
+   `GPUvsCPUCavesParity`'s "Caves floor blocks" at three LODs added). On UE 5.8 it was T6c's
+   `gpu_parity_lines_2026-12-22_before_save.txt` (492 lines: T6b's with the 3 lines of `Ravine brook down the wall` at
+   three LODs moved in the GPU's CRC, G390's banks on a wall; T6b's record, `gpu_parity_lines_2026-12-21_t6b.txt`, 492
+   lines: T5f part 2's 486 with the 3 lines of `Entrances wall` at three LODs moved in the GPU's CRC, the ores being
+   drawn over the entrance tube's wall rule, and `GPUvsCPUDeepRockParity`'s `DeepRock entrances` and `DeepRock relief`
+   at three LODs added; T5f part 2's record, `gpu_parity_lines_2026-12-19_t5f2.txt`, had 486 lines: D235's with the 9
+   lines of the cave entrance cases `Entrances border_a`, `Entrances border_b` and `Entrances floor` at three LODs
+   moved, the fixture's sites having moved with the entrance rule's version 3; D235's record,
+   `gpu_parity_lines_2026-12-18_d235.txt`, had 486 lines: T5e's 483 with the 27 lines of the nine cases that reach the
+   ridged sum's turned gradient table moved, and `GPUvsCPUTerrainRegionsParity`'s `ridged_world` case at three LODs
+   added; T5e's record, `gpu_parity_lines_2026-12-17_t5e.txt`, moved the cave entrance cases' 33 lines). T5c's record,
+   `gpu_parity_lines_2026-12-15_t5c.txt`, had 483 lines: T5b's 465 unchanged and T5c's 18, six cases at three LODs:
+   `GPUvsCPUCavesParity`'s "Caves five layers", "Caves overrides deepen", "Caves deepen under the sea" and "Caves
+   floor", `GPUvsCPUSphericalParity`'s "Planet overrides deepen" and `GPUvsCPUCaveEntranceParity`'s "Entrances floor".
+   T5b's record, `gpu_parity_lines_2026-12-15_t5b.txt`, had 465 lines: T4c's 417 unchanged and
+   `GPUvsCPUCaveEntranceParity`'s 48, 16 cases at three LODs. T4c's record, `gpu_parity_lines_2026-12-14_t4c.txt`, had
+   417 lines: T3's 360, `GPUvsCPURavineParity`'s 51, 17 cases at three LODs, which today give one result per case, the
+   same crc at each: G382, and `GPUvsCPURavineBrookParity`'s 6; T4b's record, `gpu_parity_lines_2026-12-13_t4b.txt`, had
+   408, and T4c's wall material moved the GPU crc of its 30 ravine lines alone. The lines cover their own cases only. In
+   T3 the code of the region terms moved VoxelDemo's GPU density by one step in a few voxels with every setting off. The
+   parity lines passed, and VoxelDemo's scatter digest (`digest_gate.py`) caught it. That test's `off_demo` cases now
+   hold the chunks that moved. At the hydrology plan's H2 it compared **210** with
+   `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-11-15_h2.txt` (`parity_lines.py`; the 132 of
+   `gpu_parity_lines_2026-11-06_g132.txt` unchanged, the conditioning lines' 39, `GPUvsCPULineParity`'s 13 chunks at
+   three LODs, the 15 of the surface under a line, that test's five more chunks, and the water bodies' 24,
+   `GPUvsCPUWaterBodiesParity`'s 8 chunks; before that: CR2's 114 less the three `BlendDither off` cases,
+   gone with `voxel.Biome.BlendDither` in VoxelWorlds 8, 24 lines moved by the shader cleanup of G97 and G88,
+   `Features/GPU_PIPELINE.md`, the climate shaping's 15 since VoxelWorlds#263, and G129's three: the water parity's
+   chunk under the level, with the three `Caves under the sea` CRCs moved because that chunk, wholly under its sea, now
+   holds its own water; every agreement figure unchanged), and G132's three: the planet parity's `Open sea`, a chunk
+   wholly under the sea holding its seabed and water). A changed line is a finding to explain, not a tolerance to widen:
+   a change that should not touch generation leaves every line identical.
 4. It copies the editor's log to `Saved/QA/editor/`.
 
 This is the gate for anything touching meshing, generation or rendering, and for the framework plugins' RPCs and
@@ -249,39 +252,40 @@ different chunks.
 Cave entrances (the terrain variety plan's T5b) are tested headless by `VoxelWorlds.Generation.CaveEntrances.*` and
 `VoxelWorlds.Streaming.CaveEntrances.*` (`VoxelCaveEntranceStreamingTests.cpp`). Since the plan's T5f (G429) the
 generation tests are in three files: `VoxelCaveEntranceTests.cpp` (the settings, the carve, the reader, the row boxes,
-the timing, a block world's raised rows), `VoxelCaveEntranceRuleTests.cpp` (the rule's tests, the pockets and the kept rank) and
-`VoxelCaveEntranceFloorTests.cpp` (the floor in chunks and across its full width), sharing
+the timing, a block world's raised rows), `VoxelCaveEntranceRuleTests.cpp` (the rule's tests, the pockets and the kept
+rank) and `VoxelCaveEntranceFloorTests.cpp` (the floor in chunks and across its full width), sharing
 `VoxelCaveEntranceTestHelpers.h`. The fixture's main window (its 400 cells) is computed once for the tests that read
 it (`MainWindow`), from a context the helper builds itself, and each of them checks the window's `Describe` and seed
 against its own context before it reads the cells; the group's time is still held by two tests, `.Timing` (about
-177 s) and `.ReachesCave` (about 135 s), not by the window (G429 stays open). Each file's header lists its tests: the settings' ranges, a planet's warning and the fingerprint, a block world's with its raise
-(`.Settings`, `.Fingerprint`); the rule's invariants over every site of a window, with a lake, a line, a zone and a
-raised sea each dropping a candidate for their reason and a dense lattice (`.Rules`); every shallow step probed on a
-100 uu grid independent of the rule's own reach (`.ShallowSteps`, through `FVoxelCaveEntrances::ProbeShallowSteps`); a
-cell the same alone, after its neighbours, twice, on a worker and from a wider gather (`.Regions`); the steepest
-candidate and candidate 0 (`.Steepest`, `.Candidate0`); the carve, a tunnel ending in cave air, the dry tube, the wall
-material, a chunk's border, the single-voxel reader and a store with no site (`.Carve`, `.ReachesCave`, `.Dry`,
-`.WallMaterial`, `.Border`, `.Reader`, `.Off`); since the plan's T5f part 2 (the rule's version 3) the pocket refusal
-(`.Pockets.Refused`: the main and relief windows with the refusal off and on, no site a pocket with it and every other
-site the same; `.Timing` alternates the two over 100 cells and logs their ratio), a middle arrival's drop from the end
-cap's bottom (`.FloorMiddleArrival`, which rests on the one middle arrival left in the window, cell (3, 9)) and the
-walk's tube test against the chunk in a world floor's fade (`.FloorFadeAgreesWithChunk`), with `.Fingerprint`
-asserting the term `CaveEntrances=3:` and an entrances-off world's fingerprint unchanged; and in the chunk manager the context (`.Context`, `.ContextRelief`),
-the hold (`.Wait`: with the cell jobs held, `SetCaveEntranceJobsHeldForTest`, no request is built), two orders of
-chunks (`.Order`), the synchronous request (`.SyncRequest`), the readers (`.Readers`), the listing (`.List`), a world
-without entrances (`.Off`), a teardown with a job in flight (`.Teardown`) and a source registered after cells were
-gathered, warned of with no request built (`.LateSource`). On block worlds (the plan's T7a, D435): the sites are the smooth
-twin's (`.BlockSites`), the raised rows (`.HeadroomRows`), a standing player's room along every tunnel of the window at voxels
-of 75 and 100 uu (`.BlockHeadroom`: at 75 no sample blocked and 200 uu everywhere; at 100 a side block's corner may cut at most
-10 uu into the capsule's circle, at no more than 0.1 % of the samples, and no more than 0.1 % of the partly open samples may
-have less room, G585), and the voxel trees off the mouths (`VoxelWorlds.Generation.Trees.MouthClearing`;
-`VoxelWorlds.Streaming.CaveEntrances.TreesOffMouths`: no tree within the radius, none lost outside it, the same chunks in two orders, and
-the hold itself, every cell within the trees' source reach, `ClearRadius` and 800 uu of a chunk stored by its request);
-`.Dry`, `.Reader`, `.Wait`, `.Order` and `.Readers` run on both meshings, and `.Timing`'s `crossed_blocks` line gives a block
-chunk's time without a store, with the tube alone and with the raise. A test that walks sites fails as vacuous
-when its window holds fewer than 20. The extra digest's case `entrances` (`VoxelWorlds.Generation.DigestExtra`) holds a
-chunk a tunnel crosses. The arrow over uncooked ground at a mouth is the character plugin's
-`VoxelCharacter.Combat.Arrow.UncookedCaveEntrance`.
+177 s) and `.ReachesCave` (about 135 s), not by the window (G429 stays open). Each file's header lists its tests: the
+settings' ranges, a planet's warning and the fingerprint, a block world's with its raise (`.Settings`, `.Fingerprint`);
+the rule's invariants over every site of a window, with a lake, a line, a zone and a raised sea each dropping a
+candidate for their reason and a dense lattice (`.Rules`); every shallow step probed on a 100 uu grid independent of the
+rule's own reach (`.ShallowSteps`, through `FVoxelCaveEntrances::ProbeShallowSteps`); a cell the same alone, after its
+neighbours, twice, on a worker and from a wider gather (`.Regions`); the steepest candidate and candidate 0
+(`.Steepest`, `.Candidate0`); the carve, a tunnel ending in cave air, the dry tube, the wall material, a chunk's border,
+the single-voxel reader and a store with no site (`.Carve`, `.ReachesCave`, `.Dry`, `.WallMaterial`, `.Border`,
+`.Reader`, `.Off`); since the plan's T5f part 2 (the rule's version 3) the pocket refusal (`.Pockets.Refused`: the main
+and relief windows with the refusal off and on, no site a pocket with it and every other site the same; `.Timing`
+alternates the two over 100 cells and logs their ratio), a middle arrival's drop from the end cap's bottom
+(`.FloorMiddleArrival`, which rests on the one middle arrival left in the window, cell (3, 9)) and the walk's tube test
+against the chunk in a world floor's fade (`.FloorFadeAgreesWithChunk`), with `.Fingerprint` asserting the term
+`CaveEntrances=3:` and an entrances-off world's fingerprint unchanged; and in the chunk manager the context (`.Context`,
+`.ContextRelief`), the hold (`.Wait`: with the cell jobs held, `SetCaveEntranceJobsHeldForTest`, no request is built),
+two orders of chunks (`.Order`), the synchronous request (`.SyncRequest`), the readers (`.Readers`), the listing
+(`.List`), a world without entrances (`.Off`), a teardown with a job in flight (`.Teardown`) and a source registered
+after cells were gathered, warned of with no request built (`.LateSource`). On block worlds (the plan's T7a, D435): the
+sites are the smooth twin's (`.BlockSites`), the raised rows (`.HeadroomRows`), a standing player's room along every
+tunnel of the window at voxels of 75 and 100 uu (`.BlockHeadroom`: at 75 no sample blocked and 200 uu everywhere; at 100
+a side block's corner may cut at most 10 uu into the capsule's circle, at no more than 0.1 % of the samples, and no more
+than 0.1 % of the partly open samples may have less room, G585), and the voxel trees off the mouths
+(`VoxelWorlds.Generation.Trees.MouthClearing`; `VoxelWorlds.Streaming.CaveEntrances.TreesOffMouths`: no tree within the
+radius, none lost outside it, the same chunks in two orders, and the hold itself, every cell within the trees' source
+reach, `ClearRadius` and 800 uu of a chunk stored by its request); `.Dry`, `.Reader`, `.Wait`, `.Order` and `.Readers`
+run on both meshings, and `.Timing`'s `crossed_blocks` line gives a block chunk's time without a store, with the tube
+alone and with the raise. A test that walks sites fails as vacuous when its window holds fewer than 20. The extra
+digest's case `entrances` (`VoxelWorlds.Generation.DigestExtra`) holds a chunk a tunnel crosses. The arrow over uncooked
+ground at a mouth is the character plugin's `VoxelCharacter.Combat.Arrow.UncookedCaveEntrance`.
 
 The floor and the cave layers' rules (the terrain variety plan's T5c) are tested headless by
 `VoxelWorlds.Generation.Caves.*` (`Source/VoxelGeneration/Tests/VoxelCaveRulesTests.cpp`, whose header lists each): the
