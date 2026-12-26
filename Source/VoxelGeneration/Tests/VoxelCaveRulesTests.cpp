@@ -8,6 +8,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Algo/Count.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformTime.h"
 #include "IVoxelWorldMode.h"
@@ -37,7 +38,8 @@
 // - Generation.Caves.Fingerprint: the flag off adds nothing to a world's fingerprint, the flag on adds
 //   ";CaveOverridesDeepen=1", and a world with caves off has no term. The underground depth (D228): 0 is the fingerprint
 //   built without it, 200 m adds ";UndergroundDepth=" and the factory's number for 200 after the entrance and deepen
-//   terms, 5000 m is clamped to 1000 in it, and a planet and a block world with a depth have no term.
+//   terms, 5000 m is clamped to 1000 in it, a block world has the term as a smooth one does, and a planet with a
+//   depth has none.
 // - Generation.Caves.ChunkSkip: the chunk skip (FVoxelCaveLayerSkip) changes no byte. Every chunk of a set is generated
 //   with voxel.Gen.CaveLayerSkip 0 and 1 and compared byte for byte, flags included. The set holds, by construction, the
 //   classes of the plan's review focus, each of at least 8 chunks, at least one of them with cave air: chunks the surface
@@ -51,22 +53,27 @@
 //   milliseconds a chunk, the median of five passes alternating the cvar 0 and 1 and the caves off per chunk, on 64
 //   chunks 200 m and more under VoxelDemo's terrain with today's caves (nothing carves under 50 m: the class no layer
 //   reaches) and 64 chunks of the deep draft, 16 at each of four depths; the bytes with the cvar 0 and 1 compared.
-// - Generation.Caves.Floor: the caves end above a world's floor (D228). A plane with the deep draft and an underground
-//   depth of 200 m, the 8 by 8 columns of chunks at the three lowest chunk layers, LOD 0: the requests carry the floor; at
-//   and under it every voxel is the voxel of the world with the caves off (solid ground, no cave flag); a chunk wholly under
-//   it skips every layer; more than 8 voxels over it every voxel's density, material and biome are the floor off's, and
-//   more than 10 every byte (the underground classification flags solid voxels within 2 of cave air); the fade between holds
-//   voxels whose density lies strictly between the two. The same window under a sea (the water level at 0, an underwater
-//   minimum depth of 260 voxels; CPU only): more than 10 voxels over the floor every byte is the floor off's, and the sea
-//   changes some of those voxels. The same window with the entrances on (the world's own store):
-//   nothing at or under the floor is carved. A cave entrance's tube (the entrance world's store) with a floor half its
-//   radius under an arrival: without the floor's clip the tube carves under the floor, with it nothing there and still
-//   over it. An underground depth of 0: the requests carry no floor and the chunks are those with the floor off (and hold
-//   cave air).
+// - Generation.Caves.Floor: the caves end above a world's floor (D228). A plane with the deep draft and an
+//   underground depth of 200 m, meshed smooth and as a block world, the 8 by 8 columns of chunks at the three lowest
+//   chunk layers, LOD 0: the requests carry the floor; at and under it every voxel is the voxel of the world with the
+//   caves off (solid ground, no cave flag); a chunk wholly under it skips every layer; more than 8 voxels over it
+//   every voxel's density, material and biome are the floor off's, and more than 10 every byte (the underground
+//   classification flags solid voxels within 2 of cave air); the fade between holds voxels whose density lies
+//   strictly between the two. The same window under a sea (the water level at 0, an underwater minimum depth of 260
+//   voxels; CPU only): more than 10 voxels over the floor every byte is the floor off's, and the sea changes some of
+//   those voxels. The same window with the entrances on (the world's own store): nothing at or under the floor is
+//   carved. A cave entrance's tube (the entrance world's store) with a floor half its radius under an arrival:
+//   without the floor's clip the tube carves under the floor, with it nothing there and still over it. An underground
+//   depth of 0: the requests carry no floor and the chunks are those with the floor off (and hold cave air).
 // - Generation.Caves.FloorReader: the single-voxel reader (FVoxelSurfaceQuery::GenerateVoxelAt) against the generated
 //   chunks at 500 voxels within two voxels under the floor to ten over it, most where the floor changes the chunk: solid
-//   and air and the density agree at every one. Logs the reader's cost a call against the same world at a depth of 0
-//   (the plane, and VoxelDemo's terrain with its biomes), with no assertion on a time.
+//   and air and the density agree at every one, on the smooth plane and on the block one. Logs the reader's cost a call
+//   against the same world at a depth of 0 (the plane, and VoxelDemo's terrain with its biomes), with no assertion on a time.
+// - Generation.Caves.BlockDepthKeepsGround: a depth does not move the ground the CPU generator makes for a block world. A
+//   block plane with the caves, biomes and water off at depths of 0 and 200 m, whose bounds' minimum differs by the depth:
+//   every chunk of the 4 by 4 columns from the layer of the highest ground to the layer of the depth-0 bound is, byte for
+//   byte, the same; some of them the surface crosses. The generator alone runs: trees and scatter were compared in the
+//   world, on the GPU generator (Documentation/TERRAIN_VARIETY_PLAN.md, section 9).
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRulesTests
@@ -723,7 +730,7 @@ bool FVoxelCavesFingerprintTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("A world naming no cave configuration has no deepen term"), NoConfig.Shape.Contains(TEXT("CaveOverridesDeepen")));
 
 	// The underground depth (D228): 0 adds nothing; over 0 adds ";UndergroundDepth=<metres>" (the factory's number format,
-	// FString::SanitizeFloat of the clamped metres) after the entrance and deepen terms; a planet and a block world none
+	// FString::SanitizeFloat of the clamped metres) after the entrance and deepen terms; a block world the same, a planet none
 	World->CaveConfiguration = Caves;
 	Caves->bOverridesOnlyDeepen = false;
 	TestEqual(TEXT("Restored, the world's fingerprint is the bare one"), FVoxelWorldModeFactory::MakeFingerprint(*World).Shape, Bare.Shape);
@@ -759,12 +766,17 @@ bool FVoxelCavesFingerprintTest::RunTest(const FString& Parameters)
 	Caves->Entrances.bEnableEntrances = false;
 	Caves->bOverridesOnlyDeepen = false;
 
-	// A planet and a block world ignore the depth: no term
+	// A planet ignores the depth: no term. A block world takes it: the term at 200, none at 0
 	World->WorldMode = EWorldMode::SphericalPlanet;
 	TestFalse(TEXT("A planet with a depth of 200 has no depth term"), FVoxelWorldModeFactory::MakeFingerprint(*World).Shape.Contains(TEXT("UndergroundDepth")));
 	World->WorldMode = EWorldMode::InfinitePlane;
 	World->MeshingMode = EMeshingMode::Cubic;
-	TestFalse(TEXT("A block world with a depth of 200 has no depth term"), FVoxelWorldModeFactory::MakeFingerprint(*World).Shape.Contains(TEXT("UndergroundDepth")));
+	const FString BlockDeep = FVoxelWorldModeFactory::MakeFingerprint(*World).Shape;
+	World->UndergroundDepth = 0.0f;
+	const FString BlockBare = FVoxelWorldModeFactory::MakeFingerprint(*World).Shape;
+	TestFalse(TEXT("A block world with a depth of 0 has no depth term"), BlockBare.Contains(TEXT("UndergroundDepth")));
+	TestEqual(TEXT("A block world with a depth of 200 adds ;UndergroundDepth=200 to its fingerprint at 0"), BlockDeep,
+		BlockBare + TEXT(";UndergroundDepth=") + FString::SanitizeFloat(200.0));
 
 	World->RemoveFromRoot();
 	Caves->RemoveFromRoot();
@@ -1243,16 +1255,18 @@ bool FVoxelCavesFloorTest::RunTest(const FString& Parameters)
 	FVoxelCPUNoiseGenerator Generator;
 	Generator.Initialize();
 
-	// The plane with the deep draft at 200 m
+	// The plane with the deep draft at 200 m, meshed smooth and as a block world
+	for (const EMeshingMode Meshing : { EMeshingMode::DualContouring, EMeshingMode::Cubic })
 	{
-		FHeldWorld World = MakeFloorWorld(200.0f);
+		const FString Name = Meshing == EMeshingMode::Cubic ? TEXT("Block world: ") : TEXT("Smooth world: ");
+		FHeldWorld World = MakeFloorWorld(200.0f, nullptr, Meshing);
 		UVoxelWorldConfiguration& Config = *World.Config;
 		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(Config);
 		const double FloorZ = static_cast<double>(Mode->GetWorldBounds().MinZ);
 		const double ChunkWorldSize = Config.ChunkSize * static_cast<double>(Config.VoxelSize);
 		const int32 Lowest = FMath::FloorToInt32((FloorZ - ChunkWorldSize - Config.WorldOrigin.Z) / ChunkWorldSize);
-		AddInfo(FString::Printf(TEXT("Floor: the floor at %.1f, the lowest chunk layer %d"), FloorZ, Lowest));
-		TestTrue(TEXT("The world's floor lies 200 m under its lowest ground"), FMath::IsNearlyEqual(FloorZ, -4000.0 - 20000.0, 1.0));
+		AddInfo(Name + FString::Printf(TEXT("Floor: the floor at %.1f, the lowest chunk layer %d"), FloorZ, Lowest));
+		TestTrue(Name + TEXT("The world's floor lies 200 m under its lowest ground"), FMath::IsNearlyEqual(FloorZ, -4000.0 - 20000.0, 1.0));
 
 		int32 Chunks = 0;
 		int32 Requests = 0;
@@ -1287,7 +1301,7 @@ bool FVoxelCavesFloorTest::RunTest(const FString& Parameters)
 					Generator.GenerateChunkCPU(Request, With);
 					Generator.GenerateChunkCPU(NoFloor, Without);
 					Generator.GenerateChunkCPU(NoCaves, Rock);
-					if (!TestTrue(TEXT("The three chunks have the same size"), With.Num() == Without.Num() && With.Num() == Rock.Num() && With.Num() > 0))
+					if (!TestTrue(Name + TEXT("The three chunks have the same size"), With.Num() == Without.Num() && With.Num() == Rock.Num() && With.Num() > 0))
 					{
 						continue;
 					}
@@ -1335,19 +1349,19 @@ bool FVoxelCavesFloorTest::RunTest(const FString& Parameters)
 				}
 			}
 		}
-		AddInfo(FString::Printf(TEXT("Floor: %d chunks; %d voxels at or under the floor (%d the caves carve without the floor), %d differing from the caves off or not solid; %d chunks wholly under it, %d skipping every layer; over the fade (%d voxels) %d voxels whose density, material or biome differ from the floor off and %d whose underground flag alone does; %d voxels more than %d voxels over the floor, %d differing in a byte; %d voxels in the fade (in %d chunks with cave air)"),
+		AddInfo(Name + FString::Printf(TEXT("Floor: %d chunks; %d voxels at or under the floor (%d the caves carve without the floor), %d differing from the caves off or not solid; %d chunks wholly under it, %d skipping every layer; over the fade (%d voxels) %d voxels whose density, material or biome differ from the floor off and %d whose underground flag alone does; %d voxels more than %d voxels over the floor, %d differing in a byte; %d voxels in the fade (in %d chunks with cave air)"),
 			Chunks, UnderVoxels, UnderCarvedWithout, UnderDiffering, WhollyUnder, WhollyUnderSkipped, VOXELGEN_CAVE_FLOOR_FADE_VOXELS, OverFieldDiffering, OverFlagsOnly,
 			OverVoxels, VOXELGEN_CAVE_FLOOR_FADE_VOXELS + 2, OverDiffering, FadeVoxels, FadeChunksWithAir));
-		TestEqual(TEXT("192 chunks"), Chunks, 192);
-		TestEqual(TEXT("Every request carries the world's floor"), Requests, 192);
-		TestTrue(TEXT("Without the floor the caves carve at or under it (non-vacuous)"), UnderCarvedWithout > 0);
-		TestEqual(TEXT("At and under the floor every voxel is solid, the voxel of the caves off"), UnderDiffering, 0);
-		TestTrue(TEXT("Some chunk lies wholly under the floor"), WhollyUnder >= 64);
-		TestEqual(TEXT("Every chunk wholly under the floor skips every cave layer"), WhollyUnderSkipped, WhollyUnder);
-		TestTrue(TEXT("Voxels more than the fade and the classification's reach over the floor are compared"), OverVoxels > 0);
-		TestEqual(TEXT("Over the fade every voxel's density, material and biome are the floor off's"), OverFieldDiffering, 0);
-		TestEqual(TEXT("More than the fade and the classification's reach over the floor every voxel is, byte for byte, the floor off's"), OverDiffering, 0);
-		TestTrue(TEXT("The fade holds voxels between the caves' density and the rock's (non-vacuous)"), FadeVoxels > 0);
+		TestEqual(Name + TEXT("192 chunks"), Chunks, 192);
+		TestEqual(Name + TEXT("Every request carries the world's floor"), Requests, 192);
+		TestTrue(Name + TEXT("Without the floor the caves carve at or under it (non-vacuous)"), UnderCarvedWithout > 0);
+		TestEqual(Name + TEXT("At and under the floor every voxel is solid, the voxel of the caves off"), UnderDiffering, 0);
+		TestTrue(Name + TEXT("Some chunk lies wholly under the floor"), WhollyUnder >= 64);
+		TestEqual(Name + TEXT("Every chunk wholly under the floor skips every cave layer"), WhollyUnderSkipped, WhollyUnder);
+		TestTrue(Name + TEXT("Voxels more than the fade and the classification's reach over the floor are compared"), OverVoxels > 0);
+		TestEqual(Name + TEXT("Over the fade every voxel's density, material and biome are the floor off's"), OverFieldDiffering, 0);
+		TestEqual(Name + TEXT("More than the fade and the classification's reach over the floor every voxel is, byte for byte, the floor off's"), OverDiffering, 0);
+		TestTrue(Name + TEXT("The fade holds voxels between the caves' density and the rock's (non-vacuous)"), FadeVoxels > 0);
 	}
 
 	// The same window under a sea (the water level at 0, so the floor lies under the water wherever the ground is under the
@@ -1565,143 +1579,148 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCavesFloorReaderTest, "VoxelWorlds.Genera
 bool FVoxelCavesFloorReaderTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelCaveRulesTests;
-	FHeldWorld World = MakeFloorWorld(200.0f);
-	const UVoxelWorldConfiguration& Config = *World.Config;
-	const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(Config);
-	const FVoxelWaterLevels Water = FVoxelWaterLevels::FromConfig(Config);
-	const double FloorZ = static_cast<double>(Mode->GetWorldBounds().MinZ);
-	const double ChunkWorldSize = Config.ChunkSize * static_cast<double>(Config.VoxelSize);
-	const int32 Lowest = FMath::FloorToInt32((FloorZ - ChunkWorldSize - Config.WorldOrigin.Z) / ChunkWorldSize);
-	FVoxelCPUNoiseGenerator Generator;
-	Generator.Initialize();
+	for (const EMeshingMode Meshing : { EMeshingMode::DualContouring, EMeshingMode::Cubic })
+	{
+		const FString Name = Meshing == EMeshingMode::Cubic ? TEXT("Block world: ") : TEXT("Smooth world: ");
+		FHeldWorld World = MakeFloorWorld(200.0f, nullptr, Meshing);
+		const UVoxelWorldConfiguration& Config = *World.Config;
+		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(Config);
+		const FVoxelWaterLevels Water = FVoxelWaterLevels::FromConfig(Config);
+		const double FloorZ = static_cast<double>(Mode->GetWorldBounds().MinZ);
+		const double ChunkWorldSize = Config.ChunkSize * static_cast<double>(Config.VoxelSize);
+		const int32 Lowest = FMath::FloorToInt32((FloorZ - ChunkWorldSize - Config.WorldOrigin.Z) / ChunkWorldSize);
+		FVoxelCPUNoiseGenerator Generator;
+		Generator.Initialize();
 
-	// The voxels from two under the floor to ten over it in the window's chunks: first those the floor changes, then the rest
-	struct FPoint
-	{
-		FVector Position;
-		FVoxelData Voxel;
-		bool bChanged;
-	};
-	TArray<FPoint> Changed;
-	TArray<FPoint> Unchanged;
-	for (int32 Z = Lowest; Z <= Lowest + 2; ++Z)
-	{
-		for (int32 Y = 0; Y < 8; ++Y)
+		// The voxels from two under the floor to ten over it in the window's chunks: first those the floor changes, then the rest
+		struct FPoint
 		{
-			for (int32 X = 0; X < 8; ++X)
+			FVector Position;
+			FVoxelData Voxel;
+			bool bChanged;
+		};
+		TArray<FPoint> Changed;
+		TArray<FPoint> Unchanged;
+		for (int32 Z = Lowest; Z <= Lowest + 2; ++Z)
+		{
+			for (int32 Y = 0; Y < 8; ++Y)
 			{
-				const FVoxelNoiseGenerationRequest Request = MakeWorldRequest(Config, FIntVector(X, Y, Z));
-				FVoxelNoiseGenerationRequest NoFloor = Request;
-				NoFloor.bCaveFloor = false;
-				TArray<FVoxelData> With;
-				TArray<FVoxelData> Without;
-				Generator.GenerateChunkCPU(Request, With);
-				Generator.GenerateChunkCPU(NoFloor, Without);
-				const FVector Origin = Request.GetChunkWorldPosition();
-				const int32 N = Request.ChunkSize;
-				for (int32 Index = 0; Index < With.Num() && Index < Without.Num(); ++Index)
+				for (int32 X = 0; X < 8; ++X)
 				{
-					const FVector Position = Origin + FVector(Index % N, (Index / N) % N, Index / (N * N)) * Request.VoxelSize;
-					const double Above = (Position.Z - FloorZ) / Request.VoxelSize;
-					if (Above < -2.0 || Above > 10.0)
+					const FVoxelNoiseGenerationRequest Request = MakeWorldRequest(Config, FIntVector(X, Y, Z));
+					FVoxelNoiseGenerationRequest NoFloor = Request;
+					NoFloor.bCaveFloor = false;
+					TArray<FVoxelData> With;
+					TArray<FVoxelData> Without;
+					Generator.GenerateChunkCPU(Request, With);
+					Generator.GenerateChunkCPU(NoFloor, Without);
+					const FVector Origin = Request.GetChunkWorldPosition();
+					const int32 N = Request.ChunkSize;
+					for (int32 Index = 0; Index < With.Num() && Index < Without.Num(); ++Index)
 					{
-						continue;
+						const FVector Position = Origin + FVector(Index % N, (Index / N) % N, Index / (N * N)) * Request.VoxelSize;
+						const double Above = (Position.Z - FloorZ) / Request.VoxelSize;
+						if (Above < -2.0 || Above > 10.0)
+						{
+							continue;
+						}
+						const bool bChanged = With[Index].Density != Without[Index].Density;
+						(bChanged ? Changed : Unchanged).Add({ Position, With[Index], bChanged });
 					}
-					const bool bChanged = With[Index].Density != Without[Index].Density;
-					(bChanged ? Changed : Unchanged).Add({ Position, With[Index], bChanged });
 				}
 			}
 		}
-	}
-	Generator.Shutdown();
+		Generator.Shutdown();
 
-	TArray<FPoint> Points;
-	auto Take = [&Points](const TArray<FPoint>& From, int32 Count)
-	{
-		const double Stride = From.Num() > 0 ? static_cast<double>(From.Num()) / FMath::Max(Count, 1) : 0.0;
-		for (int32 Probe = 0; Probe < Count && Probe < From.Num(); ++Probe)
+		TArray<FPoint> Points;
+		auto Take = [&Points](const TArray<FPoint>& From, int32 Count)
 		{
-			Points.Add(From[FMath::Min(FMath::FloorToInt32(Probe * Stride), From.Num() - 1)]);
-		}
-	};
-	Take(Changed, FMath::Min(400, Changed.Num()));
-	Take(Unchanged, 500 - Points.Num());
-
-	int32 Agree = 0;
-	int32 Disagree = 0;
-	int32 ChangedRead = 0;
-	int32 DensityDiffering = 0;
-	for (const FPoint& Point : Points)
-	{
-		const FVoxelData Read = FVoxelSurfaceQuery::GenerateVoxelAt(*Mode, Point.Position, Config.VoxelSize, Config.NoiseParams, nullptr,
-			Config.CaveConfiguration.Get(), Water, false, 0);
-		const bool bSame = Read.IsSolid() == Point.Voxel.IsSolid();
-		Agree += bSame ? 1 : 0;
-		ChangedRead += Point.bChanged ? 1 : 0;
-		DensityDiffering += Read.Density != Point.Voxel.Density ? 1 : 0;
-		if (!bSame && Disagree++ < 10)
-		{
-			AddError(FString::Printf(TEXT("FloorReader: at %s (%.2f voxels over the floor) the reader reads density %d, the chunk %d"),
-				*Point.Position.ToString(), (Point.Position.Z - FloorZ) / Config.VoxelSize, Read.Density, Point.Voxel.Density));
-		}
-	}
-	AddInfo(FString::Printf(TEXT("FloorReader: %d points (%d where the floor changes the chunk, of %d such voxels in the band); solid and air agree at %d; densities differ at %d"),
-		Points.Num(), ChangedRead, Changed.Num(), Agree, DensityDiffering));
-	TestEqual(TEXT("500 points"), Points.Num(), 500);
-	TestTrue(TEXT("At least 100 points where the floor changes the chunk (non-vacuous)"), ChangedRead >= 100);
-	TestEqual(TEXT("The reader and the chunk agree on solid and air at every point"), Agree, Points.Num());
-	TestEqual(TEXT("The reader and the chunk agree on the density at every point"), DensityDiffering, 0);
-
-	// The reader's cost a call on the floor world against the same world at a depth of 0, at the points 20 voxels over these
-	// (more than the fade over the floor, so both worlds carve alike there and differ only in what the floor costs): five
-	// passes, each point read on both worlds in turn (the first of the two alternating by point); the median pass logged,
-	// with the world bounds' cost a call on the floor world's mode. No assertion on a time.
-	{
-		FHeldWorld Flat = MakeFloorWorld(0.0f);
-		const TSharedRef<IVoxelWorldMode> FlatMode = FVoxelWorldModeFactory::Create(*Flat.Config);
-		const FVoxelWaterLevels FlatWater = FVoxelWaterLevels::FromConfig(*Flat.Config);
-		const FVector Lift(0.0, 0.0, 20.0 * Config.VoxelSize);
-		TArray<double> PassFloor;
-		TArray<double> PassFlat;
-		TArray<double> PassBounds;
-		int32 ReadsDiffering = 0;
-		for (int32 Pass = 0; Pass < 5; ++Pass)
-		{
-			uint64 Cycles[2] = {};
-			for (int32 Index = 0; Index < Points.Num(); ++Index)
+			const double Stride = From.Num() > 0 ? static_cast<double>(From.Num()) / FMath::Max(Count, 1) : 0.0;
+			for (int32 Probe = 0; Probe < Count && Probe < From.Num(); ++Probe)
 			{
-				uint8 Density[2] = {};
-				for (int32 Turn = 0; Turn < 2; ++Turn)
+				Points.Add(From[FMath::Min(FMath::FloorToInt32(Probe * Stride), From.Num() - 1)]);
+			}
+		};
+		Take(Changed, FMath::Min(400, Changed.Num()));
+		Take(Unchanged, 500 - Points.Num());
+
+		int32 Agree = 0;
+		int32 Disagree = 0;
+		int32 ChangedRead = 0;
+		int32 DensityDiffering = 0;
+		for (const FPoint& Point : Points)
+		{
+			const FVoxelData Read = FVoxelSurfaceQuery::GenerateVoxelAt(*Mode, Point.Position, Config.VoxelSize, Config.NoiseParams, nullptr,
+				Config.CaveConfiguration.Get(), Water, false, 0);
+			const bool bSame = Read.IsSolid() == Point.Voxel.IsSolid();
+			Agree += bSame ? 1 : 0;
+			ChangedRead += Point.bChanged ? 1 : 0;
+			DensityDiffering += Read.Density != Point.Voxel.Density ? 1 : 0;
+			if (!bSame && Disagree++ < 10)
+			{
+				AddError(Name + FString::Printf(TEXT("FloorReader: at %s (%.2f voxels over the floor) the reader reads density %d, the chunk %d"),
+					*Point.Position.ToString(), (Point.Position.Z - FloorZ) / Config.VoxelSize, Read.Density, Point.Voxel.Density));
+			}
+		}
+		AddInfo(Name + FString::Printf(TEXT("FloorReader: %d points (%d where the floor changes the chunk, of %d such voxels in the band); solid and air agree at %d; densities differ at %d"),
+			Points.Num(), ChangedRead, Changed.Num(), Agree, DensityDiffering));
+		TestEqual(Name + TEXT("500 points"), Points.Num(), 500);
+		TestTrue(Name + TEXT("At least 100 points where the floor changes the chunk (non-vacuous)"), ChangedRead >= 100);
+		TestEqual(Name + TEXT("The reader and the chunk agree on solid and air at every point"), Agree, Points.Num());
+		TestEqual(Name + TEXT("The reader and the chunk agree on the density at every point"), DensityDiffering, 0);
+
+		// The reader's cost a call on the floor world against the same world at a depth of 0, at the points 20 voxels over these
+		// (more than the fade over the floor, so both worlds carve alike there and differ only in what the floor costs): five
+		// passes, each point read on both worlds in turn (the first of the two alternating by point); the median pass logged,
+		// with the world bounds' cost a call on the floor world's mode. No assertion on a time. The smooth plane alone.
+		if (Meshing == EMeshingMode::DualContouring)
+		{
+			FHeldWorld Flat = MakeFloorWorld(0.0f);
+			const TSharedRef<IVoxelWorldMode> FlatMode = FVoxelWorldModeFactory::Create(*Flat.Config);
+			const FVoxelWaterLevels FlatWater = FVoxelWaterLevels::FromConfig(*Flat.Config);
+			const FVector Lift(0.0, 0.0, 20.0 * Config.VoxelSize);
+			TArray<double> PassFloor;
+			TArray<double> PassFlat;
+			TArray<double> PassBounds;
+			int32 ReadsDiffering = 0;
+			for (int32 Pass = 0; Pass < 5; ++Pass)
+			{
+				uint64 Cycles[2] = {};
+				for (int32 Index = 0; Index < Points.Num(); ++Index)
 				{
-					const bool bFloor = ((Index + Pass) & 1) == Turn;
-					const uint64 Start = FPlatformTime::Cycles64();
-					const FVoxelData Read = bFloor
-						? FVoxelSurfaceQuery::GenerateVoxelAt(*Mode, Points[Index].Position + Lift, Config.VoxelSize, Config.NoiseParams, nullptr,
-							Config.CaveConfiguration.Get(), Water, false, 0)
-						: FVoxelSurfaceQuery::GenerateVoxelAt(*FlatMode, Points[Index].Position + Lift, Flat.Config->VoxelSize, Flat.Config->NoiseParams,
-							nullptr, Flat.Config->CaveConfiguration.Get(), FlatWater, false, 0);
-					Cycles[bFloor ? 1 : 0] += FPlatformTime::Cycles64() - Start;
-					Density[bFloor ? 1 : 0] = Read.Density;
+					uint8 Density[2] = {};
+					for (int32 Turn = 0; Turn < 2; ++Turn)
+					{
+						const bool bFloor = ((Index + Pass) & 1) == Turn;
+						const uint64 Start = FPlatformTime::Cycles64();
+						const FVoxelData Read = bFloor
+							? FVoxelSurfaceQuery::GenerateVoxelAt(*Mode, Points[Index].Position + Lift, Config.VoxelSize, Config.NoiseParams, nullptr,
+								Config.CaveConfiguration.Get(), Water, false, 0)
+							: FVoxelSurfaceQuery::GenerateVoxelAt(*FlatMode, Points[Index].Position + Lift, Flat.Config->VoxelSize, Flat.Config->NoiseParams,
+								nullptr, Flat.Config->CaveConfiguration.Get(), FlatWater, false, 0);
+						Cycles[bFloor ? 1 : 0] += FPlatformTime::Cycles64() - Start;
+						Density[bFloor ? 1 : 0] = Read.Density;
+					}
+					ReadsDiffering += (Pass == 0 && Density[0] != Density[1]) ? 1 : 0;
 				}
-				ReadsDiffering += (Pass == 0 && Density[0] != Density[1]) ? 1 : 0;
+				PassFlat.Add(1.0e6 * FPlatformTime::ToSeconds64(Cycles[0]) / FMath::Max(Points.Num(), 1));
+				PassFloor.Add(1.0e6 * FPlatformTime::ToSeconds64(Cycles[1]) / FMath::Max(Points.Num(), 1));
+				const uint64 Start = FPlatformTime::Cycles64();
+				double Sum = 0.0;
+				for (int32 Call = 0; Call < 1000; ++Call)
+				{
+					Sum += static_cast<double>(Mode->GetWorldBounds().MinZ);
+				}
+				PassBounds.Add(1.0e6 * FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - Start) / 1000.0 + 0.0 * Sum);
 			}
-			PassFlat.Add(1.0e6 * FPlatformTime::ToSeconds64(Cycles[0]) / FMath::Max(Points.Num(), 1));
-			PassFloor.Add(1.0e6 * FPlatformTime::ToSeconds64(Cycles[1]) / FMath::Max(Points.Num(), 1));
-			const uint64 Start = FPlatformTime::Cycles64();
-			double Sum = 0.0;
-			for (int32 Call = 0; Call < 1000; ++Call)
-			{
-				Sum += static_cast<double>(Mode->GetWorldBounds().MinZ);
-			}
-			PassBounds.Add(1.0e6 * FPlatformTime::ToSeconds64(FPlatformTime::Cycles64() - Start) / 1000.0 + 0.0 * Sum);
+			PassFlat.Sort();
+			PassFloor.Sort();
+			PassBounds.Sort();
+			const double FlatUs = PassFlat[PassFlat.Num() / 2];
+			const double FloorUs = PassFloor[PassFloor.Num() / 2];
+			AddInfo(FString::Printf(TEXT("[FloorReaderTiming] points=%d reads_differing=%d depth0_us=%.3f depth200_us=%.3f change=%+.2f%% world_bounds_us=%.3f"),
+				Points.Num(), ReadsDiffering, FlatUs, FloorUs, FlatUs > 0.0 ? 100.0 * (FloorUs / FlatUs - 1.0) : 0.0, PassBounds[PassBounds.Num() / 2]));
 		}
-		PassFlat.Sort();
-		PassFloor.Sort();
-		PassBounds.Sort();
-		const double FlatUs = PassFlat[PassFlat.Num() / 2];
-		const double FloorUs = PassFloor[PassFloor.Num() / 2];
-		AddInfo(FString::Printf(TEXT("[FloorReaderTiming] points=%d reads_differing=%d depth0_us=%.3f depth200_us=%.3f change=%+.2f%% world_bounds_us=%.3f"),
-			Points.Num(), ReadsDiffering, FlatUs, FloorUs, FlatUs > 0.0 ? 100.0 * (FloorUs / FlatUs - 1.0) : 0.0, PassBounds[PassBounds.Num() / 2]));
 	}
 
 	// The same on VoxelDemo's terrain with its biomes (whose bounds scan the biomes' baked curves) and the deep draft's
@@ -1759,6 +1778,76 @@ bool FVoxelCavesFloorReaderTest::RunTest(const FString& Parameters)
 		AddInfo(FString::Printf(TEXT("[FloorReaderTiming] demo points=%d depth0_us=%.3f depth200_us=%.3f change=%+.2f%% world_bounds_us=%.3f"),
 			DemoPoints.Num(), FlatUs, FloorUs, FlatUs > 0.0 ? 100.0 * (FloorUs / FlatUs - 1.0) : 0.0, PassBounds[PassBounds.Num() / 2]));
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCavesBlockDepthKeepsGroundTest, "VoxelWorlds.Generation.Caves.BlockDepthKeepsGround",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCavesBlockDepthKeepsGroundTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveRulesTests;
+	FHeldWorld Flat = MakeFloorWorld(0.0f, nullptr, EMeshingMode::Cubic);
+	FHeldWorld Deep = MakeFloorWorld(200.0f, nullptr, EMeshingMode::Cubic);
+	Flat.Config->bEnableCaves = false;
+	Deep.Config->bEnableCaves = false;
+
+	// The depth is taken (or the comparison is of a world with itself): the bound is lower by it, the ground's is not
+	const TSharedRef<IVoxelWorldMode> FlatMode = FVoxelWorldModeFactory::Create(*Flat.Config);
+	const TSharedRef<IVoxelWorldMode> DeepMode = FVoxelWorldModeFactory::Create(*Deep.Config);
+	const FVoxelWorldBounds FlatBounds = FlatMode->GetWorldBounds();
+	TestEqual(TEXT("The block world at 200 m has its bound 20,000 uu under the one at 0 (non-vacuous)"),
+		static_cast<double>(FlatBounds.MinZ) - DeepMode->GetWorldBounds().MinZ, 20000.0, 0.05);
+	TestEqual(TEXT("The lowest ground is the one at 0"), DeepMode->GetSurfaceMinZ(), FlatMode->GetSurfaceMinZ());
+
+	// Every layer from the highest ground's to the one that holds the depth-0 bound
+	const int32 Lowest = GetChunkLayerAt(*Flat.Config, FlatBounds.MinZ);
+	const int32 Highest = GetChunkLayerAt(*Flat.Config, FlatBounds.MaxZ);
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	int32 Chunks = 0;
+	int32 Voxels = 0;
+	int32 Floors = 0;
+	int32 SurfaceChunks = 0;
+	int32 Differing = 0;
+	FString SurfaceCoords;
+	for (int32 Z = Highest; Z >= Lowest; --Z)
+	{
+		for (int32 Y = 0; Y < 4; ++Y)
+		{
+			for (int32 X = 0; X < 4; ++X)
+			{
+				const FIntVector Coord(X, Y, Z);
+				const FVoxelNoiseGenerationRequest FlatRequest = MakeWorldRequest(*Flat.Config, Coord);
+				const FVoxelNoiseGenerationRequest DeepRequest = MakeWorldRequest(*Deep.Config, Coord);
+				Floors += (DeepRequest.bCaveFloor && !FlatRequest.bCaveFloor) ? 1 : 0;
+				TArray<FVoxelData> A;
+				TArray<FVoxelData> B;
+				Generator.GenerateChunkCPU(FlatRequest, A);
+				Generator.GenerateChunkCPU(DeepRequest, B);
+				if (!TestTrue(TEXT("The two chunks have the same size"), A.Num() == B.Num() && A.Num() > 0))
+				{
+					continue;
+				}
+				++Chunks;
+				Voxels += A.Num();
+				Differing += FMemory::Memcmp(A.GetData(), B.GetData(), A.Num() * sizeof(FVoxelData)) != 0 ? 1 : 0;
+				const int32 Solid = Algo::CountIf(A, [](const FVoxelData& Voxel) { return Voxel.IsSolid(); });
+				if (Solid > 0 && Solid < A.Num())
+				{
+					++SurfaceChunks;
+					SurfaceCoords += FString::Printf(TEXT(" (%d,%d,%d)"), X, Y, Z);
+				}
+			}
+		}
+	}
+	Generator.Shutdown();
+	AddInfo(FString::Printf(TEXT("Block depth: chunks (0..3, 0..3, %d..%d), %d compared (%d voxels), %d differing; %d hold solid and air:%s"),
+		Lowest, Highest, Chunks, Voxels, Differing, SurfaceChunks, *SurfaceCoords));
+	TestEqual(TEXT("Every chunk of the columns is compared"), Chunks, 16 * (Highest - Lowest + 1));
+	TestEqual(TEXT("Every request at 200 m carries a floor and none at 0"), Floors, Chunks);
+	TestTrue(TEXT("The surface crosses at least as many chunks as there are columns (non-vacuous)"), SurfaceChunks >= 16);
+	TestEqual(TEXT("Every chunk at 200 m is, byte for byte, the chunk at 0"), Differing, 0);
 	return true;
 }
 

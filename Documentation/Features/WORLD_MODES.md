@@ -1,7 +1,7 @@
 # World Modes
 
-> State as of 2026-11-02 (code review CR5), with the underground depth of the terrain variety plan's T5c (2026-12-16) and
-> the sections dated where they are described. Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5), with the underground depth of the terrain variety plan's T5c (2026-12-16)
+> and T7a (2026-12-25, block worlds) and the sections dated where they are described. Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
 **Dependencies**: VoxelCore
@@ -662,6 +662,9 @@ above the density isosurface that smooth meshing draws. The game systems use the
 | Breaking blocks | Timed by the material's `Hardness` and the tool's mining speed, with an outline, a placement ghost and cracks (`UVCBlockInteractionComponent`) | `VoxelCharacterPlugin` |
 | The far field | Its patches sample the block tops (`FVoxelFarFieldSurface::SampleAltitude` at a heightmap sample: the column's corner height through `BlockTopForHeight`), so past the window the terrain continues at the blocks' level, a voxel under them, with no step at the window's edge | `VoxelFarField` |
 
+A block world takes an underground depth as a smooth one does ("The underground depth"): the lowered bound, the caves'
+fade over the floor and the refused edits.
+
 Cubic forces LOD off (`IsLODEnabled()`, D7) and meshes interiors plus face seams only.
 
 The cubic chunk pass (`FVoxelCPUCubicMesher`: a mesh job's Interior domain and a collision cook's WholeChunk) builds a
@@ -1295,9 +1298,13 @@ can make (with the 3D relief, under its reach too); an underground depth lowers 
 the world's **floor**.
 
 - **The setting.** `UVoxelWorldConfiguration::UndergroundDepth`, in metres, 0 by default.
-  `FVoxelWorldModeFactory::GetUndergroundDepth` turns it into uu, clamped to 0 to 1000 m, on the plane and the island with smooth meshing; on a
-  planet and on a block world it is 0, and a depth set there is ignored with one settings warning. `Create` hands it
-  to the world mode (`SetUndergroundDepth`).
+  `FVoxelWorldModeFactory::GetUndergroundDepth` turns it into uu, clamped to 0 to 1000 m, on the plane and the island,
+  smooth or block (the plan's T7a, D435); on a planet it is 0, and a depth set there is ignored with one settings
+  warning. `Create` hands it to the world mode (`SetUndergroundDepth`).
+- **A depth of 0.** The world has no floor: a cave layer that reaches under the bound opens the bottom, and a player who
+  walks into the hole falls out of the world, dies and respawns on the surface. Two warnings at the world's start name
+  the layers likely to do it: those with no greatest depth, and those whose greatest depth passes the bound, judged from
+  one reference height for the whole world's ground (`CAVE_SYSTEM.md`, "The floor").
 - **Two bounds.** `GetWorldBounds().MinZ` is lowered by the depth: the streaming window's clip follows it with no
   change to the LOD strategy (`LOD_SYSTEM.md`, "The Vertical Window"), and so do the out-of-world line, the cave
   entrances' walk and the world report's "terrain Z". `GetSurfaceMinZ` is the lowest ground, the bound a world at a
@@ -1311,14 +1318,25 @@ the world's **floor**.
 - **At the floor.** The caves fade out over the 8 voxels above it and nothing carves under it (`CAVE_SYSTEM.md`, "The
   floor"); a player's edit under it is refused (`EDIT_LAYER.md`, "A player's edit under the floor").
 - **Saves.** Over 0 the fingerprint gains `UndergroundDepth=<metres>` (the clamped value), after the cave terms.
-  `GenerationVersion` does not move. `Scripts/setup_demo_world.py` takes `underground_depth`.
+  `GenerationVersion` does not move. `Scripts/setup_demo_world.py` takes `underground_depth`. A block world whose asset
+  already named a depth, ignored until the plan's T7a and taken since, has a save from before refused as from a different
+  world, as a smooth world's changed depth has: the file is kept, a toast says so and auto-save is held until the next
+  explicit save. No tracked world is affected: no tracked block world names a depth.
 - **What a deep viewer costs.** On the plan's candidate world (VoxelDemo's terrain with the deep draft, the GPU
   generator) a viewer on the surface holds 1014 chunks and 615 MB at every depth; a viewer at the spike's point 350 m down holds 1108 chunks
   at a depth of 0 and 1278 chunks, 457 MB, at 200 m, with their own layer loaded from 200 m (the plan's section 9,
   T5c). The point measured, Z -36112, is 1.1 m under the 200 m world's floor of -36000; its chunk still holds the floor. The chord bench on the surface at 200 m is within 1 % of the same world at 0 in frame P95.
+  On a block world (a copy of `Review_Cubic` with VoxelDemo's caves; the plan's T7a spike, one seed, a loaded machine) a
+  viewer on the surface holds the same 981 chunks at 0, 100 and 200 m; at the deepest cave under the start the world at
+  200 m holds 134 to 189 chunks more than the world at 0 (13 to 19 %), by the way the viewer came down, and 206 more
+  after a minute's walk there, the weakest of these numbers: the walks took different paths in each world.
+- **How deep.** 200 m is the deepest measured on blocks; the setting allows 1000 m. A way back up from a deep cave is not
+  promised: on the one deep route checked on blocks there is none by single steps, so a player would dig.
 
-Tests: `VoxelWorlds.WorldModes.Floor.Bounds` (the plane, the island and a relief plane at depths 0 to 5000 m, the kept
-floor equal to the bounds' minimum at each and after a setter, a planet and a block world ignoring it), `VoxelWorlds.Streaming.Floor.Wall`, `VoxelWorlds.Map.Floor.Shading`,
+Tests: `VoxelWorlds.WorldModes.Floor.Bounds` (the plane and the island, smooth and block, and a relief plane at depths 0
+to 5000 m, the kept floor equal to the bounds' minimum at each and after a setter, a planet ignoring it),
+`VoxelWorlds.Generation.Caves.BlockDepthKeepsGround` (with the caves off a block world's voxels over the old bound are
+the same at 0 and 200 m), `VoxelWorlds.Streaming.Floor.Wall`, `VoxelWorlds.Map.Floor.Shading`,
 `VoxelWorlds.LOD.VerticalWindow.Floor` and `VoxelWorlds.Generation.Caves.Fingerprint`.
 
 ---

@@ -317,29 +317,22 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 		}
 	}
 
-	// An underground depth (D228) lowers the bounds of the plane and the island meshed smooth: a planet and a block world
-	// ignore it. The same test as FVoxelWorldModeFactory::GetUndergroundDepth, which VoxelCore cannot call: a block world is
-	// FVoxelBlockSurface::UsesBlockSurface's (cubic meshing, not a planet, a voxel size over 0), written out here.
-	if (UndergroundDepth > 0.0f)
+	// An underground depth (D228) lowers the bounds of a plane or an island, smooth or block; a planet ignores it. The same
+	// test as FVoxelWorldModeFactory::GetUndergroundDepth, which VoxelCore cannot call.
+	if (UndergroundDepth > 0.0f && WorldMode == EWorldMode::SphericalPlanet)
 	{
-		const TCHAR* Ignores = WorldMode == EWorldMode::SphericalPlanet ? TEXT("a planet")
-			: (MeshingMode == EMeshingMode::Cubic && VoxelSize > 0.0f) ? TEXT("a block world (cubic meshing)") : nullptr;
-		if (Ignores)
-		{
-			Warnings.Add(FString::Printf(
-				TEXT("the world names an underground depth (UndergroundDepth %s m), but %s ignores it: the world's bounds stay at its lowest ground"),
-				*FString::SanitizeFloat(UndergroundDepth), Ignores));
-		}
+		Warnings.Add(FString::Printf(
+			TEXT("the world names an underground depth (UndergroundDepth %s m), but a planet ignores it: the world's bounds stay at its lowest ground"),
+			*FString::SanitizeFloat(UndergroundDepth)));
 	}
 
 	// Caves and the underground depth (G399, G400). Caves are on where the world's flag, the cave configuration's flag and
 	// an enabled layer all hold: the three tests the cave entrances' warning above and the generators read. The effective
 	// depth is FVoxelWorldModeFactory::GetUndergroundDepth's, which VoxelCore cannot call: finite and over 0, and not on a
-	// planet or a block world (FVoxelBlockSurface::UsesBlockSurface, written out as above).
+	// planet.
 	if (bEnableCaves && CaveConfiguration && CaveConfiguration->bEnableCaves && CaveConfiguration->HasEnabledLayers())
 	{
-		const bool bIgnoresDepth = WorldMode == EWorldMode::SphericalPlanet
-			|| (MeshingMode == EMeshingMode::Cubic && VoxelSize > 0.0f);
+		const bool bIgnoresDepth = WorldMode == EWorldMode::SphericalPlanet;
 		const bool bHasDepth = !bIgnoresDepth && FMath::IsFinite(UndergroundDepth) && UndergroundDepth > 0.0f;
 
 		// An island's boundary wall keeps the surface's bound while the floor lies deeper, so its caves run under the wall.

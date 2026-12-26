@@ -808,6 +808,27 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 	const bool bFloorPass = bFoundFloor
 		&& VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, Floor.Request, TEXT("Caves floor"));
 
+	// The same floor on a block world (cubic meshing), which takes an underground depth as a smooth world does (D435): a
+	// voxel on the other side of the surface threshold there is a whole block, so the server on the CPU and a client on the
+	// GPU have to agree in the fade. In this fixture the block request generates the smooth case's voxels (the same GPU
+	// crc): generation has no path of its own for blocks at the floor, and the case guards that a block world's request
+	// carries the floor
+	bool bFoundFloorBlocks = false;
+	const VoxelGenerationTestRequests::FHeldRequest FloorBlocks = VoxelGenerationTestRequests::MakeCavesFloor(bFoundFloorBlocks, EMeshingMode::Cubic);
+	if (bFoundFloorBlocks)
+	{
+		FVoxelCPUNoiseGenerator FloorProbe;
+		FloorProbe.Initialize();
+		AddInfo(FString::Printf(TEXT("Caves floor blocks: chunk %s, the floor at %.1f (%.1f over the chunk's origin), %d voxels in the floor's fade"),
+			*FloorBlocks.Request.ChunkCoord.ToString(), FloorBlocks.Request.CaveFloorZ,
+			FloorBlocks.Request.CaveFloorZ - FloorBlocks.Request.GetChunkWorldPosition().Z,
+			VoxelGenerationTestRequests::CountFloorFadeVoxels(FloorProbe, FloorBlocks.Request)));
+		FloorProbe.Shutdown();
+	}
+	TestTrue(TEXT("Block world: a chunk the floor crosses where the caves' fade shows (non-vacuous)"), bFoundFloorBlocks);
+	const bool bFloorBlocksPass = bFoundFloorBlocks
+		&& VoxelParityHarness::RunGpuCpuParity(*this, GPUGenerator, FloorBlocks.Request, TEXT("Caves floor blocks"));
+
 	GPUGenerator.Shutdown();
 	FiveCaves->RemoveFromRoot();
 	CaveConfig->RemoveFromRoot();
@@ -819,6 +840,7 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("GPU==CPU caves parity under the sea with the underwater minimum depth across LOD 0/1/2"), bUnderSeaPass);
 	TestTrue(TEXT("GPU==CPU caves parity with five enabled layers (the first four generated) across LOD 0/1/2"), bFiveLayersPass);
 	TestTrue(TEXT("GPU==CPU caves parity at a world's floor (the caves' fade over it) across LOD 0/1/2"), bFloorPass);
+	TestTrue(TEXT("GPU==CPU caves parity at a block world's floor (the caves' fade over it) across LOD 0/1/2"), bFloorBlocksPass);
 	TestTrue(TEXT("GPU==CPU caves parity with overrides that only deepen under a biome override across LOD 0/1/2"), bDeepenPass);
 	TestTrue(TEXT("GPU==CPU caves parity with overrides that only deepen under the sea across LOD 0/1/2"), bDeepenUnderSeaPass);
 	return true;

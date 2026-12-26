@@ -2294,16 +2294,18 @@ namespace VoxelGenerationTestRequests
 	// ---- The world's floor (D228) ----
 
 	/**
-	 * A world with a floor: GPUvsCPUCavesParity's terrain (an infinite plane meshed by dual contouring, chunks of 16 voxels of
-	 * 100, Simplex seed 4325 at 0.0025, 4 octaves, height scale 4000, sea level and base height 0; its lowest ground at
-	 * -4000) with the biomes and the water off, the caves on and the given underground depth. Its floor is at
-	 * -4000 less the depth in uu.
+	 * A world with a floor: GPUvsCPUCavesParity's terrain (an infinite plane meshed by dual contouring unless asked, chunks of
+	 * 16 voxels of 100, Simplex seed 4325 at 0.0025, 4 octaves, height scale 4000, sea level and base height 0;
+	 * its lowest ground at -4000) with the biomes and the water off, the caves on and the given underground depth. Its
+	 * floor is at -4000 less the depth in uu.
 	 * @param DepthMetres The world's UndergroundDepth, metres
 	 * @param Caves The caves, rooted (held by the result); the deep draft (MakeCavesDeepDraftCaves, its fourth layer with no
 	 *        maximum depth) when null
+	 * @param Meshing The meshing mode; EMeshingMode::Cubic makes the same world a block world
 	 * @return The world and its caves, rooted
 	 */
-	inline FHeldWorld MakeFloorWorld(float DepthMetres, UVoxelCaveConfiguration* Caves = nullptr)
+	inline FHeldWorld MakeFloorWorld(float DepthMetres, UVoxelCaveConfiguration* Caves = nullptr,
+		EMeshingMode Meshing = EMeshingMode::DualContouring)
 	{
 		FHeldWorld Held;
 		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
@@ -2316,7 +2318,7 @@ namespace VoxelGenerationTestRequests
 		}
 		Held.Rooted.Add(Caves);
 		Config->WorldMode = EWorldMode::InfinitePlane;
-		Config->MeshingMode = EMeshingMode::DualContouring;
+		Config->MeshingMode = Meshing;
 		Config->ChunkSize = 16;
 		Config->VoxelSize = 100.0f;
 		Config->SeaLevel = 0.0f;
@@ -2376,14 +2378,16 @@ namespace VoxelGenerationTestRequests
 	 * "floor" (VoxelWorlds.Generation.DigestExtra) and "Caves floor" (GPUvsCPUCavesParity): MakeFloorWorld(196.5)'s floor at
 	 * -23650, three and a half voxels over the bottom of the chunk layer -15, so the chunk holds voxels under the floor,
 	 * the floor's fade off the voxel grid and voxels over the fade. The chunk: the first of that layer over the columns
-	 * (0, 0) to (7, 7), in Y then X order, where the fade shows in at least 20 voxels (CountFloorFadeVoxels).
+	 * (0, 0) to (7, 7), in Y then X order, where the fade shows in at least 20 voxels (CountFloorFadeVoxels). "Caves floor
+	 * blocks" (GPUvsCPUCavesParity) is the same of the block world.
 	 * @param bOutFound Whether such a chunk was found
+	 * @param Meshing The world's meshing mode
 	 * @return The request and the world's objects, rooted
 	 */
-	inline FHeldRequest MakeCavesFloor(bool& bOutFound)
+	inline FHeldRequest MakeCavesFloor(bool& bOutFound, EMeshingMode Meshing = EMeshingMode::DualContouring)
 	{
 		FHeldRequest Held;
-		FHeldWorld World = MakeFloorWorld(196.5f);
+		FHeldWorld World = MakeFloorWorld(196.5f, nullptr, Meshing);
 		Held.Rooted = MoveTemp(World.Rooted);
 		World.Rooted.Reset();
 		bOutFound = false;

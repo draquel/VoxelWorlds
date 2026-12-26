@@ -581,7 +581,8 @@ bool FLODVerticalWindowReliefTest::RunTest(const FString& Parameters)
  * A viewer 110 m under the depth-0 world's bound (three chunk heights under it where 110 m is still in the depth-0
  * window): at a depth of 0 the layer holding the viewer is not streamed; at 200 m it is, with the layer under it, and the
  * whole window is the terrain window clipped to the lowered bounds, with the column above the viewer (ColumnAbove). At a
- * depth set to 0 the window is the one FromTerrain expects, for the same viewers.
+ * depth set to 0 the window is the one FromTerrain expects, for the same viewers. On the plane and the island meshed
+ * smooth, and on a block plane (cubic meshing).
  */
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FLODVerticalWindowFloorTest,
 	"VoxelWorlds.LOD.VerticalWindow.Floor",
@@ -591,13 +592,24 @@ bool FLODVerticalWindowFloorTest::RunTest(const FString& Parameters)
 {
 	using namespace VerticalWindowTestHelpers;
 
-	const EWorldMode Modes[] = { EWorldMode::InfinitePlane, EWorldMode::IslandBowl };
-	for (const EWorldMode Mode : Modes)
+	struct FCase
 	{
-		const TCHAR* ModeName = (Mode == EWorldMode::IslandBowl) ? TEXT("IslandBowl") : TEXT("InfinitePlane");
+		const TCHAR* Name;
+		EWorldMode Mode;
+		EMeshingMode Meshing;
+	};
+	const FCase Cases[] = {
+		{ TEXT("InfinitePlane"), EWorldMode::InfinitePlane, EMeshingMode::DualContouring },
+		{ TEXT("IslandBowl"), EWorldMode::IslandBowl, EMeshingMode::DualContouring },
+		{ TEXT("InfinitePlane blocks"), EWorldMode::InfinitePlane, EMeshingMode::Cubic } };
+	for (const FCase& Case : Cases)
+	{
+		const EWorldMode Mode = Case.Mode;
+		const TCHAR* ModeName = Case.Name;
 
 		// The depth-0 world, its depth set to 0 on the asset
 		UVoxelWorldConfiguration* Zero = MakeConfig(Mode);
+		Zero->MeshingMode = Case.Meshing;
 		Zero->UndergroundDepth = 0.0f;
 		FProbeStrategy ZeroStrategy;
 		ZeroStrategy.Initialize(Zero);
@@ -636,6 +648,7 @@ bool FLODVerticalWindowFloorTest::RunTest(const FString& Parameters)
 
 		// At 200 m the bound is 20,000 uu lower, and the window holds the viewer's layer and the one under it
 		UVoxelWorldConfiguration* Floor = MakeConfig(Mode);
+		Floor->MeshingMode = Case.Meshing;
 		Floor->UndergroundDepth = 200.0f;
 		FProbeStrategy FloorStrategy;
 		FloorStrategy.Initialize(Floor);

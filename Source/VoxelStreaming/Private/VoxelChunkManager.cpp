@@ -1482,6 +1482,12 @@ void UVoxelChunkManager::Initialize(
 	// right terrain math for every mode. Built by the one factory every other consumer uses (WM-A1), with the biome
 	// context set, so its continentalness-modulated height matches generation.
 	WorldMode = FVoxelWorldModeFactory::Create(*Configuration);
+	// Cave layers that reach under the bound of a world with no underground depth (G575): a settings warning that needs the
+	// bounds, so it is collected from the world mode, after the configuration's own warnings above
+	for (const FString& Warning : FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Configuration, WorldMode.Get()))
+	{
+		UE_LOG(LogVoxelStreaming, Warning, TEXT("World configuration %s: %s"), *Configuration->GetName(), *Warning);
+	}
 
 	// The cave entrances' store (D241): null unless the world's caves turn entrances on where they apply, and then no
 	// request carries one and the generation queue holds nothing back

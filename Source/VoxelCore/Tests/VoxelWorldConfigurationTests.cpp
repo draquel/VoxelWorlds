@@ -191,7 +191,9 @@ bool FVoxelConfigCaveDepthWarningsTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("A plane with a depth has no boundary wall: no warning"), AnyWarningContains(Plane->GetSettingsWarnings(), TEXT("its caves run under the wall")));
 
 		UVoxelWorldConfiguration* Block = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::Cubic, 200.0f, 50.0f);
-		TestFalse(TEXT("A block island ignores the depth: no warning"), AnyWarningContains(Block->GetSettingsWarnings(), TEXT("its caves run under the wall")));
+		TestTrue(TEXT("A block island with a depth of 200 m and caves on warns as a smooth one does"),
+			AnyWarningContains(Block->GetSettingsWarnings(), IslandDepthSentence));
+		TestFalse(TEXT("... and no warning says it ignores the depth"), AnyWarningContains(Block->GetSettingsWarnings(), TEXT("ignores it")));
 
 		UVoxelWorldConfiguration* Deep = MakeCaveWorld(EWorldMode::IslandBowl, EMeshingMode::DualContouring, 5000.0f, 50.0f);
 		TestTrue(TEXT("An island set to 5000 m names the depth it takes, 1000 m"), AnyWarningContains(Deep->GetSettingsWarnings(),
@@ -255,7 +257,9 @@ bool FVoxelConfigCaveDepthWarningsTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("An island with no depth warns too"), AnyWarningContains(Island->GetSettingsWarnings(), TEXT("has no greatest depth (MaxDepth 0)")));
 
 		UVoxelWorldConfiguration* Block = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::Cubic, 200.0f, 0.0f);
-		TestTrue(TEXT("A block world ignores its depth, so it has none: warns"), AnyWarningContains(Block->GetSettingsWarnings(), TEXT("has no greatest depth (MaxDepth 0)")));
+		TestFalse(TEXT("A block world with a depth: no warning"), AnyWarningContains(Block->GetSettingsWarnings(), TEXT("has no greatest depth")));
+		UVoxelWorldConfiguration* BlockZero = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::Cubic, 0.0f, 0.0f);
+		TestTrue(TEXT("A block world with no depth warns too"), AnyWarningContains(BlockZero->GetSettingsWarnings(), TEXT("has no greatest depth (MaxDepth 0)")));
 
 		UVoxelWorldConfiguration* Deep = MakeCaveWorld(EWorldMode::InfinitePlane, EMeshingMode::DualContouring, 200.0f, 0.0f);
 		TestFalse(TEXT("A world with an effective depth: no warning"), AnyWarningContains(Deep->GetSettingsWarnings(), TEXT("has no greatest depth")));

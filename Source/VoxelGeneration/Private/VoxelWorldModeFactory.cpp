@@ -14,7 +14,6 @@
 #include "VoxelWorldConfiguration.h"
 #include "VoxelBiomeConfiguration.h"
 #include "VoxelCaveConfiguration.h"
-#include "VoxelBlockSurface.h"
 
 FWorldModeTerrainParams FVoxelWorldModeFactory::MakeTerrainParams(const UVoxelWorldConfiguration& Config)
 {
@@ -103,7 +102,7 @@ static TSharedRef<IVoxelWorldMode> MakeFactoryWorldMode(const UVoxelWorldConfigu
 			Config.TerrainShapeConfiguration->Settings.Relief3D.Amplitude, Config.TerrainShapeConfiguration->Settings.Relief3D.Bias,
 			VOXELGEN_RELIEF_MAX_REACH_VOXELS, FVoxelRelief3D::MakeParams(Config).Amplitude);
 	}
-	// The underground depth (D228): the plane and the island meshed smooth lower their bounds by it; 0 elsewhere
+	// The underground depth (D228): the plane and the island, smooth or block, lower their bounds by it; a planet ignores it
 	Mode->SetUndergroundDepth(FVoxelWorldModeFactory::GetUndergroundDepth(Config));
 	return Mode.ToSharedRef();
 }
@@ -115,11 +114,10 @@ TSharedRef<IVoxelWorldMode> FVoxelWorldModeFactory::Create(const UVoxelWorldConf
 
 namespace VoxelWorldModeFactoryPrivate
 {
-	/** The configuration's underground depth in metres, clamped to 0 .. 1000 (not finite: 0); 0 where the world ignores it */
+	/** The configuration's underground depth in metres, clamped to 0 .. 1000 (not finite: 0); 0 on a planet, which ignores it */
 	double GetSanitizedUndergroundMetres(const UVoxelWorldConfiguration& Config)
 	{
-		if (Config.WorldMode == EWorldMode::SphericalPlanet || FVoxelBlockSurface::UsesBlockSurface(Config)
-			|| !FMath::IsFinite(Config.UndergroundDepth))
+		if (Config.WorldMode == EWorldMode::SphericalPlanet || !FMath::IsFinite(Config.UndergroundDepth))
 		{
 			return 0.0;
 		}
@@ -130,6 +128,49 @@ namespace VoxelWorldModeFactoryPrivate
 double FVoxelWorldModeFactory::GetUndergroundDepth(const UVoxelWorldConfiguration& Config)
 {
 	return VoxelWorldModeFactoryPrivate::GetSanitizedUndergroundMetres(Config) * 100.0;
+}
+
+TArray<FString> FVoxelWorldModeFactory::CollectCaveBoundWarnings(const UVoxelWorldConfiguration& Config,
+	const IVoxelWorldMode* WorldMode)
+{
+	TArray<FString> Warnings;
+	const UVoxelCaveConfiguration* Caves = Config.CaveConfiguration;
+	if (Config.WorldMode == EWorldMode::SphericalPlanet || !Config.bEnableCaves || !Caves || !Caves->bEnableCaves)
+	{
+		return Warnings;
+	}
+	TSharedPtr<IVoxelWorldMode> Made;
+	if (!WorldMode)
+	{
+		Made = MakeFactoryWorldMode(Config, true);
+		WorldMode = Made.Get();
+	}
+	// A world with a depth has a floor its caves end above (D228)
+	if (WorldMode->GetUndergroundDepth() > 0.0)
+	{
+		return Warnings;
+	}
+
+	// The ground the rule stands on: the water's level, or the middle of the terrain's height on a dry world
+	const double ReferenceZ = Config.bEnableWaterLevel ? static_cast<double>(Config.WaterLevel)
+		: static_cast<double>(Config.SeaLevel) + Config.BaseHeight;
+	const double BoundZ = WorldMode->GetWorldBounds().MinZ;
+
+	TArray<int32, TInlineAllocator<4>> Generated;
+	Caves->GetGeneratedLayers(Generated);
+	for (const int32 LayerIndex : Generated)
+	{
+		const FCaveLayerConfig& Layer = Caves->CaveLayers[LayerIndex];
+		// The layer's fade carves on under its greatest depth, down to their sum (CalculateCaveDensity's depth test)
+		const double ReachVoxels = static_cast<double>(Layer.MaxDepth) + Layer.DepthFadeWidth;
+		if (Layer.MaxDepth > 0.0f && ReferenceZ - ReachVoxels * Config.VoxelSize < BoundZ)
+		{
+			Warnings.Add(FString::Printf(
+				TEXT("cave layer %d of %s reaches %s voxels under the ground with its fade and the world has no underground depth: under ground at Z %.0f it carves below the world's bound (Z %.0f), where a cave can open onto the space under it"),
+				LayerIndex, *Caves->GetName(), *FString::SanitizeFloat(ReachVoxels, 0), ReferenceZ, BoundZ));
+		}
+	}
+	return Warnings;
 }
 
 namespace VoxelWorldModeFactoryPrivate
@@ -276,7 +317,7 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 	}
 	// The underground depth (D228): a world whose bounds and caves go deeper under the ground has other voxels and
 	// another floor for its edits, so a save made without it, or with another depth, is refused. A world at a depth of
-	// 0, a planet and a block world have no term.
+	// 0 and a planet have no term; a block world has it as a smooth one does.
 	if (GetUndergroundDepth(Config) > 0.0)
 	{
 		Params.Add(TEXT("UndergroundDepth=") + Num(GetSanitizedUndergroundMetres(Config)));

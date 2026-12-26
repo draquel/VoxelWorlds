@@ -1,8 +1,8 @@
 # GPU Compute Pipeline
 
 > State as of 2026-11-15 (the hydrology plan's H2: the water over a column, the column kernels; the rest as of code
-> review CR5, 2026-11-02), with the terrain variety plan's variants since (the last, T5b's cave entrances, 2026-12-15)
-> and its T5c's cave rules and floor (2026-12-16).
+> review CR5, 2026-11-02), with the terrain variety plan's variants since (the last, T5b's cave entrances, 2026-12-15),
+> its T5c's cave rules and floor (2026-12-16) and its T7a's parity case at a block world's floor (2026-12-25).
 > Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
@@ -422,7 +422,8 @@ floor 3.5 voxels over its bottom); `GPUvsCPUSphericalParity`'s "Planet overrides
 voxel at or under the floor on either generator). Each case's chunk is one its setting
 changes. With the 465 before them unchanged they made the record
 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` (483 lines, 49 tests); the gate's current
-record is the one `TESTING_STRATEGY.md` names.
+record is the one `TESTING_STRATEGY.md` names. The same plan's T7a added `GPUvsCPUCavesParity`'s "Caves floor blocks", the floor
+case on a block world, 3 lines: the request carries the floor there too, and its voxels are the smooth case's (one CRC).
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;
