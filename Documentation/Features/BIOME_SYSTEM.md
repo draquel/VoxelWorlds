@@ -1,6 +1,7 @@
 # Biome System
 
-> State as of 2026-11-02 (code review CR5). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5); the deep rock on block worlds as of 2026-12-25 (the terrain variety plan's
+> T7a). Terms: `Documentation/GLOSSARY.md`.
 
 **Modules**: VoxelCore (data, selection, blend), VoxelGeneration (sampling the fields, CPU and GPU)
 

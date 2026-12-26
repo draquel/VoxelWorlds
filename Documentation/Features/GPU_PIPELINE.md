@@ -1,8 +1,8 @@
 # GPU Compute Pipeline
 
 > State as of 2026-11-15 (the hydrology plan's H2: the water over a column, the column kernels; the rest as of code
-> review CR5, 2026-11-02), with the terrain variety plan's variants since (the last, T5b's cave entrances, 2026-12-15)
-> and its T5c's cave rules and floor (2026-12-16).
+> review CR5, 2026-11-02), with the terrain variety plan's variants since (the last, T5b's cave entrances, 2026-12-15),
+> its T5c's cave rules and floor (2026-12-16) and its T7a's parity case at a block world's floor (2026-12-25).
 > Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration

@@ -1,7 +1,7 @@
 # Cave System
 
-> State as of 2026-12-16 (the terrain variety plan's T5c: "The layers' rules" and "The floor"; its T5b: "Entrances";
-> the rest as of code review CR5, 2026-11-02).
+> State as of 2026-12-25 (the terrain variety plan's T7a: "The floor" on block worlds and at a depth of 0; its T5c,
+> 2026-12-16: "The layers' rules" and "The floor"; its T5b: "Entrances"; the rest as of code review CR5, 2026-11-02).
 > Terms: `Documentation/GLOSSARY.md`.
 
 ## Overview
@@ -174,8 +174,8 @@ caves end above it: nothing opens under the floor and no layer is cut open at th
 it, where nothing is loaded (G400, G575). A player who walks off into such a hole falls through unloaded space, dies as
 out of the world 20,000 uu under the world's lowest terrain and respawns on the surface 5 s later with the items; the
 corpse stays on the ledge it left (seen on a block world: about 130 m in about 5 s; the same on the GPU and the CPU
-generator, and with a dedicated server and a client). Two warnings at a world's start name the layers, on a plane or an
-island, smooth or block:
+generator, and with a dedicated server and a client). Two warnings at a world's start name the layers likely to
+open the bottom, on a plane or an island, smooth or block:
 
 - **A layer with no greatest depth** (G400): each one the world generates
   (`UVoxelWorldConfiguration::CollectSettingsWarnings`). No tracked world raises it. The class-default cave
@@ -187,8 +187,12 @@ island, smooth or block:
   `ReferenceZ - (MaxDepth + DepthFadeWidth) x VoxelSize` is under `GetWorldBounds().MinZ`. `ReferenceZ` is the water
   level where the world has one, else `SeaLevel + BaseHeight`; the fade counts because the layer carves on through it. The
   ground is taken as standing at `ReferenceZ`, so a layer under lower ground than that can pass the bound with no warning,
-  and one that warns may meet no cave there. `Review_Cubic`, whose caves end 45 m down, raises neither. Test
-  `VoxelWorlds.WorldModes.Floor.CaveBoundWarnings`.
+  and one that warns may meet no cave there. The threshold is the bound, while the hole opens where the loaded chunks
+  end: the streaming window reaches a chunk under the bound, rounded to a layer (in the world of G575 the bound is
+  Z -12000, the loaded chunks end at Z -19200 and the fall began from a ledge at Z -19035), so in that respect the
+  warning is on the cautious side. The sentence names the layer's reach, the greatest depth and the fade together.
+  `Review_Cubic`, whose caves end 45 m down, raises neither; it is the only tracked world at a depth of 0 that was
+  started and checked for this warning. Test `VoxelWorlds.WorldModes.Floor.CaveBoundWarnings`.
 
 An island that sets a depth warns that its caves run under its boundary wall, naming the depth as held (at most 1000 m;
 G399; `CollectSettingsWarnings`, the same test as the first; no tracked world raises it).

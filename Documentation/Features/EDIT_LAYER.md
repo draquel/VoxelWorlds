@@ -1,6 +1,6 @@
 # Edit Layer System
 
-> State as of 2026-12-16 (the terrain variety plan's T5c, a player's edit under the world's floor; G334, which path a prepared map's write takes, asked ahead; G317, a chunk's layer map prepared off the game thread; G291, a chunk's Set voxels in one call; G273,
+> State as of 2026-12-25 (the terrain variety plan's T7a, block worlds with a floor; its T5c, 2026-12-16, a player's edit under the world's floor; G334, which path a prepared map's write takes, asked ahead; G317, a chunk's layer map prepared off the game thread; G291, a chunk's Set voxels in one call; G273,
 > edits on network clients). Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelCore (`VoxelEditTypes.h`, `VoxelEditManager.h/.cpp`); the chunk manager (VoxelStreaming) reacts to edits.
@@ -192,7 +192,8 @@ floor, so it goes through the per-voxel write). A refusal is counted and logged 
 voxels modified, 1 rejected by edit protection" for a brush that straddles the floor). A validator that accepts every
 edit does not lift the floor. `System` and `Editor` edits (a POI's stamp, a flatten), an undo and the replicated path
 are not asked. The game layer refuses a request whose target voxel is under the floor before the brush runs, by one
-predicate the client also asks before it sends (VoxelCharacterPlugin's `CHARACTER_SYSTEM.md`, "Voxel editing").
+predicate the client also asks before it sends; a player's dig on a block world is a timed break, which the server
+refuses at its start by `CanEditAt` (VoxelCharacterPlugin's `CHARACTER_SYSTEM.md`, "Voxel editing").
 Tests `VoxelWorlds.Edit.Floor.Player`, `.System`, `.Off`, `.WithValidator` and `VoxelWorlds.Streaming.Floor.EditManager`.
 
 ### Edits on network clients (G273)

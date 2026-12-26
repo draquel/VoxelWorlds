@@ -1,7 +1,7 @@
 # World Modes
 
-> State as of 2026-11-02 (code review CR5), with the underground depth of the terrain variety plan's T5c (2026-12-16) and
-> the sections dated where they are described. Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5), with the underground depth of the terrain variety plan's T5c (2026-12-16)
+> and T7a (2026-12-25, block worlds) and the sections dated where they are described. Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
 **Dependencies**: VoxelCore
@@ -1303,7 +1303,8 @@ the world's **floor**.
   warning. `Create` hands it to the world mode (`SetUndergroundDepth`).
 - **A depth of 0.** The world has no floor: a cave layer that reaches under the bound opens the bottom, and a player who
   walks into the hole falls out of the world, dies and respawns on the surface. Two warnings at the world's start name
-  the layers that can do it (`CAVE_SYSTEM.md`, "The floor").
+  the layers likely to do it: those with no greatest depth, and those whose greatest depth passes the bound, judged from
+  one reference height for the whole world's ground (`CAVE_SYSTEM.md`, "The floor").
 - **Two bounds.** `GetWorldBounds().MinZ` is lowered by the depth: the streaming window's clip follows it with no
   change to the LOD strategy (`LOD_SYSTEM.md`, "The Vertical Window"), and so do the out-of-world line, the cave
   entrances' walk and the world report's "terrain Z". `GetSurfaceMinZ` is the lowest ground, the bound a world at a
@@ -1317,7 +1318,10 @@ the world's **floor**.
 - **At the floor.** The caves fade out over the 8 voxels above it and nothing carves under it (`CAVE_SYSTEM.md`, "The
   floor"); a player's edit under it is refused (`EDIT_LAYER.md`, "A player's edit under the floor").
 - **Saves.** Over 0 the fingerprint gains `UndergroundDepth=<metres>` (the clamped value), after the cave terms.
-  `GenerationVersion` does not move. `Scripts/setup_demo_world.py` takes `underground_depth`.
+  `GenerationVersion` does not move. `Scripts/setup_demo_world.py` takes `underground_depth`. A block world whose asset
+  already named a depth, ignored until the plan's T7a and taken since, has a save from before refused as from a different
+  world, as a smooth world's changed depth has: the file is kept, a toast says so and auto-save is held until the next
+  explicit save. No tracked world is affected: no tracked block world names a depth.
 - **What a deep viewer costs.** On the plan's candidate world (VoxelDemo's terrain with the deep draft, the GPU
   generator) a viewer on the surface holds 1014 chunks and 615 MB at every depth; a viewer at the spike's point 350 m down holds 1108 chunks
   at a depth of 0 and 1278 chunks, 457 MB, at 200 m, with their own layer loaded from 200 m (the plan's section 9,
@@ -1325,7 +1329,7 @@ the world's **floor**.
   On a block world (a copy of `Review_Cubic` with VoxelDemo's caves; the plan's T7a spike, one seed, a loaded machine) a
   viewer on the surface holds the same 981 chunks at 0, 100 and 200 m; at the deepest cave under the start the world at
   200 m holds 134 to 189 chunks more than the world at 0 (13 to 19 %), by the way the viewer came down, and 206 more
-  after a minute's walk there.
+  after a minute's walk there, the weakest of these numbers: the walks took different paths in each world.
 - **How deep.** 200 m is the deepest measured on blocks; the setting allows 1000 m. A way back up from a deep cave is not
   promised: on the one deep route checked on blocks there is none by single steps, so a player would dig.
 

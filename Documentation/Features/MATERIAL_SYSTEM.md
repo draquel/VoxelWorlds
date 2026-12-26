@@ -1,6 +1,7 @@
 # Material System
 
-> State as of 2026-11-02 (code review CR5).
+> State as of 2026-11-02 (code review CR5); `DemoMaterialAtlas`'s deep rock and its block tile as of 2026-12-25 (the
+> terrain variety plan's T7a).
 
 **Module**: VoxelCore
 **Dependencies**: Engine, RenderCore
@@ -648,7 +649,9 @@ world's table (`FVoxelMaterialTable::FromAtlas`) where it names one and keeps it
 atlas adds has its own ground. The demo's road (7) is Stone and its trail (8) Dirt in the three atlases with roads
 (`Scripts/setup_poi_roads.py`). `DemoMaterialAtlas` holds the deep rock at 15, Lava Stone (the terrain variety plan's
 T6b, D258: the `Hawaiian_Lava_Stone_Ripple_tdfkdajr` albedo and normal with the Stone entry's other fields but its
-block tile, "Atlas Layout" above, its class Unset; `Scripts/setup_demo_rocks.py`); its ore ids are 10 (Coal), 11 (Iron) and 12 (Gold), and 9 and 16 to 19 stay free. A game reads the class from the world's table, `UVoxelChunkManager::GetMaterialTable`
+block tile, its class Unset). `Scripts/setup_demo_rocks.py` writes the entry; its block tile is
+`Scripts/setup_deep_rock_tile.py`'s ("Atlas Layout" above), and the rocks script keeps the tile fields of an entry that
+exists. The atlas's ore ids are 10 (Coal), 11 (Iron) and 12 (Gold), and 9 and 16 to 19 stay free. A game reads the class from the world's table, `UVoxelChunkManager::GetMaterialTable`
 (the atlas's, or the defaults without one). A dedicated server binds the world actor's atlas as a client does and holds
 the same table, so both machines read one surface (a net walk on the demo's road and trail, G247). Tests
 `VoxelWorlds.MaterialRegistry.SurfaceClasses`, `VoxelWorlds.Streaming.Cubic.TwoWorldsOwnAtlases`.
