@@ -1,7 +1,7 @@
 # Testing Strategy
 
 > State as of 2026-11-02 (code review CR5), with the tests of later plans where they are described (the last, the
-> terrain variety plan's T5d, 2026-12-16).
+> terrain variety plan's T7a, the cave entrances on block worlds, 2026-12-26).
 
 How the project's automation tests are organised and run: the headless suite, the GPU and render-proxy tests it
 cannot run, the in-editor gate that runs them, the mesh digest, the shared fixtures, and the traps the code review
@@ -92,7 +92,7 @@ without running them:
 | `VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity` | GPU generation (relief per region: the fine bake, the erosion field's terms, the shape curve and its weight, a biome's erosion range in the density shader against the CPU's, on 21 cases, a ridged world (`ridged_world`, D235) and a planet's that ignores them among them, and six of VoxelDemo's terrain with every setting off, whose lines are the base's) | yes |
 | `VoxelWorlds.Generation.GPUvsCPURavineParity` | GPU generation (the ravines' cut in the density shader's variant with ravines against the CPU's, on ten ravine cases: a floor, a wall, a head in its taper, an end, a tile's border, a valley's side, the island, the 3D relief, relief per region, far from the origin; since T4c a wall's material with three biome layers, `wall_layers`; and six of VoxelDemo's terrain without ravines, whose lines are `GPUvsCPUTerrainRegionsParity`'s). A voxel whose densities differ by exactly one step at a tie is left out of the 32 the hold allows (D235): a tie is a voxel whose CPU density before rounding, rebuilt from `FVoxelColumnHeights::Build` and trusted only where the rebuild gives the CPU's bytes at every voxel of the case, lies within 0.001 of the byte's step, with material, biome and metadata equal; the info line says how many. On the turned gradient table the `regions` case's floor lies one float step (1.4e-5 uu) under a byte's step, flat to the bit (of the case's 88 ravines' floors the only one within 0.001), and 52 of its 53 differing voxels lie within 0.00044 of the step: 53 differing, 52 ties, 1 counted | yes |
 | `VoxelWorlds.Generation.GPUvsCPURavineBrookParity` | GPU generation (a brook the hydrology lays down a ravine's wall and onto its floor, its bed among the chunk's lines and its body among its water levels, in the density shader's variant with ravines against the CPU's: a chunk across the wall and one on the floor, at LOD 0/1/2) | yes |
-| `VoxelWorlds.Generation.GPUvsCPUCaveEntranceParity` | GPU generation (the cave entrances' tube in the density shader's variant with entrances against the CPU's: a mouth, a joint, an arrival, the two sides of a chunk's face, the wall material, a chunk under a water level, the 3D relief, a ravine, far from the origin; and six of VoxelDemo's terrain without a store, whose lines are `GPUvsCPURavineParity`'s) | yes |
+| `VoxelWorlds.Generation.GPUvsCPUCaveEntranceParity` | GPU generation (the cave entrances' tube in the density shader's variant with entrances against the CPU's: a mouth, a joint, an arrival, the two sides of a chunk's face, the wall material, a chunk under a water level, the 3D relief, a ravine, far from the origin, a world floor, and a block world with its raised rows, where no voxel may be solid on one generator and air on the other; and six of VoxelDemo's terrain without a store, whose lines are `GPUvsCPURavineParity`'s) | yes |
 | `VoxelWorlds.Rendering.Crossfade.SwapReachesProxy` | a scene proxy | yes |
 | `VoxelWorlds.Rendering.RayTracing.ChunkGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not allowed) | yes |
 | `VoxelWorlds.Rendering.RayTracing.FarFieldGeometry` | a scene proxy and ray tracing (it also skips where ray tracing is not enabled) | yes |
@@ -159,8 +159,9 @@ GPU against the CPU:
    each expected to be a single `Success`.
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's T7a `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-25_t7a.txt` in the parent
-   repository (495 lines: the 492 of `gpu_parity_lines_2026-12-24_ue59.txt`, taken when UE 5.9's shader compiler moved
+   variety plan's T7a, its second piece, `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-26_t7a_entrances.txt` in
+   the parent repository (498 lines: the 495 of the first piece's record unchanged and `GPUvsCPUCaveEntranceParity`'s
+   "Entrances blocks" at three LODs added). The first piece's, `gpu_parity_lines_2026-12-25_t7a.txt`, had 495 lines (the 492 of `gpu_parity_lines_2026-12-24_ue59.txt`, taken when UE 5.9's shader compiler moved
    the GPU's rounding, unchanged, and `GPUvsCPUCavesParity`'s "Caves floor blocks" at three LODs added). On UE 5.8 it was
    T6c's `gpu_parity_lines_2026-12-22_before_save.txt` (492 lines: T6b's with the 3 lines of `Ravine brook down the wall` at three LODs moved in the GPU's CRC,
    G390's banks on a wall; T6b's record, `gpu_parity_lines_2026-12-21_t6b.txt`, 492 lines: T5f part 2's 486 with the 3 lines of `Entrances wall` at three LODs moved in the GPU's CRC, the
@@ -248,12 +249,12 @@ different chunks.
 Cave entrances (the terrain variety plan's T5b) are tested headless by `VoxelWorlds.Generation.CaveEntrances.*` and
 `VoxelWorlds.Streaming.CaveEntrances.*` (`VoxelCaveEntranceStreamingTests.cpp`). Since the plan's T5f (G429) the
 generation tests are in three files: `VoxelCaveEntranceTests.cpp` (the settings, the carve, the reader, the row boxes,
-the timing), `VoxelCaveEntranceRuleTests.cpp` (the rule's tests, the pockets and the kept rank) and
+the timing, a block world's raised rows), `VoxelCaveEntranceRuleTests.cpp` (the rule's tests, the pockets and the kept rank) and
 `VoxelCaveEntranceFloorTests.cpp` (the floor in chunks and across its full width), sharing
 `VoxelCaveEntranceTestHelpers.h`. The fixture's main window (its 400 cells) is computed once for the tests that read
 it (`MainWindow`), from a context the helper builds itself, and each of them checks the window's `Describe` and seed
 against its own context before it reads the cells; the group's time is still held by two tests, `.Timing` (about
-177 s) and `.ReachesCave` (about 135 s), not by the window (G429 stays open). Each file's header lists its tests: the settings' ranges and the fingerprint with a planet's and a block world's warning
+177 s) and `.ReachesCave` (about 135 s), not by the window (G429 stays open). Each file's header lists its tests: the settings' ranges, a planet's warning and the fingerprint, a block world's with its raise
 (`.Settings`, `.Fingerprint`); the rule's invariants over every site of a window, with a lake, a line, a zone and a
 raised sea each dropping a candidate for their reason and a dense lattice (`.Rules`); every shallow step probed on a
 100 uu grid independent of the rule's own reach (`.ShallowSteps`, through `FVoxelCaveEntrances::ProbeShallowSteps`); a
@@ -269,7 +270,15 @@ asserting the term `CaveEntrances=3:` and an entrances-off world's fingerprint u
 the hold (`.Wait`: with the cell jobs held, `SetCaveEntranceJobsHeldForTest`, no request is built), two orders of
 chunks (`.Order`), the synchronous request (`.SyncRequest`), the readers (`.Readers`), the listing (`.List`), a world
 without entrances (`.Off`), a teardown with a job in flight (`.Teardown`) and a source registered after cells were
-gathered, warned of with no request built (`.LateSource`). A test that walks sites fails as vacuous
+gathered, warned of with no request built (`.LateSource`). On block worlds (the plan's T7a, D435): the sites are the smooth
+twin's (`.BlockSites`), the raised rows (`.HeadroomRows`), a standing player's room along every tunnel of the window at voxels
+of 75 and 100 uu (`.BlockHeadroom`: at 75 no sample blocked and 200 uu everywhere; at 100 a side block's corner may cut at most
+10 uu into the capsule's circle, at no more than 0.1 % of the samples, and no more than 0.1 % of the partly open samples may
+have less room, G585), and the voxel trees off the mouths (`VoxelWorlds.Generation.Trees.MouthClearing`;
+`VoxelWorlds.Streaming.CaveEntrances.TreesOffMouths`: no tree within the radius, none lost outside it, the same chunks in two orders, and
+the hold itself, every cell within the trees' source reach, `ClearRadius` and 800 uu of a chunk stored by its request);
+`.Dry`, `.Reader`, `.Wait`, `.Order` and `.Readers` run on both meshings, and `.Timing`'s `crossed_blocks` line gives a block
+chunk's time without a store, with the tube alone and with the raise. A test that walks sites fails as vacuous
 when its window holds fewer than 20. The extra digest's case `entrances` (`VoxelWorlds.Generation.DigestExtra`) holds a
 chunk a tunnel crosses. The arrow over uncooked ground at a mouth is the character plugin's
 `VoxelCharacter.Combat.Arrow.UncookedCaveEntrance`.

@@ -2,7 +2,8 @@
 
 > State as of 2026-11-15 (the hydrology plan's H2: the water over a column, the column kernels; the rest as of code
 > review CR5, 2026-11-02), with the terrain variety plan's variants since (the last, T5b's cave entrances, 2026-12-15),
-> its T5c's cave rules and floor (2026-12-16) and its T7a's parity case at a block world's floor (2026-12-25).
+> its T5c's cave rules and floor (2026-12-16) and its T7a's parity cases on a block world: the
+> floor (2026-12-25) and the cave entrances (2026-12-26).
 > Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelGeneration
@@ -205,7 +206,8 @@ the CPU). Per voxel, in the CPU generator's order:
    a segment of a tunnel's axis relative to the chunk's origin: `[A, radius] [B, 0]`. After the caves and the material
    (both material paths) and before the flags, `GpuCaveEntranceDistance` takes the least distance over the rows with the
    CPU's operations in the CPU's order (`VoxelCaveEntranceCarve::SegmentDistance`) at the voxel's offset from the chunk's
-   origin; under two voxels the density becomes the lesser of itself and `SignedDistanceToDensity` of the distance, and a
+   origin (a block world's rows hold each segment's raised copies too, D435: more rows, about three times as many at a voxel of
+   75 uu, and the same shader); under two voxels the density becomes the lesser of itself and `SignedDistanceToDensity` of the distance, and a
    voxel still solid within 1.5 voxels takes `CaveWallMaterialID` where `CaveWallOverrideEnabled` is set (the CPU's
    condition: caves on and the configuration's override), or the deep rock where its rule holds (G407), except a voxel
    an ore vein gave its material (`bOreVoxel`, set where the ore is written and declared only in the variant with
@@ -424,6 +426,10 @@ changes. With the 465 before them unchanged they made the record
 `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-15_t5c.txt` (483 lines, 49 tests); the gate's current
 record is the one `TESTING_STRATEGY.md` names. The same plan's T7a added `GPUvsCPUCavesParity`'s "Caves floor blocks", the floor
 case on a block world, 3 lines: the request carries the floor there too, and its voxels are the smooth case's (one CRC).
+Its second piece added `GPUvsCPUCaveEntranceParity`'s "Entrances blocks", 3 lines: a chunk along a tunnel of the plane's
+block world twin, with the raised rows (66 segments, 917 voxels carved). There a density one step off across the solid
+threshold is a whole block that one generator has and the other has not, so the case also asserts that no voxel is solid
+on one generator and air on the other: none is, and none of the 2,095 voxels the tube changes differs.
 
 The shader carries the current rules only. VoxelWorlds 8 kept two dead legs behind parameters pinned to 1, the classic
 Simplex kernel (before G43) and the old blend pick (before G39), because removing them changes DXC's code generation;

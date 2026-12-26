@@ -1,7 +1,8 @@
 # Cave System
 
-> State as of 2026-12-25 (the terrain variety plan's T7a: "The floor" on block worlds and at a depth of 0; its T5c,
-> 2026-12-16: "The layers' rules" and "The floor"; its T5b: "Entrances"; the rest as of code review CR5, 2026-11-02).
+> State as of 2026-12-26 (the terrain variety plan's T7a: "Entrances" on block worlds, and "The floor" on block worlds and
+> at a depth of 0, 2026-12-25; its T5c, 2026-12-16: "The layers' rules" and "The floor"; its T5b: "Entrances"; the rest as
+> of code review CR5, 2026-11-02).
 > Terms: `Documentation/GLOSSARY.md`.
 
 ## Overview
@@ -254,7 +255,7 @@ through `Sanitized`, which holds it in range (the last column) and swaps a slope
 | `IntoSlopeMinAngle` | 10 | 0 to 90 | from this slope a tunnel heads up the slope, into the rising ground |
 | `ArrivalDrop` | 100 | half a voxel to 400 | the most a cave's floor may lie under or over the tube's floor where the tunnel meets it, in uu (under a pawn's jump of about 113 uu) |
 | `Headings` | 8 | 1 to 8 | how many headings each candidate is walked on, the deepest arrival kept |
-| `ClearRadius` | 600 | 0 to 3000, and to `MaxLength` less 800 uu (G441) | the radius, in uu on the ground's plane, of the capsule along the tunnel's first 8 m inside which scatter places nothing on the ground (D249; 0: nothing cleared) |
+| `ClearRadius` | 600 | 0 to 3000, and to `MaxLength` less 800 uu (G441) | the radius, in uu on the ground's plane, of the capsule along the tunnel's first 8 m inside which scatter places nothing on the ground (D249; 0: nothing cleared) and, on a block world, no voxel tree is planted (D435) |
 | `ClearFeather` | 0 | 0 to 3000, and so that `ClearRadius` plus it is at most `MaxLength` less 800 uu | the width, in uu on the ground's plane, of a band past `ClearRadius` in which scatter thins toward the capsule's edge: a point's spawn weight times the smoothstep of how far into the band it lies (G417; 0: the hard edge of before) |
 
 How the cost scales away from the defaults (arithmetic from `GetCellsInReach`, not measured): a chunk waits for the
@@ -280,15 +281,19 @@ on relief (the survey's measure; version 2), against 0.111 and 0.580 ms by the s
 runs once a cell, on a worker. Version 3's cost is under "A cell's site", below. The moved
 defaults move the values of a cave configuration asset that never saved its own.
 
-They apply (`FVoxelCaveEntrances::AppliesToWorld`) to an infinite plane or an island meshed smooth whose caves are on
-(the world's `bEnableCaves`, a cave configuration whose own `bEnableCaves` is set, at least one enabled layer). A planet
-and a block world ignore them, and so does a world with no enabled cave layer: `CollectSettingsWarnings` gives one
-warning for each case, and the world has no store and no term. Where they apply and are on, the save fingerprint gets
-the term `CaveEntrances=3:<crc>` (`GetFingerprintTerm`: the version, 2 since the floor rule moved the sites and 3
-since T5f part 2's pocket refusal and its two corrected measures moved them again, and a CRC of the sanitised settings'
-`Describe`, which holds the bound and the headings but not `ClearRadius` or `ClearFeather`, since scatter's cleared area changes no
-voxel), so a save made without them, with other settings or under an earlier version of the rule, is refused. A world
-with entrances off has no term, and its fingerprint is the one it had. The cave layers are not in the fingerprint (no cave
+They apply (`FVoxelCaveEntrances::AppliesToWorld`) to an infinite plane or an island, meshed smooth or as blocks (blocks
+since the plan's T7a, D435; "On a block world", below), whose caves are on (the world's `bEnableCaves`, a cave
+configuration whose own `bEnableCaves` is set, at least one enabled layer). A planet ignores them, and so does a world
+with no enabled cave layer: `CollectSettingsWarnings` gives one warning for each case, and the world has no store and no
+term. Where they apply and are on, the save fingerprint gets the term `CaveEntrances=3:<crc>` (`GetFingerprintTerm`: the
+version, 2 since the floor rule moved the sites and 3 since T5f part 2's pocket refusal and its two corrected measures
+moved them again, and a CRC of the sanitised settings' `Describe`, which holds the bound and the headings but not
+`ClearRadius` or `ClearFeather`), so a save made without them, with other settings or under an earlier version of the
+rule, is refused. On a block world the raise follows the term, `:L<voxels>` (`:L2` at a voxel of 75 uu; nothing where the
+raise is 0), so a save made with another raise is refused too. `ClearRadius` changes no voxel on a smooth world; on a
+block world with voxel trees it changes which trees a chunk plants, and it is still not in the fingerprint, as the tree
+settings (the density, the templates) are not: a save loads over a changed radius, and trees come or go about the
+mouths. A world with entrances off has no term, and its fingerprint is the one it had. The cave layers are not in the fingerprint (no cave
 setting is): a world that changes its layers moves its mouths, as it moves its caves, without the fingerprint moving.
 
 ### A cell's site
@@ -442,8 +447,10 @@ store nothing below runs: the request's pointer is null, no cell is gathered or 
 
 - **The hold.** `ProcessGenerationQueue` asks, before it marks a chunk generating, whether every cell in the reach of
   the chunk's box grown by two voxels is stored (`RequestCaveEntranceCells`; a cell's reach is its square grown by
-  `MaxLength`, R and two voxels). If not, the request is put back with the queue's other deferred requests and the
-  chunk stays `PendingGeneration`. The loop goes on to the requests behind it, but it stops once 48 requests are put
+  `MaxLength`, R and two voxels). On a world with voxel trees (a block world only) that box is grown further in X and Y by
+  the trees' source reach, the chunks a tree that reaches this one may be planted in
+  (`UVoxelChunkManager::GetCaveEntranceHoldBox`), so a chunk and its neighbours refuse the same trees. If not, the request
+  is put back with the queue's other deferred requests and the chunk stays `PendingGeneration`. The loop goes on to the requests behind it, but it stops once 48 requests are put
   back in a tick (a limit shared with the requests deferred for a generation still in flight), and the put-back
   requests are inserted again in the queue's sorted order, so the same front is popped first the next tick: with 48
   or more held at the front, ready requests behind them wait until the front's cells are stored. So a chunk never
@@ -481,7 +488,8 @@ store nothing below runs: the request's pointer is null, no cell is gathered or 
 Each generator builds the chunk's rows from the request's store (`FVoxelChunkEntranceSegments::Build`), as it builds a
 chunk's conditioning-line rows: two `FVector4f` a segment of a tube's axis, `[A - ChunkOrigin, R]` and
 `[B - ChunkOrigin, 0]` relative to the request's `GetChunkWorldPosition()`, kept when the segment's box grown by R and
-two voxels meets the chunk's box, by cell (Y, then X) and then along the tunnel. A cell in the chunk's reach that is not
+two voxels meets the chunk's box, by cell (Y, then X) and then along the tunnel; on a block world each kept segment is
+followed by its raised copies ("On a block world", below). A cell in the chunk's reach that is not
 stored is left out with an error, logged once a store; the hold makes that a bug, and none was logged in the plan's
 streamed sessions, suites and gates. A chunk with no row does none of what follows.
 
@@ -512,6 +520,38 @@ the column's depth gives it, which near the mouth is the surface's (G398: the is
 `VOXELGEN_CAVE_ENTRANCES`, `CaveEntrances.ush`), chosen for every chunk of a world with a store
 (`GPU_PIPELINE.md`). Pinned by `Generation.GPUvsCPUCaveEntranceParity`.
 
+### On a block world
+
+Since the terrain variety plan's T7a (D435, D445) a plane or an island meshed as blocks generates the entrances its cave
+configuration turns on. The rule, its checks and its values are the smooth world's: a block world has the sites its
+smooth twin has (`Generation.CaveEntrances.BlockSites`: 287 of 287 in the fixture's window, none differing). Three things
+are a block world's own.
+
+- **The raise.** Blocks round a tube's top down to whole steps, which leaves places too low for a standing player (176 uu)
+  at the default width. So the rows of a block world hold each segment again, raised a voxel at a time
+  (`VoxelCaveEntranceRules::BlockHeadroomVoxels`: the least number of voxels that covers 150 uu, and never more than fit in
+  the rule's `ShallowCover` of 500 uu: 3 voxels at 50 uu, 2 at 75 and 100, 1 at 200 and at 500, none over 500). Every
+  column the tube opens gains that many open blocks over its top; the floor, the width and the sites do not move. It is
+  more rows and no other formula, the same for both generators, so neither the carve nor the shader has a block path. The
+  cap keeps a ceiling from breaking out of the ground over a column the rule did not test for water and conditioning.
+  The rule, `FVoxelCaveEntrances::ProbeFloor`, the survey's checks and `VoxelCaveEntranceCarve::CarvesToAir` read the tube
+  without the raise. A smooth world's store has none, and its rows are what they were.
+- **What it gives.** In the fixture's window (`.BlockHeadroom`, every 25 uu along the centre lines, 34 uu about them) the
+  least room between floor and ceiling is 375 uu at a voxel of 75 uu and 300 at 100; without the raise 225 and 100. At the
+  place where the plan's spike stopped a walker (mouth steep1 of the candidate world) it is 375 uu on the centre line and
+  300 over the step, where the spike had 225 and 150. The raise also makes an opening taller and its cutting longer: at the six
+  mouths looked at, 11 to 41 ground columns open to the sky where the tube alone would open 8 to 29.
+- **At a voxel of 100 uu the room is bounded, not guaranteed** (G585). A block is carved by its lower corner, so a side
+  block can keep a corner up to 6.1 uu inside a standing player's circle: at 16 of 18,786 samples read, and one of 1,259
+  partly open samples has under 200 uu of room. It is the tube's width, not the raise (19 samples without it); a wider
+  `Width` removes it. At 75 uu there is none. The centre line itself is never solid at either size.
+- **Voxel trees keep off a mouth** (`SCATTER_SYSTEM.md`, "Voxel Tree Injection"): no tree is planted whose trunk's base voxel
+  lies within `ClearRadius` of the segment scatter clears about. `ClearFeather` thins no tree. The crown is not tested, so
+  one rooted outside the radius can hang over an opening (G586).
+
+The collar of cave wall material within 1.5 voxels of the tube is drawn on blocks too. The candidate worlds of these
+measurements have blocks of 75 uu, one seed, a `ClearRadius` of 300 uu and a `ClearFeather` of 600.
+
 ### Who reads a tunnel
 
 - The two generators, from the chunk's rows.
@@ -520,12 +560,14 @@ the column's depth gives it, which near the mouth is the surface's (G398: the is
   material is the chunk's. Its readers: `UVoxelChunkManager::IsUnderGeneratedGround` (an arrow's stop over ground not
   yet cooked, which the character plugin takes on a world with the 3D relief or with cave entrances; `CHARACTER_SYSTEM.md`),
   and scatter's voxels past a chunk (`FScatterExtractionContext::CaveEntrances`, set only where a stored tunnel reaches
-  the chunk's columns grown by two voxels).
+  the chunk's columns grown by two voxels). Both read a block world's raise, as the chunks have it.
+- The voxel tree injector and the tree queries on a block world, the mouths' clear segments from the stored cells
+  (`FVoxelCaveEntrances::GatherClearSegments`, `UVoxelChunkManager::GatherTreeClearings`). A tree query over ground whose
+  cells are not stored yet (no chunk loaded near it) can name a tree that will be refused when its chunk generates.
 - Scatter's cleared area about a mouth (G396, D249; `SCATTER_SYSTEM.md`): a capsule of `ClearRadius` from the mouth to
   8 m along the tunnel's first step in the ground's plane (`ScatterEntranceClearLength`), for the sites of the stored
-  cells whose capsule reaches a chunk's columns, read from the store and not from the chunk's rows. Where `MaxLength`
-  is under about 10 m the store may not yet hold a site whose capsule reaches a chunk, and trees can stand in its
-  cleared area at a chunk's border (G441). Past the capsule, `ClearFeather`'s band thins scatter toward its edge (G417),
+  cells whose capsule reaches a chunk's columns, read from the store and not from the chunk's rows. `ClearRadius` is held
+  to `MaxLength` less 800 uu so that the cells a chunk waits for hold every such site (G441). Past the capsule, `ClearFeather`'s band thins scatter toward its edge (G417),
   and the sites gathered for a chunk are those whose capsule and band reach it.
 - A reader sees a tunnel only where its cells are stored: nothing computes a cell for a reader. The cells in reach of a
   loaded chunk are stored; an arrow over ground whose cells no request has asked for yet stops at the generated ground.
@@ -550,25 +592,49 @@ editor, eight alternated pairs): T5e's defaults against T5b's (a 4 m tube, 5 hea
 `voxel.World.CaveEntrances.CellsPerFrame` at 8 against 2: the landing 0.398 against 0.432 s in the median, 8 lower in 4
 of 8 pairs, under the six pairs the plan asked to move the default; it stays 2 (G394).
 
+**On a block world** (T7a, 2026-12-26; the candidate with blocks of 75 uu, a depth of 200 m and voxel trees, against its twin
+with the entrances off; one machine, no other editor or suite running; the plan's section 9 has the tables):
+
+- **The frame** on a flight of 400 m at 15 m/s past five mouths, GPU generator, eight pairs: P95 19.43 ms off and 19.83 on, P99
+  23.37 and 24.43. The pairs' own spread is larger than the difference, so its size is not settled; the entrances were
+  higher in 7 of 8 pairs at both. The median is held at 60 a second and shows nothing. Loaded chunks and voxel memory: no
+  difference found (the pairs resolve about 9 chunks and 11 MB).
+- **A far teleport to a mouth** on the GPU generator: the ground 2 frames later (12 against 10 in the median; 0.03 to 0.05 s
+  in a play's mean). The time until every mesh is in is not settled.
+- **The mesh:** 4.6 % more triangles in the 19 chunks six tunnels cross (255,764 against 244,498), 0.11 % or less over the
+  loaded window.
+- **The CPU generator**, which a dedicated server uses: 135.7 ms a crossed chunk without entrances, 142.9 with the tube alone,
+  151.4 with the raise (headless, 64 chunks, which take in those a tunnel only clips). In the world a chunk with the tunnel
+  through its middle takes 37 ms more (26 to 52) on about 138, one a tunnel crosses beside it 15 more, one no tunnel
+  crosses nothing found. The raise triples the rows (2,352 against 769) and about doubles what the tube costs.
+
+Not measured: the frame inside a tunnel or across many mouths, a landing on the CPU generator, a crossed chunk's own GPU and
+meshing times, and what the wider hold box costs by itself.
+
 ### Tests and consoles
 
 Headless: `VoxelWorlds.Generation.CaveEntrances.*`, in three files since T5f (G429). `VoxelCaveEntranceTests.cpp`: the
 settings and the fingerprint, the carve, the dry tube, the wall, a chunk's border, the reader, a world without sites, a
-timing measure, the row boxes (`ChunkHash`, `RowBoxes`). `VoxelCaveEntranceRuleTests.cpp`, the rule's: over a window
+timing measure, the row boxes (`ChunkHash`, `RowBoxes`), a block world's raised rows (`HeadroomRows`; `Dry` and `Reader` run on a
+smooth and on a block world). `VoxelCaveEntranceRuleTests.cpp`, the rule's: over a window
 and at its edges, the steepest candidate and candidate 0, the regions, the shallow steps, the headings (`Headings`), the
 floor read again by code that shares none of the walk's (`Floor`), a tunnel reaching a cave (`ReachesCave`, which counts
 and logs the pockets and fails only at 5 % of a window's sites by `IsPocket`'s count), the pocket check's four answers
 (`PocketStates`), the two pocket fills compared at every site (`PocketChunks`), the fill's ceiling (`PocketCeiling`),
 the kept rank (`KeptRank`) and since version 3 the refusal (`Pockets.Refused`: both windows computed with it off and
-on, no site a pocket with it, every other site the same). `VoxelCaveEntranceFloorTests.cpp`: the floor and the arrival
+on, no site a pocket with it, every other site the same) and a block world's sites against its smooth twin's
+(`BlockSites`). `VoxelCaveEntranceFloorTests.cpp`: the floor and the arrival
 read in chunks the CPU generator makes (`FloorInChunks`), the floor across its full width (`FloorWidth`), a middle
 arrival's drop from the cap's bottom with a walk again at the bound (`FloorMiddleArrival`, which rests on one site of
 the window, cell (3, 9)) and the walk's test of a tube voxel against the chunk in the floor's fade
-(`FloorFadeAgreesWithChunk`). The helpers they share are in
+(`FloorFadeAgreesWithChunk`), and a block tunnel's room for a standing player at voxels of 75 and 100 uu with the raise and
+without it (`BlockHeadroom`). `VoxelTreeClearingTests.cpp` has the clear segments (`ClearSegments`) and the trees they refuse
+(`VoxelWorlds.Generation.Trees.MouthClearing`). The helpers they share are in
 `VoxelCaveEntranceTestHelpers.h`, with the fixture's main window computed once for the tests that read it, each
 checking the window's `Describe` and seed against its own context. And `VoxelWorlds.Streaming.CaveEntrances.*`
 (`VoxelCaveEntranceStreamingTests.cpp`: the context, the hold, two orders of chunks, the synchronous request, the
-readers, the listing, a world without entrances, a teardown with a job in flight); each file's header lists its tests.
+readers, the listing, a world without entrances, a teardown with a job in flight, the hold, the two orders and the
+readers on a smooth and on a block world; and `TreesOffMouths`, the trees about every mouth of a window and two orders of chunks); each file's header lists its tests.
 In the editor: `Generation.GPUvsCPUCaveEntranceParity` (`TESTING_STRATEGY.md`). The consoles:
 `voxel.World.CaveEntrances.List` and `voxel.World.CaveEntrances.Survey` (`Documentation/EDITOR_CONSOLE_GUIDE.md`); the
 List prints each site's `wet=` (its arrival under water) and the Survey's file carries `arrival_wet`; since T5e the
@@ -589,7 +655,9 @@ its floor read takes the world floor's fade. No headless test covers the key: it
 
 `voxel.World.Caves.Route` asks whether a player can walk from a cave mouth, or from any point, down through the
 generated caves, and how deep. It is a diagnostic (not in shipping builds), run in a play of a plane or an island
-meshed smooth with caves on, and it blocks the game thread for its run. Since the terrain variety plan's T5f (D248;
+with caves on, and it blocks the game thread for its run. **On a block world it reads the smooth density, not the blocks**
+(as `voxel.World.Caves.RouteCheck` does; D435 leaves the port for later), so its route can lead into a block: a walk of it
+stalled in tunnels that the pawn passes on a route taken from the blocks (G587). Take its answer there as a hint. Since the terrain variety plan's T5f (D248;
 G416, G420) it measures with the pawn's capsule at a grid of 0.25 m, counts a fall from the last grounded cell and reads
 each cell's water as the game would show it; the route gates of the plan's section 6.6.1 are read by it (since T5f
 part 2, with `dry=2`: G435; the numbers in the plan's section 9), and a walk decides only a site it cannot settle (its

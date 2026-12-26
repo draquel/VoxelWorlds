@@ -1,6 +1,6 @@
 # Scatter System
 
-> State as of 2026-11-02 (code review CR5); the HISM writes' budget as of 2026-11-24 (G281); the dense types' regions as of 2026-11-27 (D198, D199); the pools the viewer left as of 2026-11-29 (G303). Terms: `Documentation/GLOSSARY.md`.
+> State as of 2026-11-02 (code review CR5); the HISM writes' budget as of 2026-11-24 (G281); the dense types' regions as of 2026-11-27 (D198, D199); the pools the viewer left as of 2026-11-29 (G303); the voxel trees at a cave mouth as of 2026-12-26 (D435). Terms: `Documentation/GLOSSARY.md`.
 
 **Module**: VoxelScatter
 **Dependencies**: VoxelCore, VoxelGeneration (the surface queries); the chunk manager (VoxelStreaming) drives it
@@ -271,7 +271,8 @@ What that rule fixed:
   `CAVE_SYSTEM.md`, "Entrances"). On a world with cave entrances, `ExtractChunkSurfacePoints` drops the surface points
   on the ground within the entrance settings' `ClearRadius` (600 uu by default, 0 = nothing cleared) of a capsule along
   the tunnel's first 8 m: the segment, in X and Y, from the listed mouth point to the point `ScatterEntranceClearLength`
-  (800 uu) along the tube's first step (`FScatterEntranceClearSegment`; the mouth alone when the first step is
+  (800 uu) along the tube's first step (`FScatterEntranceClearSegment`, since the plan's T7a an alias of the
+  store's own `FVoxelCaveEntranceClearSegment`, which a block world's voxel trees keep off too; the mouth alone when the first step is
   vertical or the site has one point), after the line's clear width and for the same reason, so the mouth and the
   ground over the tunnel's start read as bare ground; points under the ground (the tunnel's own floor, a cave under the
   area) are left. On steep relief the opening can lie 6 to 8 m along the heading from the listed point, which the old
@@ -281,14 +282,13 @@ What that rule fixed:
   world's store of cave entrance cells, not from the chunk's tunnel rows: a chunk holds rows only where a tube comes
   within its reach, and the cleared area reaches chunks no row does. It reads the cells within `ClearRadius` and 800 uu
   of the chunk's columns and keeps a site whose segment comes within `ClearRadius` of them. The cells are stored by
-  then, since the chunk's generation waited for those within `MaxLength`, R and two voxels of it: where `MaxLength` is
-  under about 10 m that is less than the capsule's reach, and a chunk can scatter before the cell of a site whose
-  capsule reaches it is stored, leaving trees in the cleared area at a chunk's border (G441; the default `MaxLength` is
-  200 m). The radius is read from the store's sanitised settings, held to 3000 and to `MaxLength`, so a live edit of it
-  does not re-scatter chunks already scattered. It is not in the save fingerprint (it changes no voxel), and a world
-  without entrances, or with a radius of 0, scatters as before. Not honoured by the PCG surface sampler or the voxel
-  tree injector (G422): neither reads the ring nor its feather, so a PCG point or an injected tree can stand anywhere in
-  either. On grass a hard edge reads as a bald patch at some mouths (G417), so the ring can thin toward its edge: the
+  then, since the chunk's generation waited for those within `MaxLength`, R and two voxels of it, and the radius is held
+  to `MaxLength` less 800 uu so that the capsule never reaches further (G441). The radius is read from the store's sanitised settings, held to 3000 and to `MaxLength`, so a live edit of it
+  does not re-scatter chunks already scattered. It is not in the save fingerprint (it changes no voxel but a block world's
+  trees, whose settings are not in it either: `CAVE_SYSTEM.md`, "Entrances"), and a world without entrances, or with a
+  radius of 0, scatters as before. On a block world the voxel tree injector honours the radius and not the feather ("Voxel
+  Tree Injection", below; D435). Not honoured by the PCG surface sampler (G422): it reads neither the ring nor its feather,
+  so a PCG point can stand anywhere in either. On grass a hard edge reads as a bald patch at some mouths (G417), so the ring can thin toward its edge: the
   entrance settings' `ClearFeather` (0 by default, held to 0 .. 3000 and so that `ClearRadius` plus it is at most
   `MaxLength` less 800 uu, for the reason the radius is) is a band past the radius in which a point on the ground at a
   distance d from a clear segment keeps its spawn weight (`FVoxelSurfacePoint::SpawnWeight`, which multiplies every
@@ -300,7 +300,7 @@ What that rule fixed:
   either. It is not in the save fingerprint. Every scattered type, HISM or skinned, is placed through the weight
   (`FVoxelScatterPlacement::GenerateSpawnPointsForType`), cached points included; the voxel trees and PCG are not
   scatter's (G422). Tests `VoxelWorlds.Scatter.CaveEntrances.ClearRing` (at a radius of 1500, with its entrances-off
-  twin), `.ClearCapsule` (the ground by the segment's far end that the disc kept is removed, and the gather on two small
+  twin), `.ClearCapsule` (on a smooth and on a block world: the ground by the segment's far end that the disc kept is removed, and the gather on two small
   boxes finds the site's segment), `.ClearRadiusSetting`, `.ClearFeather` (at 600 and 600: nothing on the ground within
   the radius, the band's weights in (0, 1) and rising, 0.5 mid-band, 1 past it, the points under the ground untouched,
   a feather of 0 the ring of before point for point) and `.ClearFeatherSetting`.
@@ -1712,6 +1712,16 @@ Stateless, thread-safe static class that stamps tree blocks into VoxelData durin
      `bSuppressDecoration`), so the voxel trees keep off a village as the scatter and PCG do (G222: trees came up
      through its houses on a block world). A tree is skipped after its draws, so the others are the ones planted
      before. Test `VoxelWorlds.Cubic.VoxelTrees.OnAPad`
+   - The cave entrances about the source chunk (`FVoxelTreeClearings`; the terrain variety plan's T7a, D435): a tree whose
+     trunk's base voxel (its lower corner) lies within the entrance settings' `ClearRadius` of a mouth's clear segment, the
+     capsule scatter clears, is not planted. It too is skipped after its draws. The chunk manager gathers the segments from
+     the world's stored entrance cells (`UVoxelChunkManager::GatherTreeClearings`) for both generators' injection and for the
+     tree queries, and a chunk's generation waits for every cell whose mouth could clear one of its trees
+     (`STREAMING_AND_SEAMS.md`, "Generation"), so every chunk a tree reaches decides it alike, whatever the order they come
+     in. The crown is not tested: a tree rooted outside the radius can hang over an opening (G586: at a radius of 300 uu, 5
+     of 456 mouths; the default is 600), and `ClearFeather` thins no tree. A tree query over ground whose cells are not
+     stored (no chunk loaded near it) knows no mouth there. A world with no entrances, or with a radius of 0, plants the
+     trees it did. Tests `VoxelWorlds.Generation.Trees.MouthClearing`, `VoxelWorlds.Streaming.CaveEntrances.TreesOffMouths`
    - Filter by placement rules: material, biome, slope, elevation, water level
 3. For each tree position, if bounding box overlaps current chunk: call `StampTree()`
 

@@ -1,7 +1,7 @@
 # Streaming and Seams
 
 > State as of 2026-11-02 (code review CR5), with later changes dated where they are described (a chunk held for its cave
-> entrance cells: 2026-12-15; a viewer under the ground: 2026-12-16). Terms: `Documentation/GLOSSARY.md`.
+> entrance cells: 2026-12-15, on a block world with trees 2026-12-26; a viewer under the ground: 2026-12-16). Terms: `Documentation/GLOSSARY.md`.
 
 How `UVoxelChunkManager` (module `VoxelStreaming`) takes a chunk from the LOD strategy's request to a drawn mesh with
 collision, and back out; how the boundaries between chunks are meshed; and how workers read voxels. The voxel window
@@ -146,7 +146,10 @@ stops once 48 are put back in a tick (the limit shared with the requests deferre
 put-back requests are inserted again in sorted order, so the same front is popped first the next tick: with 48 or more
 held at the front, ready requests behind them wait until the front's cells are stored. It is latency, not starvation:
 every job started stores its cell. The tick sweeps the finished jobs (`UpdateCaveEntranceCellJobs`) before the queue
-runs. The same box at every LOD, so a request at any LOD waits for the cells its rows read. The synchronous
+runs. On a world with voxel trees (a block world) the box is grown in X and Y by the trees' source reach as well
+(`GetCaveEntranceHoldBox`: the chunks a tree that reaches this one may be planted in, and one more), so that every mouth
+that clears one of the chunk's trees is known before it generates (D435; test `Streaming.CaveEntrances.TreesOffMouths`);
+what the wider box costs was not measured by itself. The same box at every LOD, so a request at any LOD waits for the cells its rows read. The synchronous
 `GetGenerationRequestForChunk` computes the missing cells on its own thread instead. On a world without entrances none
 of this runs (one test of a null store a frame). Its cost after a far teleport is G394: 179 to 282 requests put back a
 teleport, the landing about 0.1 s later in the median over four pairs (not significant), and one context of 25 to 50 ms
