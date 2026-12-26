@@ -810,7 +810,9 @@ bool FVoxelGPUvsCPUCavesParityTest::RunTest(const FString& Parameters)
 
 	// The same floor on a block world (cubic meshing), which takes an underground depth as a smooth world does (D435): a
 	// voxel on the other side of the surface threshold there is a whole block, so the server on the CPU and a client on the
-	// GPU have to agree in the fade
+	// GPU have to agree in the fade. In this fixture the block request generates the smooth case's voxels (the same GPU
+	// crc): generation has no path of its own for blocks at the floor, and the case guards that a block world's request
+	// carries the floor
 	bool bFoundFloorBlocks = false;
 	const VoxelGenerationTestRequests::FHeldRequest FloorBlocks = VoxelGenerationTestRequests::MakeCavesFloor(bFoundFloorBlocks, EMeshingMode::Cubic);
 	if (bFoundFloorBlocks)

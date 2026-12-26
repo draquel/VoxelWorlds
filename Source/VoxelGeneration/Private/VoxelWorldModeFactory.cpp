@@ -166,8 +166,8 @@ TArray<FString> FVoxelWorldModeFactory::CollectCaveBoundWarnings(const UVoxelWor
 		if (Layer.MaxDepth > 0.0f && ReferenceZ - ReachVoxels * Config.VoxelSize < BoundZ)
 		{
 			Warnings.Add(FString::Printf(
-				TEXT("cave layer %d of %s reaches %s voxels under the ground and the world has no underground depth: under ground at Z %.0f it carves below the world's bound (Z %.0f), where a cave can open onto the space under it"),
-				LayerIndex, *Caves->GetName(), *FString::SanitizeFloat(Layer.MaxDepth, 0), ReferenceZ, BoundZ));
+				TEXT("cave layer %d of %s reaches %s voxels under the ground with its fade and the world has no underground depth: under ground at Z %.0f it carves below the world's bound (Z %.0f), where a cave can open onto the space under it"),
+				LayerIndex, *Caves->GetName(), *FString::SanitizeFloat(ReachVoxels, 0), ReferenceZ, BoundZ));
 		}
 	}
 	return Warnings;

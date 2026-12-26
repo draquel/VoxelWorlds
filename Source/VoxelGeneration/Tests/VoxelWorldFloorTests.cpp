@@ -22,11 +22,11 @@
 //   depth, and again after a setter whose state the bounds read (the depth, the 3D relief) runs. None of these worlds
 //   has a depth warning. A planet with a depth of 200 has the bounds of the same planet at 0, a depth of 0 from the
 //   factory and one settings warning.
-// - WorldModes.Floor.CaveBoundWarnings: CollectCaveBoundWarnings on a smooth plane, a block plane and an island with one
+// - WorldModes.Floor.CaveBoundWarnings: CollectCaveBoundWarnings on a plane and an island, smooth and block, with one
 //   cave layer of a greatest depth computed from the world's bounds and the layer's fade: a layer whose greatest depth
-//   plus its fade is one voxel past the bound warns once, its greatest depth alone being above it; one that ends on the
-//   bound or above it, one with no greatest depth, a world with a depth, caves off and a planet do not. The reference is
-//   the water's level where the world has water, else SeaLevel + BaseHeight (G575).
+//   plus its fade is one voxel past the bound warns once, its greatest depth alone being above it, and the sentence names
+//   the sum; one that ends on the bound or above it, one with no greatest depth, a world with a depth, caves off and a
+//   planet do not. The reference is the water's level where the world has water, else SeaLevel + BaseHeight (G575).
 // ---------------------------------------------------------------------------
 
 namespace VoxelWorldFloorTests
@@ -277,7 +277,8 @@ bool FVoxelWorldFloorCaveBoundWarningsTest::RunTest(const FString& Parameters)
 	const FCase Cases[] = {
 		{ TEXT("smooth plane"), EWorldMode::InfinitePlane, EMeshingMode::DualContouring },
 		{ TEXT("block plane"), EWorldMode::InfinitePlane, EMeshingMode::Cubic },
-		{ TEXT("island"), EWorldMode::IslandBowl, EMeshingMode::DualContouring } };
+		{ TEXT("island"), EWorldMode::IslandBowl, EMeshingMode::DualContouring },
+		{ TEXT("block island"), EWorldMode::IslandBowl, EMeshingMode::Cubic } };
 	for (const FCase& Case : Cases)
 	{
 		UVoxelWorldConfiguration* Config = MakeWorld(Case.Mode, Case.Meshing);
@@ -295,8 +296,8 @@ bool FVoxelWorldFloorCaveBoundWarningsTest::RunTest(const FString& Parameters)
 		if (TestEqual(Name + TEXT(": a layer one voxel past the bound: one warning"), Warnings.Num(), 1))
 		{
 			TestEqual(Name + TEXT(": the sentence"), Warnings[0], FString::Printf(
-				TEXT("cave layer 0 of %s reaches %d voxels under the ground and the world has no underground depth: under ground at Z %.0f it carves below the world's bound (Z %.0f), where a cave can open onto the space under it"),
-				*Caves->GetName(), Past, ReferenceZ, MinZ));
+				TEXT("cave layer 0 of %s reaches %d voxels under the ground with its fade and the world has no underground depth: under ground at Z %.0f it carves below the world's bound (Z %.0f), where a cave can open onto the space under it"),
+				*Caves->GetName(), Past + LayerFade, ReferenceZ, MinZ));
 		}
 
 		Caves->CaveLayers[0].MaxDepth = static_cast<float>(Short);
@@ -378,7 +379,7 @@ bool FVoxelWorldFloorCaveBoundWarningsTest::RunTest(const FString& Parameters)
 		TestEqual(Name + TEXT(": the world's own mode given: one warning"),
 			FVoxelWorldModeFactory::CollectCaveBoundWarnings(*Config, &Same.Get()).Num(), 1);
 
-		// A fractional depth prints as it is, a disabled layer is skipped and the index is the layer's own
+		// A fractional reach prints as it is, a disabled layer is skipped and the index is the layer's own
 		FCaveLayerConfig Disabled = Caves->CaveLayers[0];
 		Disabled.bEnabled = false;
 		Caves->CaveLayers.Insert(Disabled, 0);
@@ -387,7 +388,7 @@ bool FVoxelWorldFloorCaveBoundWarningsTest::RunTest(const FString& Parameters)
 		if (TestEqual(Name + TEXT(": a disabled layer first: one warning"), Second.Num(), 1))
 		{
 			TestTrue(Name + TEXT(": it names layer 1 and its voxels"), Second[0].Contains(
-				FString::Printf(TEXT("cave layer 1 of %s reaches %d.5 voxels"), *Caves->GetName(), Past)));
+				FString::Printf(TEXT("cave layer 1 of %s reaches %d.5 voxels"), *Caves->GetName(), Past + LayerFade)));
 		}
 		Config->RemoveFromRoot();
 	}

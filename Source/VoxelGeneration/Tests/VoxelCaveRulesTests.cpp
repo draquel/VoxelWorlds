@@ -53,25 +53,27 @@
 //   milliseconds a chunk, the median of five passes alternating the cvar 0 and 1 and the caves off per chunk, on 64
 //   chunks 200 m and more under VoxelDemo's terrain with today's caves (nothing carves under 50 m: the class no layer
 //   reaches) and 64 chunks of the deep draft, 16 at each of four depths; the bytes with the cvar 0 and 1 compared.
-// - Generation.Caves.Floor: the caves end above a world's floor (D228). A plane with the deep draft and an underground
-//   depth of 200 m, meshed smooth and as a block world, the 8 by 8 columns of chunks at the three lowest chunk layers,
-//   LOD 0: the requests carry the floor; at and under it every voxel is the voxel of the world with the caves off (solid
-//   ground, no cave flag); a chunk wholly under it skips every layer; more than 8 voxels over it every voxel's density, material and biome are the floor off's, and
-//   more than 10 every byte (the underground classification flags solid voxels within 2 of cave air); the fade between holds
-//   voxels whose density lies strictly between the two. The same window under a sea (the water level at 0, an underwater
-//   minimum depth of 260 voxels; CPU only): more than 10 voxels over the floor every byte is the floor off's, and the sea
-//   changes some of those voxels. The same window with the entrances on (the world's own store):
-//   nothing at or under the floor is carved. A cave entrance's tube (the entrance world's store) with a floor half its
-//   radius under an arrival: without the floor's clip the tube carves under the floor, with it nothing there and still
-//   over it. An underground depth of 0: the requests carry no floor and the chunks are those with the floor off (and hold
-//   cave air).
+// - Generation.Caves.Floor: the caves end above a world's floor (D228). A plane with the deep draft and an
+//   underground depth of 200 m, meshed smooth and as a block world, the 8 by 8 columns of chunks at the three lowest
+//   chunk layers, LOD 0: the requests carry the floor; at and under it every voxel is the voxel of the world with the
+//   caves off (solid ground, no cave flag); a chunk wholly under it skips every layer; more than 8 voxels over it
+//   every voxel's density, material and biome are the floor off's, and more than 10 every byte (the underground
+//   classification flags solid voxels within 2 of cave air); the fade between holds voxels whose density lies
+//   strictly between the two. The same window under a sea (the water level at 0, an underwater minimum depth of 260
+//   voxels; CPU only): more than 10 voxels over the floor every byte is the floor off's, and the sea changes some of
+//   those voxels. The same window with the entrances on (the world's own store): nothing at or under the floor is
+//   carved. A cave entrance's tube (the entrance world's store) with a floor half its radius under an arrival:
+//   without the floor's clip the tube carves under the floor, with it nothing there and still over it. An underground
+//   depth of 0: the requests carry no floor and the chunks are those with the floor off (and hold cave air).
 // - Generation.Caves.FloorReader: the single-voxel reader (FVoxelSurfaceQuery::GenerateVoxelAt) against the generated
 //   chunks at 500 voxels within two voxels under the floor to ten over it, most where the floor changes the chunk: solid
 //   and air and the density agree at every one, on the smooth plane and on the block one. Logs the reader's cost a call
 //   against the same world at a depth of 0 (the plane, and VoxelDemo's terrain with its biomes), with no assertion on a time.
-// - Generation.Caves.BlockDepthKeepsGround: a depth does not move a block world's ground. A block plane with the caves off
-//   at depths of 0 and 200 m, whose bounds' minimum differs by the depth: every chunk of the 4 by 4 columns from the layer
-//   of the highest ground to the layer of the depth-0 bound is, byte for byte, the same; some of them the surface crosses.
+// - Generation.Caves.BlockDepthKeepsGround: a depth does not move the ground the CPU generator makes for a block world. A
+//   block plane with the caves, biomes and water off at depths of 0 and 200 m, whose bounds' minimum differs by the depth:
+//   every chunk of the 4 by 4 columns from the layer of the highest ground to the layer of the depth-0 bound is, byte for
+//   byte, the same; some of them the surface crosses. The generator alone runs: trees and scatter were compared in the
+//   world, on the GPU generator (Documentation/TERRAIN_VARIETY_PLAN.md, section 9).
 // ---------------------------------------------------------------------------
 
 namespace VoxelCaveRulesTests
@@ -1844,7 +1846,7 @@ bool FVoxelCavesBlockDepthKeepsGroundTest::RunTest(const FString& Parameters)
 		Lowest, Highest, Chunks, Voxels, Differing, SurfaceChunks, *SurfaceCoords));
 	TestEqual(TEXT("Every chunk of the columns is compared"), Chunks, 16 * (Highest - Lowest + 1));
 	TestEqual(TEXT("Every request at 200 m carries a floor and none at 0"), Floors, Chunks);
-	TestTrue(TEXT("The surface crosses a chunk or more in every column (non-vacuous)"), SurfaceChunks >= 16);
+	TestTrue(TEXT("The surface crosses at least as many chunks as there are columns (non-vacuous)"), SurfaceChunks >= 16);
 	TestEqual(TEXT("Every chunk at 200 m is, byte for byte, the chunk at 0"), Differing, 0);
 	return true;
 }

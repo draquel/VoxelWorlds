@@ -135,9 +135,9 @@ struct VOXELGENERATION_API FVoxelWorldModeFactory
 	 * The warnings for cave layers that reach under the world's lower bound on a plane or an island, smooth or block, with
 	 * caves on and no underground depth (G575). A generated layer with a greatest depth warns when, under ground standing
 	 * at the water's level (WaterLevel where the world has water, else SeaLevel + BaseHeight), it carves under the bound:
-	 * it acts down to MaxDepth + DepthFadeWidth voxels, its fade lying below the greatest depth. A layer with no greatest
-	 * depth has the settings warning of CollectSettingsWarnings instead. Lives
-	 * here because VoxelCore cannot ask for the bounds; the chunk manager logs the sentences at a world's start.
+	 * it acts down to MaxDepth + DepthFadeWidth voxels, its fade lying below the greatest depth, and the sentence names that
+	 * sum. A layer with no greatest depth has the settings warning of CollectSettingsWarnings instead. Lives here because
+	 * VoxelCore cannot ask for the bounds; the chunk manager logs the sentences at a world's start.
 	 *
 	 * @param Config World configuration
 	 * @param WorldMode The world mode made from Config (Create), whose bounds and depth are read; null: a mode is made from
