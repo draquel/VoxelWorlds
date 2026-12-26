@@ -851,7 +851,6 @@ bool FVoxelCaveEntrances::AppliesToWorld(const UVoxelWorldConfiguration& Config)
 {
 	// The same test as CollectSettingsWarnings makes from the configuration's own fields (VoxelCore cannot call this)
 	return (Config.WorldMode == EWorldMode::InfinitePlane || Config.WorldMode == EWorldMode::IslandBowl)
-		&& Config.MeshingMode != EMeshingMode::Cubic
 		&& Config.bEnableCaves
 		&& Config.CaveConfiguration != nullptr
 		&& Config.CaveConfiguration->bEnableCaves

@@ -420,8 +420,8 @@ struct FVoxelCaveEntranceShallowProbe
 };
 
 /**
- * Cave entrances (D227, D241): seeded tunnels from the surface that end in a cave, on the heightmap worlds meshed smooth
- * (the infinite plane and the island) whose caves are on with an enabled layer. The settings are on the cave
+ * Cave entrances (D227, D241): seeded tunnels from the surface that end in a cave, on the heightmap worlds (the infinite
+ * plane and the island, meshed smooth or as blocks, D435) whose caves are on with an enabled layer. The settings are on the cave
  * configuration (FVoxelCaveEntranceSettings); this is where the worlds they apply to are decided, the save
  * fingerprint's term, and the rule that gives a lattice cell its site (ComputeCell). A world that has not turned them
  * on generates what it did and has no term.
@@ -443,9 +443,9 @@ public:
 	static constexpr int32 Version = 3;
 
 	/**
-	 * The worlds cave entrances apply to: an infinite plane or an island with smooth meshing, caves on in the world and in
-	 * its cave configuration, with at least one enabled layer. A planet and a block world ignore them (the settings warning
-	 * says so).
+	 * The worlds cave entrances apply to: an infinite plane or an island, whatever its meshing (a block world included,
+	 * D435), caves on in the world and in its cave configuration, with at least one enabled layer. A planet ignores them
+	 * (the settings warning says so).
 	 *
 	 * @param Config The world's configuration
 	 * @return True when the world's caves can have entrances

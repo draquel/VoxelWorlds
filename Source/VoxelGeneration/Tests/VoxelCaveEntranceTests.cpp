@@ -260,19 +260,26 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("a setting held to the same value gives the same term"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), Many);
 	Caves->Entrances.Candidates = FVoxelCaveEntranceSettings().Candidates;
 
-	// A planet and a block world ignore them: no term, one warning each
+	// A planet ignores them: no term, one warning
 	Config->WorldMode = EWorldMode::SphericalPlanet;
 	TestFalse(TEXT("a planet does not apply"), FVoxelCaveEntrances::AppliesToWorld(*Config));
 	TestTrue(TEXT("a planet has no term"), !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
 	TestEqual(TEXT("a planet has one warning"), CountWarnings(TEXT("a planet ignores them")), 1);
 	TestEqual(TEXT("... and no other entrance warning"), CountWarnings(TEXT("")), 1);
 
+	// A block world (cubic meshing) takes them as a smooth world does (D435): the smooth world's term for the same
+	// settings, and no warning while the caves have an enabled layer
 	Config->WorldMode = EWorldMode::InfinitePlane;
 	Config->MeshingMode = EMeshingMode::Cubic;
-	TestFalse(TEXT("a block world does not apply"), FVoxelCaveEntrances::AppliesToWorld(*Config));
-	TestTrue(TEXT("a block world has no term"), !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
-	TestEqual(TEXT("a block world has one warning"), CountWarnings(TEXT("a block world")), 1);
-	TestEqual(TEXT("... and no other entrance warning"), CountWarnings(TEXT("")), 1);
+	TestTrue(TEXT("a block world applies"), FVoxelCaveEntrances::AppliesToWorld(*Config));
+	TestEqual(TEXT("a block world's term is the smooth world's"), FVoxelCaveEntrances::GetFingerprintTerm(*Config), FString(TEXT("CaveEntrances=3:")) + Digits);
+	TestTrue(TEXT("... and its fingerprint holds it"), FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.EndsWith(TEXT(";CaveEntrances=3:") + Digits));
+	TestEqual(TEXT("a block world has no entrance warning"), CountWarnings(TEXT("")), 0);
+	Caves->Entrances.bEnableEntrances = false;
+	TestTrue(TEXT("a block world with entrances off has no term"), FVoxelCaveEntrances::GetFingerprintTerm(*Config).IsEmpty()
+		&& !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
+	TestEqual(TEXT("... and no warning"), CountWarnings(TEXT("")), 0);
+	Caves->Entrances.bEnableEntrances = true;
 
 	// An island with smooth meshing applies
 	Config->WorldMode = EWorldMode::IslandBowl;
@@ -281,31 +288,37 @@ bool FVoxelCaveEntranceFingerprintTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("... and has the term"), FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances=3:")));
 	Config->WorldMode = EWorldMode::InfinitePlane;
 
-	// No enabled layer, caves off in the world, caves off in the asset: no term, the second warning
-	for (int32 Case = 0; Case < 3; ++Case)
+	// No enabled layer, caves off in the world, caves off in the asset: no term, the second warning, on a smooth world and
+	// on a block world
+	for (const EMeshingMode Meshing : { EMeshingMode::DualContouring, EMeshingMode::Cubic })
 	{
-		TArray<FCaveLayerConfig> Layers = Caves->CaveLayers;
-		if (Case == 0)
+		Config->MeshingMode = Meshing;
+		const TCHAR* World = Meshing == EMeshingMode::Cubic ? TEXT("block world") : TEXT("smooth world");
+		for (int32 Case = 0; Case < 3; ++Case)
 		{
-			for (FCaveLayerConfig& Layer : Caves->CaveLayers)
+			TArray<FCaveLayerConfig> Layers = Caves->CaveLayers;
+			if (Case == 0)
 			{
-				Layer.bEnabled = false;
+				for (FCaveLayerConfig& Layer : Caves->CaveLayers)
+				{
+					Layer.bEnabled = false;
+				}
 			}
+			else if (Case == 1)
+			{
+				Config->bEnableCaves = false;
+			}
+			else
+			{
+				Caves->bEnableCaves = false;
+			}
+			TestFalse(FString::Printf(TEXT("%s case %d does not apply"), World, Case), FVoxelCaveEntrances::AppliesToWorld(*Config));
+			TestTrue(FString::Printf(TEXT("%s case %d has no term"), World, Case), !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
+			TestEqual(FString::Printf(TEXT("%s case %d has the warning"), World, Case), CountWarnings(TEXT("no tunnel can reach a cave")), 1);
+			Caves->CaveLayers = Layers;
+			Config->bEnableCaves = true;
+			Caves->bEnableCaves = true;
 		}
-		else if (Case == 1)
-		{
-			Config->bEnableCaves = false;
-		}
-		else
-		{
-			Caves->bEnableCaves = false;
-		}
-		TestFalse(FString::Printf(TEXT("case %d does not apply"), Case), FVoxelCaveEntrances::AppliesToWorld(*Config));
-		TestTrue(FString::Printf(TEXT("case %d has no term"), Case), !FVoxelWorldModeFactory::MakeFingerprint(*Config).Shape.Contains(TEXT("CaveEntrances")));
-		TestEqual(FString::Printf(TEXT("case %d has the warning"), Case), CountWarnings(TEXT("no tunnel can reach a cave")), 1);
-		Caves->CaveLayers = Layers;
-		Config->bEnableCaves = true;
-		Caves->bEnableCaves = true;
 	}
 	TestEqual(TEXT("the warning goes with the setting restored"), CountWarnings(TEXT("")), 0);
 	return true;

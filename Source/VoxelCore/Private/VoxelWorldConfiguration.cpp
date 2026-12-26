@@ -296,18 +296,16 @@ TArray<FString> UVoxelWorldConfiguration::CollectSettingsWarnings(const FVoxelMa
 			IslandEdgeHeight, WaterLevel));
 	}
 
-	// Cave entrances (D227, D241) tunnel from the surface of a heightmap world meshed smooth: a planet and a block world
-	// ignore them (the same test as FVoxelCaveEntrances::AppliesToWorld, which VoxelCore cannot call), and with caves off
-	// or no enabled layer no tunnel can reach a cave
+	// Cave entrances (D227, D241) tunnel from the surface of a heightmap world, smooth or block (D435): a planet ignores
+	// them (the same test as FVoxelCaveEntrances::AppliesToWorld, which VoxelCore cannot call), and with caves off or no
+	// enabled layer no tunnel can reach a cave
 	if (CaveConfiguration && CaveConfiguration->Entrances.bEnableEntrances)
 	{
-		const TCHAR* Ignores = WorldMode == EWorldMode::SphericalPlanet ? TEXT("a planet")
-			: MeshingMode == EMeshingMode::Cubic ? TEXT("a block world (cubic meshing)") : nullptr;
-		if (Ignores)
+		if (WorldMode == EWorldMode::SphericalPlanet)
 		{
 			Warnings.Add(FString::Printf(
-				TEXT("the cave configuration %s turns on cave entrances, but %s ignores them: the caves generate without entrances"),
-				*CaveConfiguration->GetName(), Ignores));
+				TEXT("the cave configuration %s turns on cave entrances, but a planet ignores them: the caves generate without entrances"),
+				*CaveConfiguration->GetName()));
 		}
 		else if (!bEnableCaves || !CaveConfiguration->bEnableCaves || !CaveConfiguration->HasEnabledLayers())
 		{

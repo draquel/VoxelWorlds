@@ -3319,7 +3319,7 @@ void UVoxelScatterManager::ExtractChunkSurfacePoints(
 	// A cave entrance's clear area (G396; a capsule along the tunnel's first metres, D249, G428): no surface point on the
 	// ground within the radius of a site's clear segment, in XY, so the mouth and the opening past it read as bare ground;
 	// dropped here for the reason the line's clear width is. Points under the ground (the tunnel's own floor, a cave under
-	// the capsule) are left. Sites exist only on the heightmap worlds with smooth meshing.
+	// the capsule) are left. Sites exist only on the heightmap worlds.
 	if (Context.EntranceClearSegments.Num() > 0 && Context.EntranceClearRadius > 0.0f)
 	{
 		const double RadiusSquared = FMath::Square(static_cast<double>(Context.EntranceClearRadius));

@@ -989,6 +989,8 @@ namespace VoxelCaveEntranceParity
 		TArray<FVoxelData> Without;
 		/** A level under which the voxels the tube carves must hold no water on the GPU (none when -UE_BIG_NUMBER) */
 		double DryLevel = -UE_BIG_NUMBER;
+		/** A block world's case: no voxel may be solid on one generator and air on the other, a whole block there */
+		bool bBlocks = false;
 	};
 
 	/**
@@ -1052,7 +1054,8 @@ namespace VoxelCaveEntranceParity
 // hold no water on the CPU and the GPU, and a CPU control with the cave flags gone floods them), wall (the cave wall
 // material on), relief (MakeEntranceReliefWorld(), a mouth on a column the relief reaches), ravines
 // (GPUvsCPURavineParity's valley and ravine settings added: both variants' bits, on a chunk a ravine cuts) and far (the
-// plane's grid origin at (1,000,037.5, -1,999,887.5)). Each is non-vacuous: the tube carves at least 50 of its chunk's
+// plane's grid origin at (1,000,037.5, -1,999,887.5)) and blocks (the plane's block world twin, meshed cubic, at the
+// chunk of VoxelGenerationTestRequests::MakeEntrances; no voxel is solid on one generator and air on the other). Each is non-vacuous: the tube carves at least 50 of its chunk's
 // voxels on the CPU (under the level for under_level), the wall case gives at least 20 voxels the wall material, and the
 // ravines change at least 50 of the ravines case's voxels. Held tighter than the thresholds: at each LOD no voxel's density
 // differs by more than 2 steps, and of the voxels the tube changes on the CPU (any byte, against the chunk made without
@@ -1537,6 +1540,20 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 		}
 		TestTrue(TEXT("far: a chunk far from the origin the tube carves"), bFound);
 	}
+
+	// blocks: the same world meshed cubic (D435). On a block world a voxel on the other side of the surface threshold is a
+	// whole block one machine has and the other has not, so a server on the CPU and a client on the GPU must agree on every
+	// voxel of a tunnel
+	bool bFoundBlocks = false;
+	const Requests::FHeldRequest Blocks = Requests::MakeEntrances(bFoundBlocks, EMeshingMode::Cubic);
+	if (bFoundBlocks)
+	{
+		FProbe Probed = Probe(CPU, Blocks.Request);
+		TestTrue(TEXT("blocks: the tube carves the block world's chunk"), Probed.Carved >= MinCarved);
+		AddCase(TEXT("Entrances blocks"), Blocks.Request, Probed);
+		Cases.Last().bBlocks = true;
+	}
+	TestTrue(TEXT("blocks: a chunk of the block world along a tunnel"), bFoundBlocks);
 	CPU.Shutdown();
 
 	// The GPU against the CPU, held tighter than the thresholds, and on the voxels the tube changes on the CPU
@@ -1603,6 +1620,20 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 					return false;
 				}
 			}
+			if (Case.bBlocks)
+			{
+				int32 Solidity = 0;
+				for (int32 Index = 0; Index < CPUData.Num() && Index < GPUData.Num(); ++Index)
+				{
+					Solidity += CPUData[Index].IsSolid() != GPUData[Index].IsSolid() ? 1 : 0;
+				}
+				AddInfo(FString::Printf(TEXT("%s LOD%d: %d voxels solid on one generator and air on the other"), *Case.Name, LOD, Solidity));
+				if (Solidity > 0)
+				{
+					AddError(FString::Printf(TEXT("%s LOD%d: %d voxels are solid on one generator and air on the other (0 allowed)"), *Case.Name, LOD, Solidity));
+					return false;
+				}
+			}
 			if (DensityOver2 > 0 || Differ > MaxTubeDiffer)
 			{
 				AddError(FString::Printf(TEXT("%s LOD%d: of %d voxels the tube changes on the CPU, %d differ on the GPU (%d allowed), %d in density by more than 2 (0 allowed)"),
@@ -1642,7 +1673,7 @@ bool FVoxelGPUvsCPUCaveEntranceParityTest::RunTest(const FString& Parameters)
 	DemoBiomes->RemoveFromRoot();
 	DemoWorld->RemoveFromRoot();
 	WallCaves->RemoveFromRoot();
-	TestEqual(TEXT("The entrance cases (mouth, joint, arrival, floor, border_a, border_b, wall, under_level, relief, ravines, far)"), Cases.Num(), 11);
+	TestEqual(TEXT("The entrance cases (mouth, joint, arrival, floor, border_a, border_b, wall, under_level, relief, ravines, far, blocks)"), Cases.Num(), 12);
 	TestTrue(TEXT("GPU==CPU parity with the cave entrances' tubes and on VoxelDemo's terrain without them, across LOD 0/1/2"), bAllPass);
 	return true;
 }

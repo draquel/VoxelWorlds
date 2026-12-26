@@ -2238,16 +2238,19 @@ namespace VoxelGenerationTestRequests
 	 * "entrances" (VoxelWorlds.Generation.DigestExtra): MakeEntranceWorld()'s chunk at the middle point of the first tunnel
 	 * of at least 6 points among the cells (-3, -3) to (2, 2) in Y then X order, with the world's store
 	 * (FVoxelCaveEntrances::Create) on the request holding every cell in the reach of the digest's four chunks (the
-	 * request's, +1 X, +1 Z and -1 Z), each computed with the world's sea and no conditioning.
+	 * request's, +1 X, +1 Z and -1 Z), each computed with the world's sea and no conditioning. "Entrances blocks"
+	 * (GPUvsCPUCaveEntranceParity) is the same of the block world.
 	 * @param bOutFound Whether such a tunnel was found
+	 * @param Meshing The world's meshing mode; EMeshingMode::Cubic makes the same world a block world
 	 * @return The request and the world's objects, rooted; the store is held by the request
 	 */
-	inline FHeldRequest MakeEntrances(bool& bOutFound)
+	inline FHeldRequest MakeEntrances(bool& bOutFound, EMeshingMode Meshing = EMeshingMode::DualContouring)
 	{
 		FHeldRequest Held;
 		FHeldWorld World = MakeEntranceWorld();
 		Held.Rooted = MoveTemp(World.Rooted);
 		World.Rooted.Reset();
+		World.Config->MeshingMode = Meshing;
 		bOutFound = false;
 		const UVoxelWorldConfiguration& Config = *World.Config;
 		const TSharedPtr<FVoxelCaveEntrances> Store = FVoxelCaveEntrances::Create(Config);

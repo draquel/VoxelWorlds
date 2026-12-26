@@ -98,7 +98,7 @@ public:
 
 	// ==================== Entrances ====================
 
-	/** Tunnels from the surface that end in a cave (heightmap worlds with smooth meshing; off by default) */
+	/** Tunnels from the surface that end in a cave (heightmap worlds, smooth or block; off by default) */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Caves|Entrances")
 	FVoxelCaveEntranceSettings Entrances;
 

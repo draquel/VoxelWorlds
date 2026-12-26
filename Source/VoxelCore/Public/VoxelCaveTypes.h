@@ -123,8 +123,8 @@ struct VOXELCORE_API FCaveLayerConfig
 
 /**
  * The settings of cave entrances (D227, D241): seeded tunnels from the surface that end in a cave, one site a cell of a
- * lattice, placed on the steepest ground the cell offers. Heightmap worlds with smooth meshing and caves on only; a
- * planet and a block world ignore them. Off by default: a world that has not turned them on generates what it did.
+ * lattice, placed on the steepest ground the cell offers. Heightmap worlds (smooth or block, D435) with caves on only;
+ * a planet ignores them. Off by default: a world that has not turned them on generates what it did.
  * Held on UVoxelCaveConfiguration (Entrances). Every value is read through Sanitized, so an odd setting is held in range
  * and the fingerprint term hashes the held values.
  */

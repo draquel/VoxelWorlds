@@ -76,6 +76,10 @@
 //   (D247, G418): no site is a pocket with it; a site that was a pocket without it moved to another heading or candidate or
 //   went, and where it went a candidate carries Pocket; every other site stayed; ten cells computed twice and after their
 //   neighbours give the same cells. "[EntrancePocketRefusal] ..." counts them.
+// - Generation.CaveEntrances.BlockSites: the main window on the plane and on its block world twin (the same world meshed
+//   cubic): a block world makes a store, every cell with a site on both has the same site (candidate, mouth, heading,
+//   length, points, arrival), and the cells with a site on one alone are at most 1 % of the window's, each logged with
+//   both sides' rejects.
 // ---------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceRulesTest,
@@ -1887,6 +1891,67 @@ bool FVoxelCaveEntrancePocketsRefusedTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("the cells computed again"), Chosen.Num(), 10);
 	TestEqual(TEXT("cells computed again that differ"), Differ, 0);
 	TestEqual(TEXT("sites against the pocket refusal"), Failures.Count, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCaveEntranceBlockSitesTest,
+	"VoxelWorlds.Generation.CaveEntrances.BlockSites",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCaveEntranceBlockSitesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelCaveEntranceTestUtil;
+	FHeldWorld Smooth = MakeEntranceWorld();
+	FHeldWorld Block = MakeEntranceWorld();
+	Block.Config->MeshingMode = EMeshingMode::Cubic;
+	TestTrue(TEXT("the fixture is a smooth world"), Smooth.Config->MeshingMode != EMeshingMode::Cubic);
+	TestTrue(TEXT("a block world makes a store"), FVoxelCaveEntrances::Create(*Block.Config).IsValid());
+
+	const FVoxelCaveEntranceContext SmoothContext = MakeEntranceContext(*Smooth.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*Smooth.Config));
+	const FVoxelCaveEntranceContext BlockContext = MakeEntranceContext(*Block.Config, FVoxelConditioning(), FVoxelWaterLevels::FromConfig(*Block.Config));
+	const FMainWindow& Main = MainWindow();
+	if (!TestEqual(TEXT("the cached window has this world's settings"), Main.Describe, SmoothContext.Settings.Describe())
+		|| !TestEqual(TEXT("... and its seed"), Main.Seed, SmoothContext.Noise.Seed))
+	{
+		return false;
+	}
+	const TArray<FCellRef> BlockCells = ComputeWindow(BlockContext, WindowMin, WindowCells, WindowCells);
+	if (!TestEqual(TEXT("both windows hold the same number of cells"), BlockCells.Num(), Main.Cells.Num()))
+	{
+		return false;
+	}
+
+	int32 Both = 0, SmoothOnly = 0, BlockOnly = 0, Differ = 0;
+	for (int32 Index = 0; Index < BlockCells.Num(); ++Index)
+	{
+		const FVoxelCaveEntranceCell& S = *Main.Cells[Index];
+		const FVoxelCaveEntranceCell& B = *BlockCells[Index];
+		if (S.bHasSite && B.bHasSite)
+		{
+			++Both;
+			const FVoxelCaveEntranceSite& X = S.Site;
+			const FVoxelCaveEntranceSite& Y = B.Site;
+			const bool bSame = X.Candidate == Y.Candidate && X.Mouth == Y.Mouth && X.Heading == Y.Heading && X.HeadingDegrees == Y.HeadingDegrees
+				&& X.Length == Y.Length && X.Points == Y.Points && X.Arrival == Y.Arrival && X.bThroughFloor == Y.bThroughFloor;
+			if (!bSame && ++Differ <= 10)
+			{
+				AddError(FString::Printf(TEXT("cell (%d, %d): the sites differ, mouth %s (smooth) and %s (blocks)"), S.Cell.X, S.Cell.Y,
+					*X.Mouth.ToString(), *Y.Mouth.ToString()));
+			}
+		}
+		else if (S.bHasSite || B.bHasSite)
+		{
+			S.bHasSite ? ++SmoothOnly : ++BlockOnly;
+			AddInfo(FString::Printf(TEXT("BlockSites: cell (%d, %d) has a site on the %s world alone; smooth rejects: %s; block rejects: %s"),
+				S.Cell.X, S.Cell.Y, S.bHasSite ? TEXT("smooth") : TEXT("block"), *DescribeRejects({ Main.Cells[Index] }),
+				*DescribeRejects({ BlockCells[Index] })));
+		}
+	}
+	AddInfo(FString::Printf(TEXT("BlockSites: %d cells; a site on both %d, on the smooth world alone %d, on the block world alone %d; %d sites differ"),
+		BlockCells.Num(), Both, SmoothOnly, BlockOnly, Differ));
+	TestTrue(TEXT("not vacuous: sites on both worlds"), Both >= MinSites);
+	TestEqual(TEXT("cells whose sites differ"), Differ, 0);
+	TestTrue(TEXT("cells with a site on one world alone are at most 1 % of the window's"), (SmoothOnly + BlockOnly) * 100 <= BlockCells.Num());
 	return true;
 }
 

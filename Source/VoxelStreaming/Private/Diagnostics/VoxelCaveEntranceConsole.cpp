@@ -557,7 +557,7 @@ namespace VoxelCaveEntranceConsole
 		const UVoxelWorldConfiguration& Config = *Manager.GetConfiguration();
 		if (!FVoxelCaveEntrances::AppliesToWorld(Config) || !Manager.GetWorldMode())
 		{
-			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.CaveEntrances.Survey [%s]: cave entrances do not apply (not a plane or an island meshed smooth, or no caves with an enabled layer)"),
+			UE_LOG(LogVoxelStreaming, Log, TEXT("voxel.World.CaveEntrances.Survey [%s]: cave entrances do not apply (not a plane or an island, or no caves with an enabled layer)"),
 				*Config.GetName());
 			return;
 		}

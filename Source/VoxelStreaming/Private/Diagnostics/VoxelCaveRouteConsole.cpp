@@ -345,7 +345,7 @@ namespace VoxelCaveRouteConsole
 		const IVoxelWorldMode* WorldMode = Manager.GetWorldMode();
 		if (!WorldMode || !FVoxelCaveEntrances::AppliesToWorld(Config))
 		{
-			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.Caves.Route [%s]: not a plane or an island meshed smooth with caves on; nothing run"), *Config.GetName());
+			UE_LOG(LogVoxelStreaming, Warning, TEXT("voxel.World.Caves.Route [%s]: not a plane or an island with caves on; nothing run"), *Config.GetName());
 			return;
 		}
 		const double Grid = 100.0 * Options.GridM;
@@ -701,7 +701,8 @@ namespace VoxelCaveRouteConsole
 // [hold=0|1] [stand=<m>] [margin=<m>]
 static FAutoConsoleCommandWithWorldAndArgs GVoxelCaveRouteCmd(
 	TEXT("voxel.World.Caves.Route"),
-	TEXT("A route through the generated air under the ground of every play world that is a plane or an island meshed smooth with caves on: ")
+	TEXT("A route through the generated air under the ground of every play world that is a plane or an island with caves on ")
+	TEXT("(on a block world it reads the smooth density there, not the blocks): ")
 	TEXT("voxel.World.Caves.Route <x> <y> <z> | pawn | mouth=<x>,<y> [grid=0.25] [radius=0.34] [height=1.76] [clear=<k>] [half=300] [down=250] [up=50] [max=4000000] [rise=0] ")
 	TEXT("[support=1.5] [fall=0] [gap=1.5] [dry=1 (0|1|2)] [target=0] [check=0] [tag=route] [hold=0|1] [stand=<m>] [margin=<m>]. ")
 	TEXT("The clearance: the pawn's capsule by default, radius=<m> and height=<m> (its full height), the cells whose centres lie in it standing on a cell's bottom face: ")
