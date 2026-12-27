@@ -28,8 +28,9 @@
 #if !UE_BUILD_SHIPPING
 
 // The generated rung's readers on a relief world (GetGeneratedSurfacePoint and the relief-top samples) answer with the
-// relief's top; at 1 they answer with the height, as before the relief was read, so a cost or a behaviour can be measured
-// before and after in one editor by alternating it. Read through UVoxelChunkManager::HasGeneratedRelief, on any thread.
+// relief's top (the made top on a block world, D435); at 1 they answer with the height, as before the relief was read, so
+// a cost or a behaviour can be measured before and after in one editor by alternating it. Read through
+// UVoxelChunkManager::HasGeneratedRelief, on any thread.
 TAutoConsoleVariable<int32> CVarReliefReadersOnHeight(
 	TEXT("voxel.Relief.ReadersOnHeight"),
 	0,

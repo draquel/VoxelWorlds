@@ -4,6 +4,7 @@
 #include "Misc/AutomationTest.h"
 #include "Math/RandomStream.h"
 #include "HAL/FileManager.h"
+#include "UObject/StrongObjectPtr.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -13,6 +14,8 @@
 #include "Testing/VoxelTestChunkWorld.h"
 #include "Testing/VoxelTestScopedCVar.h"
 #include "VoxelChunkManager.h"
+#include "VoxelEditManager.h"
+#include "VoxelBlockSurface.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWaterLevels.h"
@@ -45,11 +48,11 @@
 // wavelength 1000, 2 octaves, bias 0, the region mask off, the slope weight off, no suppression under the sea and a
 // water margin of 800 (Streaming.Relief3D.ReaderWaterNearLake's world).
 //
-// - Streaming.Relief3D.Readers.OffIsFree: on a plane with no relief, a block world and a planet (both with the relief's
-//   asset named: the planet has no relief; the block world generates it (D435), and its readers in the chunk manager
-//   still answer with the height), GetGeneratedSurfacePoint is GetGeneratedHeightPoint bit for bit at 1,000
+// - Streaming.Relief3D.Readers.OffIsFree: on a plane and a block world with no relief and on a planet naming the relief's
+//   asset (a planet has no relief), GetGeneratedSurfacePoint is GetGeneratedHeightPoint bit for bit at 1,000
 //   positions each, HasGeneratedRelief is false and GetGeneratedReliefTop is the height with amplitude 0. On the relief
-//   world with voxel.Relief.ReadersOnHeight at 1 the same holds (restored on every exit path); at 0 the relief is read.
+//   world with voxel.Relief.ReadersOnHeight at 1 the same holds (restored on every exit path); at 0 the relief is read. A
+//   block world naming the relief's asset reads it (D435): HasGeneratedRelief is true and the surface leaves the height.
 // - Streaming.Relief3D.Readers.TopThroughManager: on the relief world with a lake, at 1,000 columns,
 //   GetGeneratedSurfacePoint's Z is GetGeneratedReliefTop's, which is FVoxelSurfaceQuery::GetReliefTop with the water the
 //   manager gathers for the column (GatherWaterLevelsForChunkReader of the point) bit for bit; its height is
@@ -85,8 +88,8 @@
 //   with the relief, and no other does. On the streamed relief world of blocks with a lake, every standing tree
 //   (FindVoxelTreesNear) is rooted at FVoxelSurfaceQuery::GetReliefBlockTop's top with the water a chunk's reader gathers,
 //   with ground under its base, and FindVoxelTreeAt at its trunk gives the same root; some stand where the lake's margin
-//   moves the root by a layer or more. (HasGeneratedRelief is not read: it is false on a block world.) voxel.World.Trees.Census
-//   on that world counts every standing tree on ground, and writes nothing for a world without voxel trees.
+//   moves the root by a layer or more. voxel.World.Trees.Census on that world counts every standing tree on ground, and
+//   writes nothing for a world without voxel trees.
 // - Generation.Trees.Relief.QueryAgrees: on the relief world of blocks with a sea, for every trunk voxel in 3 x 3 chunk
 //   columns injected as the chunk manager does it, FVoxelTreeQuery::FindAt's root is the injector's.
 // - Streaming.Relief3D.Readers.SurfaceOrSea: on the relief world with its sea at the median of the height over a 8,000 uu
@@ -105,6 +108,23 @@
 //   (a POI with no pad: core 300, falloff 325) is added through the manager on the column, that point is not under the
 //   ground (IsUnderGeneratedGround gathers the zone and the relief's keep is 0 there) and the height is unchanged; a
 //   column 1,500 uu away answers the same at 17 points through its height with and without the zone.
+// The readers on a block world with the relief (the plan's T7a, D435): the block relief world is the relief world above as
+// blocks, over an origin off the grid's natural zero, with the default biomes, a lake and a pad (a flatten zone) in it.
+// - Streaming.Relief3D.Readers.BlockTop: on the 2,048 columns of two chunk columns, GetGeneratedSurfacePoint, the Z of
+//   GetGeneratedReliefTop and QuerySurfacePoint(Generated) are the top face of the highest solid voxel of the generated
+//   chunks, bit for bit, at two points of each block, which answer alike in everything (the height, the amplitude, the
+//   normal, the slope, the material and the biome too); the normal is up; on the pad and in the lake the top is
+//   GetGeneratedHeightPoint's; the material is the generated top block's, or on a few columns the layer over it; the
+//   natural rung stays off the relief; the descent prefetch's ground is never under the top.
+// - Streaming.Relief3D.Readers.BlockUnderGround: at each of those columns IsUnderGeneratedGround is true half a voxel
+//   under the top and false half a voxel over it.
+// - Streaming.Relief3D.Readers.BlockEditMerged: a streamed block world of 16-voxel chunks whose relief moves the ground by
+//   more than a chunk's height: on every loaded column whose top lies in a loaded chunk QueryEditMergedSurfacePoint finds
+//   the made top, columns lowered and columns raised by more than a chunk among them; after a dig of the top block of a
+//   lowered column whose next block is solid it answers one block lower, as the generated rung does not.
+// - Streaming.Relief3D.Readers.BlockNavStep is beside the navigation grid it reads (VoxelNavigationCubicTests.cpp).
+// - Streaming.Relief3D.Readers.BlockSwitch: with voxel.Relief.ReadersOnHeight at 1 the block relief world's readers are
+//   the height's block top at 1,000 positions (the top of a block world with no relief, bit for bit).
 // OffIsFree also checks the height form's normal: central differences of the generated heights one voxel either way on a
 // smooth plane, up on a block world, the local up on a planet (within 1e-4).
 //
@@ -191,6 +211,14 @@ namespace VoxelReliefReadersTest
 		W.Config->bEnableWaterLevel = true;
 		W.Config->WaterLevel = -3000.0f;
 		W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config, bSlopeWeight);
+	}
+
+	/** The relief world as blocks, over an origin off the voxel grid's natural zero, as the demo's is */
+	void ConfigureBlockReliefPlane(VoxelTesting::FTestChunkWorld& W)
+	{
+		ConfigureReliefPlane(W);
+		W.Config->MeshingMode = EMeshingMode::Cubic;
+		W.Config->WorldOrigin = FVector(1234.5, -543.25, 37.5);
 	}
 
 	/** Voxel trees of one template planted on any slope, four a chunk */
@@ -377,17 +405,31 @@ bool FVoxelReliefReadersOffIsFreeTest::RunTest(const FString& Parameters)
 		CheckOff(*this, TEXT("plane, no relief"), *W.Manager, CompareOff(*W.Manager, EOffWorld::Smooth, 101));
 		W.Stop();
 	}
-	// ---- A block world naming the relief's asset (it generates the relief, D435; its readers in the chunk manager still
-	// answer with the height)
+	// ---- A block world with no relief: as before
 	{
 		VoxelTesting::FTestChunkWorld W;
 		W.Create(TEXT("VoxelReliefReadersOffBlocks"));
 		W.ConfigureSmallPlane();
 		W.Config->MeshingMode = EMeshingMode::Cubic;
-		W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config);
 		W.StartManager();
 		TestTrue(TEXT("block world: a block surface"), W.Manager->IsBlockSurface());
-		CheckOff(*this, TEXT("block world"), *W.Manager, CompareOff(*W.Manager, EOffWorld::Blocks, 202));
+		CheckOff(*this, TEXT("block world, no relief"), *W.Manager, CompareOff(*W.Manager, EOffWorld::Blocks, 202));
+		W.Stop();
+	}
+	// ---- A block world naming the relief's asset: it generates the relief, and its readers read it (D435)
+	{
+		VoxelTesting::FTestChunkWorld W;
+		W.Create(TEXT("VoxelReliefReadersOnBlocks"));
+		W.ConfigureSmallPlane();
+		W.Config->MeshingMode = EMeshingMode::Cubic;
+		W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config);
+		W.StartManager();
+		VoxelTesting::FScopedCVar ReadRelief(ReadersOnHeightCVar, 0);
+		TestTrue(TEXT("block world with the relief: a block surface"), W.Manager->IsBlockSurface());
+		TestTrue(TEXT("block world with the relief: the generated rung reads the relief"), W.Manager->HasGeneratedRelief());
+		const FOffCounts C = CompareOff(*W.Manager, EOffWorld::Blocks, 202);
+		AddInfo(FString::Printf(TEXT("block world with the relief: %d positions, the surface not the height at %d"), C.Positions, C.SurfaceNotHeight));
+		TestTrue(FString::Printf(TEXT("block world with the relief: the surface leaves the height (%d)"), C.SurfaceNotHeight), C.SurfaceNotHeight >= 100);
 		W.Stop();
 	}
 	// ---- A planet naming the relief's asset (a planet has no relief)
@@ -1641,6 +1683,358 @@ bool FVoxelReliefReadersUnderGroundAtZoneTest::RunTest(const FString& Parameters
 	TestEqual(TEXT("a column well outside the zone answers the same with and without it"), FarSame, FarPoints.Num());
 	TestTrue(TEXT("the far column's points hold both ground and air"), FarSolid > 0 && FarSolid < FarPoints.Num());
 	W.Stop();
+	return true;
+}
+
+namespace VoxelReliefReadersTest
+{
+	/** A block column of the block relief world and its made top, as the generated chunks have it */
+	struct FBlockColumn
+	{
+		/** The column's lower corner */
+		double CornerX = 0.0;
+		double CornerY = 0.0;
+		/** The top face of its highest solid voxel */
+		float Top = 0.0f;
+		/** That voxel's material */
+		uint8 MaterialID = 0;
+	};
+
+	/**
+	 * The block relief world with its pad and its lake, and the columns of chunk columns (0, 0) and (1, 0) with their tops
+	 * read from the chunks generated by the manager's own requests.
+	 * @param Test The test (reports what fails)
+	 * @param W The world, created here
+	 * @param Biomes The biomes the world takes (the caller keeps them alive), or null
+	 * @param OutColumns Receives the columns
+	 * @return Whether the chunks generated and every column has a top
+	 */
+	bool MakeBlockReliefWorld(FAutomationTestBase& Test, VoxelTesting::FTestChunkWorld& W, UVoxelBiomeConfiguration* Biomes, TArray<FBlockColumn>& OutColumns)
+	{
+		W.Create(TEXT("VoxelReliefReadersBlocks"));
+		ConfigureBlockReliefPlane(W);
+		W.Config->bEnableBiomes = Biomes != nullptr;
+		W.Config->BiomeConfiguration = Biomes;
+		W.StartManager();
+		UVoxelChunkManager& Manager = *W.Manager;
+		const UVoxelWorldConfiguration& Config = *W.Config;
+		const FVector& Origin = Config.WorldOrigin;
+		const double V = Config.VoxelSize;
+		const int32 N = Config.ChunkSize;
+		const FVector2D Pad(Origin.X + 600.0, Origin.Y + 800.0);
+		Manager.AddConditioningZone(FVoxelConditioningZone(Pad, 300.0f, 325.0f,
+			static_cast<float>(Manager.GetGeneratedHeightPoint(FVector(Pad.X, Pad.Y, 0.0)).Z) + 120.0f, 1.0f));
+		AddLake(Manager, ChunkBox(Config, FIntVector::ZeroValue));
+
+		const IVoxelWorldMode* Mode = Manager.GetWorldMode();
+		if (!Test.TestNotNull(TEXT("the block world's mode has the relief"), Mode ? Mode->GetRelief3D() : nullptr))
+		{
+			return false;
+		}
+		double Low = TNumericLimits<double>::Max();
+		double High = TNumericLimits<double>::Lowest();
+		for (int32 J = 0; J < N; ++J)
+		{
+			for (int32 I = 0; I < 2 * N; ++I)
+			{
+				const double Height = Manager.GetGeneratedHeightPoint(Origin + FVector((I + 0.5) * V, (J + 0.5) * V, 0.0)).Z;
+				Low = FMath::Min(Low, Height);
+				High = FMath::Max(High, Height);
+			}
+		}
+		const int32 MinLayer = LayerOf(Config, Low - Mode->GetRelief3D()->ReachBelow() - 2.0 * V);
+		const int32 MaxLayer = LayerOf(Config, High + Mode->GetRelief3D()->ReachAbove() + 2.0 * V);
+		TArray<FIntVector> Coords;
+		for (int32 CZ = MinLayer; CZ <= MaxLayer; ++CZ)
+		{
+			Coords.Add(FIntVector(0, 0, CZ));
+			Coords.Add(FIntVector(1, 0, CZ));
+		}
+		FGeneratedVoxels Generated;
+		if (!Test.TestTrue(TEXT("the chunks generate"), Generated.Generate(Manager, Coords)))
+		{
+			return false;
+		}
+		int32 NoTop = 0;
+		for (int32 J = 0; J < N; ++J)
+		{
+			for (int32 I = 0; I < 2 * N; ++I)
+			{
+				int32 K = (MaxLayer + 1) * N - 1;
+				while (K >= MinLayer * N && !Generated.Find(FIntVector(I, J, K))->IsSolid())
+				{
+					--K;
+				}
+				if (K < MinLayer * N)
+				{
+					++NoTop;
+					continue;
+				}
+				FBlockColumn& Column = OutColumns.AddDefaulted_GetRef();
+				Column.CornerX = Origin.X + I * V;
+				Column.CornerY = Origin.Y + J * V;
+				Column.Top = static_cast<float>(Origin.Z + (K + 1.0) * V);
+				Column.MaterialID = Generated.Find(FIntVector(I, J, K))->MaterialID;
+			}
+		}
+		Test.TestEqual(TEXT("every column of the generated chunks has a top"), NoTop, 0);
+		return NoTop == 0;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersBlockTopTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.BlockTop",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersBlockTopTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+	const TStrongObjectPtr<UVoxelBiomeConfiguration> Biomes(NewObject<UVoxelBiomeConfiguration>());
+	Biomes->InitializeDefaults();
+	VoxelTesting::FScopedCVar ReadRelief(ReadersOnHeightCVar, 0);
+	VoxelTesting::FTestChunkWorld W;
+	TArray<FBlockColumn> Columns;
+	if (!MakeBlockReliefWorld(*this, W, Biomes.Get(), Columns))
+	{
+		return false;
+	}
+	UVoxelChunkManager& Manager = *W.Manager;
+	const double V = W.Config->VoxelSize;
+	TestTrue(TEXT("the generated rung reads the relief"), Manager.HasGeneratedRelief());
+
+	int32 SurfaceNotTop = 0, ReliefTopNotTop = 0, SampleNotTop = 0, NotUp = 0, NotAlike = 0, DeadNotHeight = 0, NaturalOnRelief = 0, PrefetchUnder = 0;
+	int32 Live = 0, Dead = 0, OffHeight = 0, MaterialDiffers = 0, MaterialNotUnder = 0;
+	double Worst = 0.0;
+	for (const FBlockColumn& Column : Columns)
+	{
+		// Two points of one block, neither its corner nor its centre
+		const FVector Points[2] = { FVector(Column.CornerX + 0.1 * V, Column.CornerY + 0.2 * V, 123.0),
+			FVector(Column.CornerX + 0.9 * V, Column.CornerY + 0.7 * V, -456.0) };
+		FVoxelReliefTop Tops[2];
+		FVoxelSurfaceSample Samples[2];
+		for (int32 Index = 0; Index < 2; ++Index)
+		{
+			const FVector& P = Points[Index];
+			const FVector Surface = Manager.GetGeneratedSurfacePoint(P);
+			SurfaceNotTop += Surface == FVector(P.X, P.Y, Column.Top) ? 0 : 1;
+			Worst = FMath::Max(Worst, FMath::Abs(Surface.Z - Column.Top));
+			Tops[Index] = Manager.GetGeneratedReliefTop(P.X, P.Y);
+			ReliefTopNotTop += Tops[Index].Z == Column.Top ? 0 : 1;
+			FVoxelSurfaceSample& Sample = Samples[Index];
+			TestTrue(TEXT("QuerySurfacePoint(Generated) answers"), Manager.QuerySurfacePoint(P, EVoxelSurfaceLayer::Generated, Sample));
+			SampleNotTop += Sample.Position == FVector(P.X, P.Y, Column.Top) && Sample.Altitude == Manager.GetAltitudeAt(Sample.Position) ? 0 : 1;
+			NotUp += Tops[Index].Normal == FVector3f::UpVector && Sample.Normal == FVector::UpVector
+				&& Sample.Up == FVector::UpVector && Sample.SlopeDegrees == 0.0f ? 0 : 1;
+			PrefetchUnder += Manager.GetDescentPrefetchGround(FVector::UpVector, P) >= Column.Top ? 0 : 1;
+		}
+		NotAlike += Tops[0].Z == Tops[1].Z && Tops[0].Height == Tops[1].Height && Tops[0].Amplitude == Tops[1].Amplitude
+			&& Samples[0].MaterialID == Samples[1].MaterialID && Samples[0].BiomeID == Samples[1].BiomeID ? 0 : 1;
+		if (Samples[0].MaterialID != Column.MaterialID)
+		{
+			// The sample reads the surface's own layer (depth 0), as every surface sample. The relief's field can grow by more
+			// than a voxel across the top block, whose voxel then has the layer under it
+			++MaterialDiffers;
+			const FVector Voxel(Column.CornerX, Column.CornerY, Column.Top - V);
+			FVoxelWaterSample Over;
+			const bool bWater = Manager.SampleWater(Voxel, Over);
+			uint8 Under = 0, BiomeID = 0;
+			FVoxelSurfaceQuery::QuerySurfaceConditions(static_cast<float>(Voxel.X), static_cast<float>(Voxel.Y), static_cast<float>(Voxel.Z),
+				W.Config->VoxelSize, FVoxelBiomeSnapshot::FromConfig(Biomes.Get()), W.Config->GetNoiseParams().Seed,
+				bWater, static_cast<float>(Over.SurfaceLevel), Under, BiomeID, nullptr, 1.5f);
+			MaterialNotUnder += Under == Column.MaterialID ? 0 : 1;
+		}
+
+		const float HeightTop = static_cast<float>(Manager.GetGeneratedHeightPoint(Points[0]).Z);
+		OffHeight += HeightTop != Column.Top ? 1 : 0;
+		Live += Tops[0].Amplitude > 0.0f ? 1 : 0;
+		if (Tops[0].Amplitude == 0.0f)
+		{
+			++Dead;
+			DeadNotHeight += HeightTop == Column.Top ? 0 : 1;
+		}
+		// The natural rung: the world mode's height at the point itself, whatever the relief made
+		FVoxelSurfaceSample Natural;
+		Manager.QuerySurfacePoint(Points[0], EVoxelSurfaceLayer::Natural, Natural);
+		NaturalOnRelief += FMath::Abs(Natural.Position.Z - Manager.GetSurfacePointAt(Points[0]).Position.Z) <= 0.01 ? 0 : 1;
+	}
+	AddInfo(FString::Printf(TEXT("%d columns, %d with the relief, %d without (the pad, the lake), %d with the top off the height's block top; not the generated top: GetGeneratedSurfacePoint %d of %d (worst %.1f uu), GetGeneratedReliefTop %d, QuerySurfacePoint %d; not up %d; the block's two points not alike %d; without the relief not the height's block top %d; the natural rung off the height %d; the prefetch's ground under the top %d; the sample's material not the generated block's %d (%d of them not the layer under it)"),
+		Columns.Num(), Live, Dead, OffHeight, SurfaceNotTop, 2 * Columns.Num(), Worst, ReliefTopNotTop, SampleNotTop, NotUp, NotAlike, DeadNotHeight, NaturalOnRelief, PrefetchUnder, MaterialDiffers, MaterialNotUnder));
+	TestTrue(TEXT("not vacuous: at least 1,000 columns, 500 off the height's block top, 100 with the relief kept off"),
+		Columns.Num() >= 1000 && OffHeight >= 500 && Dead >= 100);
+	TestEqual(TEXT("GetGeneratedSurfacePoint is the top face of the highest solid generated voxel"), SurfaceNotTop, 0);
+	TestEqual(TEXT("GetGeneratedReliefTop is that top face"), ReliefTopNotTop, 0);
+	TestEqual(TEXT("QuerySurfacePoint(Generated) is that top face"), SampleNotTop, 0);
+	TestEqual(TEXT("a block's top is level"), NotUp, 0);
+	TestEqual(TEXT("two points of one block answer alike"), NotAlike, 0);
+	TestEqual(TEXT("where the relief is kept off the top is the height's block top"), DeadNotHeight, 0);
+	TestTrue(TEXT("the material is the generated top block's on 19 columns of 20"), MaterialDiffers * 20 <= Columns.Num());
+	TestEqual(TEXT("elsewhere the block has the layer under the surface's"), MaterialNotUnder, 0);
+	TestEqual(TEXT("the natural rung stays on the height"), NaturalOnRelief, 0);
+	TestEqual(TEXT("the descent prefetch's ground is never under the top"), PrefetchUnder, 0);
+	W.Stop();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersBlockUnderGroundTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.BlockUnderGround",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersBlockUnderGroundTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+	VoxelTesting::FScopedCVar ReadRelief(ReadersOnHeightCVar, 0);
+	VoxelTesting::FTestChunkWorld W;
+	TArray<FBlockColumn> Columns;
+	if (!MakeBlockReliefWorld(*this, W, nullptr, Columns))
+	{
+		return false;
+	}
+	const double V = W.Config->VoxelSize;
+	int32 AirUnder = 0, GroundOver = 0;
+	for (const FBlockColumn& Column : Columns)
+	{
+		const FVector Top(Column.CornerX + 0.3 * V, Column.CornerY + 0.8 * V, Column.Top);
+		AirUnder += W.Manager->IsUnderGeneratedGround(Top - FVector(0.0, 0.0, 0.5 * V)) ? 0 : 1;
+		GroundOver += W.Manager->IsUnderGeneratedGround(Top + FVector(0.0, 0.0, 0.5 * V)) ? 1 : 0;
+	}
+	AddInfo(FString::Printf(TEXT("%d columns: half a voxel under the top not ground %d, half a voxel over it ground %d"), Columns.Num(), AirUnder, GroundOver));
+	TestTrue(TEXT("at least 1,000 columns"), Columns.Num() >= 1000);
+	TestEqual(TEXT("half a voxel under the top is under the ground"), AirUnder, 0);
+	TestEqual(TEXT("half a voxel over the top is not"), GroundOver, 0);
+	W.Stop();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersBlockEditMergedTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.BlockEditMerged",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersBlockEditMergedTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+	VoxelTesting::FScopedCVar ReadRelief(ReadersOnHeightCVar, 0);
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("VoxelReliefReadersBlockEdits"));
+	ConfigureBlockReliefPlane(W);
+	W.Renderer.bKeepMeshes = false;
+	W.Config->ChunkSize = 16;
+	W.Config->TreeMode = EVoxelTreeMode::HISM; // no voxel trees: a trunk over the made top is ground to the edit-merged query
+	W.Config->TerrainShapeConfiguration->Settings.Relief3D.Amplitude = 2000.0f;
+	W.Config->TerrainShapeConfiguration->Settings.Relief3D.Wavelength = 3000.0f;
+	W.StartManager();
+	UVoxelChunkManager& Manager = *W.Manager;
+	const FVector& Origin = W.Config->WorldOrigin;
+	const double V = W.Config->VoxelSize;
+	const double ChunkHeight = W.Config->GetChunkWorldSize();
+	W.SetViewer(FVector(Origin.X, Origin.Y, Manager.GetGeneratedHeightPoint(Origin).Z));
+	if (!TestTrue(TEXT("the world settles"), W.Settle()))
+	{
+		return false;
+	}
+
+	// The made top from the generator's own walk, not from the readers under test
+	const auto MadeTop = [&](const FVector& P)
+	{
+		return FVoxelSurfaceQuery::GetReliefBlockTop(*Manager.GetWorldMode(), P.X, P.Y, W.Config->VoxelSize, W.Config->GetNoiseParams(), nullptr,
+			Manager.GatherWaterLevelsForChunkReader(FBox(P, P)), Origin.X, Origin.Y, Origin.Z).Z;
+	};
+	// Whether every chunk from the layer over the window down to the top's is loaded: an unloaded one reads as air
+	const auto Loaded = [&](const FVector& P, double FromZ, double ToZ)
+	{
+		for (double Z = ToZ - 0.5 * V; Z < FromZ + ChunkHeight; Z += ChunkHeight)
+		{
+			if (!Manager.HasChunkVoxelData(Manager.WorldToChunkCoord(FVector(P.X, P.Y, Z))))
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+	int32 Asked = 0, NotFound = 0, NotTop = 0, Lowered = 0, Raised = 0;
+	bool bDug = false;
+	for (int32 J = -48; J < 48; J += 2)
+	{
+		for (int32 I = -48; I < 48; I += 2)
+		{
+			const FVector P = Origin + FVector((I + 0.4) * V, (J + 0.6) * V, 0.0);
+			const double Height = Manager.GetGeneratedHeightPoint(P).Z;
+			const double Top = MadeTop(P);
+			if (!Loaded(P, FMath::Max(Height, Top), FMath::Min(Height, Top)))
+			{
+				continue;
+			}
+			++Asked;
+			const bool bLowered = Top < Height - ChunkHeight - 2.0 * V;
+			Lowered += bLowered ? 1 : 0;
+			Raised += Top > Height + ChunkHeight + 2.0 * V ? 1 : 0;
+			FVoxelSurfaceSample Hit;
+			if (!Manager.QueryEditMergedSurfacePoint(P, Hit))
+			{
+				++NotFound;
+				continue;
+			}
+			NotTop += Hit.Position.Z == Top ? 0 : 1;
+			// A dig of one block at the first lowered column with ground under its top block
+			const FVector TopBlock(P.X, P.Y, Top - 0.5 * V);
+			if (bLowered && !bDug && Manager.GetVoxelAt(TopBlock - FVector(0.0, 0.0, V)).IsSolid())
+			{
+				bDug = true;
+				TestTrue(TEXT("the dig applies"), Manager.GetEditManager()->ApplyEdit(TopBlock, FVoxelData::Air(), EEditMode::Set));
+				TestTrue(TEXT("dug: found"), Manager.QueryEditMergedSurfacePoint(P, Hit));
+				AddInfo(FString::Printf(TEXT("dug at (%.0f, %.0f): the height %.1f, the made top %.1f, after the dig %.1f"), P.X, P.Y, Height, Top, Hit.Position.Z));
+				TestEqual(TEXT("dug: one block lower"), Hit.Position.Z, Top - V);
+				TestEqual(TEXT("dug: the generated rung as before"), Manager.GetGeneratedSurfacePoint(P).Z, Top);
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d loaded columns (%d lowered and %d raised by more than a chunk's height): not found %d, not the made top %d"), Asked, Lowered, Raised, NotFound, NotTop));
+	TestTrue(TEXT("not vacuous: at least 200 loaded columns, 10 lowered and 10 raised by more than a chunk's height"), Asked >= 200 && Lowered >= 10 && Raised >= 10);
+	TestEqual(TEXT("the edit-merged query finds the ground on every loaded column"), NotFound, 0);
+	TestEqual(TEXT("it is the made top"), NotTop, 0);
+	TestTrue(TEXT("a lowered column was dug"), bDug);
+	W.Stop();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersBlockSwitchTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.BlockSwitch",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefReadersBlockSwitchTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+	// The block relief world and the same world with no relief
+	VoxelTesting::FTestChunkWorld W, Plain;
+	W.Create(TEXT("VoxelReliefReadersBlockSwitch"));
+	ConfigureBlockReliefPlane(W);
+	W.StartManager();
+	Plain.Create(TEXT("VoxelReliefReadersBlockSwitchPlain"));
+	ConfigureBlockReliefPlane(Plain);
+	Plain.Config->TerrainShapeConfiguration = nullptr;
+	Plain.StartManager();
+	{
+		VoxelTesting::FScopedCVar ReadRelief(ReadersOnHeightCVar, 0);
+		TestTrue(TEXT("the switch at 0: the generated rung reads the relief"), W.Manager->HasGeneratedRelief());
+	}
+	VoxelTesting::FScopedCVar OnHeight(ReadersOnHeightCVar, 1);
+	CheckOff(*this, TEXT("block relief world, the switch at 1"), *W.Manager, CompareOff(*W.Manager, EOffWorld::Blocks, 505));
+	FRandomStream Rng(606);
+	int32 NotPlain = 0, SampleNotPlain = 0;
+	for (int32 Index = 0; Index < 1000; ++Index)
+	{
+		// A position a float holds: SampleSurface takes its X and Y as floats
+		const FVector P(static_cast<float>(Rng.FRandRange(-5000.0f, 5000.0f)), static_cast<float>(Rng.FRandRange(-5000.0f, 5000.0f)), 0.0);
+		const FVector Expected = Plain.Manager->GetGeneratedSurfacePoint(P);
+		NotPlain += W.Manager->GetGeneratedSurfacePoint(P) == Expected ? 0 : 1;
+		FVoxelSurfaceSample Sample, PlainSample;
+		W.Manager->QuerySurfacePoint(P, EVoxelSurfaceLayer::Generated, Sample);
+		Plain.Manager->QuerySurfacePoint(P, EVoxelSurfaceLayer::Generated, PlainSample);
+		SampleNotPlain += Sample.Position == Expected && PlainSample.Position == Expected && Sample.Normal == PlainSample.Normal ? 0 : 1;
+	}
+	TestEqual(TEXT("the surface is that of the world with no relief, bit for bit"), NotPlain, 0);
+	TestEqual(TEXT("QuerySurfacePoint(Generated) is that of the world with no relief"), SampleNotPlain, 0);
+	W.Stop();
+	Plain.Stop();
 	return true;
 }
 
