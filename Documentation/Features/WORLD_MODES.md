@@ -1231,8 +1231,10 @@ turns it on gets a settings warning. The relief is off by default.
   and the generated rung of `QuerySurfacePoint` answer with the made top: the normal up, the slope 0, the material and
   biome of the surface layer at the top block, so two points of one block answer alike. That material differs from the
   block's own where generation gives the top block the layer under the surface's (36 of 2,048 columns in the test). The
-  edit-merged query's window grows by the relief's reach. While a column's upper chunk is not loaded yet, that query can
-  take the loaded chunk's top boundary for ground (G593). The table above says what each reader gets.
+  edit-merged query's window grows by the relief's reach, with `voxel.Relief.ReadersOnHeight 1` too: at a reach of 64
+  voxels and chunks of 32 a column that walks the whole window reads up to three times the voxels, a cost that was not
+  measured. While a column's upper chunk is not loaded yet, that query can take the loaded chunk's top boundary for
+  ground (G593). The table above says what each reader gets.
 - **Trees, grass and rocks** stand on the made ground (`SCATTER_SYSTEM.md`, "Voxel Tree Injection" and "The 3D relief").
 - **The far field and the map** draw the made top where their samples lie at most a quarter of `Wavelength` apart
   (`LOD_SYSTEM.md`, "The Far Field"; `MAP_SYSTEM.md`, "Color Generation"). A smooth world keeps D224 and D233.
@@ -1242,7 +1244,7 @@ turns it on gets a settings warning. The relief is off by default.
   turned on, or with other settings, is refused.
 - **The CPU and the GPU** agree to a density step. At the solid threshold one step is a whole block that one machine has
   and the other has not (G594), so the parity test's block cases allow at most 8 such voxels a chunk and count them:
-  0 in both cases. A dedicated server on the CPU and a client on the GPU had none in 129,024 blocks at each of four places.
+  0 in all three cases. A dedicated server on the CPU and a client on the GPU had none in 129,024 blocks at each of four places.
 - **The settings warnings** (`UVoxelWorldConfiguration`): a planet whose terrain shape turns on either setting, and a
   block world whose terrain shape turns on the steep face's density, each generate without it and say so.
 
@@ -1265,7 +1267,7 @@ first five rows are the plan's spike's counts over 2 km square (`Documentation/T
 In brackets, the difference less the one of the chunks the relief does not change, the control for the machine. A single
 cheap chunk can cost up to 2.28 times as much at 1800 uu and 2.73 times at 3600. The voxel systems' memory rises by 37
 MB at 1800 uu. The frame's cost on a 400 m flight is not settled: sixteen pairs on a shared machine kept no sign. One
-read of the made top on ground that is not loaded costs about four times the height's (`SURFACE_NAVIGATION.md`). The whole
+read of the made top on ground that is not loaded costs about 3.3 times the height's (`SURFACE_NAVIGATION.md`). The whole
 record is the plan's section 9, "T7a: the 3D relief on block worlds".
 
 ---

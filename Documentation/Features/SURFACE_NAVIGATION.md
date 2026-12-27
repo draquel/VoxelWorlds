@@ -152,11 +152,14 @@ A route over unloaded ground alone costs more with the top, because every cell p
 
 | World, ground not loaded | On the height | On the relief's top (blocks: the made top) |
 |---|---|---|
-| A block relief world (75 uu blocks, amplitude 1,800), a cell | about 1.3 us | 5.3 to 5.9 us |
+| A block relief world (75 uu blocks, amplitude 1,800), a cell | 1.1 to 1.2 us | 3.9 us |
 | VoxelDemo (smooth), a cell | 2.62 us | 9.78 us |
 | VoxelDemo, a cold route's mean | 0.96 ms | 3.74 ms |
 
-The two arms find different routes, so the cost of a read is the time a cell, not the route's.
+The two arms find different routes, so the cost of a read is the time a cell, not the route's. The block world's row was
+measured again after its read stopped computing a normal it does not use: before, 5.3 to 5.9 us against about 1.3 on a
+busier machine, so the ratio (4.1 to 4.3 before, 3.2 to 3.4 now) is the better comparison. The smooth world's read did
+not change, and its rows are from the first run.
 
 ### Consumers
 

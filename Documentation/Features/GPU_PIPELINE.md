@@ -370,10 +370,11 @@ mask, a zone and a line, a valley, a lake, caves under a water level, the same w
 a shaped field; each is also generated on the CPU without the relief to show it changes the chunk. On DirectX 12 and
 DirectX 11 every case passes at the default thresholds (at most 85 voxels of the zone and line case's 32,768 differ in
 density, none by more than 2 steps), and its 27 lines joined the record
-(`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-10_t2a.txt`). Since the plan's T7a two more cases are block
-worlds, "Relief blocks" (with the biome blend, for G363) and "Relief blocks lines" (a line and a valley), without the steep
-face's density. They also count the voxels solid on one generator and air on the other, at most 8 a chunk, because on a
-block world each is a whole block (G594); both cases have none.
+(`Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-10_t2a.txt`). Since the plan's T7a three more cases are block
+worlds, "Relief blocks" (with the biome blend, for G363), "Relief blocks lines" (a line and a valley) and "Relief blocks
+caves" (64 voxels a side, with cave layers, an entrance's tunnel and an underground depth), without the steep face's
+density. They also count the voxels solid on one generator and air on the other, at most 8 a chunk, because on a
+block world each is a whole block (G594); all three have none.
 `GPUvsCPUTerrainRegionsParity` holds relief per region to the CPU's at LOD 0, 1 and 2 on 21 cases at the default
 thresholds: the fine bake on the plane, the island and a planet; the erosion field's height scale and ridge weight
 alone; the shape curve alone and under a banded shape weight; everything on, on the plane, the island, a valley's side,
