@@ -1030,7 +1030,10 @@ protected:
 	 * Extract surface points using block-face snapping (cubic terrain).
 	 * Positions snap to block face centers instead of interpolated positions.
 	 * One point per exposed top face, normal is always up, no interpolation.
-	 * The block over the top layer is decided as in ExtractSurfacePointsByColumn (G26).
+	 * The block over the top layer is decided as in ExtractSurfacePointsByColumn (G26). On a world with the 3D relief a
+	 * column is judged at its block's corner, where its voxels are sampled: the buried-chunk test takes the relief's
+	 * reach there, a roof past the chunk's top face is looked for, and a point under a roof the relief made carries
+	 * bIsUnderRelief, as in ExtractSurfacePointsByColumn.
 	 */
 	static void ExtractSurfacePointsByBlockTop(
 		const TArray<FVoxelData>& VoxelData,
