@@ -2936,10 +2936,11 @@ FVoxelReliefTop UVoxelChunkManager::GetGeneratedReliefTop(double WorldX, double 
 	const FVoxelWaterLevels Water = GatherWaterLevelsForChunkReader(FBox(Point, Point));
 	if (bBlocks)
 	{
-		// The position, not its corner: a corner found again from itself can round to the column beside it
-		FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefBlockTop(*WM, WorldX, WorldY, Configuration->VoxelSize, Configuration->GetNoiseParams(),
+		// The position, not its corner: a corner found again from itself can round to the column beside it. Without the
+		// relief's normal, which costs the column four more heights: a block's top face is level, the normal is the up
+		FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefBlockTopNoNormal(*WM, WorldX, WorldY, Configuration->VoxelSize, Configuration->GetNoiseParams(),
 			!Conditioning.IsEmpty() ? &Conditioning : nullptr, Water, Origin.X, Origin.Y, Origin.Z);
-		Top.Normal = FVector3f::UpVector; // a block's top face is level
+		Top.Normal = FVector3f::UpVector;
 		return Top;
 	}
 	// The voxel grid's Z origin is the configuration's, the chunks' own: the top lies in the grid cell their voxels cross in
