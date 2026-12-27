@@ -1133,6 +1133,16 @@ the brooks it did, to the bit.
   stands over the sea beside them. VoxelDemo saved at T6c (the regions candidate, 2026-12-23; the record
   `Documentation/CodeReview/Baselines/terrain_demo_2026-12-23/README.md`): 1 point over 10 uu in the 2 km window and
   4 in the 3 km window, the worst 194.1 uu in both.
+- **The edges against the made ground** (T7a, D435). On a world whose readers answer with the 3D relief, smooth or block,
+  the survey reads each edge point a second time against the made ground (`UVoxelChunkManager::GetGeneratedReliefTop`, on
+  a block world the made top): `edges_over_made`, `edge_made_worst_uu` and the uncapped list `edge_made_list`, each point
+  with the column's relief `amplitude` and its class. The made ground has the brooks' beds and every other conditioning in
+  it, which the natural ground has not, so a point over the made ground alone need not be the relief's:
+  `edges_over_made_no_relief` counts those at an amplitude of 0.001 uu or less, which the relief did not lower. On the
+  candidate block world with everything on, over 6 km square: 794 of 14,543 points over the natural ground, 812 over the
+  made ground, one of them the relief's (15 uu; its bank holds). 792 of the 794 are on six valley rivers near the sea, whose
+  water stands up to 225 uu, three blocks, over the ground beside it with the relief on or off (G592). Test
+  `VoxelWorlds.Streaming.Hydrology.MadeGround`.
 - **The fingerprint** is the ravines' term (`RavineVersion` 3 since G390's banks on a wall and at the rim; 2 at T4c):
   the same ravine settings make other brooks.
 

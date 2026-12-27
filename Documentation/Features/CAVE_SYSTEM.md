@@ -311,7 +311,9 @@ values are in `VoxelCaveEntranceRules`.
   cell's inner 80 % (`CandidatePoint`). A cell has no site when a number hashed from candidate 0 is at or over
   `Probability`.
 - **The ground** of a column is the relief's top (`FVoxelSurfaceQuery::GetReliefTop`) on a world with the 3D relief
-  and the generated height elsewhere; under water it is the bed.
+  and the generated height elsewhere; under water it is the bed. A block world with the relief reads the same continuous
+  top, not the made top of its blocks (G595); on the candidate with everything on 429 sites were checked and none failed,
+  and the three mouths looked at, where the relief moves the ground 150 uu or more, were open to it.
 - **The column rules**, for a candidate's column and for every shallow step's (below): (a) where the column has water
   (any body, the sea included), its ground stands at least 200 uu over the water's surface (`UnderWater`); (b) no water
   body's footprint lies within 2000 uu (`FVoxelWaterLevels::GetDistanceToBodies`, `WaterBody`); (c) no conditioning
