@@ -456,6 +456,37 @@ public:
 		const FVoxelWaterLevels& Water,
 		double GridOriginZ);
 
+	/**
+	 * The made top of a block world's column: the top face of the highest block generation makes solid there, the 3D
+	 * relief included, without any chunk (caves, cave entrances and trees are not read). The column holding the position is
+	 * read at its corner, where the generator samples it (FVoxelBlockSurface::ColumnCorner). Where its amplitude is over 0
+	 * the grid's layers are walked down as GetReliefTop walks them, with the same solid test (a layer over the column's band
+	 * by the height's density, as its chunk makes it), and the first solid one's top face is the answer: a floating piece of
+	 * rock or a roof over a hollow included. Where it is 0, on a pad, a road or a world with no relief, the block top of the
+	 * generated height (FVoxelBlockSurface::BlockTopForHeight).
+	 *
+	 * @param WorldMode World mode
+	 * @param WorldX World X of a position in the column
+	 * @param WorldY World Y of a position in the column
+	 * @param VoxelSize Voxel size
+	 * @param NoiseParams Terrain noise
+	 * @param Conditioning The conditioning at the column and the columns one voxel either way, or null
+	 * @param Water The world's water levels, gathered as GetReliefColumnAmplitude asks
+	 * @param GridOriginX The X of the voxel grid's origin: the world configuration's WorldOrigin.X
+	 * @param GridOriginY The Y of the voxel grid's origin
+	 * @param GridOriginZ The Z of the voxel grid's origin
+	 * @return The top: Z the block's top face, Height the generated height at the corner, Amplitude the column's, Normal the
+	 *         field's gradient negated where it crosses from the highest solid layer into the air over it (interpolated
+	 *         between the two layers), the height's normal where the amplitude is 0. On a planet GetReliefTop's answer
+	 */
+	static FVoxelReliefTop GetReliefBlockTop(
+		const IVoxelWorldMode& WorldMode,
+		double WorldX, double WorldY, float VoxelSize,
+		const FVoxelNoiseParams& NoiseParams,
+		const struct FVoxelConditioning* Conditioning,
+		const FVoxelWaterLevels& Water,
+		double GridOriginX, double GridOriginY, double GridOriginZ);
+
 	// ==================== A ravine's wall (D240) ====================
 
 	/**

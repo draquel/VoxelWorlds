@@ -4,6 +4,8 @@
 #include "Misc/AutomationTest.h"
 #include "VoxelSurfaceQuery.h"
 #include "VoxelRelief3D.h"
+#include "VoxelBlockSurface.h"
+#include "VoxelConditioningLine.h"
 #include "VoxelNoiseTypes.h"
 #include "VoxelColumnHeights.h"
 #include "VoxelBiomeSnapshot.h"
@@ -47,6 +49,18 @@
 //   with no relief, bit for bit; a column inside a flatten zone (amplitude 0) is the unset sample with the argument set;
 //   SampleSurfacePoint forwards the argument; and the same at voxel size 75 with a grid origin Z of 37.5.
 // The cost of GetReliefTop is logged by Generation.Relief3D.Timing ("[ReliefTopTiming]").
+//
+// The block top (FVoxelSurfaceQuery::GetReliefBlockTop, D435) on the block relief plane (MakeReliefBlockPlane), no caves:
+// - Generation.Relief3D.BlockTop.MatchesChunk: over 64 x 64 columns (2 x 2 chunk columns, every layer the band reaches) at
+//   voxel sizes 75 and 100, about the origin (its Z at 0 and at 37.5) and 500 km from it, the top is the top face of the
+//   highest solid voxel of the generated chunks on every column, asked at the column's corner and at a place inside it;
+//   roofed columns (more than one crossing), present in each window, answer with the roof's top. The same with the slope
+//   weight on, and at amplitudes under a voxel.
+// - Generation.Relief3D.BlockTop.Kept: under a pad and a road, where the amplitude is 0, the top is BlockTopForHeight of
+//   the generated height bit for bit with the height's normal, and the chunks' highest solid voxel's top face; the same on
+//   a world with no relief.
+// - Generation.Relief3D.BlockTop.NormalAtTheCrossing: at 2,000 columns with the relief the normal is GetReliefTop's at the
+//   column's corner within 5 degrees on 95 % and unit length on all, the height and the amplitude its own bit for bit.
 // ---------------------------------------------------------------------------
 
 namespace VoxelReliefTopTest
@@ -154,9 +168,10 @@ namespace VoxelReliefTopTest
 
 	/**
 	 * Generates a block on the CPU.
+	 * @param First The first chunk column's coordinates
 	 * @return Whether every chunk generated
 	 */
-	bool BuildBlock(const FVoxelNoiseGenerationRequest& Base, int32 ChunksX, int32 ChunksY, FReliefBlock& Out)
+	bool BuildBlock(const FVoxelNoiseGenerationRequest& Base, int32 ChunksX, int32 ChunksY, FReliefBlock& Out, const FIntPoint& First = FIntPoint(0, 0))
 	{
 		Out = FReliefBlock();
 		Out.Base = Base;
@@ -174,7 +189,7 @@ namespace VoxelReliefTopTest
 			for (int32 CX = 0; CX < ChunksX; ++CX)
 			{
 				FVoxelNoiseGenerationRequest Request = Base;
-				Request.ChunkCoord = FIntVector(CX, CY, 0);
+				Request.ChunkCoord = FIntVector(First.X + CX, First.Y + CY, 0);
 				FVoxelColumnHeights Columns;
 				FVoxelColumnHeights::Build(Request, Mode, FVoxelBiomeSnapshot::FromConfig(Request.BiomeConfiguration), Columns);
 				if (Columns.Heights.Num() != N * N)
@@ -212,7 +227,7 @@ namespace VoxelReliefTopTest
 				for (int32 CX = 0; CX < ChunksX; ++CX)
 				{
 					FVoxelNoiseGenerationRequest Request = Base;
-					Request.ChunkCoord = FIntVector(CX, CY, Out.MinLayer + CZ);
+					Request.ChunkCoord = FIntVector(First.X + CX, First.Y + CY, Out.MinLayer + CZ);
 					if (CX == 0 && CY == 0 && CZ == 0)
 					{
 						Out.BaseZ = Request.GetChunkWorldPosition().Z;
@@ -346,6 +361,67 @@ namespace VoxelReliefTopTest
 		Test.TestTrue(FString::Printf(TEXT("%s: within half a voxel on 99.5 %% of the columns (%d of %d)"), Case, C.WithinHalf, C.Columns),
 			C.WithinHalf * 1000 >= C.Columns * 995);
 		Test.TestEqual(FString::Printf(TEXT("%s: within one voxel on every column"), Case), C.WithinOne, C.Columns);
+	}
+
+	/** @return The block top at a place on a block's grid */
+	FVoxelReliefTop BlockTopAt(const FReliefBlock& Block, const IVoxelWorldMode& Mode, double X, double Y)
+	{
+		const FVector& Origin = Block.Base.WorldOrigin;
+		return FVoxelSurfaceQuery::GetReliefBlockTop(Mode, X, Y, Block.VoxelSize, Block.Base.NoiseParams, &Block.Base.Conditioning, FVoxelWaterLevels(),
+			Origin.X, Origin.Y, Origin.Z);
+	}
+
+	/** @return World Z of the top face of a block column's highest solid voxel */
+	double HighestSolidFace(const FReliefBlock& Block, int32 X, int32 Y)
+	{
+		for (int32 Z = Block.SizeZ() - 1; Z >= 0; --Z)
+		{
+			if (Block.Voxels[Block.Index(X, Y, Z)].IsSolid())
+			{
+				return Block.BaseZ + static_cast<double>(Z + 1) * Block.VoxelSize;
+			}
+		}
+		return TNumericLimits<double>::Lowest();
+	}
+
+	/** Compares the block top with the chunks' highest solid voxel on every column of a block, at the corner and inside */
+	void CheckBlockTops(FAutomationTestBase& Test, const FString& Case, const FReliefBlock& Block, int32 MinRoofed)
+	{
+		const TSharedRef<FInfinitePlaneWorldMode> Mode = MakeMode(Block.Base);
+		const double V = Block.VoxelSize;
+		int32 Columns = 0, Differs = 0, InsideDiffers = 0, Roofed = 0, RoofedDiffers = 0, OffTheHeight = 0;
+		FString Where;
+		for (int32 Y = 0; Y < Block.SizeY(); ++Y)
+		{
+			for (int32 X = 0; X < Block.SizeX(); ++X)
+			{
+				const FVector2D XY = Block.ColumnXY[X + Y * Block.SizeX()];
+				const float Face = static_cast<float>(HighestSolidFace(Block, X, Y));
+				const FVoxelReliefTop Top = BlockTopAt(Block, *Mode, XY.X, XY.Y);
+				const FVoxelReliefTop Inside = BlockTopAt(Block, *Mode, XY.X + (0.1 + 0.8 * ((X * 7) % 11) / 10.0) * V, XY.Y + (0.1 + 0.8 * ((Y * 5) % 11) / 10.0) * V);
+				const bool bRoofed = FindChunkTop(Block, X, Y).Crossings > 1;
+				++Columns;
+				Roofed += bRoofed ? 1 : 0;
+				OffTheHeight += Top.Z != static_cast<float>(FVoxelBlockSurface::BlockTopForHeight(Top.Height, Block.Base.WorldOrigin.Z, Block.VoxelSize)) ? 1 : 0;
+				InsideDiffers += Inside.Z != Top.Z || Inside.Height != Top.Height || Inside.Amplitude != Top.Amplitude || Inside.Normal != Top.Normal ? 1 : 0;
+				if (Top.Z != Face)
+				{
+					++Differs;
+					RoofedDiffers += bRoofed ? 1 : 0;
+					if (Where.IsEmpty())
+					{
+						Where = FString::Printf(TEXT("; first at column (%d, %d) (%.1f, %.1f): the chunks %.2f, the top %.2f, height %.2f, amplitude %.2f"),
+							X, Y, XY.X, XY.Y, Face, Top.Z, Top.Height, Top.Amplitude);
+					}
+				}
+			}
+		}
+		Test.AddInfo(FString::Printf(TEXT("%s: layers %d..%d; %d columns, %d off the height's block top, %d roofed; differ %d (%d roofed), inside the column %d%s"),
+			*Case, Block.MinLayer, Block.MinLayer + Block.Layers - 1, Columns, OffTheHeight, Roofed, Differs, RoofedDiffers, InsideDiffers, *Where));
+		Test.TestEqual(FString::Printf(TEXT("%s: 64 x 64 columns"), *Case), Columns, 64 * 64);
+		Test.TestEqual(FString::Printf(TEXT("%s: the top face of the highest solid voxel on every column"), *Case), Differs, 0);
+		Test.TestEqual(FString::Printf(TEXT("%s: a place inside a column answers as its corner"), *Case), InsideDiffers, 0);
+		Test.TestTrue(FString::Printf(TEXT("%s: at least %d roofed columns (%d)"), *Case, MinRoofed, Roofed), Roofed >= MinRoofed);
 	}
 }
 
@@ -795,6 +871,154 @@ bool FVoxelReliefTopSampleAtTopTest::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("%s: columns in the zone (%d)"), *Case, ZoneColumns), ZoneColumns >= 100);
 		TestEqual(FString::Printf(TEXT("%s: with no relief on the column the argument changes nothing"), *Case), ZoneDiffers, 0);
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefBlockTopMatchesChunkTest,
+	"VoxelWorlds.Generation.Relief3D.BlockTop.MatchesChunk",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefBlockTopMatchesChunkTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefTopTest;
+	const auto Check = [this](const FString& Case, const FVoxelNoiseGenerationRequest& Request, const FIntPoint& First, int32 MinRoofed)
+	{
+		FReliefBlock Block;
+		if (TestTrue(FString::Printf(TEXT("%s: the chunks generate"), *Case), BuildBlock(Request, 2, 2, Block, First)))
+		{
+			CheckBlockTops(*this, Case, Block, MinRoofed);
+		}
+	};
+	for (const float VoxelSize : { 75.0f, 100.0f })
+	{
+		FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeReliefBlockPlane();
+		Request.VoxelSize = VoxelSize;
+		Check(FString::Printf(TEXT("at the origin, voxel size %.0f"), VoxelSize), Request, FIntPoint(-1, -1), 20);
+		Request.WorldOrigin = FVector(12.5, -37.5, 37.5);
+		Check(FString::Printf(TEXT("grid origin (12.5, -37.5, 37.5), voxel size %.0f"), VoxelSize), Request, FIntPoint(3, -5), 5);
+		// 500 km out in X and in Y: chunk coordinates, on the grid of a world whose origin is the world's
+		Request.WorldOrigin = FVector::ZeroVector;
+		const int32 Far = FMath::RoundToInt32(5.0e7 / (Request.ChunkSize * VoxelSize));
+		Check(FString::Printf(TEXT("500 km out, voxel size %.0f"), VoxelSize), Request, FIntPoint(Far, -Far), 20);
+	}
+	FVoxelNoiseGenerationRequest Weighted = VoxelGenerationTestRequests::MakeReliefBlockPlane();
+	Weighted.Relief3D.bSlopeWeight = true;
+	Check(TEXT("with the slope weight"), Weighted, FIntPoint(-1, -1), 0);
+	// A band thinner than the grid: most columns have no grid Z in it, and those take the height's own density
+	for (const float Amplitude : { 0.25f, 0.5f, 1.0f, 2.0f, 5.0f, 60.0f })
+	{
+		FVoxelNoiseGenerationRequest Thin = VoxelGenerationTestRequests::MakeReliefBlockPlane();
+		Thin.Relief3D.Amplitude = Amplitude;
+		Check(FString::Printf(TEXT("amplitude %.1f"), Amplitude), Thin, FIntPoint(-1, -1), 0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefBlockTopKeptTest,
+	"VoxelWorlds.Generation.Relief3D.BlockTop.Kept",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefBlockTopKeptTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefTopTest;
+	// A pad in the first chunk column and a road along Y through the second, each 40 and 90 over the ground about it
+	FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeReliefBlockPlane();
+	const FVector2D PadCentre(1200.0, 1200.0);
+	constexpr double PadCore = 600.0;
+	constexpr double RoadX = 3600.0;
+	constexpr double RoadHalfWidth = 300.0;
+	const TSharedRef<FInfinitePlaneWorldMode> Mode = MakeMode(Request);
+	const auto HeightAt = [&](double X, double Y)
+	{
+		return FVoxelSurfaceQuery::GetSurfaceHeight(*Mode, static_cast<float>(X), static_cast<float>(Y), Request.NoiseParams);
+	};
+	Request.Conditioning.Zones.Add(FVoxelConditioningZone(PadCentre, static_cast<float>(PadCore), 500.0f, HeightAt(PadCentre.X, PadCentre.Y) + 40.0f, 1.0f));
+	FVoxelConditioningLineParams Params;
+	Params.Id = 7;
+	Params.FalloffWidth = 400.0f;
+	for (int32 Index = -4; Index <= 28; ++Index)
+	{
+		const double Y = Index * 200.0;
+		Params.Vertices.Add(FVoxelConditioningLineVertex(FVector(RoadX, Y, 0.0), HeightAt(RoadX, Y) + 90.0f, static_cast<float>(RoadHalfWidth)));
+	}
+	Request.Conditioning.Lines.Add(FVoxelConditioningLine::Make(Params));
+
+	const auto CheckKept = [this](const TCHAR* Case, const FReliefBlock& Block, TFunctionRef<bool(const FVector2D&)> IsKept, int32 MinColumns)
+	{
+		const TSharedRef<FInfinitePlaneWorldMode> BlockMode = MakeMode(Block.Base);
+		int32 Columns = 0, NotHeight = 0, NotChunk = 0;
+		float WorstNormal = 0.0f;
+		for (int32 Index = 0; Index < Block.ColumnXY.Num(); ++Index)
+		{
+			const FVector2D XY = Block.ColumnXY[Index];
+			if (!IsKept(XY))
+			{
+				continue;
+			}
+			++Columns;
+			const FVoxelReliefTop Top = BlockTopAt(Block, *BlockMode, XY.X, XY.Y);
+			const float Height = static_cast<float>(FVoxelSurfaceQuery::GetGeneratedSurface(*BlockMode, FVector(XY, 0.0), Block.Base.NoiseParams, &Block.Base.Conditioning).Position.Z);
+			NotHeight += Top.Amplitude == 0.0f && Top.Height == Height
+				&& Top.Z == static_cast<float>(FVoxelBlockSurface::BlockTopForHeight(Height, Block.Base.WorldOrigin.Z, Block.VoxelSize)) ? 0 : 1;
+			NotChunk += Top.Z == static_cast<float>(HighestSolidFace(Block, Index % Block.SizeX(), Index / Block.SizeX())) ? 0 : 1;
+			WorstNormal = FMath::Max(WorstNormal, (Top.Normal - HeightNormal(*BlockMode, XY.X, XY.Y, Block.VoxelSize, Block.Base.NoiseParams, &Block.Base.Conditioning)).GetAbsMax());
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d columns; not the height's block top %d, not the chunks' %d; worst normal component %g"), Case, Columns, NotHeight, NotChunk, WorstNormal));
+		TestTrue(FString::Printf(TEXT("%s: at least %d columns (%d)"), Case, MinColumns, Columns), Columns >= MinColumns);
+		TestEqual(FString::Printf(TEXT("%s: BlockTopForHeight of the height, bit for bit"), Case), NotHeight, 0);
+		TestEqual(FString::Printf(TEXT("%s: the top face of the chunks' highest solid voxel"), Case), NotChunk, 0);
+		TestTrue(FString::Printf(TEXT("%s: the height's normal"), Case), WorstNormal <= 1e-4f);
+	};
+	FReliefBlock Block;
+	if (TestTrue(TEXT("the chunks with a pad and a road generate"), BuildBlock(Request, 2, 2, Block)))
+	{
+		CheckBlockTops(*this, TEXT("with a pad and a road"), Block, 1);
+		CheckKept(TEXT("under the pad"), Block, [&](const FVector2D& XY) { return FVector2D::Distance(XY, PadCentre) <= PadCore - 10.0; }, 100);
+		CheckKept(TEXT("under the road"), Block, [&](const FVector2D& XY) { return FMath::Abs(XY.X - RoadX) <= RoadHalfWidth - 10.0; }, 300);
+	}
+	FVoxelNoiseGenerationRequest Off = VoxelGenerationTestRequests::MakeReliefBlockPlane();
+	Off.Relief3D = FVoxelRelief3DParams();
+	FReliefBlock OffBlock;
+	if (TestTrue(TEXT("the chunks with no relief generate"), BuildBlock(Off, 2, 2, OffBlock)))
+	{
+		CheckKept(TEXT("with no relief"), OffBlock, [](const FVector2D&) { return true; }, 64 * 64);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefBlockTopNormalTest,
+	"VoxelWorlds.Generation.Relief3D.BlockTop.NormalAtTheCrossing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefBlockTopNormalTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefTopTest;
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeReliefBlockPlane();
+	const TSharedRef<FInfinitePlaneWorldMode> Mode = MakeMode(Request);
+	const FVoxelWaterLevels Water;
+	const double V = Request.VoxelSize;
+	int32 Columns = 0, NotUnit = 0, Within = 0, OwnDiffers = 0;
+	float Worst = 0.0f;
+	for (int32 Y = 0; Y < 50; ++Y)
+	{
+		for (int32 X = 0; X < 40; ++X)
+		{
+			const FVector2D XY(X * 3.0 * V, Y * 3.0 * V);
+			const FVoxelReliefTop Block = FVoxelSurfaceQuery::GetReliefBlockTop(*Mode, XY.X, XY.Y, Request.VoxelSize, Request.NoiseParams, nullptr, Water, 0.0, 0.0, 0.0);
+			const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefTop(*Mode, XY.X, XY.Y, Request.VoxelSize, Request.NoiseParams, nullptr, Water, 0.0);
+			++Columns;
+			NotUnit += FMath::Abs(Block.Normal.Size() - 1.0f) <= 1e-3f ? 0 : 1;
+			OwnDiffers += Block.Height == Top.Height && Block.Amplitude == Top.Amplitude && Top.Amplitude > 0.0f ? 0 : 1;
+			const float Degrees = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Block.Normal | Top.Normal, -1.0f, 1.0f)));
+			Within += Degrees <= 5.0f ? 1 : 0;
+			Worst = FMath::Max(Worst, Degrees);
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d columns: within 5 degrees of GetReliefTop's normal %d, worst %.2f; not unit %d"), Columns, Within, Worst, NotUnit));
+	TestEqual(TEXT("2,000 columns"), Columns, 2000);
+	TestEqual(TEXT("unit normals"), NotUnit, 0);
+	TestEqual(TEXT("GetReliefTop's height and amplitude, the relief on every column"), OwnDiffers, 0);
+	TestTrue(FString::Printf(TEXT("within 5 degrees on 95 %% (%d of %d)"), Within, Columns), Within * 100 >= Columns * 95);
 	return true;
 }
 

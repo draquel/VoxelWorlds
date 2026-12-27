@@ -3,7 +3,13 @@
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
 #include "Math/RandomStream.h"
+#include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Dom/JsonObject.h"
 #include "Testing/VoxelTestChunkWorld.h"
 #include "Testing/VoxelTestScopedCVar.h"
 #include "VoxelChunkManager.h"
@@ -18,6 +24,8 @@
 #include "VoxelTerrainConditioning.h"
 #include "VoxelConditioningLine.h"
 #include "VoxelTreeTypes.h"
+#include "VoxelTreeInjector.h"
+#include "VoxelTreeQuery.h"
 #include "VoxelFarField.h"
 #include "VoxelFarFieldTestRig.h"
 #include "VoxelBiomeConfiguration.h"
@@ -72,11 +80,15 @@
 //   the zone's falloff but whose own bounds miss it), QuerySurfacePoint(Generated) is GetGeneratedReliefTop's on every
 //   column; with voxel.Relief.ReadersOnHeight at 1 it is at the height (restored on every exit path); on a world with no
 //   relief the Generated and Natural samples are the same.
-// - Streaming.Relief3D.Readers.TreesAndReliefExclusive: on every world mode (plane, island, planet) and meshing mode, each
-//   with the relief's asset and voxel trees configured, a manager never has both HasVoxelTrees and HasGeneratedRelief
-//   (voxel trees are block-world only; a block world generates the relief (D435), and its readers in the chunk manager
-//   still answer with the height: the tree injector roots its trees at the generated height and GatherTreeWater gathers
-//   without the relief's water margin); at least one has each.
+// - Streaming.Relief3D.Readers.TreesAndRelief: of every world mode (plane, island, planet) and meshing mode, each with the
+//   relief's asset and voxel trees configured, the plane and the island of blocks have both HasVoxelTrees and a world mode
+//   with the relief, and no other does. On the streamed relief world of blocks with a lake, every standing tree
+//   (FindVoxelTreesNear) is rooted at FVoxelSurfaceQuery::GetReliefBlockTop's top with the water a chunk's reader gathers,
+//   with ground under its base, and FindVoxelTreeAt at its trunk gives the same root; some stand where the lake's margin
+//   moves the root by a layer or more. (HasGeneratedRelief is not read: it is false on a block world.) voxel.World.Trees.Census
+//   on that world counts every standing tree on ground, and writes nothing for a world without voxel trees.
+// - Generation.Trees.Relief.QueryAgrees: on the relief world of blocks with a sea, for every trunk voxel in 3 x 3 chunk
+//   columns injected as the chunk manager does it, FVoxelTreeQuery::FindAt's root is the injector's.
 // - Streaming.Relief3D.Readers.SurfaceOrSea: on the relief world with its sea at the median of the height over a 8,000 uu
 //   square (the settings of the world above, no suppression under the sea), found by search over the columns of a 50 uu
 //   grid: the columns the relief carved under the sea's level where the height is over it answer GetSurfaceOrSeaLevel with
@@ -179,6 +191,19 @@ namespace VoxelReliefReadersTest
 		W.Config->bEnableWaterLevel = true;
 		W.Config->WaterLevel = -3000.0f;
 		W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config, bSlopeWeight);
+	}
+
+	/** Voxel trees of one template planted on any slope, four a chunk */
+	void ConfigureTrees(UVoxelWorldConfiguration& Config)
+	{
+		FVoxelTreeTemplate Oak;
+		Oak.TemplateID = 0;
+		Oak.TrunkHeight = 6;
+		Oak.CanopyRadius = 2;
+		Oak.MaxSlopeDegrees = 90.0f;
+		Config.TreeTemplates = { Oak };
+		Config.TreeDensity = 4.0f;
+		Config.TreeMode = EVoxelTreeMode::VoxelData;
 	}
 
 	/** A chunk's world box */
@@ -1117,31 +1142,23 @@ bool FVoxelReliefReadersLayerGeneratedTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersTreesAndReliefExclusiveTest,
-	"VoxelWorlds.Streaming.Relief3D.Readers.TreesAndReliefExclusive",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefReadersTreesAndReliefTest,
+	"VoxelWorlds.Streaming.Relief3D.Readers.TreesAndRelief",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FVoxelReliefReadersTreesAndReliefExclusiveTest::RunTest(const FString& Parameters)
+bool FVoxelReliefReadersTreesAndReliefTest::RunTest(const FString& Parameters)
 {
 	using namespace VoxelReliefReadersTest;
 
-	// The tree injector roots a voxel tree at the generated height (FVoxelTreeInjector::ComputeTreePositionsForChunk) and
-	// the tree readers gather their water without the relief's margin (UVoxelChunkManager::GatherTreeWater). Trees are
-	// injected on block worlds alone, and a block world generates the relief (D435), but its readers in the chunk manager
-	// still answer with the height: no manager has both HasVoxelTrees and HasGeneratedRelief. Every world mode and meshing mode, each with the relief's asset and voxel trees configured.
-	VoxelTesting::FScopedCVar ReliefRead(ReadersOnHeightCVar, 0);
-	const EWorldMode WorldModes[] = { EWorldMode::InfinitePlane, EWorldMode::IslandBowl, EWorldMode::SphericalPlanet };
-	const EMeshingMode MeshingModes[] = { EMeshingMode::Cubic, EMeshingMode::MarchingCubes, EMeshingMode::DualContouring };
-	int32 WithTrees = 0;
-	int32 WithRelief = 0;
+	// Which worlds have which: every world mode and meshing mode, each with the relief's asset and voxel trees configured
 	int32 WithBoth = 0;
-	for (const EWorldMode Mode : WorldModes)
+	for (const EWorldMode Mode : { EWorldMode::InfinitePlane, EWorldMode::IslandBowl, EWorldMode::SphericalPlanet })
 	{
-		for (const EMeshingMode Meshing : MeshingModes)
+		for (const EMeshingMode Meshing : { EMeshingMode::Cubic, EMeshingMode::MarchingCubes, EMeshingMode::DualContouring })
 		{
 			const FString Case = FString::Printf(TEXT("world mode %d, meshing mode %d"), static_cast<int32>(Mode), static_cast<int32>(Meshing));
 			VoxelTesting::FTestChunkWorld W;
-			W.Create(*FString::Printf(TEXT("VoxelReliefTreesExclusive_%d_%d"), static_cast<int32>(Mode), static_cast<int32>(Meshing)));
+			W.Create(*FString::Printf(TEXT("VoxelReliefTrees_%d_%d"), static_cast<int32>(Mode), static_cast<int32>(Meshing)));
 			if (Mode == EWorldMode::SphericalPlanet)
 			{
 				W.ConfigureSmallPlanet();
@@ -1162,35 +1179,193 @@ bool FVoxelReliefReadersTreesAndReliefExclusiveTest::RunTest(const FString& Para
 			}
 			W.Config->MeshingMode = Meshing;
 			W.Config->TerrainShapeConfiguration = MakeReliefAsset(*W.Config);
-			FVoxelTreeTemplate Oak;
-			Oak.TemplateID = 0;
-			Oak.TrunkHeight = 5;
-			Oak.CanopyRadius = 2;
-			W.Config->TreeTemplates = { Oak };
-			W.Config->TreeDensity = 1.5f;
-			W.Config->TreeMode = EVoxelTreeMode::VoxelData;
+			ConfigureTrees(*W.Config);
 			W.StartManager();
-
-			const bool bTrees = W.Manager->HasVoxelTrees();
-			const bool bRelief = W.Manager->HasGeneratedRelief();
-			AddInfo(FString::Printf(TEXT("%s: voxel trees %d, the relief %d"), *Case, bTrees ? 1 : 0, bRelief ? 1 : 0));
-			WithTrees += bTrees ? 1 : 0;
-			WithRelief += bRelief ? 1 : 0;
-			if (bTrees && bRelief)
-			{
-				++WithBoth;
-				AddError(FString::Printf(TEXT("%s has both voxel trees and the 3D relief. The tree injector roots trees at the generated height ")
-					TEXT("(FVoxelTreeInjector::ComputeTreePositionsForChunk): a world with both must root them at FVoxelSurfaceQuery::GetReliefTop ")
-					TEXT("(its slope from the top's normal, the same root from every caller: the injector and FVoxelTreeQuery) and grow ")
-					TEXT("UVoxelChunkManager::GatherTreeWater by the relief's water margin (FVoxelRelief3D::GrowWaterGatherBox)"), *Case));
-			}
+			const bool bBlocks = Meshing == EMeshingMode::Cubic && Mode != EWorldMode::SphericalPlanet;
+			const bool bRelief = W.Manager->GetWorldMode() && W.Manager->GetWorldMode()->GetRelief3D() != nullptr;
+			TestEqual(FString::Printf(TEXT("%s: voxel trees on a block world alone"), *Case), W.Manager->HasVoxelTrees(), bBlocks);
+			TestEqual(FString::Printf(TEXT("%s: the relief on a heightmap world"), *Case), bRelief, Mode != EWorldMode::SphericalPlanet);
+			WithBoth += W.Manager->HasVoxelTrees() && bRelief ? 1 : 0;
 			W.Stop();
 		}
 	}
-	TestEqual(TEXT("no world has both voxel trees and the 3D relief"), WithBoth, 0);
-	// Not vacuous: the fixtures do turn each feature on somewhere
-	TestTrue(TEXT("at least one combination has voxel trees"), WithTrees > 0);
-	TestTrue(TEXT("at least one combination reads the 3D relief"), WithRelief > 0);
+	TestEqual(TEXT("the plane and the island of blocks have both"), WithBoth, 2);
+
+	// The streamed block world with both, a sea under its land and a lake: the standing trees against the made top
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("VoxelReliefTreesStreamed"));
+	ConfigureReliefPlane(W);
+	W.Config->MeshingMode = EMeshingMode::Cubic;
+	ConfigureTrees(*W.Config);
+	W.StartManager();
+	const UVoxelWorldConfiguration& Config = *W.Config;
+	AddLake(*W.Manager, ChunkBox(Config, FIntVector::ZeroValue));
+	W.SetViewer(W.ViewerOverGround(800.0, 800.0, 300.0f));
+	if (!TestTrue(TEXT("the world settles"), W.Settle()))
+	{
+		return false;
+	}
+	TArray<FVoxelTreeInstance> Trees;
+	W.Manager->FindVoxelTreesNear(FVector(800.0, 800.0, 0.0), 2400.0f, Trees);
+	const double V = Config.VoxelSize;
+	int32 OffTheTop = 0, AirUnder = 0, OtherRoot = 0, OffTheHeight = 0, NearTheLake = 0, LakeMoves = 0;
+	for (const FVoxelTreeInstance& Tree : Trees)
+	{
+		const FVector Centre = W.Manager->GlobalVoxelToWorldCentre(Tree.BaseVoxel);
+		const auto LayerOfTop = [&](const FVoxelWaterLevels& Water, FVoxelReliefTop& Top)
+		{
+			Top = FVoxelSurfaceQuery::GetReliefBlockTop(*W.Manager->GetWorldMode(), Centre.X, Centre.Y, Config.VoxelSize, Config.GetNoiseParams(), nullptr, Water,
+				Config.WorldOrigin.X, Config.WorldOrigin.Y, Config.WorldOrigin.Z);
+			return FMath::RoundToInt32((Top.Z - Config.WorldOrigin.Z) / V) - 1;
+		};
+		FVoxelReliefTop Top, TopNoLake;
+		OffTheTop += LayerOfTop(W.Manager->GatherWaterLevelsForChunkReader(FBox(Centre, Centre)), Top) != Tree.BaseVoxel.Z ? 1 : 0;
+		const bool bLakeMoves = LayerOfTop(W.Manager->GetWaterLevels(), TopNoLake) != Tree.BaseVoxel.Z;
+		NearTheLake += Top.Amplitude < TopNoLake.Amplitude ? 1 : 0;
+		LakeMoves += bLakeMoves ? 1 : 0;
+		OffTheHeight += FMath::RoundToInt32((W.Manager->GetGeneratedHeightPoint(Centre).Z - Config.WorldOrigin.Z) / V) - 1 != Tree.BaseVoxel.Z ? 1 : 0;
+		AirUnder += W.Manager->GetVoxelAt(Centre - FVector(0.0, 0.0, V)).IsSolid() ? 0 : 1;
+		FVoxelTreeInstance Found;
+		OtherRoot += W.Manager->FindVoxelTreeAt(Centre + FVector(0.0, 0.0, V), Found) && Found.BaseVoxel == Tree.BaseVoxel ? 0 : 1;
+	}
+	AddInfo(FString::Printf(TEXT("%d standing trees: %d not at the made top, %d with air under the base, %d found with another root; %d off the height's block top; %d where the lake lowers the relief (%d of them on another layer for it)"),
+		Trees.Num(), OffTheTop, AirUnder, OtherRoot, OffTheHeight, NearTheLake, LakeMoves));
+	TestTrue(TEXT("not vacuous: at least 10 standing trees, 5 off the height's block top, 1 the lake moves"), Trees.Num() >= 10 && OffTheHeight >= 5 && LakeMoves >= 1);
+	TestEqual(TEXT("every standing tree is rooted at GetReliefBlockTop's top"), OffTheTop, 0);
+	TestEqual(TEXT("every standing tree has ground under its base"), AirUnder, 0);
+	TestEqual(TEXT("the tree query at the trunk gives the same root"), OtherRoot, 0);
+
+	// The trees generation plants, wherever their base's chunk is loaded: the trunk is there
+	int32 Planted = 0, Loaded = 0, NotStanding = 0;
+	for (int32 CY = -1; CY <= 1; ++CY)
+	{
+		for (int32 CX = -1; CX <= 1; ++CX)
+		{
+			TArray<FVoxelTreeInstance> InColumn;
+			TestEqual(TEXT("four positions drawn a chunk"), W.Manager->ComputePlantedVoxelTrees(FIntPoint(CX, CY), InColumn), 4);
+			for (const FVoxelTreeInstance& Tree : InColumn)
+			{
+				++Planted;
+				const FVector Base = W.Manager->GlobalVoxelToWorldCentre(Tree.BaseVoxel);
+				if (W.Manager->IsChunkLoaded(W.Manager->WorldToChunkCoord(Base)))
+				{
+					++Loaded;
+					NotStanding += W.Manager->GetVoxelAt(Base).MaterialID == Config.TreeTemplates[Tree.TemplateIndex].TrunkMaterialID ? 0 : 1;
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d trees planted in 3 x 3 chunk columns, %d in loaded chunks, %d of those without their trunk"), Planted, Loaded, NotStanding));
+	TestTrue(TEXT("not vacuous: planted trees in loaded chunks"), Loaded >= 10);
+	TestEqual(TEXT("every tree planted in a loaded chunk has its trunk there"), NotStanding, 0);
+
+	// The census command on the same world: every standing tree on ground, and its file
+	const FString CensusPath = FPaths::ProjectSavedDir() / TEXT("Trees") / FString::Printf(TEXT("%s_automation.json"), *Config.GetName());
+	GEngine->Exec(W.World, TEXT("voxel.World.Trees.Census 800 800 2400 automation"));
+	FString Json;
+	TSharedPtr<FJsonObject> Census;
+	if (TestTrue(TEXT("the census writes its file"), FFileHelper::LoadFileToString(Json, *CensusPath))
+		&& TestTrue(TEXT("the census' file is JSON"), FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Census) && Census.IsValid()))
+	{
+		const auto Number = [&Census](const TCHAR* Field) { return FMath::RoundToInt32(Census->GetNumberField(Field)); };
+		AddInfo(FString::Printf(TEXT("census: drawn %d, refused %d, generated %d, not standing %d, standing %d, on ground %d, gap %d, sunk %d"), Number(TEXT("positions_drawn")),
+			Number(TEXT("positions_refused")), Number(TEXT("generated")), Number(TEXT("not_standing")), Number(TEXT("standing")), Number(TEXT("on_ground")), Number(TEXT("gap")),
+			Number(TEXT("sunk"))));
+		TestTrue(TEXT("the census counts every tree the query gives, and more in the square's corners"), Number(TEXT("standing")) >= Trees.Num());
+		TestEqual(TEXT("the census: every standing tree on ground"), Number(TEXT("on_ground")), Number(TEXT("standing")));
+		TestEqual(TEXT("the census: the positions are the refused, the standing and the rest"), Number(TEXT("positions_drawn")),
+			Number(TEXT("positions_refused")) + Number(TEXT("standing")) + Number(TEXT("not_standing")));
+	}
+	IFileManager::Get().Delete(*CensusPath);
+	W.Config->TreeMode = EVoxelTreeMode::HISM;
+	GEngine->Exec(W.World, TEXT("voxel.World.Trees.Census 800 800 2400 automation"));
+	TestFalse(TEXT("the census refuses a world without voxel trees"), FPaths::FileExists(CensusPath));
+	W.Stop();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefTreesQueryAgreesTest,
+	"VoxelWorlds.Generation.Trees.Relief.QueryAgrees",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefTreesQueryAgreesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefReadersTest;
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("VoxelReliefTreesQuery"));
+	ConfigureReliefPlane(W);
+	W.Config->MeshingMode = EMeshingMode::Cubic;
+	W.Config->WaterLevel = -100.0f;
+	ConfigureTrees(*W.Config);
+	W.StartManager();
+	const UVoxelWorldConfiguration& Config = *W.Config;
+	const IVoxelWorldMode& Mode = *W.Manager->GetWorldMode();
+	const FVoxelWaterLevels Water = W.Manager->GetWaterLevels();
+
+	// The chunks about the origin, injected as the chunk manager does it
+	TArray<FIntVector> Coords;
+	for (int32 Z = -2; Z <= 1; ++Z)
+	{
+		for (int32 Y = -1; Y <= 1; ++Y)
+		{
+			for (int32 X = -1; X <= 1; ++X)
+			{
+				Coords.Add(FIntVector(X, Y, Z));
+			}
+		}
+	}
+	FGeneratedVoxels Generated;
+	if (!TestTrue(TEXT("the chunks generate"), Generated.Generate(*W.Manager, Coords)))
+	{
+		return false;
+	}
+	for (TPair<FIntVector, TArray<FVoxelData>>& Chunk : Generated.Chunks)
+	{
+		FVoxelTreeInjector::InjectTrees(Chunk.Key, Config.ChunkSize, Config.VoxelSize, Config.WorldOrigin, Config.WorldSeed, Config.TreeTemplates, Config.GetNoiseParams(), Mode,
+			Config.TreeDensity, Config.BiomeConfiguration, true, Config.WaterLevel, Chunk.Value, nullptr, &Water);
+	}
+	const auto Read = [&](const FVector& At)
+	{
+		const FVector Voxel = (At - Config.WorldOrigin) / Config.VoxelSize;
+		const FVoxelData* Found = Generated.Find(FIntVector(FMath::FloorToInt32(Voxel.X), FMath::FloorToInt32(Voxel.Y), FMath::FloorToInt32(Voxel.Z)));
+		return Found ? *Found : FVoxelData::Air();
+	};
+
+	int32 Trees = 0, OffTheHeight = 0, TrunkVoxels = 0, OtherRoot = 0;
+	for (int32 CY = -1; CY <= 1; ++CY)
+	{
+		for (int32 CX = -1; CX <= 1; ++CX)
+		{
+			TArray<FIntVector> Positions;
+			TArray<int32> Templates;
+			TArray<uint32> Seeds;
+			FVoxelTreeInjector::ComputeTreePositionsForChunk(FIntVector(CX, CY, 0), Config.ChunkSize, Config.VoxelSize, Config.WorldOrigin, Config.WorldSeed, Config.GetNoiseParams(), Mode,
+				Config.TreeDensity, Config.TreeTemplates, Config.BiomeConfiguration, true, Config.WaterLevel, Positions, Templates, Seeds, nullptr, &Water);
+			for (int32 Index = 0; Index < Positions.Num(); ++Index)
+			{
+				++Trees;
+				const FVector Base = FVoxelTreeQuery::GlobalVoxelToWorldCentre(&Config, Positions[Index]);
+				OffTheHeight += FMath::Abs(W.Manager->GetGeneratedHeightPoint(Base).Z - (Base.Z + 0.5 * Config.VoxelSize)) > 0.5 * Config.VoxelSize ? 1 : 0;
+				TArray<FVoxelTreeVoxel> Voxels;
+				FVoxelTreeInjector::CollectTreeVoxels(Positions[Index], Config.TreeTemplates[Templates[Index]], Seeds[Index], Voxels);
+				for (const FVoxelTreeVoxel& Voxel : Voxels)
+				{
+					const FVector At = FVoxelTreeQuery::GlobalVoxelToWorldCentre(&Config, Voxel.GlobalVoxel);
+					if (!Voxel.bTrunk || Read(At).MaterialID != Voxel.MaterialID)
+					{
+						continue; // a leaf, or a trunk block another tree's leaves replaced
+					}
+					++TrunkVoxels;
+					FVoxelTreeInstance Found;
+					OtherRoot += FVoxelTreeQuery::FindAt(Config, Mode, Water, At, Read, Found) && Found.BaseVoxel == Positions[Index] ? 0 : 1;
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d trees (%d off the height's block top), %d trunk voxels asked, %d answered with another root"), Trees, OffTheHeight, TrunkVoxels, OtherRoot));
+	TestTrue(TEXT("not vacuous: at least 15 trees, 8 off the height's block top, and 5 trunk voxels a tree"), Trees >= 15 && OffTheHeight >= 8 && TrunkVoxels >= 5 * Trees);
+	TestEqual(TEXT("the query's root for every trunk voxel is the injector's"), OtherRoot, 0);
+	W.Stop();
 	return true;
 }
 

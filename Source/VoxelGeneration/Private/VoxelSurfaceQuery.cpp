@@ -17,6 +17,7 @@
 #include "VoxelBiomeBlendDither.h"
 #include "VoxelTerrainShape.h"
 #include "VoxelRelief3D.h"
+#include "VoxelBlockSurface.h"
 #include "VoxelValleyNetwork.h"
 #include "VoxelGeneration.h"
 #include "Misc/ScopeLock.h"
@@ -174,6 +175,130 @@ namespace
 			return FInfinitePlaneWorldMode::SignedDistanceToDensity(Field / FVoxelRelief3D::GradientDivisor(Gradient), VoxelSize);
 		}
 		return FInfinitePlaneWorldMode::SignedDistanceToDensity(Field, VoxelSize);
+	}
+
+	/** The relief's field on a column at an offset from its height; Origin is the column at the height (the noise's origin) */
+	FORCEINLINE float ReliefColumnField(const FVoxelRelief3DParams& Relief, float Height, float Amplitude, const FVector& Origin, float Offset)
+	{
+		return FVoxelRelief3D::Field(Relief, Height, Height + Offset, Amplitude, FVoxelRelief3D::Noise(Relief, Origin, FVector3f(0.0f, 0.0f, Offset)));
+	}
+
+	/** Where WalkReliefColumn stopped: the cell of the voxel grid the topmost crossing lies in, as offsets from the height */
+	struct FReliefWalk
+	{
+		/** The grid Z in the air over the crossing and the field there */
+		float AirOffset = 0.0f;
+		float AirField = 0.0f;
+		/** The first solid grid Z under it and the field there */
+		float SolidOffset = 0.0f;
+		float SolidField = 0.0f;
+		/** The solid grid Z's index above the grid's origin: the voxel layer */
+		int64 SolidIndex = 0;
+		/** The walk's first grid Z is solid already: both ends of the bracket are that Z */
+		bool bTopSolid = false;
+
+		/**
+		 * The zero within the bracket, by linear interpolation of its two fields (the air one under 0). The ratio is clamped
+		 * to the bracket: a solid end solid by the density's rounding, or the lowest grid Z forced solid, can carry a field
+		 * under 0, and the line through two fields under 0 crosses outside the bracket.
+		 * @return The crossing's offset from the height
+		 */
+		float CrossingOffset() const
+		{
+			const float Span = SolidField - AirField;
+			return Span > 0.0f ? AirOffset + (SolidOffset - AirOffset) * FMath::Clamp(-AirField / Span, 0.0f, 1.0f) : SolidOffset;
+		}
+	};
+
+	/**
+	 * Walks the voxel grid's own Zs (GridOriginZ + k x VoxelSize, where the chunks sample) down a column with the relief,
+	 * from the reach over the height to the reach under it, to the first one in the ground, so the walk sees the ground the
+	 * chunk shows: a solid slab thinner than a voxel that falls between two grid Zs is air to the chunk and to the walk
+	 * (R11). The noise is read at the column plus an offset in Z, as a chunk reads it at its origin plus an offset. The
+	 * field is at most 0 over the reach and at least 0 under it (|noise| <= 1), so a crossing exists; the first grid Z in
+	 * the ground after one in the air brackets the topmost crossing, a roof over a hollow included.
+	 * @param Relief The parameters
+	 * @param Height The column's generated height
+	 * @param Amplitude The column's amplitude, over 0
+	 * @param HeightGradient The height's gradient there
+	 * @param Origin The column's X and Y at the height
+	 * @param VoxelSize The voxel size
+	 * @param GridOriginZ The Z of the voxel grid's origin
+	 * @param bBandOnly Take a grid Z over the column's band (FVoxelRelief3D::InBand) as air whatever its field: the first one
+	 *        can lie a hair over the band, where the chunk takes the height's own density
+	 * @return The bracket
+	 */
+	FReliefWalk WalkReliefColumn(const FVoxelRelief3DParams& Relief, float Height, float Amplitude, const FVector2f& HeightGradient,
+		const FVector& Origin, float VoxelSize, double GridOriginZ, bool bBandOnly)
+	{
+		const float Reach = FVoxelRelief3D::Reach(Relief, Amplitude);
+		// Whether the voxel at a grid Z is solid, as the chunk decides it: the density ReliefBandDensity gives, against the
+		// surface threshold. Its sign is the field's but in a hair under 0 (SignedDistanceToDensity truncates 127.5 to the
+		// threshold), so only there is the density worked out; a field at or over 0 is solid, one under -0.01 of a voxel
+		// times the largest gradient divisor is air whatever the divisor.
+		const float SureAirField = -0.01f * VoxelSize * FMath::Sqrt(1.0f + VOXELGEN_MAX_DENSITY_SLOPE * VOXELGEN_MAX_DENSITY_SLOPE);
+		auto SolidAt = [&](float GridZ, float& OutField)
+		{
+			const float Offset = GridZ - Height;
+			OutField = ReliefColumnField(Relief, Height, Amplitude, Origin, Offset);
+			if (bBandOnly && Offset > 0.0f && !FVoxelRelief3D::InBand(Relief, Height, GridZ, Amplitude))
+			{
+				return false;
+			}
+			if (OutField >= 0.0f)
+			{
+				return true;
+			}
+			if (OutField < SureAirField)
+			{
+				return false;
+			}
+			return ReliefBandDensity(Relief, Height, GridZ, Amplitude, Origin, FVector3f(0.0f, 0.0f, Offset), VoxelSize,
+				[&HeightGradient]() { return HeightGradient; }) >= VOXEL_SURFACE_THRESHOLD;
+		};
+		// The grid's indices: the lowest grid Z at or over the reach over the height, the highest at or under the reach under it
+		const int64 TopIndex = FMath::CeilToInt64((static_cast<double>(Height) + Reach / Relief.AboveHeightPull - GridOriginZ) / VoxelSize);
+		const int64 BottomIndex = FMath::FloorToInt64((static_cast<double>(Height) - Reach - GridOriginZ) / VoxelSize);
+		auto GridZAt = [GridOriginZ, VoxelSize](int64 Index) { return static_cast<float>(GridOriginZ + static_cast<double>(Index) * VoxelSize); };
+
+		FReliefWalk Walk;
+		Walk.AirOffset = GridZAt(TopIndex) - Height;
+		Walk.SolidOffset = Walk.AirOffset;
+		Walk.SolidIndex = TopIndex;
+		Walk.bTopSolid = SolidAt(GridZAt(TopIndex), Walk.AirField);
+		Walk.SolidField = Walk.AirField;
+		if (Walk.bTopSolid)
+		{
+			return Walk;
+		}
+		for (int64 Index = TopIndex - 1; ; --Index)
+		{
+			const float GridZ = GridZAt(Index);
+			float Field = 0.0f;
+			// The lowest grid Z is the ground whatever its rounding: the field there is at least 0 but for float error
+			if (SolidAt(GridZ, Field) || Index <= BottomIndex)
+			{
+				Walk.SolidOffset = GridZ - Height;
+				Walk.SolidField = Field;
+				Walk.SolidIndex = Index;
+				return Walk;
+			}
+			Walk.AirOffset = GridZ - Height;
+			Walk.AirField = Field;
+		}
+	}
+
+	/**
+	 * The relief's surface normal on a column at an offset from its height: the field's gradient negated, from the noise's
+	 * gradient a voxel either way and the height's; up where the gradient is shorter than VOXELGEN_RELIEF_MIN_GRADIENT.
+	 */
+	FVector3f ReliefColumnNormal(const FVoxelRelief3DParams& Relief, float Height, float Amplitude, const FVector2f& HeightGradient,
+		const FVector& Origin, float Offset, float VoxelSize)
+	{
+		const FVector3f NoiseGradient = ReliefNoiseGradient(Relief, Origin, FVector3f(0.0f, 0.0f, Offset), VoxelSize);
+		const FVector3f Gradient = FVoxelRelief3D::FieldGradient(Relief, Height, Height + Offset, Amplitude, HeightGradient, NoiseGradient);
+		const float GradientLength = Gradient.Size();
+		return GradientLength >= VOXELGEN_RELIEF_MIN_GRADIENT ? -Gradient / GradientLength : FVector3f::UpVector;
 	}
 }
 
@@ -790,97 +915,75 @@ FVoxelReliefTop FVoxelSurfaceQuery::GetReliefTop(
 		return Top;
 	}
 
-	// Walk the voxel grid's own Zs (GridOriginZ + k x VoxelSize, where the chunks sample) down from the reach over the
-	// height to the reach under it, so the walk sees the ground the chunk shows: a solid slab thinner than a voxel that
-	// falls between two grid Zs is air to the chunk and to the walk (R11). The noise is read at the column plus an offset
-	// in Z, as a chunk reads it at its origin plus an offset. The field is at most 0 over the reach and at least 0 under
-	// it (|noise| <= 1), so a crossing exists; the first grid Z in the ground after one in the air brackets the topmost
-	// crossing, a roof over a hollow included.
+	// The walk brackets the topmost crossing in one cell of the voxel grid; the true field's crossing is bisected in it
 	const FVoxelRelief3DParams& Relief = *WorldMode.GetRelief3D();
-	const float Height = Top.Height;
-	const float Amplitude = Top.Amplitude;
-	const float Reach = FVoxelRelief3D::Reach(Relief, Amplitude);
-	const FVector Origin(WorldX, WorldY, static_cast<double>(Height));
-	auto FieldAt = [&](float Offset)
+	const FVector Origin(WorldX, WorldY, static_cast<double>(Top.Height));
+	FReliefWalk Walk = WalkReliefColumn(Relief, Top.Height, Top.Amplitude, HeightGradient, Origin, VoxelSize, GridOriginZ, /*bBandOnly*/ false);
+	if (!Walk.bTopSolid)
 	{
-		return FVoxelRelief3D::Field(Relief, Height, Height + Offset, Amplitude, FVoxelRelief3D::Noise(Relief, Origin, FVector3f(0.0f, 0.0f, Offset)));
-	};
-	// Whether the voxel at a grid Z is solid, as the chunk decides it: the density ReliefBandDensity gives, against the
-	// surface threshold. Its sign is the field's but in a hair under 0 (SignedDistanceToDensity truncates 127.5 to the
-	// threshold), so only there is the density worked out; a field at or over 0 is solid, one under -0.01 of a voxel
-	// times the largest gradient divisor is air whatever the divisor.
-	const float SureAirField = -0.01f * VoxelSize * FMath::Sqrt(1.0f + VOXELGEN_MAX_DENSITY_SLOPE * VOXELGEN_MAX_DENSITY_SLOPE);
-	auto SolidAt = [&](float GridZ, float& OutField)
-	{
-		const float Offset = GridZ - Height;
-		OutField = FieldAt(Offset);
-		if (OutField >= 0.0f)
-		{
-			return true;
-		}
-		if (OutField < SureAirField)
-		{
-			return false;
-		}
-		return ReliefBandDensity(Relief, Height, GridZ, Amplitude, Origin, FVector3f(0.0f, 0.0f, Offset), VoxelSize,
-			[&HeightGradient]() { return HeightGradient; }) >= VOXEL_SURFACE_THRESHOLD;
-	};
-	// The grid's indices: the lowest grid Z at or over the reach over the height, the highest at or under the reach under it
-	const int64 TopIndex = FMath::CeilToInt64((static_cast<double>(Height) + Reach / Relief.AboveHeightPull - GridOriginZ) / VoxelSize);
-	const int64 BottomIndex = FMath::FloorToInt64((static_cast<double>(Height) - Reach - GridOriginZ) / VoxelSize);
-	auto GridZAt = [GridOriginZ, VoxelSize](int64 Index) { return static_cast<float>(GridOriginZ + static_cast<double>(Index) * VoxelSize); };
-
-	float AirOffset = GridZAt(TopIndex) - Height;
-	float AirField = 0.0f;
-	float SolidOffset = AirOffset;
-	float SolidField = 0.0f;
-	const bool bTopSolid = SolidAt(GridZAt(TopIndex), AirField);
-	SolidField = AirField;
-	if (!bTopSolid)
-	{
-		for (int64 Index = TopIndex - 1; ; --Index)
-		{
-			const float GridZ = GridZAt(Index);
-			float Field = 0.0f;
-			// The lowest grid Z is the ground whatever its rounding: the field there is at least 0 but for float error
-			if (SolidAt(GridZ, Field) || Index <= BottomIndex)
-			{
-				SolidOffset = GridZ - Height;
-				SolidField = Field;
-				break;
-			}
-			AirOffset = GridZ - Height;
-			AirField = Field;
-		}
-		// The true field's crossing inside that one cell
 		for (int32 Bisection = 0; Bisection < 6; ++Bisection)
 		{
-			const float MidOffset = 0.5f * (AirOffset + SolidOffset);
-			const float MidField = FieldAt(MidOffset);
+			const float MidOffset = 0.5f * (Walk.AirOffset + Walk.SolidOffset);
+			const float MidField = ReliefColumnField(Relief, Top.Height, Top.Amplitude, Origin, MidOffset);
 			if (MidField >= 0.0f)
 			{
-				SolidOffset = MidOffset;
-				SolidField = MidField;
+				Walk.SolidOffset = MidOffset;
+				Walk.SolidField = MidField;
 			}
 			else
 			{
-				AirOffset = MidOffset;
-				AirField = MidField;
+				Walk.AirOffset = MidOffset;
+				Walk.AirField = MidField;
 			}
 		}
 	}
-	// The zero within the last bracket, by linear interpolation of its two fields (the air one under 0). The ratio is
-	// clamped to the bracket: a solid end solid by the density's rounding, or the lowest grid Z forced solid, can carry a
-	// field under 0, and the line through two fields under 0 crosses outside the bracket
-	const float Span = SolidField - AirField;
-	const float CrossingOffset = Span > 0.0f ? AirOffset + (SolidOffset - AirOffset) * FMath::Clamp(-AirField / Span, 0.0f, 1.0f) : SolidOffset;
-	Top.Z = Height + CrossingOffset;
+	const float CrossingOffset = Walk.CrossingOffset();
+	Top.Z = Top.Height + CrossingOffset;
+	Top.Normal = ReliefColumnNormal(Relief, Top.Height, Top.Amplitude, HeightGradient, Origin, CrossingOffset, VoxelSize);
+	return Top;
+}
 
-	// The normal: the field's gradient negated, from the noise's gradient a voxel either way and the height's
-	const FVector3f NoiseGradient = ReliefNoiseGradient(Relief, Origin, FVector3f(0.0f, 0.0f, CrossingOffset), VoxelSize);
-	const FVector3f Gradient = FVoxelRelief3D::FieldGradient(Relief, Height, Top.Z, Amplitude, HeightGradient, NoiseGradient);
-	const float GradientLength = Gradient.Size();
-	Top.Normal = GradientLength >= VOXELGEN_RELIEF_MIN_GRADIENT ? -Gradient / GradientLength : FVector3f::UpVector;
+FVoxelReliefTop FVoxelSurfaceQuery::GetReliefBlockTop(
+	const IVoxelWorldMode& WorldMode,
+	double WorldX, double WorldY, float VoxelSize,
+	const FVoxelNoiseParams& NoiseParams,
+	const FVoxelConditioning* Conditioning,
+	const FVoxelWaterLevels& Water,
+	double GridOriginX, double GridOriginY, double GridOriginZ)
+{
+	if (WorldMode.GetWorldModeType() == EWorldMode::SphericalPlanet)
+	{
+		// A planet has no block column: its generated surface, as GetReliefTop gives it
+		return GetReliefTop(WorldMode, WorldX, WorldY, VoxelSize, NoiseParams, Conditioning, Water, GridOriginZ);
+	}
+
+	// The column at its corner, where its chunk samples it
+	const double CornerX = FVoxelBlockSurface::ColumnCorner(WorldX, GridOriginX, VoxelSize);
+	const double CornerY = FVoxelBlockSurface::ColumnCorner(WorldY, GridOriginY, VoxelSize);
+	FVoxelReliefTop Top;
+	FVector2f HeightGradient = FVector2f::ZeroVector;
+	Top.Amplitude = GetReliefColumnAmplitude(WorldMode, CornerX, CornerY, VoxelSize, NoiseParams, Conditioning, Water, &Top.Height, &HeightGradient);
+	// The highest layer the height alone makes solid: the answer with no relief on the column
+	int64 Layer = FVoxelBlockSurface::TopSolidLayerForHeight(Top.Height, GridOriginZ, VoxelSize);
+	if (Top.Amplitude <= 0.0f)
+	{
+		Top.Normal = FVector3f(-HeightGradient.X, -HeightGradient.Y, 1.0f).GetSafeNormal();
+	}
+	else
+	{
+		const FVoxelRelief3DParams& Relief = *WorldMode.GetRelief3D();
+		const FVector Origin(CornerX, CornerY, static_cast<double>(Top.Height));
+		const FReliefWalk Walk = WalkReliefColumn(Relief, Top.Height, Top.Amplitude, HeightGradient, Origin, VoxelSize, GridOriginZ, /*bBandOnly*/ true);
+		Top.Normal = ReliefColumnNormal(Relief, Top.Height, Top.Amplitude, HeightGradient, Origin, Walk.CrossingOffset(), VoxelSize);
+		// The chunk takes the relief's field inside the column's band alone. Over a band thinner than a voxel the height's
+		// own density decides, and by its rounding it can make solid a layer a hair over the height, which the walk calls air
+		const float HeightLayerZ = static_cast<float>(GridOriginZ + static_cast<double>(Layer) * VoxelSize);
+		if (Layer <= Walk.SolidIndex || FVoxelRelief3D::InBand(Relief, Top.Height, HeightLayerZ, Top.Amplitude))
+		{
+			Layer = Walk.SolidIndex;
+		}
+	}
+	Top.Z = static_cast<float>(FVoxelBlockSurface::LayerTop(Layer, GridOriginZ, VoxelSize));
 	return Top;
 }
 

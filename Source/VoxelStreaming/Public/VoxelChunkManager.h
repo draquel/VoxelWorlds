@@ -1135,6 +1135,17 @@ public:
 	void GetVoxelTreeBlocks(const FVoxelTreeInstance& Tree, TArray<FVoxelTreeVoxel>& OutBlocks) const;
 
 	/**
+	 * The voxel trees generation plants in one column of chunks, computed from the generator's inputs as the injection
+	 * computes them, whether or not the column is loaded and the trees still stand (voxel.World.Trees.Census). Game thread.
+	 *
+	 * @param ChunkColumn The chunks' X and Y
+	 * @param OutTrees Receives the trees (reset first); none on a world without voxel trees
+	 * @return The positions drawn there: the ones not in OutTrees were refused by a placement rule, a clear area, the water
+	 *         or the ground
+	 */
+	int32 ComputePlantedVoxelTrees(const FIntPoint& ChunkColumn, TArray<FVoxelTreeInstance>& OutTrees) const;
+
+	/**
 	 * Where the voxel trees over a world XY region are not planted for a cave entrance (D435): the clearings of the world's
 	 * stored entrance cells over the region grown as GatherTreeConditioning grows it. Every reader of the trees gathers
 	 * through here, as it does the conditioning; a chunk is generated only once the cells it needs are stored
@@ -3788,7 +3799,9 @@ private:
 	/**
 	 * The water levels the voxel trees over a world XY region are planted with, where a lake or a river reach lies
 	 * there: a complete gather over the region grown as GatherTreeConditioning grows it. Null with the sea alone (the
-	 * injector then tests the chunk's scalar, as before).
+	 * injector then tests the chunk's scalar). On a world with the 3D relief (D435) the region is grown by the relief's
+	 * water margin too and the levels are given with the sea alone as well, never null: the made top the trees root at
+	 * reads them.
 	 */
 	TSharedPtr<const FVoxelWaterLevels> GatherTreeWater(const FBox2D& Region) const;
 

@@ -4201,18 +4201,19 @@ void UVoxelChunkManager::GatherTreeConditioning(const FBox2D& Region, FVoxelCond
 
 TSharedPtr<const FVoxelWaterLevels> UVoxelChunkManager::GatherTreeWater(const FBox2D& Region) const
 {
-	if (WaterBodySources.IsEmpty() || !Configuration)
+	const FVoxelRelief3DParams* Relief = WorldMode.IsValid() ? WorldMode->GetRelief3D() : nullptr;
+	if (!Configuration || (!Relief && WaterBodySources.IsEmpty()))
 	{
 		return nullptr;
 	}
 	// The chunks a tree may be planted in around the region, as GatherTreeConditioning: each tree is tested against the
-	// level over its own column, so the levels must hold over every source chunk. Not grown by the 3D relief's water
-	// margin: the trees root at the generated height, never at the relief's top. Voxel trees are injected only on a block
-	// world, which has the relief too where its asset turns it on (D435): the trees do not read it there.
+	// level over its own column, so the levels must hold over every source chunk. On a world with the 3D relief (D435) the
+	// trees root at the made top, whose amplitude reads the sea and every body within the relief's water margin of the
+	// column: the box is grown by the margin and the levels are given with the sea alone too.
 	const FBox2D Grown = Region.ExpandBy(GetTreeSourceReach());
-	FVoxelWaterLevels Levels = GatherWaterLevels(FBox(FVector(Grown.Min.X, Grown.Min.Y, -UE_LARGE_WORLD_MAX), FVector(Grown.Max.X, Grown.Max.Y, UE_LARGE_WORLD_MAX)),
-		EVoxelConditioningGather::Complete);
-	if (Levels.IsSeaAlone())
+	const FBox Columns(FVector(Grown.Min.X, Grown.Min.Y, -UE_LARGE_WORLD_MAX), FVector(Grown.Max.X, Grown.Max.Y, UE_LARGE_WORLD_MAX));
+	FVoxelWaterLevels Levels = GatherWaterLevels(FVoxelRelief3D::GrowWaterGatherBox(Columns, Relief), EVoxelConditioningGather::Complete);
+	if (!Relief && Levels.IsSeaAlone())
 	{
 		return nullptr;
 	}
@@ -4234,6 +4235,35 @@ void UVoxelChunkManager::FindVoxelTreesNear(const FVector& WorldPos, float Radiu
 		FBox2D(FVector2D(WorldPos.X - Radius, WorldPos.Y - Radius), FVector2D(WorldPos.X + Radius, WorldPos.Y + Radius)));
 	FVoxelTreeQuery::FindNear(*Configuration, *WorldMode, TreeWater.IsValid() ? *TreeWater : GetWaterLevels(), WorldPos, Radius,
 		[this](const FVector& P) { return GetVoxelAt(P); }, OutTrees, &TreeConditioning, &TreeClearings);
+}
+
+int32 UVoxelChunkManager::ComputePlantedVoxelTrees(const FIntPoint& ChunkColumn, TArray<FVoxelTreeInstance>& OutTrees) const
+{
+	OutTrees.Reset();
+	if (!HasVoxelTrees())
+	{
+		return 0;
+	}
+	const FIntVector Chunk(ChunkColumn.X, ChunkColumn.Y, 0);
+	const FBox ChunkBox = GetChunkWorldBox(Chunk);
+	const FBox2D Region(FVector2D(ChunkBox.Min.X, ChunkBox.Min.Y), FVector2D(ChunkBox.Max.X, ChunkBox.Max.Y));
+	FVoxelConditioning TreeConditioning;
+	GatherTreeConditioning(Region, TreeConditioning);
+	FVoxelTreeClearings TreeClearings;
+	GatherTreeClearings(Region, TreeClearings);
+	const TSharedPtr<const FVoxelWaterLevels> TreeWaterOver = GatherTreeWater(Region);
+	const FVoxelWaterLevelRange TreeWater = GetWaterLevels().GetRange(ChunkBox);
+	TArray<FIntVector> Positions;
+	TArray<int32> Templates;
+	TArray<uint32> Seeds;
+	FVoxelTreeInjector::ComputeTreePositionsForChunk(Chunk, Configuration->ChunkSize, Configuration->VoxelSize, Configuration->WorldOrigin, Configuration->WorldSeed,
+		Configuration->GetNoiseParams(), *WorldMode, Configuration->TreeDensity, Configuration->TreeTemplates, Configuration->BiomeConfiguration,
+		TreeWater.bAny, static_cast<float>(TreeWater.GetLevel()), Positions, Templates, Seeds, &TreeConditioning, TreeWaterOver.Get(), &TreeClearings);
+	for (int32 Index = 0; Index < Positions.Num(); ++Index)
+	{
+		OutTrees.Add({ Positions[Index], Templates[Index], Seeds[Index] });
+	}
+	return FVoxelTreeInjector::CountDrawnPositions(Chunk, Configuration->WorldSeed, Configuration->TreeDensity);
 }
 
 void UVoxelChunkManager::GetVoxelTreeBlocks(const FVoxelTreeInstance& Tree, TArray<FVoxelTreeVoxel>& OutBlocks) const
@@ -6223,7 +6253,7 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 	float CapturedWaterLevel = 0.0f;
 	// The conditioning over the chunk and the chunks its trees may be planted in (the request's own set covers the chunk alone).
 	FVoxelConditioning TreeConditioning;
-	// The water levels over the same chunks where a lake or a river reach lies there (null: the sea's scalar below).
+	// The water levels over the same chunks where a lake or a river reach lies there, and on a relief world always (null: the sea's scalar below).
 	TSharedPtr<const FVoxelWaterLevels> TreeWaterOver;
 	// The cave entrances' clearings over the same chunks: the cells they come from were stored before this chunk's turn.
 	FVoxelTreeClearings TreeClearings;
@@ -6567,7 +6597,7 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 	FVoxelConditioning TreeConditioning;
 	const FBox TreeBox = GetChunkWorldBox(ChunkCoord);
 	GatherTreeConditioning(FBox2D(FVector2D(TreeBox.Min.X, TreeBox.Min.Y), FVector2D(TreeBox.Max.X, TreeBox.Max.Y)), TreeConditioning);
-	// The water levels over the same chunks where a lake or a river reach lies there (null: the sea's scalar above).
+	// The water levels over the same chunks where a lake or a river reach lies there, and on a relief world always (null: the sea's scalar above).
 	const TSharedPtr<const FVoxelWaterLevels> TreeWaterOver = GatherTreeWater(FBox2D(FVector2D(TreeBox.Min.X, TreeBox.Min.Y), FVector2D(TreeBox.Max.X, TreeBox.Max.Y)));
 	// The cave entrances' clearings over the same chunks: the cells they come from were stored before this chunk's turn.
 	FVoxelTreeClearings TreeClearings;
