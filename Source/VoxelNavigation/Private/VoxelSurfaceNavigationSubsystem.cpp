@@ -1054,7 +1054,7 @@ float UVoxelSurfaceNavigationSubsystem::HeightForCell(FRegionCache& Region, cons
 	// The analytic fallback reads GetGeneratedSurfacePoint, the relief's top, so a path over unloaded ground meets the ground
 	// the voxels will have. Cold route medians, top against height: 13.095 ms to 13.195 over 30 routes, 14.00 to 13.92 on the
 	// 17 that hit the sample cap (D233); loaded cells dominate those routes. A route over unloaded ground alone costs more: on
-	// a block relief world about 1.3 us a cell on the height against 5.3 to 5.9 on the top, on VoxelDemo 2.62 against 9.78
+	// a block relief world about 1.2 us a cell on the height against 3.9 on the top, on VoxelDemo 2.62 against 9.78
 	// and a cold route's mean 0.96 against 3.74 ms.
 	float Height = 0.f;
 	bool bLoaded = false;
