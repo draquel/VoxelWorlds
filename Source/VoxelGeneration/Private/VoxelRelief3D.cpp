@@ -1,7 +1,6 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelRelief3D.h"
-#include "VoxelTerrainShape.h"
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelGenerationShared.ush"
@@ -23,9 +22,11 @@ float FVoxelRelief3DParams::ReachAbove() const
 
 bool FVoxelRelief3D::UsesRelief3D(const UVoxelWorldConfiguration& Config)
 {
+	// The relief's own world test: a plane or an island in any meshing mode, a block world included (D435). It is wider
+	// than FVoxelTerrainShape::AppliesToWorld, which the steep-face density keeps.
 	return Config.TerrainShapeConfiguration != nullptr
 		&& Config.TerrainShapeConfiguration->Settings.Relief3D.IsActive()
-		&& FVoxelTerrainShape::AppliesToWorld(Config);
+		&& (Config.WorldMode == EWorldMode::InfinitePlane || Config.WorldMode == EWorldMode::IslandBowl);
 }
 
 FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& Config, bool* bOutAmplitudeClamped)
@@ -77,9 +78,9 @@ FVoxelRelief3DParams FVoxelRelief3D::MakeParams(const UVoxelWorldConfiguration& 
 	return Params;
 }
 
-float FVoxelRelief3D::Noise(const FVoxelRelief3DParams& Relief, const FVector& Origin, const FVector3f& Offset)
+FVoxelRelief3D::FNoiseAbout::FNoiseAbout(const FVoxelRelief3DParams& Relief, const FVector& Origin)
+	: VerticalScale(Relief.VerticalScale)
 {
-	FVoxelNoiseParams Params;
 	Params.NoiseType = EVoxelNoiseType::Simplex;
 	Params.Seed = Relief.Seed;
 	Params.Frequency = Relief.Frequency;
@@ -87,9 +88,18 @@ float FVoxelRelief3D::Noise(const FVoxelRelief3DParams& Relief, const FVector& O
 	Params.Lacunarity = VOXELGEN_RELIEF_LACUNARITY;
 	Params.Persistence = VOXELGEN_RELIEF_PERSISTENCE;
 	// The vertical scale multiplies the height of the origin and of the offset, as the cave layers' does
-	const FVector ScaledOrigin(Origin.X, Origin.Y, Origin.Z * Relief.VerticalScale);
-	const FVector3f ScaledOffset(Offset.X, Offset.Y, Offset.Z * Relief.VerticalScale);
-	return FMath::Clamp(FVoxelNoise::FBM3D(ScaledOrigin, ScaledOffset, Params), -1.0f, 1.0f);
+	FVoxelNoise::MakeFBMOrigin(FVector(Origin.X, Origin.Y, Origin.Z * VerticalScale), Params, Split);
+}
+
+float FVoxelRelief3D::FNoiseAbout::At(const FVector3f& Offset) const
+{
+	const FVector3f ScaledOffset(Offset.X, Offset.Y, Offset.Z * VerticalScale);
+	return FMath::Clamp(FVoxelNoise::FBM3DAt(Split, ScaledOffset, Params), -1.0f, 1.0f);
+}
+
+float FVoxelRelief3D::Noise(const FVoxelRelief3DParams& Relief, const FVector& Origin, const FVector3f& Offset)
+{
+	return FNoiseAbout(Relief, Origin).At(Offset);
 }
 
 float FVoxelRelief3D::RegionMask(const FVoxelRelief3DParams& Relief, const FVector& Origin, const FVector3f& Offset)

@@ -56,11 +56,11 @@ struct VOXELGENERATION_API FVoxelColumnHeights
 	};
 
 	/**
-	 * The heights of the columns one voxel outside the chunk, which its border columns' divisors read; empty unless
-	 * Request.bSlopeCorrectedDensity. ChunkSize a side, the sides in EMargin's order: X = -1 and X = ChunkSize (each at Y 0
-	 * to ChunkSize - 1), then Y = -1 and Y = ChunkSize (each at X 0 to ChunkSize - 1); MarginIndex. Each is the height
-	 * the neighbouring chunk's Build stores for that column, bit for bit where no line or valley reaches it (theirs are
-	 * evaluated in each chunk's own frame).
+	 * The heights of the columns one voxel outside the chunk, which its border columns' divisors and height gradients read;
+	 * empty unless Request.bSlopeCorrectedDensity or Request.Relief3D.bEnabled. ChunkSize a side, the sides in EMargin's
+	 * order: X = -1 and X = ChunkSize (each at Y 0 to ChunkSize - 1), then Y = -1 and Y = ChunkSize (each at X 0 to
+	 * ChunkSize - 1); MarginIndex. Each is the height the neighbouring chunk's Build stores for that column, bit for bit
+	 * where no line or valley reaches it (theirs are evaluated in each chunk's own frame).
 	 */
 	TArray<float> MarginHeights;
 	/** The lines' columns: the loop reads their Surfaces (the band, the caves' minimum depth). */
@@ -81,7 +81,8 @@ struct VOXELGENERATION_API FVoxelColumnHeights
 	 *        terrain parameters, and the island's, are read
 	 * @param BiomeSnapshot The continentalness snapshot of the request's biomes (FVoxelBiomeSnapshot::FromConfig)
 	 * @param Out The columns; on a planet world mode, logged as an error and left empty. With the request's
-	 *        bSlopeCorrectedDensity also the margin's heights and each column's slope divisor
+	 *        bSlopeCorrectedDensity also the margin's heights and each column's slope divisor; with its relief the
+	 *        margin's heights and each column's gradient and amplitude
 	 */
 	static void Build(const FVoxelNoiseGenerationRequest& Request, const IVoxelWorldMode& WorldMode,
 		const FVoxelBiomeSnapshot& BiomeSnapshot, FVoxelColumnHeights& Out);

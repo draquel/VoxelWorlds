@@ -1,6 +1,7 @@
 // Copyright Daniel Raquel. All Rights Reserved.
 
 #include "VoxelTerrainShape.h"
+#include "VoxelRelief3D.h"
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWorldConfiguration.h"
 #include "VoxelGenerationShared.ush"
@@ -13,7 +14,8 @@ bool FVoxelTerrainShape::AppliesToWorld(const UVoxelWorldConfiguration& Config)
 
 bool FVoxelTerrainShape::UsesSlopeCorrectedDensity(const UVoxelWorldConfiguration& Config)
 {
-	// The 3D relief brings the steep-face density with it
+	// On the worlds these settings apply to, the 3D relief brings the steep-face density with it. A block world has the
+	// relief without it (D435), which is why AppliesToWorld stays off block worlds
 	return Config.TerrainShapeConfiguration != nullptr
 		&& (Config.TerrainShapeConfiguration->Settings.bSlopeCorrectedDensity || Config.TerrainShapeConfiguration->Settings.Relief3D.IsActive())
 		&& AppliesToWorld(Config);
@@ -21,7 +23,8 @@ bool FVoxelTerrainShape::UsesSlopeCorrectedDensity(const UVoxelWorldConfiguratio
 
 FString FVoxelTerrainShape::GetFingerprintTerm(const UVoxelWorldConfiguration& Config)
 {
-	if (!UsesSlopeCorrectedDensity(Config))
+	// The steep-face density or the relief: a block world takes the relief alone (D435)
+	if (!UsesSlopeCorrectedDensity(Config) && !FVoxelRelief3D::UsesRelief3D(Config))
 	{
 		return FString();
 	}

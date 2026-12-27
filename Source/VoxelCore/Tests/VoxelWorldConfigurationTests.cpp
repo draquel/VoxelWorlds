@@ -6,6 +6,7 @@
 #include "VoxelMaterialRegistry.h"
 #include "VoxelMaterialAtlas.h"
 #include "VoxelCaveConfiguration.h"
+#include "VoxelTerrainShapeConfiguration.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -158,6 +159,52 @@ namespace VoxelWorldConfigurationTestUtils
 	const TCHAR* IslandDepthSentence = TEXT("the island sets an underground depth (UndergroundDepth 200 m): its boundary wall stops a chunk under the lowest ground, and its caves run under the wall");
 	const TCHAR* NoDepthSentence0 = TEXT("cave layer 0 of ");
 	const TCHAR* NoDepthSentenceTail = TEXT(" has no greatest depth (MaxDepth 0) and the world has no underground depth: the layer carves down to the world's bound, where a cave can open onto the space under it");
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelConfigTerrainShapeWarningsTest,
+	"VoxelWorlds.Core.WorldConfiguration.TerrainShapeWarnings",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelConfigTerrainShapeWarningsTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelWorldConfigurationTestUtils;
+
+	const TCHAR* PlanetText = TEXT("a planet ignores the terrain shape");
+	const TCHAR* BlockText = TEXT("a block world ignores the steep-face density");
+	auto Make = [](EWorldMode Mode, EMeshingMode Meshing, bool bFlag, bool bRelief)
+	{
+		UVoxelWorldConfiguration* Config = NewObject<UVoxelWorldConfiguration>();
+		Config->WorldMode = Mode;
+		Config->MeshingMode = Meshing;
+		Config->TerrainShapeConfiguration = NewObject<UVoxelTerrainShapeConfiguration>();
+		Config->TerrainShapeConfiguration->Settings.bSlopeCorrectedDensity = bFlag;
+		Config->TerrainShapeConfiguration->Settings.Relief3D.bEnabled = bRelief;
+		return Config;
+	};
+	struct FCase { const TCHAR* Name; EWorldMode Mode; EMeshingMode Meshing; bool bFlag; bool bRelief; bool bPlanet; bool bBlock; };
+	const FCase Cases[] = {
+		{ TEXT("planet, relief"), EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, false, true, true, false },
+		{ TEXT("planet, flag"), EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, true, false, true, false },
+		{ TEXT("block planet, flag"), EWorldMode::SphericalPlanet, EMeshingMode::Cubic, true, false, true, false },
+		{ TEXT("planet, nothing on"), EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, false, false, false, false },
+		{ TEXT("block plane, flag"), EWorldMode::InfinitePlane, EMeshingMode::Cubic, true, false, false, true },
+		{ TEXT("block plane, flag and relief"), EWorldMode::InfinitePlane, EMeshingMode::Cubic, true, true, false, true },
+		{ TEXT("block island, flag"), EWorldMode::IslandBowl, EMeshingMode::Cubic, true, false, false, true },
+		{ TEXT("block plane, relief alone"), EWorldMode::InfinitePlane, EMeshingMode::Cubic, false, true, false, false },
+		{ TEXT("block plane, nothing on"), EWorldMode::InfinitePlane, EMeshingMode::Cubic, false, false, false, false },
+		{ TEXT("smooth plane, flag and relief"), EWorldMode::InfinitePlane, EMeshingMode::DualContouring, true, true, false, false },
+	};
+	for (const FCase& Case : Cases)
+	{
+		const UVoxelWorldConfiguration* Config = Make(Case.Mode, Case.Meshing, Case.bFlag, Case.bRelief);
+		const TArray<FString> Warnings = Config->GetSettingsWarnings();
+		TestEqual(FString::Printf(TEXT("%s: the planet's warning"), Case.Name), AnyWarningContains(Warnings, PlanetText), Case.bPlanet);
+		TestEqual(FString::Printf(TEXT("%s: the block world's warning"), Case.Name), AnyWarningContains(Warnings, BlockText), Case.bBlock);
+		TestEqual(FString::Printf(TEXT("%s: the load's warnings carry the same"), Case.Name),
+			AnyWarningContains(Config->GetLoadWarnings(), PlanetText) || AnyWarningContains(Config->GetLoadWarnings(), BlockText),
+			Case.bPlanet || Case.bBlock);
+	}
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelConfigCaveDepthWarningsTest,

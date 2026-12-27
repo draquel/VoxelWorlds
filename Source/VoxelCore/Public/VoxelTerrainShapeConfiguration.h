@@ -17,7 +17,7 @@ struct VOXELCORE_API FVoxelRelief3DSettings
 {
 	GENERATED_BODY()
 
-	/** The 3D relief is on. Needs the steep-face density, which it brings with it */
+	/** The 3D relief is on. On a smooth world it brings the steep-face density with it; a block world takes it alone */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief")
 	bool bEnabled = false;
 
@@ -138,7 +138,10 @@ struct VOXELCORE_API FVoxelTerrainShapeSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Steep faces")
 	bool bSlopeCorrectedDensity = false;
 
-	/** The 3D relief: rock stands over the height and is cut under it. Brings the steep-face density with it */
+	/**
+	 * The 3D relief: rock stands over the height and is cut under it. On a smooth world it brings the steep-face density
+	 * with it; a block world takes the relief alone (D435).
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3D relief")
 	FVoxelRelief3DSettings Relief3D;
 

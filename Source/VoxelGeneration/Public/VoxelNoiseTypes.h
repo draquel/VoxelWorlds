@@ -158,7 +158,7 @@ struct VOXELGENERATION_API FVoxelNoiseGenerationRequest
 	 * which reads the heights one voxel outside the chunk), the density shader does the same from the four neighbours'
 	 * heights (GpuHeightmapHeightAt, SlopeDensityDivisor), and the segment lists of the valleys and the lines are
 	 * gathered one voxel wider (FVoxelChunkValleySegments::Build, FVoxelChunkLineSegments::Build, which the GPU
-	 * generator's lists come from too).
+	 * generator's lists come from too; the 3D relief widens them too).
 	 */
 	bool bSlopeCorrectedDensity = false;
 

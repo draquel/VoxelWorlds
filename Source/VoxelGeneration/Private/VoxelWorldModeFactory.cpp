@@ -92,7 +92,8 @@ static TSharedRef<IVoxelWorldMode> MakeFactoryWorldMode(const UVoxelWorldConfigu
 	// The terrain shape (the terrain variety plan, D220): the steep-face density, on the plane and the island with
 	// smooth meshing only
 	Mode->SetSlopeCorrectedDensity(FVoxelTerrainShape::UsesSlopeCorrectedDensity(Config));
-	// The 3D relief, on the same worlds; not on when the asset has none. The one place that warns of a clamped amplitude:
+	// The 3D relief, on the plane and the island in any meshing mode, block worlds included (D435); not on when the asset
+	// has none. The one place that warns of a clamped amplitude:
 	// FillGenerationRequest resolves the same parameters for every chunk and stays silent.
 	bool bAmplitudeClamped = false;
 	Mode->SetRelief3D(FVoxelRelief3D::MakeParams(Config, &bAmplitudeClamped));
@@ -276,8 +277,9 @@ FVoxelWorldFingerprint FVoxelWorldModeFactory::MakeFingerprint(const UVoxelWorld
 	{
 		Params.Add(Ravines);
 	}
-	// Terrain shape (the terrain variety plan's D220): a world whose density ramps across a steep face has other
-	// voxels, so a save made without it, or with other settings, is refused. A world that has none has no term.
+	// Terrain shape (the terrain variety plan's D220): a world whose density ramps across a steep face, or that has the
+	// 3D relief (a block world has it without the ramp, D435), has other voxels, so a save made without it, or with other
+	// settings, is refused. A world that has neither has no term.
 	if (const FString TerrainShape = FVoxelTerrainShape::GetFingerprintTerm(Config); !TerrainShape.IsEmpty())
 	{
 		Params.Add(TerrainShape);

@@ -27,7 +27,8 @@ FString FVoxelTerrainShapeSettings::DescribeGeneration() const
 	// terrain alike. Nothing on: empty.
 	const FString ReliefLine = Relief3D.DescribeGeneration();
 	FString Line;
-	// The relief needs the steep-face density, so it counts as the flag; a world with the flag alone describes itself as before
+	// On a smooth world the relief brings the steep-face density, so it counts as the flag (a block world's line says the
+	// same: the meshing mode is its own field of the fingerprint); a world with the flag alone describes itself as before
 	if (bSlopeCorrectedDensity || !ReliefLine.IsEmpty())
 	{
 		Line += TEXT("SlopeDensity=1");

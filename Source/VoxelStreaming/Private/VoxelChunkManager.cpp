@@ -2457,7 +2457,11 @@ bool UVoxelChunkManager::QueryEditMergedBlockSurface(double WorldX, double World
 	float& OutHeight, FVector& OutNormal, float& OutSlopeDegrees, uint8& OutMaterialID, uint8& OutBiomeID) const
 {
 	const float VoxelSize = Configuration->VoxelSize;
-	const int32 Window = Configuration->ChunkSize;
+	// The relief's ground can lie that far under or over the height: the window grows by the reach, as the smooth query's
+	float ReliefBelow = 0.0f;
+	float ReliefAbove = 0.0f;
+	GetWorldMode()->GetReliefReach(ReliefBelow, ReliefAbove);
+	const int32 Window = Configuration->ChunkSize + FMath::CeilToInt(FMath::Max(ReliefBelow, ReliefAbove) / VoxelSize);
 	const FVector& Origin = Configuration->WorldOrigin;
 
 	// The voxel trees' leaves are not ground: a canopy is walked under, so the surface under it is the ground's top.
@@ -2482,7 +2486,8 @@ bool UVoxelChunkManager::QueryEditMergedBlockSurface(double WorldX, double World
 	const int64 EstLayer = static_cast<int64>(FMath::FloorToDouble((static_cast<double>(EstimateZ) - Origin.Z) / VoxelSize));
 	auto LayerCentre = [&Origin, VoxelSize](int64 Layer) { return Origin.Z + (static_cast<double>(Layer) + 0.5) * VoxelSize; };
 
-	// Scan down from the top of a +/- one-chunk window around the estimate for the topmost ground voxel with no ground above.
+	// Scan down from the top of the window (a chunk and the relief's reach, either way of the estimate) for the topmost
+	// ground voxel with no ground above.
 	bool bAboveGround = IsGround(ReadVoxel(FVector(CX, CY, LayerCentre(EstLayer + Window + 1))));
 	int64 TopLayer = TNumericLimits<int64>::Lowest();
 	FVoxelData TopVoxel;
@@ -2854,9 +2859,8 @@ FVector UVoxelChunkManager::GetChunkLocalUp(const FIntVector& ChunkCoord) const
 bool UVoxelChunkManager::HasGeneratedRelief() const
 {
 	const IVoxelWorldMode* WM = GetWorldMode();
-	// The world mode carries the relief only on a plane or an island that is not a block world (D220); the block-surface
-	// test stands in case a mode ever carries it on one
-	if (!bIsInitialized || !WM || !Configuration || !WM->GetRelief3D() || FVoxelBlockSurface::UsesBlockSurface(*Configuration))
+	// The world mode carries the relief on a plane or an island, block worlds included (D435)
+	if (!bIsInitialized || !WM || !Configuration || !WM->GetRelief3D())
 	{
 		return false;
 	}
@@ -2872,7 +2876,8 @@ bool UVoxelChunkManager::HasGeneratedRelief() const
 
 FVector UVoxelChunkManager::GetGeneratedSurfacePoint(const FVector& WorldPos) const
 {
-	// On a world with the relief the generated ground's surface is the relief's top (D223); elsewhere the height, bit for bit
+	// On a world with the relief the generated ground's surface is the relief's top (D223), on blocks the made top (D435);
+	// elsewhere the height, bit for bit
 	if (HasGeneratedRelief())
 	{
 		return FVector(WorldPos.X, WorldPos.Y, GetGeneratedReliefTop(WorldPos.X, WorldPos.Y).Z);
@@ -2913,18 +2918,34 @@ FVoxelReliefTop UVoxelChunkManager::GetGeneratedReliefTop(double WorldX, double 
 	// The conditioning over the column and the columns one voxel either way: the slope weight and the height's normal read
 	// the generated heights there, and a zone or a line that reaches a neighbour column but not this one shapes them in the
 	// chunk. The water bodies within the relief's water margin of the column, as a reader of a chunk's voxels gathers them:
-	// a narrower gather gives the column an amplitude its chunk does not have.
+	// a narrower gather gives the column an amplitude its chunk does not have. A block world's column is read at its corner,
+	// where its chunk samples it, so both are gathered there.
+	const bool bBlocks = FVoxelBlockSurface::UsesBlockSurface(*Configuration);
+	const FVector& Origin = Configuration->WorldOrigin;
+	const FVector2D Column = bBlocks
+		? FVector2D(FVoxelBlockSurface::ColumnCorner(WorldX, Origin.X, Configuration->VoxelSize),
+			FVoxelBlockSurface::ColumnCorner(WorldY, Origin.Y, Configuration->VoxelSize))
+		: FVector2D(WorldX, WorldY);
 	FVoxelConditioning Conditioning;
 	if (!ConditioningSources.IsEmpty())
 	{
 		const FVector2D Reach(Configuration->VoxelSize, Configuration->VoxelSize);
-		GatherConditioningForRegion(FBox2D(FVector2D(WorldX, WorldY) - Reach, FVector2D(WorldX, WorldY) + Reach), EVoxelConditioningGather::Complete, Conditioning);
+		GatherConditioningForRegion(FBox2D(Column - Reach, Column + Reach), EVoxelConditioningGather::Complete, Conditioning);
 	}
-	const FVector Point(WorldX, WorldY, 0.0);
+	const FVector Point(Column, 0.0);
 	const FVoxelWaterLevels Water = GatherWaterLevelsForChunkReader(FBox(Point, Point));
+	if (bBlocks)
+	{
+		// The position, not its corner: a corner found again from itself can round to the column beside it. Without the
+		// relief's normal, which costs the column four more heights: a block's top face is level, the normal is the up
+		FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefBlockTopNoNormal(*WM, WorldX, WorldY, Configuration->VoxelSize, Configuration->GetNoiseParams(),
+			!Conditioning.IsEmpty() ? &Conditioning : nullptr, Water, Origin.X, Origin.Y, Origin.Z);
+		Top.Normal = FVector3f::UpVector;
+		return Top;
+	}
 	// The voxel grid's Z origin is the configuration's, the chunks' own: the top lies in the grid cell their voxels cross in
 	return FVoxelSurfaceQuery::GetReliefTop(*WM, WorldX, WorldY, Configuration->VoxelSize, Configuration->GetNoiseParams(),
-		!Conditioning.IsEmpty() ? &Conditioning : nullptr, Water, Configuration->WorldOrigin.Z);
+		!Conditioning.IsEmpty() ? &Conditioning : nullptr, Water, Origin.Z);
 }
 
 bool UVoxelChunkManager::IsUnderGeneratedGround(const FVector& WorldPos) const
@@ -3507,6 +3528,11 @@ double UVoxelChunkManager::GetDescentPrefetchGround(const FVector& Up, const FVe
 			float ReachBelow = 0.0f, ReachAbove = 0.0f;
 			WorldMode->GetReliefReach(ReachBelow, ReachAbove);
 			SurfaceHeight += ReachAbove;
+			if (IsBlockSurface())
+			{
+				// A block solid at the reach has its top face up to a voxel over it
+				SurfaceHeight += Configuration->VoxelSize;
+			}
 		}
 	}
 	// The water over the camera's column where it lies higher (a level is a height in the same terms as SurfaceHeight:
@@ -4201,18 +4227,19 @@ void UVoxelChunkManager::GatherTreeConditioning(const FBox2D& Region, FVoxelCond
 
 TSharedPtr<const FVoxelWaterLevels> UVoxelChunkManager::GatherTreeWater(const FBox2D& Region) const
 {
-	if (WaterBodySources.IsEmpty() || !Configuration)
+	const FVoxelRelief3DParams* Relief = WorldMode.IsValid() ? WorldMode->GetRelief3D() : nullptr;
+	if (!Configuration || (!Relief && WaterBodySources.IsEmpty()))
 	{
 		return nullptr;
 	}
 	// The chunks a tree may be planted in around the region, as GatherTreeConditioning: each tree is tested against the
-	// level over its own column, so the levels must hold over every source chunk. Not grown by the 3D relief's water
-	// margin: the trees root at the generated height, never at the relief's top, because voxel trees are injected only on
-	// a block world and the relief applies only off one (D220; Streaming.Relief3D.Readers.TreesAndReliefExclusive).
+	// level over its own column, so the levels must hold over every source chunk. On a world with the 3D relief (D435) the
+	// trees root at the made top, whose amplitude reads the sea and every body within the relief's water margin of the
+	// column: the box is grown by the margin and the levels are given with the sea alone too.
 	const FBox2D Grown = Region.ExpandBy(GetTreeSourceReach());
-	FVoxelWaterLevels Levels = GatherWaterLevels(FBox(FVector(Grown.Min.X, Grown.Min.Y, -UE_LARGE_WORLD_MAX), FVector(Grown.Max.X, Grown.Max.Y, UE_LARGE_WORLD_MAX)),
-		EVoxelConditioningGather::Complete);
-	if (Levels.IsSeaAlone())
+	const FBox Columns(FVector(Grown.Min.X, Grown.Min.Y, -UE_LARGE_WORLD_MAX), FVector(Grown.Max.X, Grown.Max.Y, UE_LARGE_WORLD_MAX));
+	FVoxelWaterLevels Levels = GatherWaterLevels(FVoxelRelief3D::GrowWaterGatherBox(Columns, Relief), EVoxelConditioningGather::Complete);
+	if (!Relief && Levels.IsSeaAlone())
 	{
 		return nullptr;
 	}
@@ -4234,6 +4261,35 @@ void UVoxelChunkManager::FindVoxelTreesNear(const FVector& WorldPos, float Radiu
 		FBox2D(FVector2D(WorldPos.X - Radius, WorldPos.Y - Radius), FVector2D(WorldPos.X + Radius, WorldPos.Y + Radius)));
 	FVoxelTreeQuery::FindNear(*Configuration, *WorldMode, TreeWater.IsValid() ? *TreeWater : GetWaterLevels(), WorldPos, Radius,
 		[this](const FVector& P) { return GetVoxelAt(P); }, OutTrees, &TreeConditioning, &TreeClearings);
+}
+
+int32 UVoxelChunkManager::ComputePlantedVoxelTrees(const FIntPoint& ChunkColumn, TArray<FVoxelTreeInstance>& OutTrees) const
+{
+	OutTrees.Reset();
+	if (!HasVoxelTrees())
+	{
+		return 0;
+	}
+	const FIntVector Chunk(ChunkColumn.X, ChunkColumn.Y, 0);
+	const FBox ChunkBox = GetChunkWorldBox(Chunk);
+	const FBox2D Region(FVector2D(ChunkBox.Min.X, ChunkBox.Min.Y), FVector2D(ChunkBox.Max.X, ChunkBox.Max.Y));
+	FVoxelConditioning TreeConditioning;
+	GatherTreeConditioning(Region, TreeConditioning);
+	FVoxelTreeClearings TreeClearings;
+	GatherTreeClearings(Region, TreeClearings);
+	const TSharedPtr<const FVoxelWaterLevels> TreeWaterOver = GatherTreeWater(Region);
+	const FVoxelWaterLevelRange TreeWater = GetWaterLevels().GetRange(ChunkBox);
+	TArray<FIntVector> Positions;
+	TArray<int32> Templates;
+	TArray<uint32> Seeds;
+	FVoxelTreeInjector::ComputeTreePositionsForChunk(Chunk, Configuration->ChunkSize, Configuration->VoxelSize, Configuration->WorldOrigin, Configuration->WorldSeed,
+		Configuration->GetNoiseParams(), *WorldMode, Configuration->TreeDensity, Configuration->TreeTemplates, Configuration->BiomeConfiguration,
+		TreeWater.bAny, static_cast<float>(TreeWater.GetLevel()), Positions, Templates, Seeds, &TreeConditioning, TreeWaterOver.Get(), &TreeClearings);
+	for (int32 Index = 0; Index < Positions.Num(); ++Index)
+	{
+		OutTrees.Add({ Positions[Index], Templates[Index], Seeds[Index] });
+	}
+	return FVoxelTreeInjector::CountDrawnPositions(Chunk, Configuration->WorldSeed, Configuration->TreeDensity);
 }
 
 void UVoxelChunkManager::GetVoxelTreeBlocks(const FVoxelTreeInstance& Tree, TArray<FVoxelTreeVoxel>& OutBlocks) const
@@ -5991,11 +6047,11 @@ void UVoxelChunkManager::GatherConditioningForChunk(const FIntVector& ChunkCoord
 	FBox2D ChunkRegion(
 		FVector2D(ChunkOrigin.X, ChunkOrigin.Y),
 		FVector2D(ChunkOrigin.X + ChunkWorldSize, ChunkOrigin.Y + ChunkWorldSize));
-	if (WorldMode.IsValid() && WorldMode->UsesSlopeCorrectedDensity())
+	if (WorldMode.IsValid() && (WorldMode->UsesSlopeCorrectedDensity() || WorldMode->GetRelief3D() != nullptr))
 	{
-		// The steep-face density reads the height one voxel outside the chunk (FVoxelColumnHeights' margin columns): the
-		// zones and lines that reach only those columns are the chunk's too. Only with the flag: a world without it gathers
-		// the set it had.
+		// The steep-face density and the 3D relief read the height one voxel outside the chunk (FVoxelColumnHeights' margin
+		// columns): the zones and lines that reach only those columns are the chunk's too. Only with one of them: a world with
+		// neither gathers the set it had.
 		ChunkRegion = ChunkRegion.ExpandBy(Configuration->VoxelSize);
 	}
 
@@ -6088,8 +6144,13 @@ bool UVoxelChunkManager::QuerySurfacePoint(const FVector& WorldPos, EVoxelSurfac
 	}
 
 	// The generated rung stands on the relief's top where the world has the relief (D233); the natural rung and a world with no
-	// relief keep the height. HasGeneratedRelief is false on a planet, a block world and with voxel.Relief.ReadersOnHeight at 1.
+	// relief keep the height. HasGeneratedRelief is false on a planet and with voxel.Relief.ReadersOnHeight at 1.
 	const bool bReliefTop = Layer == EVoxelSurfaceLayer::Generated && HasGeneratedRelief();
+	if (bReliefTop && IsBlockSurface())
+	{
+		SampleReliefBlockTop(WorldPos, OutSample);
+		return true;
+	}
 
 	// The generated rung's conditioning, gathered for the place as GetGeneratedSurfacePoint gathers it.
 	FVoxelConditioning Conditioning;
@@ -6138,6 +6199,37 @@ bool UVoxelChunkManager::QuerySurfacePoint(const FVector& WorldPos, EVoxelSurfac
 		OutSample.Altitude = WM->GetAltitude(OutSample.Position);
 	}
 	return true;
+}
+
+void UVoxelChunkManager::SampleReliefBlockTop(const FVector& WorldPos, FVoxelSurfaceSample& OutSample) const
+{
+	const IVoxelWorldMode& WM = *GetWorldMode();
+	const FVector& Origin = Configuration->WorldOrigin;
+	const float VoxelSize = Configuration->VoxelSize;
+	const FVoxelReliefTop Top = GetGeneratedReliefTop(WorldPos.X, WorldPos.Y);
+	OutSample = FVoxelSurfaceSample();
+	OutSample.Position = FVector(WorldPos.X, WorldPos.Y, Top.Z);
+	OutSample.Normal = FVector::UpVector;
+	OutSample.Altitude = WM.GetAltitude(OutSample.Position);
+
+	// The conditions at the top block's own voxel, so every point of the block has them, and the surface's own layer (depth
+	// 0), as every surface sample; a ravine's wall reads its depth from the column's height, as generation does (D240)
+	const FVector Voxel(FVoxelBlockSurface::ColumnCorner(WorldPos.X, Origin.X, VoxelSize),
+		FVoxelBlockSurface::ColumnCorner(WorldPos.Y, Origin.Y, VoxelSize), static_cast<double>(Top.Z) - VoxelSize);
+	const float X = static_cast<float>(Voxel.X), Y = static_cast<float>(Voxel.Y);
+	FVoxelConditioning Conditioning;
+	if (!ConditioningSources.IsEmpty())
+	{
+		GatherConditioningForPoint(Voxel.X, Voxel.Y, Conditioning);
+	}
+	FVoxelWaterSample Over;
+	const bool bWater = GatherWaterLevelsAt(Voxel).Sample(Voxel, Over);
+	const TSharedPtr<const FVoxelValleyNetwork> Ravines = FVoxelSurfaceQuery::GetRavineNetwork(WM);
+	FVoxelSurfaceQuery::QuerySurfaceConditions(X, Y, static_cast<float>(Voxel.Z), VoxelSize,
+		FVoxelBiomeSnapshot::FromConfig(Configuration->BiomeConfiguration), Configuration->GetNoiseParams().Seed,
+		bWater, static_cast<float>(Over.SurfaceLevel), OutSample.MaterialID, OutSample.BiomeID,
+		!Conditioning.IsEmpty() ? &Conditioning : nullptr, 0.0f,
+		Ravines.IsValid() ? FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Ravines, X, Y, Top.Height, VoxelSize) : 0.0f);
 }
 
 bool UVoxelChunkManager::GetClimateAt(const FVector& WorldPos, FVoxelClimateSample& OutSample) const
@@ -6223,7 +6315,7 @@ void UVoxelChunkManager::LaunchAsyncGeneration(const FChunkLODRequest& Request, 
 	float CapturedWaterLevel = 0.0f;
 	// The conditioning over the chunk and the chunks its trees may be planted in (the request's own set covers the chunk alone).
 	FVoxelConditioning TreeConditioning;
-	// The water levels over the same chunks where a lake or a river reach lies there (null: the sea's scalar below).
+	// The water levels over the same chunks where a lake or a river reach lies there, and on a relief world always (null: the sea's scalar below).
 	TSharedPtr<const FVoxelWaterLevels> TreeWaterOver;
 	// The cave entrances' clearings over the same chunks: the cells they come from were stored before this chunk's turn.
 	FVoxelTreeClearings TreeClearings;
@@ -6567,7 +6659,7 @@ void UVoxelChunkManager::LaunchPostReadbackProcessing(const FIntVector& ChunkCoo
 	FVoxelConditioning TreeConditioning;
 	const FBox TreeBox = GetChunkWorldBox(ChunkCoord);
 	GatherTreeConditioning(FBox2D(FVector2D(TreeBox.Min.X, TreeBox.Min.Y), FVector2D(TreeBox.Max.X, TreeBox.Max.Y)), TreeConditioning);
-	// The water levels over the same chunks where a lake or a river reach lies there (null: the sea's scalar above).
+	// The water levels over the same chunks where a lake or a river reach lies there, and on a relief world always (null: the sea's scalar above).
 	const TSharedPtr<const FVoxelWaterLevels> TreeWaterOver = GatherTreeWater(FBox2D(FVector2D(TreeBox.Min.X, TreeBox.Min.Y), FVector2D(TreeBox.Max.X, TreeBox.Max.Y)));
 	// The cave entrances' clearings over the same chunks: the cells they come from were stored before this chunk's turn.
 	FVoxelTreeClearings TreeClearings;

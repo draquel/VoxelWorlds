@@ -630,12 +630,19 @@ struct VOXELSTREAMING_API FVoxelFarFieldSurface
 	// The far field stays a height field where the relief stands: its terrain patches draw the height plus the relief's
 	// bias term and carry a share of rock in their material mix where the relief is strong, so detail arrives as the chunks
 	// load rather than a change of colour. Only the patches read it (FVoxelFarField::BuildPatch); SampleAltitude and
-	// SampleMaterialMix, which the coverage test and other readers call, stay on the height.
+	// SampleMaterialMix, which the coverage test and other readers call, stay on the height. On a block world the relief is
+	// made of blocks (D435): a patch whose vertices resolve it (FVoxelRelief3D::Resolves) stands on the made top, the top
+	// face of the highest block generation makes in the column, and a coarser one on the block top of the mean surface.
+
+	/** SampleTerrainAltitude's spacing of a caller that has none: no relief is resolved at it */
+	static constexpr double UnresolvedSpacing = TNumericLimits<double>::Max();
 
 	/**
-	 * The 3D relief the terrain patches read: the world mode's relief on a heightmap world whose relief has a far-field rock
-	 * share or a bias other than 0. Null on a planet, a block world (no relief there, D220), a world with no relief, and a
-	 * relief whose share and bias are both 0: the patches then compute no column amplitude and build as with no relief.
+	 * The 3D relief the terrain patches read: the world mode's relief on a smooth heightmap world whose relief has a
+	 * far-field rock share or a bias other than 0, and on every block world with a relief (its patches read the made top,
+	 * D435). Null on a planet, a world with no relief, a smooth world's relief whose share and bias are both 0, and, outside
+	 * Shipping, a block world with the development switch voxel.Relief.ReadersOnHeight at 1: the patches then compute no
+	 * column amplitude and build as with no relief.
 	 *
 	 * @return The relief's parameters, or null
 	 */
@@ -648,17 +655,35 @@ struct VOXELSTREAMING_API FVoxelFarFieldSurface
 	 * The amplitude is FVoxelSurfaceQuery::GetReliefColumnAmplitude's, its slope weight read a voxel either way of the
 	 * column as generation reads it, so a vertex has the amplitude its column has in a chunk. It is computed where the
 	 * bias is not 0 or OutReliefAmplitude is asked for; with a bias of 0 the altitude is the height, bit for bit.
+	 * On a block world the altitude is the made top (FVoxelSurfaceQuery::GetReliefBlockTopNoNormal) where the samples resolve the
+	 * relief (FVoxelRelief3D::Resolves of SampleSpacing), else the block top of that mean surface at the column's corner.
 	 *
 	 * @param Sample The sample
 	 * @param Conditioning The patch's conditioning (may be empty); it must reach a voxel past the sample (the slope weight)
 	 * @param WaterOver The water levels gathered over the patch, or null for the sea's (Water); for the amplitude it must
 	 *        hold every body within the relief's WaterMargin of the sample (FVoxelRelief3D::GrowWaterGatherBox)
 	 * @param OutContinentalness Optional: SampleAltitude's continentalness
-	 * @param OutReliefAmplitude Optional: the column's relief amplitude in uu; 0 where GetFarFieldRelief is null
+	 * @param OutReliefAmplitude Optional: the column's relief amplitude in uu; 0 where GetFarFieldRelief is null, and on a
+	 *        block world where neither the altitude nor the rock share needs it
+	 * @param SampleSpacing The distance between the patch's vertices, in uu (read on a block world alone)
+	 * @param OutHeight Optional, written on every path: the column's generated height; where no relief is read the altitude
+	 *        itself (the height's block top on a block world)
 	 * @return Altitude (uu)
 	 */
 	float SampleTerrainAltitude(const FVoxelFarFieldSample& Sample, const FVoxelConditioning& Conditioning,
-		const FVoxelWaterLevels* WaterOver = nullptr, float* OutContinentalness = nullptr, float* OutReliefAmplitude = nullptr) const;
+		const FVoxelWaterLevels* WaterOver = nullptr, float* OutContinentalness = nullptr, float* OutReliefAmplitude = nullptr,
+		double SampleSpacing = UnresolvedSpacing, float* OutHeight = nullptr) const
+	{
+		return SampleTerrainAltitudeWith(GetFarFieldRelief(), Sample, Conditioning, WaterOver, OutContinentalness, OutReliefAmplitude, SampleSpacing, OutHeight);
+	}
+
+	/**
+	 * SampleTerrainAltitude with the relief already asked for: a patch asks once (GetFarFieldRelief) and reads all its
+	 * samples with that answer, so the development switch changing under a build changes none of them.
+	 * @param Relief GetFarFieldRelief's answer
+	 */
+	float SampleTerrainAltitudeWith(const struct FVoxelRelief3DParams* Relief, const FVoxelFarFieldSample& Sample, const FVoxelConditioning& Conditioning,
+		const FVoxelWaterLevels* WaterOver, float* OutContinentalness, float* OutReliefAmplitude, double SampleSpacing, float* OutHeight) const;
 
 	/**
 	 * A terrain patch's material mix at a sample: SampleMaterialMix, and where GetFarFieldRelief is set and the column's
@@ -674,25 +699,39 @@ struct VOXELSTREAMING_API FVoxelFarFieldSurface
 	 * @param ReliefAmplitude The column's relief amplitude (SampleTerrainAltitude's OutReliefAmplitude)
 	 * @param Conditioning The patch's conditioning, or null
 	 * @param WaterOver The water levels gathered over the patch, or null for the sea's (Water)
+	 * @param ColumnHeight The column's generated height (SampleTerrainAltitude's OutHeight), or null for the altitude: a
+	 *        ravine's layer shift alone is worked out from it, as generation does (D240). On a block world with the relief the
+	 *        altitude is not the height
 	 * @return The mix
 	 */
 	FVoxelSurfaceMaterialMix SampleTerrainMaterialMix(const FVoxelFarFieldSample& Sample, float Altitude, float Continentalness,
-		float ReliefAmplitude, const FVoxelConditioning* Conditioning = nullptr, const FVoxelWaterLevels* WaterOver = nullptr) const;
+		float ReliefAmplitude, const FVoxelConditioning* Conditioning = nullptr, const FVoxelWaterLevels* WaterOver = nullptr,
+		const float* ColumnHeight = nullptr) const
+	{
+		return SampleTerrainMaterialMixWith(GetFarFieldRelief(), Sample, Altitude, Continentalness, ReliefAmplitude, Conditioning, WaterOver, ColumnHeight);
+	}
+
+	/**
+	 * SampleTerrainMaterialMix with the relief already asked for (SampleTerrainAltitudeWith).
+	 * @param Relief GetFarFieldRelief's answer
+	 */
+	FVoxelSurfaceMaterialMix SampleTerrainMaterialMixWith(const struct FVoxelRelief3DParams* Relief, const FVoxelFarFieldSample& Sample, float Altitude,
+		float Continentalness, float ReliefAmplitude, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels* WaterOver, const float* ColumnHeight) const;
 
 private:
 	// The two kinds' halves of the triple above.
 	float SampleHeight(double WorldX, double WorldY, const FVoxelConditioning& Conditioning) const;
 	// MaterialDepthVoxels: the depth the material reads (0: the surface's material), as
-	// FVoxelSurfaceQuery::QuerySurfaceConditions' takes it
+	// FVoxelSurfaceQuery::QuerySurfaceConditions' takes it. ShiftHeight: the column's height, for a ravine's layer shift
 	void SampleConditionsXY(double WorldX, double WorldY, float Height, uint8& OutMaterial, uint8& OutBiome, const FVoxelConditioning* Conditioning,
-		const FVoxelWaterLevels& Over, float MaterialDepthVoxels = 0.0f) const;
+		const FVoxelWaterLevels& Over, float ShiftHeight, float MaterialDepthVoxels = 0.0f) const;
 	FVoxelSurfaceMaterialMix SampleMaterialMixXY(double WorldX, double WorldY, float Height, const FVoxelConditioning* Conditioning,
-		const FVoxelWaterLevels& Over) const;
+		const FVoxelWaterLevels& Over, float ShiftHeight) const;
 	/**
 	 * The depth, in voxels, a ravine's wall adds at a heightmap column to the depth its layers are read at (D240).
 	 * @param WorldX World X of the column
 	 * @param WorldY World Y of the column
-	 * @param Height The column's height (the far field's altitude there)
+	 * @param Height The column's height (the far field's altitude there, but on a block world's relief, whose tops leave it)
 	 * @return FVoxelSurfaceQuery::GetRavineLayerShiftVoxels with Ravines; 0 where Ravines is null
 	 */
 	float RavineLayerShiftVoxels(double WorldX, double WorldY, float Height) const;
@@ -789,7 +828,8 @@ struct VOXELSTREAMING_API FVoxelFarFieldPatchMesh
 
 	/**
 	 * The voxel chunks the patch's surface passes through (edge patches): those of its vertices, its quad centres and the
-	 * points a vertex spacing from each vertex along each axis. The hole's test: the patch hides only when all are drawn
+	 * points a vertex spacing from each vertex along each axis; on a block world's made top (D435) every layer the relief
+	 * can put the ground in at a vertex and beside it. The hole's test: the patch hides only when all are drawn
 	 */
 	TArray<FIntVector> SurfaceChunks;
 
@@ -800,8 +840,8 @@ struct VOXELSTREAMING_API FVoxelFarFieldPatchMesh
 	int32 LineCount = 0;
 
 	/**
-	 * Columns whose 3D relief amplitude the build computed (FVoxelSurfaceQuery::GetReliefColumnAmplitude calls): 0 on a
-	 * world whose far field reads no relief (FVoxelFarFieldSurface::GetFarFieldRelief null)
+	 * Columns whose 3D relief amplitude the build computed (FVoxelSurfaceQuery::GetReliefColumnAmplitude calls, a made
+	 * top's included): 0 on a world whose far field reads no relief (FVoxelFarFieldSurface::GetFarFieldRelief null)
 	 */
 	int32 ReliefColumnSamples = 0;
 

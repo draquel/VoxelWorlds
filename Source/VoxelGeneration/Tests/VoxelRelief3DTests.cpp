@@ -30,12 +30,15 @@
 // ---------------------------------------------------------------------------
 // The 3D relief's settings, parameters and fingerprint (the terrain variety plan).
 //
-// - Generation.Relief3D.Fingerprint: a world with the relief on, on a smooth plane or island, has a term of its own,
-//   different from the steep-face flag's; the relief off, or with no amplitude, is the plain world; a planet and a block
-//   world have no term; the flag's term is unchanged; two worlds differing in FarFieldRockShare alone (the far field's
-//   look, no voxel) have the same generation hash and fingerprint.
-// - Generation.Relief3D.Params: the relief reaches the request and the world mode, with the flag, on the same worlds;
-//   the parameters resolved from the settings; an amplitude past the reach limit is clamped, with a warning.
+// - Generation.Relief3D.Fingerprint: a world with the relief on, on a plane or island, has a term of its own, different
+//   from the steep-face flag's (a block world's is its smooth twin's); the relief off, or with no amplitude, is the plain
+//   world; a planet has no term, nor has a block world with the flag alone; the flag's term is unchanged; two worlds
+//   differing in FarFieldRockShare alone (the far field's look, no voxel) have the same generation hash and fingerprint.
+// - Generation.Relief3D.Params: the relief reaches the request and the world mode on a plane or island, a block world's
+//   too, with the steep-face flag on the smooth ones alone; the parameters resolved from the settings; an amplitude past
+//   the reach limit is clamped, with a warning.
+// - Generation.Relief3D.BlockGenerates: the block relief plane's CPU chunk (no steep-face density) differs from the chunk
+//   with the relief off in at least 1,000 voxels, all inside the band.
 // - Generation.Relief3D.Keep.*: the keep weight (what stands on the height takes the relief's amplitude to 0): its four
 //   terms, and per kind (a zone, a line, a valley, a water body) the chunk's table against the point form.
 // - Generation.Relief3D.ColumnAmplitudesProduct: a column's amplitude is the product of every weight and the keep.
@@ -312,6 +315,54 @@ namespace VoxelRelief3DTest
 	}
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DBlockGeneratesTest,
+	"VoxelWorlds.Generation.Relief3D.BlockGenerates",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelRelief3DBlockGeneratesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelRelief3DTest;
+
+	// The block relief plane (the relief with no steep-face density) against the same chunk with the relief off
+	const FVoxelNoiseGenerationRequest Request = VoxelGenerationTestRequests::MakeReliefBlockPlane();
+	FVoxelNoiseGenerationRequest Without = Request;
+	Without.Relief3D = FVoxelRelief3DParams();
+
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	TArray<FVoxelData> With, Plain;
+	Generator.GenerateChunkCPU(Request, With);
+	Generator.GenerateChunkCPU(Without, Plain);
+	Generator.Shutdown();
+
+	const int32 N = Request.ChunkSize;
+	if (!TestEqual(TEXT("both chunks generate"), With.Num(), N * N * N) || !TestEqual(TEXT("both chunks generate (off)"), Plain.Num(), N * N * N))
+	{
+		return false;
+	}
+	FVoxelColumnHeights Columns;
+	BuildPlaneColumns(Request, Columns);
+	if (!TestEqual(TEXT("an amplitude a column"), Columns.ReliefAmplitudes.Num(), N * N))
+	{
+		return false;
+	}
+	int32 Differ = 0;
+	int32 OutsideBand = 0;
+	for (int32 Index = 0; Index < With.Num(); ++Index)
+	{
+		if (SameVoxel(With[Index], Plain[Index]))
+		{
+			continue;
+		}
+		++Differ;
+		OutsideBand += VoxelInBand(Request, Columns, Index % (N * N), Index / (N * N)) ? 0 : 1;
+	}
+	AddInfo(FString::Printf(TEXT("the relief changes %d of %d voxels of the block plane's chunk, %d outside the band"), Differ, With.Num(), OutsideBand));
+	TestTrue(TEXT("the relief changes at least 1,000 voxels"), Differ >= 1000);
+	TestEqual(TEXT("no voxel outside the band differs"), OutsideBand, 0);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelRelief3DFingerprintTest,
 	"VoxelWorlds.Generation.Relief3D.Fingerprint",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -335,6 +386,8 @@ bool FVoxelRelief3DFingerprintTest::RunTest(const FString& Parameters)
 		[](FVoxelTerrainShapeSettings& S) { S.Relief3D.bEnabled = true; S.Relief3D.FarFieldRockShare = 1.0f; });
 	const UVoxelWorldConfiguration* ReliefPlanet = MakeConfig(EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, ReliefOn);
 	const UVoxelWorldConfiguration* ReliefCubic = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::Cubic, ReliefOn);
+	const UVoxelWorldConfiguration* PlainCubic = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::Cubic, Nothing);
+	const UVoxelWorldConfiguration* FlagOnlyCubic = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::Cubic, FlagOnly);
 
 	const FVoxelWorldFingerprint FPlain = FVoxelWorldModeFactory::MakeFingerprint(*Plain);
 	const FVoxelWorldFingerprint FFlagOnly = FVoxelWorldModeFactory::MakeFingerprint(*FlagOnlyConfig);
@@ -360,7 +413,14 @@ bool FVoxelRelief3DFingerprintTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the default share's world is the same world"), FVoxelWorldModeFactory::MakeFingerprint(*ReliefRockShare0).Matches(FRelief));
 	TestEqual(TEXT("the generation version does not move"), FRelief.GenerationVersion, FVoxelWorldModeFactory::GenerationVersion);
 	TestTrue(TEXT("a planet has no term"), FVoxelTerrainShape::GetFingerprintTerm(*ReliefPlanet).IsEmpty());
-	TestTrue(TEXT("a block world has no term"), FVoxelTerrainShape::GetFingerprintTerm(*ReliefCubic).IsEmpty());
+	// A block world takes the relief alone (D435): its term is its smooth twin's (the meshing mode is the fingerprint's own
+	// field), so a save made before the world opted in is refused; the steep-face flag alone gives it none
+	TestEqual(TEXT("a block relief world has its smooth twin's term"), FVoxelTerrainShape::GetFingerprintTerm(*ReliefCubic),
+		FVoxelTerrainShape::GetFingerprintTerm(*Relief));
+	TestFalse(TEXT("a block relief world's saves are not the block world's without it"),
+		FVoxelWorldModeFactory::MakeFingerprint(*ReliefCubic).Matches(FVoxelWorldModeFactory::MakeFingerprint(*PlainCubic)));
+	TestTrue(TEXT("a block world with the steep-face flag alone has no term"),
+		FVoxelTerrainShape::GetFingerprintTerm(*FlagOnlyCubic).IsEmpty());
 	return true;
 }
 
@@ -378,24 +438,31 @@ bool FVoxelRelief3DParamsTest::RunTest(const FString& Parameters)
 	const UVoxelWorldConfiguration* ReliefPlanet = MakeConfig(EWorldMode::SphericalPlanet, EMeshingMode::DualContouring, ReliefOn);
 	const UVoxelWorldConfiguration* ReliefCubic = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::Cubic, ReliefOn);
 
-	struct FCase { const TCHAR* Name; const UVoxelWorldConfiguration* Config; bool bExpected; };
+	const UVoxelWorldConfiguration* ReliefCubicIsland = MakeConfig(EWorldMode::IslandBowl, EMeshingMode::Cubic, ReliefOn);
+	const UVoxelWorldConfiguration* ReliefAndFlagCubic = MakeConfig(EWorldMode::InfinitePlane, EMeshingMode::Cubic,
+		[](FVoxelTerrainShapeSettings& S) { S.bSlopeCorrectedDensity = true; S.Relief3D.bEnabled = true; });
+
+	// A block world takes the relief and never the steep-face density (D263 (4), D435)
+	struct FCase { const TCHAR* Name; const UVoxelWorldConfiguration* Config; bool bRelief; bool bFlag; };
 	const FCase Cases[] = {
-		{ TEXT("Relief"), Relief, true },
-		{ TEXT("ReliefIsland"), ReliefIsland, true },
-		{ TEXT("ReliefOff"), ReliefOffConfig, false },
-		{ TEXT("Plain"), Plain, false },
-		{ TEXT("ReliefPlanet"), ReliefPlanet, false },
-		{ TEXT("ReliefCubic"), ReliefCubic, false },
+		{ TEXT("Relief"), Relief, true, true },
+		{ TEXT("ReliefIsland"), ReliefIsland, true, true },
+		{ TEXT("ReliefOff"), ReliefOffConfig, false, false },
+		{ TEXT("Plain"), Plain, false, false },
+		{ TEXT("ReliefPlanet"), ReliefPlanet, false, false },
+		{ TEXT("ReliefCubic"), ReliefCubic, true, false },
+		{ TEXT("ReliefCubicIsland"), ReliefCubicIsland, true, false },
+		{ TEXT("ReliefAndFlagCubic"), ReliefAndFlagCubic, true, false },
 	};
 	for (const FCase& Case : Cases)
 	{
 		FVoxelNoiseGenerationRequest Request;
 		FVoxelWorldModeFactory::FillGenerationRequest(*Case.Config, Request);
-		TestEqual(FString::Printf(TEXT("%s: the request's relief"), Case.Name), Request.Relief3D.bEnabled, Case.bExpected);
-		TestEqual(FString::Printf(TEXT("%s: the request's flag"), Case.Name), Request.bSlopeCorrectedDensity, Case.bExpected);
+		TestEqual(FString::Printf(TEXT("%s: the request's relief"), Case.Name), Request.Relief3D.bEnabled, Case.bRelief);
+		TestEqual(FString::Printf(TEXT("%s: the request's flag"), Case.Name), Request.bSlopeCorrectedDensity, Case.bFlag);
 		const TSharedRef<IVoxelWorldMode> Mode = FVoxelWorldModeFactory::Create(*Case.Config);
-		TestEqual(FString::Printf(TEXT("%s: the mode has a relief"), Case.Name), Mode->GetRelief3D() != nullptr, Case.bExpected);
-		TestEqual(FString::Printf(TEXT("%s: the mode's flag"), Case.Name), Mode->UsesSlopeCorrectedDensity(), Case.bExpected);
+		TestEqual(FString::Printf(TEXT("%s: the mode has a relief"), Case.Name), Mode->GetRelief3D() != nullptr, Case.bRelief);
+		TestEqual(FString::Printf(TEXT("%s: the mode's flag"), Case.Name), Mode->UsesSlopeCorrectedDensity(), Case.bFlag);
 	}
 
 	const FVoxelRelief3DParams Params = FVoxelRelief3D::MakeParams(*Relief);

@@ -2674,6 +2674,80 @@ void UVoxelScatterManager::RequeueDeferredPass(const FIntVector& ChunkCoord, con
 	PendingQueueSet.Add(ChunkCoord);
 }
 
+namespace
+{
+	/**
+	 * A heightmap column as the column scan and the block tops judge it on a world with the 3D relief (the terrain variety
+	 * plan): its generated height and how far under and over it the relief can put the ground. With no relief both reaches
+	 * are 0: nothing is sampled or scanned, and the tests are on the height alone.
+	 */
+	struct FScatterReliefColumn
+	{
+		float Height = 0.0f;
+		float ReachBelow = 0.0f;
+		float ReachAbove = 0.0f;
+
+		/** Takes the column's reaches at (X, Y), where Height was sampled; a world with no relief (null) keeps 0, 0 */
+		void SetReach(const FScatterExtractionContext& Context, const FVoxelRelief3DParams* Relief, double X, double Y)
+		{
+			if (Relief != nullptr)
+			{
+				ReachBelow = Context.GetReliefReachBelow(X, Y);
+				ReachAbove = ReachBelow / Relief->AboveHeightPull;
+			}
+		}
+
+		/** @return Whether a chunk topping out at ChunkTopZ lies under the lowest ground of the column, less CoverThreshold */
+		bool IsBuried(float ChunkTopZ, float CoverThreshold) const
+		{
+			return ChunkTopZ < Height - ReachBelow - CoverThreshold;
+		}
+
+		/**
+		 * A roof past the chunk's top face, for the column's topmost surface in the chunk, with air from it to that face: an
+		 * overhang the relief made can roof it from the chunk above, which the chunk's data cannot show. Looks up past the
+		 * face, a voxel at a time to the column's height plus its reach above (a voxel more), with the single-voxel reader
+		 * (generation's voxel there). No reach in the column, a top face over the band or a buried chunk: no scan, as a roof
+		 * would change nothing there.
+		 *
+		 * @param Z The local Z of the surface's solid voxel; in the top layer the voxel on the top face is not read again
+		 * @param BiomeID The column's biome (GetVoxelOutsideChunk)
+		 * @return Whether there is solid ground over the surface
+		 */
+		bool HasRoofPastFace(const FScatterExtractionContext& Context, int32 X, int32 Y, int32 Z, int32 ChunkSize,
+			const FVector& ChunkWorldOrigin, float VoxelSize, int32 BiomeID, float CoverThreshold) const
+		{
+			const float ChunkTopZ = ChunkWorldOrigin.Z + ChunkSize * VoxelSize;
+			const double ScanTopZ = Height + ReachAbove + VoxelSize;
+			if (ReachBelow <= 0.0f || IsBuried(ChunkTopZ, CoverThreshold) || ChunkTopZ > ScanTopZ)
+			{
+				return false;
+			}
+			for (int32 ScanZ = Z + 1 < ChunkSize ? ChunkSize : ChunkSize + 1; ChunkWorldOrigin.Z + ScanZ * VoxelSize <= ScanTopZ; ++ScanZ)
+			{
+				const FVoxelData Above = Context.GetVoxelOutsideChunk(FIntVector(X, Y, ScanZ),
+					ChunkWorldOrigin + FVector(X * VoxelSize, Y * VoxelSize, ScanZ * VoxelSize), VoxelSize, BiomeID, &Height);
+				if (Above.IsSolid())
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/**
+		 * @return Whether an underground point at world Z lies within the column's reach of the height (a voxel more): under
+		 *         an overhang or in a hollow the relief made, not in a cave (D230 (a)). Never on a world with no relief.
+		 */
+		bool IsUnderRelief(bool bUnderground, double Z, float VoxelSize) const
+		{
+			return bUnderground && ReachBelow > 0.0f
+				&& Z >= Height - ReachBelow - VoxelSize
+				&& Z <= Height + ReachAbove + VoxelSize;
+		}
+	};
+}
+
 void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 	const TArray<FVoxelData>& VoxelData,
 	const FIntVector& ChunkCoord,
@@ -2856,26 +2930,18 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 			// terrain lives in a neighboring chunk. Only heightmap-based world modes provide a height. It is
 			// the generated height, conditioning zones included (G23): against the natural height a POI's
 			// lowered pad or ring buried the surface chunk holding its ground.
-			float ColumnTerrainHeight = 0.0f;
+			FScatterReliefColumn Column;
 			bool bHaveColumnHeight = false;
 			if (Context.WorldMode != nullptr && Context.WorldMode->IsHeightmapBased())
 			{
-				ColumnTerrainHeight = Context.GetGeneratedTerrainHeight(
+				Column.Height = Context.GetGeneratedTerrainHeight(
 					ChunkWorldOrigin.X + X * VoxelSize,
 					ChunkWorldOrigin.Y + Y * VoxelSize);
 				bHaveColumnHeight = true;
-			}
-
-			// The 3D relief's reach at the column, once per column: the ground can lie this far under the height (and this
-			// over AboveHeightPull over it), so the buried-chunk test compares the chunk's top with the lowest ground the relief
-			// can make, and an underground point within the reach lies under a roof the relief made (D230 (a)). 0, 0 with
-			// no relief: nothing is sampled and both tests are what they were.
-			float ReliefReachBelow = 0.0f;
-			float ReliefReachAbove = 0.0f;
-			if (bHaveColumnHeight && Relief != nullptr)
-			{
-				ReliefReachBelow = Context.GetReliefReachBelow(ChunkWorldOrigin.X + X * VoxelSize, ChunkWorldOrigin.Y + Y * VoxelSize);
-				ReliefReachAbove = ReliefReachBelow / Relief->AboveHeightPull;
+				// The 3D relief's reach at the column, once per column: the ground can lie this far under the height (and
+				// this over AboveHeightPull over it), so the buried-chunk test compares the chunk's top with the lowest ground
+				// the relief can make, and an underground point within the reach lies under a roof the relief made (D230 (a)).
+				Column.SetReach(Context, Relief, ChunkWorldOrigin.X + X * VoxelSize, ChunkWorldOrigin.Y + Y * VoxelSize);
 			}
 
 			// The voxel over the top layer is the chunk above's bottom voxel, which this chunk's data cannot show (world
@@ -2915,7 +2981,7 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 				else if (bKnowVoxelAbove)
 				{
 					const FVoxelData AboveVoxel = Context.GetVoxelOutsideChunk(FIntVector(X, Y, ChunkSize),
-						ChunkWorldOrigin + FVector(X * VoxelSize, Y * VoxelSize, ChunkSize * VoxelSize), VoxelSize, Voxel.BiomeID, &ColumnTerrainHeight);
+						ChunkWorldOrigin + FVector(X * VoxelSize, Y * VoxelSize, ChunkSize * VoxelSize), VoxelSize, Voxel.BiomeID, &Column.Height);
 					if (AboveVoxel.IsSolid())
 					{
 						bFoundColumnTop = true; // the ground above covers the rest of the column
@@ -2958,9 +3024,9 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 				}
 
 				// Compute normal from density gradient (central differences)
-				const float GradX = AxisDifference(X, Y, Z, 1, 0, 0, X, ColumnTerrainHeight, Voxel.BiomeID);
-				const float GradY = AxisDifference(X, Y, Z, 0, 1, 0, Y, ColumnTerrainHeight, Voxel.BiomeID);
-				const float GradZ = AxisDifference(X, Y, Z, 0, 0, 1, Z, ColumnTerrainHeight, Voxel.BiomeID);
+				const float GradX = AxisDifference(X, Y, Z, 1, 0, 0, X, Column.Height, Voxel.BiomeID);
+				const float GradY = AxisDifference(X, Y, Z, 0, 1, 0, Y, Column.Height, Voxel.BiomeID);
+				const float GradZ = AxisDifference(X, Y, Z, 0, 0, 1, Z, Column.Height, Voxel.BiomeID);
 
 				// Normal points from solid toward air (negative gradient direction)
 				FVector Normal(-GradX, -GradY, -GradZ);
@@ -2994,31 +3060,13 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 				Point.AmbientOcclusion = Voxel.GetAO() & 0x03;
 				Point.ComputeSlopeAngle();
 
-				// The column's topmost crossing in this chunk, with air from it to the top face: on a world with the 3D relief
-				// an overhang the relief made can roof it from the chunk above, which this chunk's data cannot show. Look up past
-				// the top face, a voxel at a time to the column's height plus its reach above (a voxel more), with the
-				// single-voxel reader (generation's voxel there). Solid ground there is a roof over the point, read as a roof
-				// inside the chunk is: the column's top is above it (bFoundColumnTop). No relief, no reach in the column, a top
-				// face over the band, or a point underground already (its flag, or a buried chunk): no scan, as a roof would
-				// change nothing there.
-				if (!bFoundColumnTop && ReliefReachBelow > 0.0f && bKnowVoxelAbove && !bAirAboveIsUnderground && !Voxel.HasUndergroundFlag()
-					&& !(ChunkTopWorldZ < ColumnTerrainHeight - ReliefReachBelow - CoverThreshold))
+				// The column's topmost crossing in this chunk under a roof the relief made in the chunk above is read as one
+				// under a roof inside the chunk: the column's top is above it (bFoundColumnTop). A point underground already
+				// (its flag) is not looked up for.
+				if (!bFoundColumnTop && !bAirAboveIsUnderground && !Voxel.HasUndergroundFlag()
+					&& Column.HasRoofPastFace(Context, X, Y, Z, ChunkSize, ChunkWorldOrigin, VoxelSize, Voxel.BiomeID, CoverThreshold))
 				{
-					const double ScanTopZ = ColumnTerrainHeight + ReliefReachAbove + VoxelSize;
-					if (ChunkTopWorldZ <= ScanTopZ)
-					{
-						// A crossing in the top layer has already read the voxel on the top face
-						for (int32 ScanZ = Z + 1 < ChunkSize ? ChunkSize : ChunkSize + 1; ChunkWorldOrigin.Z + ScanZ * VoxelSize <= ScanTopZ; ++ScanZ)
-						{
-							const FVoxelData Above = Context.GetVoxelOutsideChunk(FIntVector(X, Y, ScanZ),
-								ChunkWorldOrigin + FVector(X * VoxelSize, Y * VoxelSize, ScanZ * VoxelSize), VoxelSize, Voxel.BiomeID, &ColumnTerrainHeight);
-							if (Above.IsSolid())
-							{
-								bFoundColumnTop = true;
-								break;
-							}
-						}
-					}
+					bFoundColumnTop = true;
 				}
 
 				if (bDrawnMaterial)
@@ -3035,13 +3083,10 @@ void UVoxelScatterManager::ExtractSurfacePointsByColumn(
 				// edit-independent (see ChunkTopWorldZ), so carving into a surface chunk reclassifies
 				// exposed floors to surface instead of pinning them underground. With the 3D relief the chunk is buried
 				// only under the lowest ground the relief can make in the column (the height less its reach).
-				const bool bCoveredByTerrain = bHaveColumnHeight && (ChunkTopWorldZ < ColumnTerrainHeight - ReliefReachBelow - CoverThreshold);
+				const bool bCoveredByTerrain = bHaveColumnHeight && Column.IsBuried(ChunkTopWorldZ, CoverThreshold);
 				Point.bIsUnderground = bAirAboveIsUnderground || Voxel.HasUndergroundFlag() || bFoundColumnTop || bCoveredByTerrain;
-				// Underground within the column's relief reach of the height (a voxel more): under an overhang or in a hollow
-				// the relief made, not a cave, so nothing grows there (D230 (a)). Never on a world with no relief.
-				Point.bIsUnderRelief = Point.bIsUnderground && ReliefReachBelow > 0.0f
-					&& WorldPos.Z >= ColumnTerrainHeight - ReliefReachBelow - VoxelSize
-					&& WorldPos.Z <= ColumnTerrainHeight + ReliefReachAbove + VoxelSize;
+				// Under an overhang or in a hollow the relief made, nothing grows (D230 (a))
+				Point.bIsUnderRelief = Column.IsUnderRelief(Point.bIsUnderground, WorldPos.Z, VoxelSize);
 
 				// Submerged: open water above it (water flag on the air voxel above) OR the point is below
 				// the world water level. The water-level test catches submerged seabeds even where the
@@ -3608,6 +3653,11 @@ void UVoxelScatterManager::ExtractSurfacePointsByBlockTop(
 	const float CoverThreshold = VoxelSize * 1.5f;
 	const float ChunkTopWorldZ = ChunkWorldOrigin.Z + ChunkSize * VoxelSize;
 
+	// The world's 3D relief (null: none). With it a column is judged at its block's corner, where its voxels are sampled;
+	// without it, at the block's centre.
+	const FVoxelRelief3DParams* Relief = Context.WorldMode != nullptr ? Context.WorldMode->GetRelief3D() : nullptr;
+	const float SampleOffset = Relief != nullptr ? 0.0f : 0.5f;
+
 	for (int32 X = 0; X < ChunkSize; ++X)
 	{
 		for (int32 Y = 0; Y < ChunkSize; ++Y)
@@ -3619,14 +3669,16 @@ void UVoxelScatterManager::ExtractSurfacePointsByBlockTop(
 
 			// Generated terrain height at this column (conditioning zones included, G23) for the cross-chunk
 			// coverage check (below).
-			float ColumnTerrainHeight = 0.0f;
+			FScatterReliefColumn Column;
 			bool bHaveColumnHeight = false;
 			if (Context.WorldMode != nullptr && Context.WorldMode->IsHeightmapBased())
 			{
-				ColumnTerrainHeight = Context.GetGeneratedTerrainHeight(
-					ChunkWorldOrigin.X + (X + 0.5f) * VoxelSize,
-					ChunkWorldOrigin.Y + (Y + 0.5f) * VoxelSize);
+				const double SampleX = ChunkWorldOrigin.X + (X + SampleOffset) * VoxelSize;
+				const double SampleY = ChunkWorldOrigin.Y + (Y + SampleOffset) * VoxelSize;
+				Column.Height = Context.GetGeneratedTerrainHeight(SampleX, SampleY);
 				bHaveColumnHeight = true;
+				// The ground can lie the relief's reach under the height (as the column scan takes it)
+				Column.SetReach(Context, Relief, SampleX, SampleY);
 			}
 
 			for (int32 Z = ChunkSize - 1; Z >= 0; --Z)
@@ -3658,7 +3710,9 @@ void UVoxelScatterManager::ExtractSurfacePointsByBlockTop(
 					// The block over the top layer is the chunk above's, sampled at this column's corner (G26, G28, see
 					// ExtractSurfacePointsByColumn): solid where the ground continues above, caves included, decided at
 					// any depth.
-					const float SampleHeight = Context.GetGeneratedTerrainHeight(ChunkWorldOrigin.X + X * VoxelSize, ChunkWorldOrigin.Y + Y * VoxelSize);
+					// The height at the corner: the column's on a relief world
+					const float SampleHeight = Relief != nullptr ? Column.Height
+						: Context.GetGeneratedTerrainHeight(ChunkWorldOrigin.X + X * VoxelSize, ChunkWorldOrigin.Y + Y * VoxelSize);
 					if (Context.GetVoxelOutsideChunk(FIntVector(X, Y, ChunkSize), ChunkWorldOrigin + FVector(X * VoxelSize, Y * VoxelSize, ChunkSize * VoxelSize),
 							VoxelSize, Voxel.BiomeID, &SampleHeight).IsSolid())
 					{
@@ -3689,6 +3743,13 @@ void UVoxelScatterManager::ExtractSurfacePointsByBlockTop(
 					break; // Skip rest of this column
 				}
 
+				// The column's topmost top face in this chunk under a roof the relief made in the chunk above
+				if (!bFoundColumnTop && !bAirAboveIsUnderground && !Voxel.HasUndergroundFlag()
+					&& Column.HasRoofPastFace(Context, X, Y, Z, ChunkSize, ChunkWorldOrigin, VoxelSize, Voxel.BiomeID, CoverThreshold))
+				{
+					bFoundColumnTop = true;
+				}
+
 				// Cubic: normal is always up, face type is always Top
 				FVoxelSurfacePoint Point;
 				Point.Position = WorldPos;
@@ -3702,8 +3763,10 @@ void UVoxelScatterManager::ExtractSurfacePointsByBlockTop(
 				// Underground if flagged, OR not the topmost surface in the column (covered within this
 				// chunk), OR the whole chunk is buried below the analytic terrain surface (covered by a
 				// neighboring chunk). The chunk-level test is edit-independent (see smooth extractor).
-				const bool bCoveredByTerrain = bHaveColumnHeight && (ChunkTopWorldZ < ColumnTerrainHeight - CoverThreshold);
+				const bool bCoveredByTerrain = bHaveColumnHeight && Column.IsBuried(ChunkTopWorldZ, CoverThreshold);
 				Point.bIsUnderground = bAirAboveIsUnderground || Voxel.HasUndergroundFlag() || bFoundColumnTop || bCoveredByTerrain;
+				// Under an overhang or in a hollow the relief made, nothing grows (D230 (a))
+				Point.bIsUnderRelief = Column.IsUnderRelief(Point.bIsUnderground, WorldPos.Z, VoxelSize);
 
 				// Submerged: open water above (water flag) OR below the world water level (catches
 				// seabeds the water flag missed). Underground takes precedence.

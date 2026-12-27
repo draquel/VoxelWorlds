@@ -119,7 +119,8 @@ frame answering what differs since code review CR2):
 1. **Height.** The generated surface at the pixel (`FVoxelMapTileFrame::Altitude`): on a heightmap world the world
    mode's surface on the up line through (X, Y) (`GetSurfaceOnUpLine`, continentalness and the island falloff included)
    with the terrain conditioning over the tile layered on (`FVoxelConditioning::ApplyToHeight`: POI pads,
-   campsites); on a planet the conditioned altitude along the pixel's direction. A one-pixel apron from the neighbouring
+   campsites); on a block world with the 3D relief the made top ([below](#a-block-world-with-the-3d-relief)); on a
+   planet the conditioned altitude along the pixel's direction. A one-pixel apron from the neighbouring
    tiles feeds the hillshade, so shading is continuous across tile seams.
 2. **Material.** `FVoxelSurfaceQuery::QueryMapSurfaceMaterial`: the material generation writes at the surface voxel,
    by the same pipeline as generation, tree placement and PCG (biome selection and blending, height rules, the
@@ -132,6 +133,21 @@ frame answering what differs since code review CR2):
    the sea, times a hillshade from the neighbouring pixels (`FVoxelMapTileFrame::ShadeAt`, a north-west key light).
 
 An edited column (below) draws with its overlay's height, material and water instead.
+
+#### A block world with the 3D relief
+
+On a block world with the relief (`WORLD_MODES.md`, "The 3D relief on a block world") a tile whose pixels lie at most a
+quarter of the relief's `Wavelength` apart (`FVoxelMapTileFrame::ReadsMadeTop`, `FVoxelRelief3D::Resolves`) draws the
+made top, so the map shades the hollows and knolls and draws the shore the blocks have. At a wavelength of 3,300 uu and
+blocks of 75 these are levels 0 to 3; from level 4 the map draws the height, as on every other world (D233, D435). The
+material is read at that top and a ravine's layer shift at the column's height. At levels 0 and 1 a tile keeps the heights
+it has sampled (`FVoxelColumnHeightMemo`), since the slope weight's neighbours are other pixels' columns.
+`voxel.Relief.ReadersOnHeight 1` puts the map back on the height; tiles already drawn keep what they read.
+
+It costs a worker 2.44 times a tile at level 0 and 2.99 times at level 1 (medians of six; level 1 over 3.0 in three of
+them). A map opened over ground not drawn before is whole after 1.01 s against 0.68 at the closest zoom and 1.58 s
+against 0.77 at the default. Tests `VoxelWorlds.Map.Relief3D.BlockTop`, `.RavineLayers`, and `.SmoothUnchanged` (a smooth
+world's tiles are the ones from before).
 
 The height range of steps 3 and 4 is the tile frame's `MinAltitude` and `MaxAltitude`. On a heightmap world the
 minimum is the surface's bound, `UVoxelMapSubsystem::GetHeightmapShadingMinZ` (`IVoxelWorldMode::GetSurfaceMinZ`), not

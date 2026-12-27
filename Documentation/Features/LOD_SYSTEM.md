@@ -493,9 +493,10 @@ below): before, nothing was drawn past the voxel window but an island's far ocea
 the rock share's default at 0).
 On a plane or an island with the 3D relief (`WORLD_MODES.md`, "The 3D relief") the near field has overhangs, knolls
 and hollows a height field cannot draw. The far field stays a height field: `FVoxelFarFieldSurface::GetFarFieldRelief`
-is the world's relief where its `FarFieldRockShare` is over 0 or its `Bias` is not 0, and null otherwise (a planet, a
-block world, no relief). Where it is set, `FVoxelFarField::BuildPatch` reads a grid vertex's altitude with
-`SampleTerrainAltitude`, the relief's mean surface (`FVoxelRelief3D::MeanSurfaceZ`: the height plus the column's
+is the world's relief where its `FarFieldRockShare` is over 0 or its `Bias` is not 0, and null otherwise (a planet, no
+relief); on a block world it is the world's relief whatever those two are (below). Where it is set on a smooth world,
+`FVoxelFarField::BuildPatch` reads a grid vertex's altitude with `SampleTerrainAltitude`,
+the relief's mean surface (`FVoxelRelief3D::MeanSurfaceZ`: the height plus the column's
 amplitude times the bias, over the pull for a positive bias; the height itself at a bias of 0), the column's amplitude
 computed as generation computes it (`FVoxelSurfaceQuery::GetReliefColumnAmplitude`, the slope weight read a voxel either
 way); and its mix with `SampleTerrainMaterialMix`: where the amplitude is over 0 a share of rock, weight =
@@ -507,6 +508,30 @@ The share's default is 0: a world that wants the rock sets it. With the share an
 column amplitude (`FVoxelFarFieldPatchMesh::ReliefColumnSamples` is 0) and builds bit for bit as before. Tests
 `Streaming.Relief3D.FarField.Height`, `.RockWhereStrong`, `.OffIsFree`, `.LakeAndPad` (no rock on a lake or a pad's
 core: their amplitude is 0), `.Gathers`, `.Timing` (logs, asserts no time).
+
+**On a block world with the 3D relief** (T7a, D435; `WORLD_MODES.md`, "The 3D relief on a block world") a patch whose
+vertices lie at most a quarter of the relief's `Wavelength` apart (`FVoxelRelief3D::Resolves`) stands on the made top, the
+top face of the column's highest generated block; a coarser one stands on the block top of the mean surface above. At a
+wavelength of 3,300 uu, blocks of 75 and 16 quads a patch the limit is 825 uu: the edge level (300 uu) and the next (600)
+read it. `voxel.Relief.ReadersOnHeight 1` puts every patch on the height.
+- **What reads no made top.** A quad's centre, where nothing is drawn, takes the height's block top moved by its four
+  corners' mean offset. A skirt takes the height's block top and is deeper by the most the made top can lie from it. Where
+  a patch on the made top meets one on the height, both skirts are deeper by the relief's reach and a voxel.
+- **Hiding.** An edge patch with relief on it waits for every chunk layer the relief's reach crosses at each vertex and
+  a spacing beside it before it hides (13.8 chunks on average against 9.3 on the height). Two limits: conditioning that
+  moves the ground more than a chunk and a half less a spacing can ask for a chunk the window does not load, and a
+  natural step of more than a spacing between two vertices can be missed. While patches wait, small ones show through
+  the loaded blocks: in a recording that stopped at 200 m about eight at 52 s and four at 54 s, where it ended.
+- **The material** is read at the vertex's own altitude, and a ravine's layer shift at the column's height, as generation
+  takes it. On a smooth relief world with a bias other than 0 the shift is still taken from the mean surface (G591). A
+  ravine's wall under a grass rim shows stripes of dirt from afar, with the made top read or not (G590).
+- **Changes.** A zone, a line or a water body that arrives makes stale the patches within the relief's `WaterMargin` of it.
+- **The cost**, on workers, alternated in one editor: an edge patch 2.62 times its build on the height (2.87 ms against
+  1.09), the next level 2.32 times; 523 edge patches instead of 399, so the edge patches together about 3.4 times. After
+  a teleport of 2 km no far patch was pending after 10.9 s against 6.6, and 95 % of the hidden patches were hidden after
+  21.9 s against 17.4 (medians of three rounds, which do not settle it).
+- Seen in a world: the read takes over at about 700 m, a small change of the hill's outline within half a second. Tests
+  `Streaming.Relief3D.FarField.BlockTop`, `.BlockHides`, `.BlockInvalidate`, `.OneDecision`, `Generation.Relief3D.Resolves`.
 
 The evidence D224 was decided on (T2b, on the default relief world with the share at 0 and at 0.5, the window reaching 96,639 to 99,462 uu, so the hand-over is at
 about 1 km; the shots in `Documentation/TerrainVariety/` at the project root, `t2b_farfield_*`): approaching from 3 km

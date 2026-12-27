@@ -93,12 +93,16 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 	// bounds, with what is at hand (the tile is drawn again when a body arrives: UVoxelChunkManager::OnWaterBodiesChanged).
 	// Null with the sea alone: the frame's own serves, one level a tile.
 	TSharedPtr<const FVoxelWaterLevels> TileWaterOver;
+	// A block world whose pixels resolve the 3D relief draws the made tops (D435), unless the development switch keeps the
+	// readers on the height (HasGeneratedRelief). Its water is then gathered as far as the relief weighs it.
+	bool bMadeTop = false;
 	if (UVoxelChunkManager* ChunkMgr = CachedChunkManagerWeak.Get())
 	{
+		bMadeTop = Frame.ReadsMadeTop(Id.Level) && ChunkMgr->HasGeneratedRelief();
 		Frame.GatherConditioning(*ChunkMgr, Id, Conditioning);
 		if (ChunkMgr->HasWaterBodies())
 		{
-			FVoxelWaterLevels Gathered = ChunkMgr->GatherWaterLevels(Frame.GetTileBounds(Id), EVoxelConditioningGather::Ready);
+			FVoxelWaterLevels Gathered = ChunkMgr->GatherWaterLevels(bMadeTop ? Frame.GetWaterGatherBounds(Id) : Frame.GetTileBounds(Id), EVoxelConditioningGather::Ready);
 			if (!Gathered.IsSeaAlone())
 			{
 				TileWaterOver = MakeShared<const FVoxelWaterLevels>(MoveTemp(Gathered));
@@ -172,7 +176,7 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask,
 		[WeakThis, Id, Generation, WorldMode, Frame, NoiseParams, bUseBiomes, BiomeSnapshot,
 		 FallbackTempNoiseParams, FallbackMoistureNoiseParams, MaterialPalette = MoveTemp(MaterialPalette),
-		 Conditioning = MoveTemp(Conditioning), TileWaterOver, OwnOverlay, SourceOverlays = MoveTemp(SourceOverlays), RebuildInput, bRebuild]() mutable
+		 Conditioning = MoveTemp(Conditioning), TileWaterOver, bMadeTop, OwnOverlay, SourceOverlays = MoveTemp(SourceOverlays), RebuildInput, bRebuild]() mutable
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelMap_DrawTile);
 		const double DrawStart = FPlatformTime::Seconds();
@@ -187,35 +191,44 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 		// every side. The apron lets the hillshade gradient use real neighbour altitudes at the tile border, so shading
 		// is continuous across tile seams instead of flattening at the edges. A coarse tile's points are 2^L voxel
 		// columns apart, each a point sample.
+		const FVoxelWaterLevels* const MadeTopWater = !bMadeTop ? nullptr : TileWaterOver.IsValid() ? TileWaterOver.Get() : &Frame.Water;
+		TOptional<FVoxelColumnHeightMemo> HeightMemo = bMadeTop ? Frame.MakeHeightMemo(Id) : TOptional<FVoxelColumnHeightMemo>();
 		TArray<FVoxelMapTileSample> Samples;
 		TArray<float> Altitudes;
 		Samples.SetNum(GridSize * GridSize);
 		Altitudes.SetNumUninitialized(GridSize * GridSize);
+		// On a made top, each column's generated height: a ravine's layer shift is worked out from it (D240)
+		TArray<float> ColumnHeights;
+		if (bMadeTop)
+		{
+			ColumnHeights.SetNumUninitialized(GridSize * GridSize);
+		}
 		for (int32 GY = 0; GY < GridSize; ++GY)
 		{
 			for (int32 GX = 0; GX < GridSize; ++GX)
 			{
 				const int32 G = GY * GridSize + GX;
 				Samples[G] = Frame.SampleAt(Id, GX, GY);
-				Altitudes[G] = Frame.Altitude(*WorldMode, Samples[G], NoiseParams, Conditioning);
+				Altitudes[G] = Frame.Altitude(*WorldMode, Samples[G], NoiseParams, Conditioning, MadeTopWater, HeightMemo.GetPtrOrNull(),
+					bMadeTop ? &ColumnHeights[G] : nullptr);
 			}
 		}
 
 		// Surface material as the generators write it at the surface voxel: the SAME shared pipeline as chunk generation,
 		// tree placement and PCG (FVoxelSurfaceQuery::QueryMapSurfaceMaterial).
-		auto AnalyticMaterialAt = [&](const FVoxelMapTileSample& Sample, float Altitude) -> uint8
+		auto AnalyticMaterialAt = [&](int32 G) -> uint8
 		{
+			const FVoxelMapTileSample& Sample = Samples[G];
+			const float Altitude = Altitudes[G];
 			return FVoxelSurfaceQuery::QueryMapSurfaceMaterial(*WorldMode, Frame.PositionAt(Sample, Altitude), Sample.Direction, Altitude,
 				Frame.VoxelSize, NoiseParams, BiomeSnapshot, bUseBiomes, TileWaterOver.IsValid() ? *TileWaterOver : Frame.Water, &Conditioning,
-				FallbackTempNoiseParams, FallbackMoistureNoiseParams);
+				FallbackTempNoiseParams, FallbackMoistureNoiseParams, bMadeTop ? &ColumnHeights[G] : nullptr);
 		};
 
 		// The tile's own pixels: the overlay build compares against them, and the game thread keeps a level-0 tile's
 		// altitude range to decide which edited chunks an overlay rebuild needs loaded.
-		TArray<FVoxelMapTileSample> PixelSamples;
 		TArray<FVector> PixelDirections;
 		TArray<float> AnalyticAltitudes;
-		PixelSamples.SetNum(NumPixels);
 		PixelDirections.SetNumUninitialized(NumPixels);
 		AnalyticAltitudes.SetNumUninitialized(NumPixels);
 		float AnalyticMin = TNumericLimits<float>::Max();
@@ -226,7 +239,6 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 			{
 				const int32 G = (PY + 1) * GridSize + PX + 1;
 				const int32 Index = PY * Resolution + PX;
-				PixelSamples[Index] = Samples[G];
 				PixelDirections[Index] = Samples[G].Direction;
 				AnalyticAltitudes[Index] = Altitudes[G];
 				AnalyticMin = FMath::Min(AnalyticMin, Altitudes[G]);
@@ -244,8 +256,7 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 			const FVoxelMapEditOverlay Built = FVoxelMapEditOverlay::Build(RebuildInput, PixelDirections, AnalyticAltitudes,
 				[&](int32 PX, int32 PY)
 				{
-					const int32 Index = PY * Resolution + PX;
-					return AnalyticMaterialAt(PixelSamples[Index], AnalyticAltitudes[Index]);
+					return AnalyticMaterialAt((PY + 1) * GridSize + PX + 1);
 				});
 			bOverlayPending = Built.PendingColumns.Num() > 0;
 			FVoxelMapEditOverlay Merged = FVoxelMapEditOverlay::MergePending(Built, OwnOverlay.Get());
@@ -376,7 +387,7 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 				}
 				else
 				{
-					MaterialID = AnalyticMaterialAt(Samples[G], Altitude);
+					MaterialID = AnalyticMaterialAt(G);
 					bWater = bWaterByPixel ? bPixelWater : Frame.IsWater(TileWater, Altitude);
 				}
 

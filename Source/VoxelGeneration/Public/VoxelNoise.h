@@ -184,6 +184,35 @@ public:
 	static float FBM3D(const FVector& Origin, const FVector3f& Offset, const FVoxelNoiseParams& Params,
 		EVoxelSimplexGradients Gradients = EVoxelSimplexGradients::Classic);
 
+	/** An fBm's origin with its per-octave splits and frequencies worked out: what a caller with many offsets about one origin keeps. */
+	struct FFBMOrigin
+	{
+		int32 Count = 0;
+		float Frequencies[MaxOctaves];
+		FVoxelNoiseSplit Splits[MaxOctaves];
+	};
+
+	/**
+	 * An origin's splits for FBM3DAt.
+	 *
+	 * @param Origin Origin in uu (double)
+	 * @param Params Noise parameters
+	 * @param Out The origin's octaves
+	 */
+	static void MakeFBMOrigin(const FVector& Origin, const FVoxelNoiseParams& Params, FFBMOrigin& Out);
+
+	/**
+	 * FBM3D at Origin + Offset from an origin split once: the same value.
+	 *
+	 * @param Origin The origin, from MakeFBMOrigin with the same Params
+	 * @param Offset The sample's offset from the origin in uu
+	 * @param Params Noise parameters
+	 * @param Gradients The gradient table a Simplex sum reads
+	 * @return Noise in about [-1, 1]
+	 */
+	static float FBM3DAt(const FFBMOrigin& Origin, const FVector3f& Offset, const FVoxelNoiseParams& Params,
+		EVoxelSimplexGradients Gradients = EVoxelSimplexGradients::Classic);
+
 	/**
 	 * The table a heightmap world's terrain sum reads: Turned for a ridged sum, else Classic. The one rule the CPU's
 	 * heightmap (FInfinitePlaneWorldMode::SampleTerrainNoise2D) and the GPU's upload read (D235, G378); only Simplex reads

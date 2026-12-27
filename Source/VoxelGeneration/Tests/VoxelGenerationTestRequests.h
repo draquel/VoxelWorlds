@@ -1212,6 +1212,18 @@ namespace VoxelGenerationTestRequests
 		return Request;
 	}
 
+	/**
+	 * The block relief plane: MakeReliefPlane() as a block world's request has it, the 3D relief on and the steep-face
+	 * density off (a request carries no meshing mode; a block world does not take the steep-face density, D263 (4)).
+	 * @return The request
+	 */
+	inline FVoxelNoiseGenerationRequest MakeReliefBlockPlane()
+	{
+		FVoxelNoiseGenerationRequest Request = MakeReliefPlane();
+		Request.bSlopeCorrectedDensity = false;
+		return Request;
+	}
+
 	/** What a chunk of the steep plane with caves and water holds where the steep-face density reaches. */
 	struct FSlopeCavesWaterCounts
 	{

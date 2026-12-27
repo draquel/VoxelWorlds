@@ -331,7 +331,8 @@ public:
 	 * The world's terrain shape (the terrain variety plan, D220: a setting per world): with an asset named and its
 	 * steep-face flag on, the density ramps across a steep face, not straight up (D222). Null (the default): the
 	 * terrain as before the plan. Naming one with the flag on changes the world's terrain, so the saves made without
-	 * it are refused (the fingerprint's TerrainShape term). Read on the plane and the island, smooth meshing.
+	 * it are refused (the fingerprint's TerrainShape term). Read on the plane and the island: the steep-face flag with
+	 * smooth meshing only, the asset's 3D relief in any meshing mode (block worlds included, D435).
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Terrain", meta = (EditCondition = "WorldMode != EWorldMode::SphericalPlanet"))
 	TObjectPtr<UVoxelTerrainShapeConfiguration> TerrainShapeConfiguration;

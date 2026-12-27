@@ -7,9 +7,10 @@
 class UVoxelWorldConfiguration;
 
 /**
- * Where a world's terrain shape settings apply (the terrain variety plan; D220): the flag is read on the infinite
- * plane and the island with smooth meshing. A planet or a block world that names the asset generates as before and
- * has no fingerprint term.
+ * Where a world's terrain shape settings apply (the terrain variety plan; D220): the steep-face flag is read on the
+ * infinite plane and the island with smooth meshing. The 3D relief is read on those two in any meshing mode
+ * (FVoxelRelief3D::UsesRelief3D, D435). A planet that names the asset, and a block world whose asset has the flag alone,
+ * generate as before and have no fingerprint term.
  */
 struct VOXELGENERATION_API FVoxelTerrainShape
 {
@@ -17,7 +18,8 @@ struct VOXELGENERATION_API FVoxelTerrainShape
 	static constexpr int32 FingerprintVersion = 1;
 
 	/**
-	 * The worlds the terrain shape settings apply to (D220): the one copy of that rule.
+	 * The worlds the steep-face density applies to (D220): the one copy of that rule. The 3D relief has its own, wider
+	 * world test, block worlds included (FVoxelRelief3D::UsesRelief3D, D435).
 	 * @param Config The world's configuration
 	 * @return True when the world is an InfinitePlane or an IslandBowl and the meshing mode is not Cubic
 	 */
@@ -32,7 +34,8 @@ struct VOXELGENERATION_API FVoxelTerrainShape
 
 	/**
 	 * @param Config The world's configuration
-	 * @return "TerrainShape=1:%08X" (the version and the settings' hash) when UsesSlopeCorrectedDensity, else empty
+	 * @return "TerrainShape=1:%08X" (the version and the settings' hash) when UsesSlopeCorrectedDensity or
+	 *         FVoxelRelief3D::UsesRelief3D (a block relief world), else empty
 	 */
 	static FString GetFingerprintTerm(const UVoxelWorldConfiguration& Config);
 

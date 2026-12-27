@@ -872,9 +872,13 @@ public:
 	 * generated rungs sample the conditions through FVoxelSurfaceQuery::SampleSurfacePoint (the biome pipeline, no loaded
 	 * chunk needed) and always succeed once the manager is initialized. On a world whose generated rung reads the 3D relief
 	 * (HasGeneratedRelief) the generated sample is at the relief's top (GetGeneratedReliefTop's Z), its normal and slope
-	 * the field's and its material read at that Z; the natural rung stays at the height (D233). The sample reads the
-	 * column at float X and Y (SampleSurfacePoint), GetGeneratedReliefTop at doubles: the two read the same column only
-	 * to a float's step in X and Y, about 1e-4 uu near the origin but about 0.06 uu at 10 km and 1 uu at 100 km (1e7 uu).
+	 * the field's and its material read at that Z; the natural rung stays at the height (D233). On a block world with the
+	 * relief it is at the made top (the same Z), its normal up and its slope 0 (a block world with no relief gives the
+	 * terrain's), its material and biome read at the top block's own voxel but as the surface layer (depth 0), so two
+	 * points of one block answer alike (D435); where generation counts that block as deeper than the surface layer, the
+	 * material here is not the block's own. On a smooth world the sample reads the column at float X and Y
+	 * (SampleSurfacePoint), GetGeneratedReliefTop at doubles: the two read the same column only to a float's step in X
+	 * and Y, about 1e-4 uu near the origin but about 0.06 uu at 10 km and 1 uu at 100 km (1e7 uu).
 	 * Game thread only.
 	 *
 	 * @param WorldPos Any position on the up-line
@@ -906,9 +910,10 @@ public:
 	 *
 	 * On a world whose generated rung reads the 3D relief (HasGeneratedRelief) the point is (X, Y) at the relief's top,
 	 * GetGeneratedReliefTop's Z: the highest ground generation makes on the column, rock standing over the height
-	 * included (D223). Everywhere else it is GetGeneratedHeightPoint's, bit for bit. A reader the design keeps on the
-	 * height (siting, hydrology, the map's altitude) calls GetGeneratedHeightPoint instead. Game thread (the conditioning
-	 * and the water bodies are gathered on it).
+	 * included (D223); on a block world with the relief that is the made top, the top face of the highest block generation
+	 * makes in the column (D435). Everywhere else it is GetGeneratedHeightPoint's, bit for bit. A reader the design keeps
+	 * on the height (siting, hydrology, the map's altitude) calls GetGeneratedHeightPoint instead. Game thread (the
+	 * conditioning and the water bodies are gathered on it).
 	 *
 	 * @param WorldPos Any position on the up-line
 	 * @return World position of the surface point (WorldPos before Initialize)
@@ -917,8 +922,8 @@ public:
 
 	/**
 	 * The generated height on the position's up-line: GetGeneratedSurfacePoint without the 3D relief (the conditioning
-	 * applied, the block top on a block world, the planet's conditioned surface). For a reader the design keeps on the
-	 * height (the terrain variety plan: siting, roads, water, the map, the viewer's altitude). Game thread.
+	 * applied, the height's block top on a block world, the planet's conditioned surface). For a reader the design keeps on
+	 * the height (the terrain variety plan: siting, roads, water, the map, the viewer's altitude). Game thread.
 	 *
 	 * @param WorldPos Any position on the up-line
 	 * @return World position of the height point (WorldPos before Initialize)
@@ -929,8 +934,11 @@ public:
 	 * The 3D relief's top on a heightmap column with its normal and the column's amplitude: FVoxelSurfaceQuery::GetReliefTop
 	 * with this world's conditioning over the column and the columns one voxel either way (whose heights its slope weight
 	 * and normal read), the water gathered for it as a reader of a chunk's voxels gathers it
-	 * (GatherWaterLevelsForChunkReader: every body within the relief's water margin) and the voxel grid's Z origin. Where
-	 * the generated rung does not read the relief (HasGeneratedRelief false: no relief, a block world, a planet, the
+	 * (GatherWaterLevelsForChunkReader: every body within the relief's water margin) and the voxel grid's Z origin. On a
+	 * block world with the relief it is the made top (D435): FVoxelSurfaceQuery::GetReliefBlockTop of the block column
+	 * holding (X, Y), all of it read at the column's corner, so Z is the top face of the highest block generation makes
+	 * (caves and trees not read), Height the generated height at the corner (not its block top), the normal up. Where
+	 * the generated rung does not read the relief (HasGeneratedRelief false: no relief, a planet, the
 	 * development switch voxel.Relief.ReadersOnHeight at 1) it is the height's form: Z and Height are
 	 * GetGeneratedHeightPoint's Z, the amplitude 0, the normal the height's (its central differences one voxel either way;
 	 * up on a block world, the local up on a planet). Game thread.
@@ -943,7 +951,7 @@ public:
 
 	/**
 	 * Whether this world's generated rung reads the 3D relief: the world mode has the relief (a plane or an island with a
-	 * terrain shape asset whose relief is on; never a block world or a planet, D220) and, outside Shipping, the
+	 * terrain shape asset whose relief is on, smooth or of blocks (D435), never a planet) and, outside Shipping, the
 	 * development switch voxel.Relief.ReadersOnHeight is 0. Every reader that chooses between the relief's top and the
 	 * height asks this, never the switch. Any thread while the manager is initialised: it reads the configuration and the
 	 * world mode without a lock, and the switch with GetValueOnAnyThread.
@@ -956,7 +964,8 @@ public:
 	 * The ground the descent prefetch stops over, at a camera's column (ApplyDescentPrefetch's ground function): on a
 	 * planet the distance from the centre of the terrain along the direction; on a heightmap world the generated height
 	 * at the camera's (X, Y), raised by the relief's reach above (IVoxelWorldMode::GetReliefReach) where the generated
-	 * rung reads the relief, so the prefetch never ends under the relief's top at that column and pays for no walk; then
+	 * rung reads the relief (and by a voxel more on a block world, whose top block can stand that far over the reach), so
+	 * the prefetch never ends under the relief's top at that column and pays for no walk; then
 	 * the water's level over the camera where it lies higher (D233). Game thread.
 	 *
 	 * @param Up Local up at the camera
@@ -985,8 +994,8 @@ public:
 	 * centre on a planet, world Z on a heightmap world (what debug flight holds, UVCMovementComponent::GetFlightLevel;
 	 * code review CR2, FW-20). The generated terrain is GetGeneratedSurfacePoint's: on a world whose generated rung reads
 	 * the 3D relief (HasGeneratedRelief) the relief's top (a roof or a floating rock's top over a hollow, a hollow's carved
-	 * ground under the height), so a column the relief carved under the water's level answers with the water and a column
-	 * it raised over the level answers with its top (D233).
+	 * ground under the height; on a block world the made top), so a column the relief carved under the water's level
+	 * answers with the water and a column it raised over the level answers with its top (D233).
 	 * @param WorldPos Any position on the up-line
 	 * @param bOutSea Whether water is the surface there
 	 * @return The level
@@ -1132,6 +1141,17 @@ public:
 	 * @param OutBlocks Receives the blocks (reset first)
 	 */
 	void GetVoxelTreeBlocks(const FVoxelTreeInstance& Tree, TArray<FVoxelTreeVoxel>& OutBlocks) const;
+
+	/**
+	 * The voxel trees generation plants in one column of chunks, computed from the generator's inputs as the injection
+	 * computes them, whether or not the column is loaded and the trees still stand (voxel.World.Trees.Census). Game thread.
+	 *
+	 * @param ChunkColumn The chunks' X and Y
+	 * @param OutTrees Receives the trees (reset first); none on a world without voxel trees
+	 * @return The positions drawn there: the ones not in OutTrees were refused by a placement rule, a clear area, the water
+	 *         or the ground
+	 */
+	int32 ComputePlantedVoxelTrees(const FIntPoint& ChunkColumn, TArray<FVoxelTreeInstance>& OutTrees) const;
 
 	/**
 	 * Where the voxel trees over a world XY region are not planted for a cave entrance (D435): the clearings of the world's
@@ -3787,7 +3807,9 @@ private:
 	/**
 	 * The water levels the voxel trees over a world XY region are planted with, where a lake or a river reach lies
 	 * there: a complete gather over the region grown as GatherTreeConditioning grows it. Null with the sea alone (the
-	 * injector then tests the chunk's scalar, as before).
+	 * injector then tests the chunk's scalar). On a world with the 3D relief (D435) the region is grown by the relief's
+	 * water margin too and the levels are given with the sea alone as well, never null: the made top the trees root at
+	 * reads them.
 	 */
 	TSharedPtr<const FVoxelWaterLevels> GatherTreeWater(const FBox2D& Region) const;
 
@@ -3865,8 +3887,8 @@ private:
 	/**
 	 * Collect the conditioning over a chunk into Out (game thread): its XY footprint on a heightmap world, the cap its
 	 * box subtends on a planet. Complete: a chunk's voxels are generated once, so it takes every line. With the steep-face
-	 * density (the world mode's UsesSlopeCorrectedDensity) the footprint is grown by a voxel each way, for the columns
-	 * just outside the chunk its divisors read.
+	 * density or the 3D relief (the world mode's UsesSlopeCorrectedDensity or GetRelief3D) the footprint is grown by a
+	 * voxel each way, for the columns just outside the chunk its divisors and height gradients read.
 	 */
 	void GatherConditioningForChunk(const FIntVector& ChunkCoord, FVoxelConditioning& Out) const;
 
@@ -3914,10 +3936,17 @@ private:
 	 * QueryEditMergedSurface in a block world (FVoxelBlockSurface::UsesBlockSurface; WM-C5, KC6): the top face of the
 	 * topmost ground voxel with no ground above it in the edit-merged column of the block containing (X, Y). Leaves of the
 	 * configured voxel trees are not ground (a canopy is walked under, not on), a trunk is. The normal and slope are the
-	 * edit-merged density gradient's, the terrain's slope, as in smooth worlds.
+	 * edit-merged density gradient's, the terrain's slope, as in smooth worlds. The column is searched a chunk's height
+	 * either way of the estimate (the height), and by the 3D relief's reach more on a world that has it.
 	 */
 	bool QueryEditMergedBlockSurface(double WorldX, double WorldY, float EstimateZ,
 		float& OutHeight, FVector& OutNormal, float& OutSlopeDegrees, uint8& OutMaterialID, uint8& OutBiomeID) const;
+
+	/**
+	 * QuerySurfacePoint's generated rung on a block world with the 3D relief (HasGeneratedRelief and IsBlockSurface): the
+	 * made top at GetGeneratedReliefTop's Z, level, with the surface's material and the biome at the top block's voxel.
+	 */
+	void SampleReliefBlockTop(const FVector& WorldPos, FVoxelSurfaceSample& OutSample) const;
 
 	/** CPU mesher for generating mesh geometry (polymorphic - can be cubic or smooth) */
 	TUniquePtr<IVoxelMesher> Mesher;

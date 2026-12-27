@@ -113,7 +113,7 @@ without running them:
 | `VoxelWorlds.Generation.GPUvsCPUOreVariantParity` | GPU generation | yes |
 | `VoxelWorlds.Generation.GPUvsCPUSphericalParity` | GPU generation | yes |
 | `VoxelWorlds.Generation.GPUvsCPUSlopeDensityParity` | GPU generation (the steep-face density: the density shader's neighbour heights and slope divisor against the CPU's) | yes |
-| `VoxelWorlds.Generation.GPUvsCPURelief3DParity` | GPU generation (the 3D relief: the density shader's relief field, its gradient, the keep table and the two depths against the CPU's, on nine cases: the plain relief, the region mask, a zone and a line, a valley, a lake, caves under water, the same with the slope weight, the island, the shaped field) | yes |
+| `VoxelWorlds.Generation.GPUvsCPURelief3DParity` | GPU generation (the 3D relief: the density shader's relief field, its gradient, the keep table and the two depths against the CPU's, on twelve cases: the plain relief, the region mask, a zone and a line, a valley, a lake, caves under water, the same with the slope weight, the island, the shaped field, and three block worlds, `Relief blocks`, `Relief blocks lines` and `Relief blocks caves`, which also count the voxels solid on one generator alone, at most 8 a chunk) | yes |
 | `VoxelWorlds.Generation.GPUvsCPUTerrainRegionsParity` | GPU generation (relief per region: the fine bake, the erosion field's terms, the shape curve and its weight, a biome's erosion range in the density shader against the CPU's, on 21 cases, a ridged world (`ridged_world`, D235) and a planet's that ignores them among them, and six of VoxelDemo's terrain with every setting off, whose lines are the base's) | yes |
 | `VoxelWorlds.Generation.GPUvsCPURavineParity` | GPU generation (the ravines' cut in the density shader's variant with ravines against the CPU's, on ten ravine cases: a floor, a wall, a head in its taper, an end, a tile's border, a valley's side, the island, the 3D relief, relief per region, far from the origin; since T4c a wall's material with three biome layers, `wall_layers`; and six of VoxelDemo's terrain without ravines, whose lines are `GPUvsCPUTerrainRegionsParity`'s). A voxel whose densities differ by exactly one step at a tie is left out of the 32 the hold allows (D235): a tie is a voxel whose CPU density before rounding, rebuilt from `FVoxelColumnHeights::Build` and trusted only where the rebuild gives the CPU's bytes at every voxel of the case, lies within 0.001 of the byte's step, with material, biome and metadata equal; the info line says how many. On the turned gradient table the `regions` case's floor lies one float step (1.4e-5 uu) under a byte's step, flat to the bit (of the case's 88 ravines' floors the only one within 0.001), and 52 of its 53 differing voxels lie within 0.00044 of the step: 53 differing, 52 ties, 1 counted | yes |
 | `VoxelWorlds.Generation.GPUvsCPURavineBrookParity` | GPU generation (a brook the hydrology lays down a ravine's wall and onto its floor, its bed among the chunk's lines and its body among its water levels, in the density shader's variant with ravines against the CPU's: a chunk across the wall and one on the floor, at LOD 0/1/2) | yes |
@@ -178,9 +178,11 @@ could be run (`Scripts/qa/README.md`, "The editor gate's parts"). The whole gate
    in `editor_gate.py`; what the tests cover is in `Scripts/qa/README.md` (its row for `editor_gate.py`).
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
-   variety plan's T7a, its second piece,
-   `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-26_t7a_entrances.txt` in the parent repository (498
-   lines: the 495 of the first piece's record unchanged and `GPUvsCPUCaveEntranceParity`'s "Entrances blocks" at three
+   variety plan's T7a, its third piece,
+   `Documentation/CodeReview/Baselines/gpu_parity_lines_2026-12-27_t7a_relief.txt` in the parent repository (507
+   lines: the 498 of the second piece's record unchanged and `GPUvsCPURelief3DParity`'s "Relief blocks", "Relief
+   blocks lines" and "Relief blocks caves" at three LODs added). The second piece's, `gpu_parity_lines_2026-12-26_t7a_entrances.txt`, had 498
+   lines (the 495 of the first piece's unchanged and `GPUvsCPUCaveEntranceParity`'s "Entrances blocks" at three
    LODs added). The first piece's, `gpu_parity_lines_2026-12-25_t7a.txt`, had 495 lines (the 492 of
    `gpu_parity_lines_2026-12-24_ue59.txt`, taken when UE 5.9's shader compiler moved the GPU's rounding, unchanged, and
    `GPUvsCPUCavesParity`'s "Caves floor blocks" at three LODs added). On UE 5.8 it was T6c's
@@ -390,6 +392,17 @@ bit for bit as before), `VoxelWorlds.Streaming.Relief3D.FarField.*`, `VoxelWorld
 `VoxelWorlds.POI.Conditioning.NoPadSuppressesRelief`, `VoxelWorlds.POI.Search.PadOnHeight` and the arrow's
 `VoxelCharacter.Combat.Arrow.UncookedRelief` and `VoxelCharacter.Combat.Arrow.ThinRoof`. A test that changes the switch sets it with `VoxelTesting::FScopedCVar`
 and restores it when it ends.
+
+The relief on block worlds (the plan's T7a, D435): `VoxelWorlds.Generation.Relief3D.BlockGenerates` and `.BlockColumns`
+(a block world generates it, without the steep face's density), `.BlockTop.*` (the made top against every generated
+column, and where nothing moves the ground the height's block top), `.Resolves` (the spacing limit of the far reads),
+`VoxelWorlds.Generation.Trees.Relief.*` (the trees on the made top, one decision a tree whatever chunk asks, a world
+without the relief unchanged), `VoxelWorlds.Scatter.Relief.*` (the block extractor, by brute force),
+`VoxelWorlds.Streaming.Relief3D.Readers.Block*` and `.TreesAndRelief`, `VoxelWorlds.Streaming.Relief3D.FarField.Block*`,
+`VoxelWorlds.Map.Relief3D.*`, `VoxelWorlds.Streaming.Hydrology.MadeGround` (the survey's counts against the made ground)
+and `VoxelWorlds.Core.WorldConfiguration.TerrainShapeWarnings`. The tree tests' world hands one seed in as the world's
+and the noise's, so they cannot see G589. The settings warnings add a kind to the suite's log: the planet's terrain
+shape warning, from the reader tests that build a planet with the relief turned on.
 
 ## Test worlds and the garbage collector
 

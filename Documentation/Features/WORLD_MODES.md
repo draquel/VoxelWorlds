@@ -655,19 +655,20 @@ above the density isosurface that smooth meshing draws. The game systems use the
 
 | System | In a block world | Where |
 |--------|------------------|-------|
-| Surface queries | The generated surface samples the column at its corner and returns the top of the topmost block the generator makes (`FVoxelBlockSurface::BlockTopForHeight`, exact by the generator's own density rule); the edit-merged surface is the top face of the topmost ground voxel with no ground above it (`QueryEditMergedBlockSurface`; the configured voxel trees' leaves are not ground: a canopy is walked under); normal and slope stay the density gradient's. Spawn, surface NPC spawns, navigation, the dungeon entrance stitcher, PCG near points, `vox.TPPOI` and the bench's follow take block tops with no change of their own | `VoxelChunkManager`, `VoxelBlockSurface` |
+| Surface queries | The generated surface samples the column at its corner and returns the top of the topmost block the generator makes (`FVoxelBlockSurface::BlockTopForHeight`, exact by the generator's own density rule); the edit-merged surface is the top face of the topmost ground voxel with no ground above it (`QueryEditMergedBlockSurface`; the configured voxel trees' leaves are not ground: a canopy is walked under); normal and slope stay the density gradient's. Spawn, surface NPC spawns, navigation, the dungeon entrance stitcher, PCG near points, `vox.TPPOI` and the bench's follow take block tops with no change of their own. With the 3D relief the generated surface is the made top ("The 3D relief on a block world", below) | `VoxelChunkManager`, `VoxelBlockSurface` |
 | Pads | Generation unchanged (a pad zone's target is still the pad height); the pad's walking surface is `SnapToBlockTop(PadAltitude)` (`FPOIPlacement::GetPadSurfaceAltitude`): the claim, the structures and a dungeon's mouth stand there | `VoxelWorldPOI` |
 | Steps | Players and NPCs step one block (`UVCMovementComponent::MaxStepHeight` = V + 5, `bStepUpOneBlock`); two blocks are a wall; the camera eases a block step | `VoxelCharacterPlugin` |
 | Navigation | One cell per block column on the voxel grid, a step of at most one block (no √2 on diagonals, no corner cut past a pillar), the node budget scaled by the cell area (`FVoxelSurfaceNavParams::bBlockSteps`) | `SURFACE_NAVIGATION.md` |
 | Voxel trees | Recomputed from the injector's seeded positions (`FVoxelTreeInjector::FindTreesWithTrunkAt`, `CollectTreeVoxels`; `UVoxelChunkManager::FindVoxelTreeAt`, `GetVoxelTreeBlocks`, `FellVoxelTree`); chopped like a scatter tree, felled to a stump at the third hit; none is planted at a cave mouth (`SCATTER_SYSTEM.md`, "Voxel Tree Injection") | VoxelWorlds, `VoxelCharacterPlugin` |
 | Breaking blocks | Timed by the material's `Hardness` and the tool's mining speed, with an outline, a placement ghost and cracks (`UVCBlockInteractionComponent`) | `VoxelCharacterPlugin` |
-| The far field | Its patches sample the block tops (`FVoxelFarFieldSurface::SampleAltitude` at a heightmap sample: the column's corner height through `BlockTopForHeight`), so past the window the terrain continues at the blocks' level, a voxel under them, with no step at the window's edge | `VoxelFarField` |
+| The far field | Its patches sample the block tops (`FVoxelFarFieldSurface::SampleAltitude` at a heightmap sample: the column's corner height through `BlockTopForHeight`), so past the window the terrain continues at the blocks' level, a voxel under them, with no step at the window's edge; with the 3D relief its finest patches sample the made top | `VoxelFarField` |
 
 A block world takes an underground depth as a smooth one does ("The underground depth"): the lowered bound, the caves'
 fade over the floor and the refused edits. It generates the cave entrances its cave configuration turns on, by the
 smooth world's rule (the same sites in the headless fixture; 456 of the smooth twin's 457 in 8 km of a candidate world,
 the one difference not traced), each tunnel's ceiling raised for a standing player by the whole voxels that cover 150 uu
-(none where a voxel is over 500 uu; `CAVE_SYSTEM.md`, "On a block world").
+(none where a voxel is over 500 uu; `CAVE_SYSTEM.md`, "On a block world"). It generates the 3D relief its terrain shape
+turns on, without the steep face's density ("The 3D relief on a block world").
 
 Cubic forces LOD off (`IsLODEnabled()`, D7) and meshes interiors plus face seams only.
 
@@ -959,11 +960,11 @@ It holds two settings: the steep face's density (the plan's T1) and the 3D relie
 - **What does not read it.** Caves, the materials, the ores, the water and the depth under the surface keep the
   vertical distance (a cave carve still subtracts from the divided density near the surface). The height itself, and
   so every reader of the height (the far field, the map, the surface queries' heights, POI placement and the roads),
-  is unchanged. A planet or a block world that names the asset generates as before, and
+  is unchanged. A planet or a block world that turns the density on generates without it, with a settings warning, and
   `FInfinitePlaneWorldMode::GetDensityAt` above stays the vertical distance.
 - **Saves.** The fingerprint gains `TerrainShape=<version>:<hash of the settings>` (`FVoxelTerrainShape::GetFingerprintTerm`)
-  where the flag is read, so a save made without it is refused; a world with none, the flag off, a planet or a block
-  world keeps its fingerprint, and `GenerationVersion` does not move.
+  where the flag or the 3D relief is read, so a save made without it is refused; a world with none, both off, a planet,
+  or a block world with the flag alone keeps its fingerprint, and `GenerationVersion` does not move.
 - **The meshers** are unchanged: across the face a horizontal edge now crosses the surface on the ramp, so its vertex
   lands on the surface (`Meshing.SteepFace.MarchingCubes`, `.DualContouring`; `MARCHING_CUBES_MESHING.md`,
   `DUAL_CONTOURING.md`).
@@ -972,16 +973,20 @@ It holds two settings: the steep face's density (the plan's T1) and the 3D relie
 
 `FVoxelTerrainShapeSettings::Relief3D` (`FVoxelRelief3DSettings`; the plan's T2a, section 6.2, D230-D232) adds a bounded
 3D noise term to the terrain's signed distance in a band around the height, so the ground overhangs, bulges and
-hollows. It is on when `bEnabled` and `Amplitude` is over 0, on the plane and the island when the meshing is not cubic
-(`FVoxelRelief3D::UsesRelief3D`, D220); a planet or a block world that names it generates as before. A world with the
-relief has the steep face's density too (`FVoxelTerrainShape::UsesSlopeCorrectedDensity` is true for it), and every
+hollows. It is on when `bEnabled` and `Amplitude` is over 0, on the plane and the island in any meshing mode, blocks
+included since the plan's T7a (`FVoxelRelief3D::UsesRelief3D`, D220, D435); a planet that turns it on generates without
+it, with a settings warning. A smooth world with the
+relief has the steep face's density too (`FVoxelTerrainShape::UsesSlopeCorrectedDensity` is true for it; a block world
+never has it, D263), and every
 voxel outside the relief's band, and every voxel of a column whose amplitude is 0, is what that density alone gives
 (the one exception is the caves, below). `FVoxelRelief3D::MakeParams` resolves the settings for one world
 (`FVoxelRelief3DParams`); `FVoxelWorldModeFactory::Create` sets them on the mode (`IVoxelWorldMode::GetRelief3D`) and
 `FillGenerationRequest` on each request (`FVoxelNoiseGenerationRequest::Relief3D`). `Scripts/setup_demo_world.py`
 writes them from a control file's `terrain_shape.relief3d`.
 
-- **The settings**, with their defaults. `Amplitude` 1800 uu, the most the relief moves the ground; `Wavelength` 3300
+- **The settings**, with their defaults. `Amplitude` 1800 uu, the most the relief moves the ground (a setting per world
+  with no cap for a block world, D435; what 900, 1800 and 3600 uu do there is the table of "The 3D relief on a block
+  world"); `Wavelength` 3300
   uu, the noise's first octave, with `Octaves` 3 (a lacunarity of 2 and a persistence of 0.5); `VerticalScale` 1, the
   factor on Z before the noise reads it; `Bias` 0 (over 0 adds rock above the height, under 0 carves; clamped to -1..1);
   `AboveHeightPull` 1.5 (clamped to 1..4); `SeedOffset` 7919, added to the world's noise seed (the mask's seed is one
@@ -1076,7 +1081,8 @@ writes them from a control file's `terrain_shape.relief3d`.
 - **Saves.** Every member of the settings but `FarFieldRockShare` (the far field's look, no voxel) is part of the
   terrain shape's line (`FVoxelRelief3DSettings::DescribeGeneration`), so the fingerprint's `TerrainShape` term changes with any of them and a save made with other settings is refused; an
   asset with the relief ticked and an amplitude of 0 is the plain world. `GenerationVersion` does not move.
-- **Scatter** reads the voxels; nothing grows under a roof the relief made (`SCATTER_SYSTEM.md`, "The 3D relief").
+- **Scatter** reads the voxels, smooth and block; nothing grows under a roof the relief made (`SCATTER_SYSTEM.md`, "The
+  3D relief").
 - **What reads the relief** (the plan's T2b, D223 (a) and D233, 2026-12-11). The natural surface stays the height; the
   generated rung answers with the relief, reader by reader, as it answers with the block top on a block world. Two
   primitives sit beside the height:
@@ -1100,7 +1106,8 @@ writes them from a control file's `terrain_shape.relief3d`.
     point is solid (`GenerateVoxelAt`, the caves included, no edits, no voxel trees, no biome hint: G372).
 
   On the chunk manager (game thread): `GetGeneratedSurfacePoint` is the relief's top where `HasGeneratedRelief` is
-  true (a plane or an island with smooth meshing whose world mode has the relief) and the height elsewhere, bit for
+  true (a plane or an island whose world mode has the relief; on a block world it is the made top) and the height
+  elsewhere, bit for
   bit as before; `GetGeneratedHeightPoint` is always the height, for the readers that stay on it;
   `GetGeneratedReliefTop` gives the top with its amplitude and normal, gathering the conditioning over the column and
   its neighbours a voxel away and the water within the margin. `QuerySurfacePoint`'s generated rung samples at the top
@@ -1118,13 +1125,15 @@ writes them from a control file's `terrain_shape.relief3d`.
   | The arrow in a chunk with no cooked collision | The field at a point | An overhang has air under its roof and a cliff's face stands over the height (`CHARACTER_SYSTEM.md` in VoxelCharacterPlugin) |
   | The normal and the slope of a surface sample (`SampleSurface`) | The field's gradient at the top (D233, 4) | The ground's own slope |
   | Scatter's slope and face tests | The voxels (D233, 6) | They read the density; a few relief faces read gentler than they are (G373) |
-  | The descent prefetch's ground under the camera (`GetDescentPrefetchGround`) | The height raised by the relief's reach above (D233, 1) | No walk per frame; the window stops over the highest ground the relief can make |
+  | The descent prefetch's ground under the camera (`GetDescentPrefetchGround`) | The height raised by the relief's reach above (D233, 1), on a block world a voxel more, since a top face stands up to a voxel over its layer | No walk per frame; the window stops over the highest ground the relief can make |
   | The viewer's altitude over the ground that sets the far field's hand-over | The height (D233, 2) | The user's decision with the five others; the hand-over itself reads as a change of detail (D224's evidence) |
   | `GetSurfacePointAt` | The natural rung, the height (D233, 3) | It is the natural surface; a caller that stands something on the ground calls `GetGeneratedSurfacePoint` |
-  | The tree injector | The height | Voxel trees exist only on block worlds and the relief only off them, so they never share a world (`Streaming.Relief3D.Readers.TreesAndReliefExclusive` fails if that changes) |
-  | POI siting and the POI search, roads, the hand-placed line and water body, hydrology, the valley network, the climate and the biome blend, the map's tiles, the water tiles' audit | The height | Their conditioning or footprint suppresses the relief where they stand; a POI with no pad emits a zone of strength 0 that does (`POI_SYSTEM.md` in VoxelWorldPOI) |
+  | The tree injector (block worlds only) | The made top | A tree stands on the ground its chunk has ("The 3D relief on a block world"; `Streaming.Relief3D.Readers.TreesAndRelief`) |
+  | POI siting and the POI search, roads, the hand-placed line and water body, hydrology, the valley network, the climate and the biome blend, a smooth world's map tiles, the water tiles' audit | The height | Their conditioning or footprint suppresses the relief where they stand; a POI with no pad emits a zone of strength 0 that does (`POI_SYSTEM.md` in VoxelWorldPOI) |
   | The editor's cave view (`FVoxelCaveQuery::SampleCaveDensityAt`) | The column's amplitude | It reads the cave depth the generator reads (G368, fixed; it takes no conditioning and no lakes, so beside a pad or a lake it can show deeper caves than the generator) |
   | The far field's terrain patches | The height shifted to the relief's mean surface, and a share of rock where a world sets one | D224, below |
+  | A block world's far field patches and map tiles whose samples lie at most a quarter of `Wavelength` apart (`FVoxelRelief3D::Resolves`) | The made top | D435: the picture has the blocks' hollows and knolls; with samples farther apart the tops would be points picked out of the noise |
+  | The cave entrances' rule (`FVoxelCaveEntrances`) | The relief's top, on a block world too | The rule is the smooth world's; on blocks its ground can lie up to a block from the made top (G595) |
 
   The far field (D224 (a), decided by the user on 2026-12-11). A terrain patch's altitude is the relief's mean
   surface, the field's zero with the noise at its mean (`FVoxelRelief3D::MeanSurfaceZ`: the height plus the column's
@@ -1142,7 +1151,7 @@ writes them from a control file's `terrain_shape.relief3d`.
   times at the sea start, over the budget of twice, accepted; the final code 1.76 times (37 us more); the respawn
   search 0.99 to 1.03 (G376 for a world with roads); the start
   to the pawn standing +28 ms (1 %, inside one arm's 44 ms spread); the navigation grid's cold routes within 1 % at the
-  medians; CPU generation a chunk +0.5 %. A world without the relief, a planet and a block world answer every reader
+  medians; CPU generation a chunk +0.5 %. A world without the relief, smooth or block, and a planet answer every reader
   as before (`Streaming.Relief3D.Readers.OffIsFree`), and its voxels, meshes, map and scatter are unchanged; a relief
   world's voxels change only under a POI with no pad. Every call site of the ladder and what it got:
   `Documentation/TerrainVariety/T2_LADDER_READERS.md` at the project root.
@@ -1156,7 +1165,8 @@ writes them from a control file's `terrain_shape.relief3d`.
   world's sample (`Generation.Relief3D.Timing`, `plane_world_*`), with the caves and without them: the region mask
   with the slope weight at 0.5 (the default) +0.5 % and +12.1 %; at 0.25 +1.4 % and +7.0 %; the mask alone +0.0 % and
   +18.7 %. With the caves the relief's noise is paid back by the caves it pushes deeper; without them the default is
-  within the plan's 15 % budget. The relief everywhere (no mask) costs +75.6 % without caves (G367).
+  within the plan's 15 % budget. The relief everywhere (no mask) costs +75.6 % without caves (G367). A block world's
+  cost is in "The 3D relief on a block world".
 - **The overhang survey** (the plan's T6a, for D229's target of a cliff of 30 m or more with an overhang a player can
   walk under). `voxel.World.Relief.Overhangs` finds the cliffs of a window and a walk on foot from each one's foot to a
   place under its rock (`Documentation/EDITOR_CONSOLE_GUIDE.md`); the core is `FVoxelOverhangSurvey` in VoxelGeneration,
@@ -1202,6 +1212,63 @@ writes them from a control file's `terrain_shape.relief3d`.
   3 m over the pawn's head), which the plan's D256 takes as the cliff target there; within 4 km 27 walks at 30 m, all
   3.7 to 4.0 km from the spawn. Since the plan's T6c (D262) the regions candidate is VoxelDemo's own world
   (`VoxelDemoTerrainShapeConfig`), and `Scripts/qa/demo_targets.py` reads the same walk under cliff 70 there.
+
+### The 3D relief on a block world
+
+Since the terrain variety plan's T7a (D435, D446) a plane or an island meshed as blocks generates the relief its terrain
+shape turns on. The field, the noise, the mask, the keep weights, the band's bound and the shader are the smooth
+world's. The steep face's density stays off (D263): blocks have no steep-face mesh for it to mend, and a block world that
+turns it on gets a settings warning. The relief is off by default.
+
+- **The made top.** What stands on a block world's ground, or draws it, reads the top face of the highest block that
+  generation makes solid on the column, `FVoxelSurfaceQuery::GetReliefBlockTop`: the walk of `GetReliefTop` down the
+  grid's own layers, read at the column's corner, with no bisection. A roof over a hollow and a floating piece are tops
+  too. Where the column's amplitude is 0 it is the block top of the height. It equals the generated chunks' highest solid
+  block on every column tested, 4,096 in each of 13 cases (`Generation.Relief3D.BlockTop.MatchesChunk`). It reads no cave,
+  no entrance and no tree. `GetReliefBlockTopNoNormal` is the same walk for the readers that shade from their own
+  samples.
+- **The readers.** On the chunk manager `HasGeneratedRelief` is true, and `GetGeneratedSurfacePoint`, `GetGeneratedReliefTop`
+  and the generated rung of `QuerySurfacePoint` answer with the made top: the normal up, the slope 0, the material and
+  biome of the surface layer at the top block, so two points of one block answer alike. That material differs from the
+  block's own where generation gives the top block the layer under the surface's (36 of 2,048 columns in the test). The
+  edit-merged query's window grows by the relief's reach, with `voxel.Relief.ReadersOnHeight 1` too: at a reach of 64
+  voxels and chunks of 32 a column that walks the whole window reads up to three times the voxels, a cost that was not
+  measured. While a column's upper chunk is not loaded yet, that query can take the loaded chunk's top boundary for
+  ground (G593). The table above says what each reader gets.
+- **Trees, grass and rocks** stand on the made ground (`SCATTER_SYSTEM.md`, "Voxel Tree Injection" and "The 3D relief").
+- **The far field and the map** draw the made top where their samples lie at most a quarter of `Wavelength` apart
+  (`LOD_SYSTEM.md`, "The Far Field"; `MAP_SYSTEM.md`, "Color Generation"). A smooth world keeps D224 and D233.
+- **The brooks** are laid on the height. `voxel.Water.Hydrology.Survey` counts their edges against the made ground too
+  (`WATER_SYSTEM.md`, "A footprint's edges").
+- **Saves.** A block world with the relief has the fingerprint's `TerrainShape` term, so a save made before the relief was
+  turned on, or with other settings, is refused.
+- **The CPU and the GPU** agree to a density step. At the solid threshold one step is a whole block that one machine has
+  and the other has not (G594), so the parity test's block cases allow at most 8 such voxels a chunk and count them:
+  0 in all three cases. A dedicated server on the CPU and a client on the GPU had none in 129,024 blocks at each of four places.
+- **The settings warnings** (`UVoxelWorldConfiguration`): a planet whose terrain shape turns on either setting, and a
+  block world whose terrain shape turns on the steep face's density, each generate without it and say so.
+
+What the amplitude does on a block world, on one seed with blocks of 75 uu, the region mask and the slope weight on. The
+first five rows are the plan's spike's counts over 2 km square (`Documentation/TerrainVariety/T7A_BLOCK_SPIKE.md`, section
+4.2; the floating pieces were counted again and are the same). The rest compares each world with one without the relief:
+
+| | 900 uu | 1800 uu | 3600 uu |
+|---|---|---|---|
+| Columns whose top moved | 30.3 % | 39.2 % | 45.7 % |
+| How far, in blocks | -8 to +4 | -14 to +10 | -23 to +21 |
+| Columns with an overhang in the open | 4 | 2,817 (0.04 %) | 85,014 (1.2 %) |
+| Open roofs of 1 or 2 blocks | 2 of 4 | 1,125 of 2,818 | 14,253 of 86,539 |
+| Floating pieces per km2 | 0 | 0 | 30.4 |
+| Chunks in the window at the start (981 without) | 1,045 | 1,099 | 1,210 |
+| Triangles at the start (3.716 million without) | +2.7 % | +7.0 % | +15.8 % |
+| CPU generation, every chunk, caves on | +6.8 % (+0.3 %) | +1.7 % | +8.2 % (+0.6 %) |
+| CPU generation, the changed chunks, caves off | +14.8 % (+8.7 %) | +16.3 % | +28.6 % (+22.8 %) |
+
+In brackets, the difference less the one of the chunks the relief does not change, the control for the machine. A single
+cheap chunk can cost up to 2.28 times as much at 1800 uu and 2.73 times at 3600. The voxel systems' memory rises by 37
+MB at 1800 uu. The frame's cost on a 400 m flight is not settled: sixteen pairs on a shared machine kept no sign. One
+read of the made top on ground that is not loaded costs about 3.3 times the height's (`SURFACE_NAVIGATION.md`). The whole
+record is the plan's section 9, "T7a: the 3D relief on block worlds".
 
 ---
 

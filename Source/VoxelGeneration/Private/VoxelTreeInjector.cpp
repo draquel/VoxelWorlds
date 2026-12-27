@@ -7,6 +7,10 @@
 #include "VoxelBiomeSnapshot.h"
 #include "VoxelCPUNoiseGenerator.h"
 #include "VoxelSurfaceQuery.h"
+#include "VoxelBlockSurface.h"
+#include "VoxelRelief3D.h"
+#include "VoxelSeaSurface.h"
+#include "VoxelWaterLevels.h"
 #include "VoxelTerrainConditioning.h"
 
 int32 FVoxelTreeInjector::GetSourceChunkRadius(const TArray<FVoxelTreeTemplate>& Templates, int32 ChunkSize)
@@ -97,7 +101,11 @@ void FVoxelTreeInjector::InjectTrees(
 				}
 
 				// Underground check: skip trees whose base is under an overhang or cave roof.
-				// Scan upward from the air voxel above the base looking for any solid.
+				// Scan upward from the air voxel above the base looking for any solid. The scan sees this chunk alone, so a
+				// tree it skips here is still stamped in the other chunks it reaches. On a world with the 3D relief it is not
+				// run: ComputeTreePositionsForChunk roots a tree at the highest ground of its column and decides there
+				// whether the ground takes it, the same for every chunk (D435).
+				if (!WorldMode.GetRelief3D())
 				{
 					const FIntVector LocalBase = FIntVector(BasePos.X, BasePos.Y, BasePos.Z + 1) - ChunkMin;
 					if (LocalBase.X >= 0 && LocalBase.X < ChunkSize &&
@@ -139,6 +147,25 @@ void FVoxelTreeInjector::InjectTrees(
 	}
 }
 
+int32 FVoxelTreeInjector::DrawTreeCount(uint32& InOutSeed, float TreeDensity)
+{
+	// Integer part guaranteed, fractional part is probability
+	const int32 GuaranteedTrees = FMath::FloorToInt(TreeDensity);
+	const float FractionalChance = TreeDensity - GuaranteedTrees;
+	int32 NumTrees = GuaranteedTrees;
+	if (FractionalChance > 0.0f && RandomFromSeed(InOutSeed) < FractionalChance)
+	{
+		++NumTrees;
+	}
+	return NumTrees;
+}
+
+int32 FVoxelTreeInjector::CountDrawnPositions(const FIntVector& SourceChunkCoord, int32 WorldSeed, float TreeDensity)
+{
+	uint32 ChunkSeed = ComputeTreeChunkSeed(SourceChunkCoord, WorldSeed);
+	return TreeDensity > 0.0f ? DrawTreeCount(ChunkSeed, TreeDensity) : 0;
+}
+
 void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 	const FIntVector& SourceChunkCoord,
 	int32 ChunkSize, float VoxelSize,
@@ -165,17 +192,7 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 	const bool bLines = bConditioned && Conditioning->Lines.Num() > 0;
 
 	uint32 ChunkSeed = ComputeTreeChunkSeed(SourceChunkCoord, WorldSeed);
-
-	// Determine number of trees: integer part guaranteed, fractional part is probability
-	const int32 GuaranteedTrees = FMath::FloorToInt(TreeDensity);
-	const float FractionalChance = TreeDensity - GuaranteedTrees;
-
-	int32 NumTrees = GuaranteedTrees;
-	if (FractionalChance > 0.0f && RandomFromSeed(ChunkSeed) < FractionalChance)
-	{
-		++NumTrees;
-	}
-
+	const int32 NumTrees = DrawTreeCount(ChunkSeed, TreeDensity);
 	if (NumTrees <= 0)
 	{
 		return;
@@ -190,6 +207,11 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 	// A ravine's wall reads its layers at the depth under the ground it was cut from, as generation does (D240): the
 	// network where the world has ravines, null elsewhere (no depth of its own is passed)
 	const TSharedPtr<const FVoxelValleyNetwork> Ravines = FVoxelSurfaceQuery::GetRavineNetwork(WorldMode);
+	// A world with the 3D relief (D435): the trees root at the made top, whose amplitude reads the sea and the bodies near
+	// the column. The levels gathered for the trees, or without them the sea the caller's scalar gives.
+	const bool bRelief = WorldMode.GetRelief3D() != nullptr;
+	const FVoxelWaterLevels SeaAlone = bRelief && !WaterOver && bEnableWaterLevel ? FVoxelWaterLevels(FVoxelSeaSurface::MakePlane(WaterLevel)) : FVoxelWaterLevels();
+	const FVoxelWaterLevels& ReliefWater = WaterOver ? *WaterOver : SeaAlone;
 
 	for (int32 TreeIdx = 0; TreeIdx < NumTrees; ++TreeIdx)
 	{
@@ -206,9 +228,8 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 		const float WorldX = WorldOrigin.X + (ChunkVoxelOrigin.X + LocalX) * VoxelSize;
 		const float WorldY = WorldOrigin.Y + (ChunkVoxelOrigin.Y + LocalY) * VoxelSize;
 
-		// Sample terrain height at this XY position using world mode. The tree roots at the generated height: the 3D relief
-		// is not in it because voxel trees are injected only on a block world and the relief applies only off one (D220).
-		// Streaming.Relief3D.Readers.TreesAndReliefExclusive fails if that stops being true.
+		// Sample terrain height at this XY position using world mode. The tree roots at the generated height, or on a world
+		// with the 3D relief at the made top (below, once the position is not refused).
 		float TerrainHeight = static_cast<float>(WorldMode.GetSurfaceOnUpLine(FVector(WorldX, WorldY, 0.0), NoiseParams).Position.Z);
 
 		// Advance seed state to maintain determinism (must happen before any continue)
@@ -233,6 +254,33 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 			continue;
 		}
 
+		// The 3D relief: the ground is the made top, the highest block of the column (a roof over a hollow included), so no
+		// ground lies over a tree. Its water, elevation, material and biome are read at that top. A top of one block with air
+		// under it holds no tree: the trunk replaces the block it roots in and would stand on nothing. Both are the
+		// generator's own answers, from no chunk's voxels, so every chunk the tree reaches decides the same.
+		float ColumnHeight = TerrainHeight;
+		FVoxelReliefTop Top;
+		int32 TopLayer = 0;
+		if (bRelief)
+		{
+			// The column asked at its middle, so its corner is found whatever the rounding far from the origin
+			const FVector Middle(WorldOrigin.X + (ChunkVoxelOrigin.X + LocalX + 0.5) * VoxelSize, WorldOrigin.Y + (ChunkVoxelOrigin.Y + LocalY + 0.5) * VoxelSize, 0.0);
+			Top = FVoxelSurfaceQuery::GetReliefBlockTop(WorldMode, Middle.X, Middle.Y, VoxelSize, NoiseParams, Conditioning, ReliefWater,
+				WorldOrigin.X, WorldOrigin.Y, WorldOrigin.Z);
+			TerrainHeight = Top.Z;
+			ColumnHeight = Top.Height;
+			TopLayer = FMath::RoundToInt32((Top.Z - WorldOrigin.Z) / VoxelSize) - 1;
+			if (Top.Amplitude > 0.0f)
+			{
+				const FVector Under(FVoxelBlockSurface::ColumnCorner(Middle.X, WorldOrigin.X, VoxelSize), FVoxelBlockSurface::ColumnCorner(Middle.Y, WorldOrigin.Y, VoxelSize),
+					WorldOrigin.Z + (TopLayer - 1.0) * VoxelSize);
+				if (!FVoxelSurfaceQuery::GenerateVoxelAt(WorldMode, Under, VoxelSize, NoiseParams, Conditioning, nullptr, ReliefWater, false).IsSolid())
+				{
+					continue;
+				}
+			}
+		}
+
 		// ==================== Placement Filtering ====================
 		const FVoxelTreeTemplate& Tmpl = Templates[TemplateIdx];
 
@@ -253,8 +301,10 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 			continue;
 		}
 
-		// Compute slope at tree position (shared surface-query utility)
-		const float SlopeAngle = FVoxelSurfaceQuery::ComputeSlopeDegrees(WorldMode, WorldX, WorldY, VoxelSize, NoiseParams);
+		// Compute slope at tree position (shared surface-query utility); with the relief, the made top's own
+		const float SlopeAngle = bRelief
+			? FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Top.Normal.Z, -1.0f, 1.0f)))
+			: FVoxelSurfaceQuery::ComputeSlopeDegrees(WorldMode, WorldX, WorldY, VoxelSize, NoiseParams);
 
 		// Query surface material and biome (shared surface-query utility)
 		uint8 SurfaceMaterial = 0;
@@ -262,7 +312,7 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 		FVoxelSurfaceQuery::QuerySurfaceConditions(WorldX, WorldY, TerrainHeight, VoxelSize,
 			BiomeSnapshot, WorldSeed, bTreeWater, TreeWaterLevel,
 			SurfaceMaterial, BiomeID, nullptr, 0.0f,
-			Ravines.IsValid() ? FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Ravines, WorldX, WorldY, TerrainHeight, VoxelSize) : 0.0f);
+			Ravines.IsValid() ? FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Ravines, WorldX, WorldY, ColumnHeight, VoxelSize) : 0.0f);
 
 		// Check per-template placement rules
 		if (!Tmpl.CanSpawnAt(TerrainHeight, SlopeAngle, SurfaceMaterial, BiomeID))
@@ -270,9 +320,9 @@ void FVoxelTreeInjector::ComputeTreePositionsForChunk(
 			continue;
 		}
 
-		// Convert world height to global voxel Z
+		// Convert world height to global voxel Z; with the relief, the made top's own layer
 		const float LocalZ = (TerrainHeight - WorldOrigin.Z) / VoxelSize;
-		const int32 GlobalZ = FMath::FloorToInt(LocalZ);
+		const int32 GlobalZ = bRelief ? TopLayer : FMath::FloorToInt(LocalZ);
 
 		// Verify the tree base is on solid ground (Z is the last solid voxel, tree starts on top)
 		const FIntVector GlobalVoxelPos(ChunkVoxelOrigin.X + LocalX, ChunkVoxelOrigin.Y + LocalY, GlobalZ);

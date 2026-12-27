@@ -3,6 +3,13 @@
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
 #include "VoxelSurfacePathfinder.h"
+#include "VoxelSurfaceNavigationSubsystem.h"
+#include "VoxelChunkManager.h"
+#include "VoxelWorldConfiguration.h"
+#include "VoxelTerrainShapeConfiguration.h"
+#include "VoxelSurfaceQuery.h"
+#include "IVoxelWorldMode.h"
+#include "Testing/VoxelTestChunkWorld.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -14,6 +21,10 @@
 // centres two blocks apart) and let a two-block rise through on a diagonal (141). The block rule: one cell per block
 // column on the voxel grid, a step of at most one block either way, no sqrt(2), and a diagonal needs both cells beside it
 // within a step of each end. Heights here are whole blocks over a grid origin off zero, as the demo's WorldOrigin is.
+//
+// Streaming.Relief3D.Readers.BlockNavStep (the terrain variety plan's T7a, D435): on a block world with the 3D relief and
+// no chunk loaded, the navigation grid's cells stand on the made top (FVoxelSurfaceQuery::GetReliefBlockTop), so
+// neighbouring cells differ by whole blocks; many of them are off the height's block top.
 // ---------------------------------------------------------------------------
 
 namespace VoxelNavCubicTest
@@ -180,6 +191,99 @@ bool FVoxelNavCubicBlockStepsTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Grid: cell centre Y"), Centre.Y, GridOrigin.Y - 1.5 * Block);
 		TestEqual(TEXT("Grid: the cell of a column's corner"), Nav.WorldToCell(FVector(GridOrigin.X + 3 * Block, GridOrigin.Y - 2 * Block, 0.0)), FIntPoint(3, -2));
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelNavCubicReliefStepTest, "VoxelWorlds.Streaming.Relief3D.Readers.BlockNavStep",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FVoxelNavCubicReliefStepTest::RunTest(const FString& Parameters)
+{
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("VoxelNavCubicRelief"));
+	W.ConfigureSmallPlane();
+	W.Config->MeshingMode = EMeshingMode::Cubic;
+	W.Config->WorldOrigin = FVector(1234.5, -543.25, 37.5);
+	UVoxelTerrainShapeConfiguration* Shape = NewObject<UVoxelTerrainShapeConfiguration>(W.Config);
+	Shape->Settings.Relief3D.bEnabled = true;
+	Shape->Settings.Relief3D.Amplitude = 300.0f;
+	Shape->Settings.Relief3D.Wavelength = 1000.0f;
+	Shape->Settings.Relief3D.bRegionMask = false;
+	W.Config->TerrainShapeConfiguration = Shape;
+	W.StartManager(); // not ticked: no chunk is loaded, so every cell is beyond the loaded chunks
+	UVoxelSurfaceNavigationSubsystem* Nav = W.World->GetSubsystem<UVoxelSurfaceNavigationSubsystem>();
+	if (!TestNotNull(TEXT("The game world has navigation"), Nav))
+	{
+		return false;
+	}
+	Nav->SetChunkManager(W.Manager);
+	const UVoxelWorldConfiguration& Config = *W.Config;
+	const FVector& Origin = Config.WorldOrigin;
+	const double V = Config.VoxelSize;
+
+	// The grid's cells about the origin, each asked at its centre
+	constexpr int32 Cells = 40;
+	TArray<double> Heights;
+	int32 NotTop = 0, OffHeight = 0;
+	for (int32 J = 0; J < Cells; ++J)
+	{
+		for (int32 I = 0; I < Cells; ++I)
+		{
+			const FVector Centre = Origin + FVector((I + 0.5) * V, (J + 0.5) * V, 0.0);
+			FVector OnSurface;
+			TestTrue(TEXT("a cell projects to the surface"), Nav->ProjectToSurface(Centre, OnSurface));
+			const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefBlockTop(*W.Manager->GetWorldMode(), Centre.X, Centre.Y, Config.VoxelSize, Config.GetNoiseParams(),
+				nullptr, W.Manager->GetWaterLevels(), Origin.X, Origin.Y, Origin.Z);
+			NotTop += OnSurface.Z == static_cast<double>(Top.Z) ? 0 : 1;
+			OffHeight += OnSurface.Z != W.Manager->GetGeneratedHeightPoint(Centre).Z ? 1 : 0;
+			Heights.Add(OnSurface.Z);
+		}
+	}
+	int32 Neighbours = 0, PartBlocks = 0, Steps = 0;
+	const auto Compare = [&](int32 A, int32 B)
+	{
+		const double Blocks = (Heights[B] - Heights[A]) / V;
+		++Neighbours;
+		PartBlocks += FMath::Abs(Blocks - FMath::RoundToDouble(Blocks)) <= 1e-3 ? 0 : 1;
+		Steps += FMath::Abs(Blocks) > 0.5 ? 1 : 0;
+	};
+	for (int32 J = 0; J < Cells; ++J)
+	{
+		for (int32 I = 0; I < Cells; ++I)
+		{
+			if (I + 1 < Cells)
+			{
+				Compare(J * Cells + I, J * Cells + I + 1);
+			}
+			if (J + 1 < Cells)
+			{
+				Compare(J * Cells + I, (J + 1) * Cells + I);
+			}
+		}
+	}
+
+	// A route over the unloaded ground: the grid's own cells, whose points stand on their cells' made tops
+	const FVoxelSurfaceNavParams Params = Nav->GetParams();
+	TestTrue(TEXT("the grid is the block columns"), Params.bBlockSteps && Params.CellSize == Config.VoxelSize);
+	int32 RoutePoints = 0, RouteOffTop = 0;
+	for (int32 Row = 2; Row < Cells; Row += 4)
+	{
+		TArray<FVector> Points;
+		Nav->FindPath(Origin + FVector(0.5 * V, (Row + 0.5) * V, 0.0), Origin + FVector((Cells - 0.5) * V, (Row + 0.5) * V, 0.0), Points);
+		for (const FVector& Point : Points)
+		{
+			const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefBlockTop(*W.Manager->GetWorldMode(), Point.X, Point.Y, Config.VoxelSize, Config.GetNoiseParams(),
+				nullptr, W.Manager->GetWaterLevels(), Origin.X, Origin.Y, Origin.Z);
+			++RoutePoints;
+			RouteOffTop += FMath::Abs(Point.Z - Top.Z) <= 0.01 ? 0 : 1;
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d cells: not the made top %d, off the height's block top %d; %d neighbour pairs: %d a block or more apart, %d not whole blocks apart; %d route points, %d off their cell's made top"),
+		Heights.Num(), NotTop, OffHeight, Neighbours, Steps, PartBlocks, RoutePoints, RouteOffTop));
+	TestTrue(TEXT("not vacuous: 200 cells off the height's block top, 200 steps, 10 route points"), OffHeight >= 200 && Steps >= 200 && RoutePoints >= 10);
+	TestEqual(TEXT("every cell stands on the made top"), NotTop, 0);
+	TestEqual(TEXT("neighbouring cells differ by whole blocks"), PartBlocks, 0);
+	TestEqual(TEXT("a route's points stand on the made top"), RouteOffTop, 0);
+	W.Stop();
 	return true;
 }
 

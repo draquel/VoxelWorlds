@@ -366,6 +366,16 @@ scan reads the height or what lies past the chunk:
   and the bench's reports carry no scatter timing of their own, so the scan's cost there is not measured. Past the first voxel layer over the face the scan reads
   generated voxels: only that layer has the chunk above's edits applied (`GatherFaceLayerEdits`), so a roof the player
   dug away from the second layer up still flags the floor under it (G369).
+- **On a block world** (the plan's T7a, D435) the block extractor (`UVoxelScatterManager::ExtractSurfacePointsByBlockTop`)
+  reads the same three things through the code it shares with the column scan (`FScatterReliefColumn`): the reach in its
+  buried test, the roof scan past the chunk's top face and the under-relief flag, with the height and the reach taken at
+  the block's corner, where the generator samples the column. A point is a block's top face, its normal up and its slope 0,
+  so G373 cannot show there. The roof scan reads generated voxels past the first layer over the face, so a roof the player
+  dug away can still flag the floor under it (G369), and digging is common on blocks. Tests, by brute force on generated
+  chunks: `Scatter.Relief.BlockLoweredGround` (4,049 points on ground lowered through a chunk border, none taken for
+  underground), `.BlockUnderARoof` (408 points under a roof, all refused) and `.BlockOffIsIdentical` (with the relief off
+  the points are the ones from before). In a world, ground the relief lowers to 75 uu or under carries rocks and no
+  grass: that is the block set's least elevations of 90 to 100 uu (`DemoCubicScatterConfig`), not a lost instance.
 - **What the relief does not change here.** A point's normal is still the density's central difference, and the drawn
   material's slope the height field of the columns' topmost crossings, both from the voxels: scatter's slope and face
   tests stay on the voxels (the terrain variety plan's D233, 6). Grass on top of a floating rock is the rule as
@@ -1726,7 +1736,20 @@ Stateless, thread-safe static class that stamps tree blocks into VoxelData durin
      over ground whose cells are not stored (no chunk loaded near it) knows no mouth there. A world with no entrances,
      or with a radius of 0, plants the trees it did. Tests `VoxelWorlds.Generation.Trees.MouthClearing`,
      `VoxelWorlds.Streaming.CaveEntrances.TreesOffMouths`
-   - Filter by placement rules: material, biome, slope, elevation, water level
+   - **On a world with the 3D relief** (T7a, D435) the root is the made top (`FVoxelSurfaceQuery::GetReliefBlockTop`), so
+     no generated ground lies over a tree, and the water, elevation, slope, material and biome rules are asked at that top.
+     `ComputeTreePositionsForChunk` alone decides, from the generator's inputs, so every chunk a tree reaches decides it
+     alike at every Z level; `InjectTrees`' look at the home chunk's voxels does not run there. A tree is also refused
+     where the made top is one block with air under it: the trunk takes the place of that block and would stand on nothing.
+     The water is gathered as far as the relief's `WaterMargin`. A tree does not read the caves. The unchanged slope and
+     elevation rules cost trees on made ground: over 2 km square of the candidate at 1800 uu 1,443 without the relief and
+     1,307 with it, every one on the ground, where the plan's spike, rooting at the height, had 179 hanging. Of those 179,
+     97 stand lower at the same place and 82 are refused. Tests `VoxelWorlds.Generation.Trees.Relief.*`,
+     `VoxelWorlds.Streaming.Relief3D.Readers.TreesAndRelief`; `voxel.World.Trees.Census` counts them in a play. A
+     world without the relief plants the trees it did
+   - Filter by placement rules: material, biome, slope, elevation, water level. The material rule reads the biome field
+     with the world's seed where generation uses the noise parameters' seed, so on a world whose two seeds differ it can
+     judge another material than the block's (G589)
 3. For each tree position, if bounding box overlaps current chunk: call `StampTree()`
 
 **StampTree() algorithm**:

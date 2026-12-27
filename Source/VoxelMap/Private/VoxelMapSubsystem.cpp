@@ -398,6 +398,10 @@ bool UVoxelMapSubsystem::ResolveChunkManager()
 	TileFrame.VoxelSize = CachedVoxelSize;
 	TileFrame.WorldOrigin = CachedWorldOrigin;
 	TileFrame.Water = ChunkMgr->GetWaterLevels();
+	if (const FVoxelRelief3DParams* Relief = CachedWorldMode->GetRelief3D(); Relief && ChunkMgr->IsBlockSurface())
+	{
+		TileFrame.BlockRelief = *Relief;
+	}
 	TileFrame.bPlanet = CachedWorldMode->GetWorldModeType() == EWorldMode::SphericalPlanet;
 
 	// Elevation/depth shading ranges from the world mode's own height bounds (the generation

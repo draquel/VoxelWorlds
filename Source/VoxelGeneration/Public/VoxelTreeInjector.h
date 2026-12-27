@@ -96,6 +96,8 @@ public:
 	 * Computes tree positions for this chunk AND neighboring chunks (within tree extent range),
 	 * then stamps tree blocks only within this chunk's voxel bounds.
 	 * Tree positions are filtered by per-template placement rules (material, biome, slope, elevation).
+	 * A tree whose base lies in this chunk is left out where the chunk has ground over the base; on a world with the 3D
+	 * relief ComputeTreePositionsForChunk alone decides, so every chunk a tree reaches writes it or none does.
 	 *
 	 * @param ChunkCoord This chunk's coordinate
 	 * @param ChunkSize Voxels per chunk edge
@@ -113,7 +115,8 @@ public:
 	 * @param Conditioning The conditioning over the chunk and the source chunks around it (GetSourceChunkRadius of them
 	 *        each way), or null: its lines and its zones (ComputeTreePositionsForChunk)
 	 * @param WaterOver The water levels gathered over the same chunks where a lake or a river reach lies there, or null:
-	 *        each tree is then tested against the level over its own column (ComputeTreePositionsForChunk)
+	 *        each tree is then tested against the level over its own column. On a world with the 3D relief always given, the
+	 *        sea alone included (ComputeTreePositionsForChunk)
 	 * @param Clearings The cave entrances' clearings gathered over the same chunks, or null (ComputeTreePositionsForChunk)
 	 */
 	static void InjectTrees(
@@ -145,10 +148,11 @@ public:
 	 * Compute deterministic tree positions for a specific source chunk.
 	 * Positions are filtered by per-template placement rules.
 	 *
-	 * A tree roots at the generated height (the natural height with the conditioning; its slope is the height's). The 3D
-	 * relief is not in it because voxel trees are injected only on a block world and the relief applies only off one
-	 * (D220); the test VoxelWorlds.Streaming.Relief3D.Readers.TreesAndReliefExclusive fails if that stops being true, and a
-	 * world with both would root its trees at FVoxelSurfaceQuery::GetReliefTop.
+	 * A tree roots at the generated height (the natural height with the conditioning; its slope is the height's). On a world
+	 * whose mode has the 3D relief (IVoxelWorldMode::GetRelief3D, D435) it roots at the made top of its column
+	 * (FVoxelSurfaceQuery::GetReliefBlockTop): its water, elevation, material and biome are read at that top and its slope is
+	 * the top's normal's. There the position is also skipped where the top is one block with air under it. Both come from
+	 * the generator's inputs alone (caves are not read), so every caller refuses the same trees.
 	 *
 	 * @param SourceChunkCoord The chunk to compute tree positions for
 	 * @param ChunkSize Voxels per chunk edge
@@ -175,7 +179,9 @@ public:
 	 * @param WaterOver The water levels gathered over the source chunk (a complete gather), or null. With a lake or a
 	 *        river reach in them a tree is tested against the level over its own column in place of bEnableWaterLevel
 	 *        and WaterLevel (the hydrology plan's section 5.4): no tree stands in a pond, and one beside it does. Null,
-	 *        or the sea alone: the scalar, as before
+	 *        or the sea alone: the scalar. With the 3D relief the columns' amplitudes read them too, so they are given
+	 *        with the sea alone as well and hold every body within the relief's water margin of the source chunk
+	 *        (FVoxelRelief3D::GrowWaterGatherBox); null there means the sea at WaterLevel, or none, and no body
 	 * @param Clearings The clearings of the cave entrances about the source chunk (complete, so every caller refuses the
 	 *        same trees), or null. A position inside one is skipped after its draws, so the other trees are the ones planted
 	 *        without it
@@ -198,6 +204,17 @@ public:
 		const FVoxelTreeClearings* Clearings = nullptr);
 
 	/**
+	 * How many tree positions a source chunk draws before any rule refuses one: ComputeTreePositionsForChunk returns at
+	 * most as many.
+	 *
+	 * @param SourceChunkCoord The chunk (its Z is not read)
+	 * @param WorldSeed World generation seed
+	 * @param TreeDensity Trees per chunk
+	 * @return The number of positions drawn
+	 */
+	static int32 CountDrawnPositions(const FIntVector& SourceChunkCoord, int32 WorldSeed, float TreeDensity);
+
+	/**
 	 * Every voxel one tree's stamp writes, in the order the stamp writes them (canopy, then trunk), the trunk's base block
 	 * included. The same shape enumeration as InjectTrees, so the result equals what the stamp wrote wherever nothing
 	 * stamped later (a neighbouring tree, or terrain under a leaf) overrode it.
@@ -212,8 +229,8 @@ public:
 
 	/**
 	 * The trees whose trunk passes through a voxel (world modes review WM-C8): recomputed from the seeded positions of the
-	 * chunks around it, as InjectTrees places them. A tree the stamp skipped (its base under an overhang) is still listed;
-	 * callers check the voxels are there. Arguments as InjectTrees.
+	 * chunks around it, as InjectTrees places them. A tree the stamp skipped (its base under an overhang; never on a world
+	 * with the 3D relief) is still listed; callers check the voxels are there. Arguments as InjectTrees.
 	 *
 	 * @param GlobalVoxel The voxel (global voxel coordinate)
 	 * @param OutTrees Receives the trees (appended); usually one, two only where trunks touch
@@ -254,6 +271,9 @@ private:
 		const FIntVector& ChunkCoord,
 		int32 ChunkSize,
 		TArray<FVoxelData>& InOutVoxelData);
+
+	/** The number of trees a chunk draws from its seed, which it advances where the density has a fraction */
+	static int32 DrawTreeCount(uint32& InOutSeed, float TreeDensity);
 
 	/** Compute a deterministic seed for a chunk's trees */
 	static uint32 ComputeTreeChunkSeed(const FIntVector& ChunkCoord, int32 WorldSeed);

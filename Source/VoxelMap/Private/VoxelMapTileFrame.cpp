@@ -18,6 +18,22 @@ FBox FVoxelMapTileFrame::GetTileBounds(const FVoxelMapTileId& Id) const
 	return TileBounds;
 }
 
+bool FVoxelMapTileFrame::ReadsMadeTop(int32 Level) const
+{
+	return BlockRelief.bEnabled && FVoxelRelief3D::Resolves(BlockRelief, static_cast<double>(VoxelSize) * static_cast<double>(1ll << Level));
+}
+
+FBox FVoxelMapTileFrame::GetWaterGatherBounds(const FVoxelMapTileId& Id) const
+{
+	const FBox TileBounds = GetTileBounds(Id);
+	if (!ReadsMadeTop(Id.Level))
+	{
+		return TileBounds;
+	}
+	const double Pixel = static_cast<double>(VoxelSize) * static_cast<double>(1ll << Id.Level);
+	return FVoxelRelief3D::GrowWaterGatherBox(TileBounds.ExpandBy(FVector(Pixel, Pixel, 0.0)), &BlockRelief);
+}
+
 bool FVoxelMapTileFrame::HasWater(const FVoxelWaterLevelRange& TileWater) const
 {
 	if (bPlanet)
@@ -192,14 +208,31 @@ FVoxelMapTileSample FVoxelMapTileFrame::SampleAt(FIntPoint Tile, int32 GX, int32
 }
 
 float FVoxelMapTileFrame::Altitude(const IVoxelWorldMode& WorldMode, const FVoxelMapTileSample& Sample, const FVoxelNoiseParams& NoiseParams,
-	const FVoxelConditioning& Conditioning) const
+	const FVoxelConditioning& Conditioning, const FVoxelWaterLevels* MadeTopWater, FVoxelColumnHeightMemo* Memo, float* OutColumnHeight) const
 {
 	if (bPlanet)
 	{
-		return static_cast<const FSphericalPlanetWorldMode&>(WorldMode).GetConditionedTerrainAltitude(Sample.Direction, NoiseParams, Conditioning);
+		const float Altitude = static_cast<const FSphericalPlanetWorldMode&>(WorldMode).GetConditionedTerrainAltitude(Sample.Direction, NoiseParams, Conditioning);
+		if (OutColumnHeight)
+		{
+			*OutColumnHeight = Altitude;
+		}
+		return Altitude;
 	}
-	// The map draws the height, not the 3D relief's top: a tile is a map of the terrain's surface, and the relief's overhangs
-	// are not a height; reading the top would also walk the relief for every texel of every tile (D233).
+	if (MadeTopWater)
+	{
+		// A block world whose pixels resolve the relief: the top face of the highest block in the column (D435). The sample is
+		// the column's corner in float: its middle is asked, so rounding cannot name the column beside it.
+		const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefBlockTopNoNormal(WorldMode, Sample.X + 0.5 * VoxelSize, Sample.Y + 0.5 * VoxelSize, VoxelSize, NoiseParams,
+			&Conditioning, *MadeTopWater, WorldOrigin.X, WorldOrigin.Y, WorldOrigin.Z, Memo);
+		if (OutColumnHeight)
+		{
+			*OutColumnHeight = Top.Height;
+		}
+		return Top.Z;
+	}
+	// A smooth world's map draws the height, not the 3D relief's top: a tile is a map of the terrain's surface, and the
+	// relief's overhangs are not a height; reading the top would also walk the relief for every texel of every tile (D233).
 	// TRUE generated surface height: the standalone mode carries a value-captured biome snapshot, so this applies the same
 	// continentalness modulation (offset + height-scale) and per-mode composition (e.g. IslandBowl falloff) as chunk
 	// generation.
@@ -207,6 +240,10 @@ float FVoxelMapTileFrame::Altitude(const IVoxelWorldMode& WorldMode, const FVoxe
 	if (!Conditioning.IsEmpty())
 	{
 		Height = Conditioning.ApplyToHeight(Sample.X, Sample.Y, Height);
+	}
+	if (OutColumnHeight)
+	{
+		*OutColumnHeight = Height;
 	}
 	return Height;
 }
@@ -326,6 +363,16 @@ void FVoxelMapTileFrame::GatherConditioning(const UVoxelChunkManager& ChunkManag
 	ChunkManager.GatherConditioning(Region.Box, EVoxelConditioningGather::Ready, Out);
 }
 
+TOptional<FVoxelColumnHeightMemo> FVoxelMapTileFrame::MakeHeightMemo(const FVoxelMapTileId& Id) const
+{
+	if (!ReadsMadeTop(Id.Level) || Id.Level > 1)
+	{
+		return {};
+	}
+	const FVoxelMapTileSample First = SampleAt(Id, 0, 0);
+	return FVoxelColumnHeightMemo(First.X - VoxelSize, First.Y - VoxelSize, VoxelSize, ((ChunkSize + 1) << Id.Level) + 3);
+}
+
 FVoxelConditioningRegion FVoxelMapTileFrame::GetConditioningRegion(const FVoxelMapTileId& Id, double& OutLeastHalfWidth) const
 {
 	OutLeastHalfWidth = 0.0;
@@ -340,7 +387,8 @@ FVoxelConditioningRegion FVoxelMapTileFrame::GetConditioningRegion(const FVoxelM
 		const FVector2D TileMin(
 			(Id.Coord.X * ChunkSize - 1) * VoxelSize + WorldOrigin.X,
 			(Id.Coord.Y * ChunkSize - 1) * VoxelSize + WorldOrigin.Y);
-		return FVoxelConditioningRegion::OfBox(FBox2D(TileMin, TileMin + FVector2D((ChunkSize + 2) * VoxelSize)));
+		const FBox2D TileBox(TileMin, TileMin + FVector2D((ChunkSize + 2) * VoxelSize));
+		return FVoxelConditioningRegion::OfBox(ReadsMadeTop(0) ? TileBox.ExpandBy(VoxelSize) : TileBox);
 	}
 	const double Scale = static_cast<double>(1 << Id.Level);
 	// A pixel above level 0 is a point sample every 2^Level voxels: the tile takes every line as at least 0.71 of that
@@ -357,7 +405,8 @@ FVoxelConditioningRegion FVoxelMapTileFrame::GetConditioningRegion(const FVoxelM
 	const FVector2D TileMin(
 		(static_cast<double>(Id.Coord.X) * ChunkSize - 1.0) * Scale * VoxelSize + WorldOrigin.X,
 		(static_cast<double>(Id.Coord.Y) * ChunkSize - 1.0) * Scale * VoxelSize + WorldOrigin.Y);
-	return FVoxelConditioningRegion::OfBox(FBox2D(TileMin, TileMin + FVector2D((ChunkSize + 2) * Scale * VoxelSize)).ExpandBy(OutLeastHalfWidth));
+	return FVoxelConditioningRegion::OfBox(FBox2D(TileMin, TileMin + FVector2D((ChunkSize + 2) * Scale * VoxelSize))
+		.ExpandBy(ReadsMadeTop(Id.Level) ? OutLeastHalfWidth + VoxelSize : OutLeastHalfWidth));
 }
 
 bool FVoxelMapTileFrame::MeetsConditioningRegion(const FVoxelMapTileId& Id, const FVoxelConditioningRegion& Region) const
@@ -377,7 +426,7 @@ bool FVoxelMapTileFrame::MeetsConditioningRegion(const FVoxelMapTileId& Id, cons
 		const double Angle = FMath::Atan2(FVector::CrossProduct(Tile.Direction, Region.Direction).Size(), FVector::DotProduct(Tile.Direction, Region.Direction));
 		return Region.AngularRadius >= 0.0 && Angle <= Tile.AngularRadius + Region.AngularRadius;
 	}
-	return Region.Box.bIsValid && Tile.Box.Intersect(Region.Box);
+	return Region.Box.bIsValid && (ReadsMadeTop(Id.Level) ? Tile.Box.ExpandBy(BlockRelief.WaterMargin) : Tile.Box).Intersect(Region.Box);
 }
 
 // ---------------------------------------------------------------------------
