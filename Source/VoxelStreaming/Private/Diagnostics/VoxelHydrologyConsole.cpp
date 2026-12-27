@@ -6,6 +6,7 @@
 #include "VoxelChunkManager.h"
 #include "VoxelStreaming.h"
 #include "Diagnostics/VoxelConsoleHelpers.h"
+#include "Diagnostics/VoxelHydrologyMadeGround.h"
 #include "Diagnostics/VoxelHydrologyRavineSurvey.h"
 #include "VoxelHydrologyNetwork.h"
 #include "VoxelHydrologyRavines.h"
@@ -126,8 +127,9 @@ namespace VoxelHydrologyConsole
 	 * log line holds the count. The made ground includes the brooks' beds and the height does not, so a point over the made
 	 * ground alone need not be the relief's doing: each listed point carries its column's amplitude and its class (steep,
 	 * zone, chain_zone, rim, tier, as edge_list's), and edges_over_made_no_relief, in the numbers and the log line, counts
-	 * the points at amplitude 0, which the relief did not lower. A non-zero amplitude does not by itself prove that the
-	 * relief lowered the bank. On any other world neither the numbers nor the log line holds anything of it.
+	 * the points at an amplitude of none (at or under VoxelHydrologyMadeGround::NoReliefAmplitudeUU), which the relief did
+	 * not lower. A larger amplitude does not by itself prove that the relief lowered the bank. On any other world neither the
+	 * numbers nor the log line holds anything of it.
 	 *
 	 * @param Manager The play world's chunk manager
 	 * @param Network Its hydrology network
@@ -421,7 +423,7 @@ namespace VoxelHydrologyConsole
 									Point.MadeOther = MadeOther;
 									Point.MadeExcess = MadeExcess;
 									Point.MadeAmplitude = MadeAmplitude;
-									MadeNoRelief += MadeAmplitude == 0.0f ? 1 : 0;
+									MadeNoRelief += VoxelHydrologyMadeGround::IsReliefAmplitudeNone(MadeAmplitude) ? 1 : 0;
 									MadeList.Add(Point);
 								}
 							}
@@ -793,7 +795,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelHydrologySurveyCmd(
 	TEXT("The generated hydrology over a window of every play world that has it (the hydrology plan's H7 and H8): voxel.Water.Hydrology.Survey [x y | pawn] [half=300000] [tag] [edge=10]. ")
 	TEXT("On a planet x and y are a latitude and a longitude in degrees and the window is a square on the plane tangent there. ")
 	TEXT("Works the window's ponds and brooks out (whatever is streamed), checks each river reach against the rules that keep a river watertight, and logs the counts, ")
-	TEXT("the violations and a digest of the bodies (the same on a server and its clients), and apart from them the points of the reaches' footprint edges where the surface stands more than edge= uu over the natural ground and any other water there (G390); on a world whose readers answer with the 3D relief also the points where it stands more than edge= uu over the made ground (edges_over_made, every one listed in the numbers with its column's relief amplitude; edges_over_made_no_relief those at amplitude 0; the made ground includes the brooks' beds and the height does not, and a non-zero amplitude does not by itself prove the relief lowered the bank; D435); a picture and the numbers go to Saved/Hydro/<configuration>_<tag>_<net>.png and .json."),
+	TEXT("the violations and a digest of the bodies (the same on a server and its clients), and apart from them the points of the reaches' footprint edges where the surface stands more than edge= uu over the natural ground and any other water there (G390); on a world whose readers answer with the 3D relief also the points where it stands more than edge= uu over the made ground (edges_over_made, every one listed in the numbers with its column's relief amplitude; edges_over_made_no_relief those at an amplitude of 0.001 uu or less, which counts as none; the made ground includes the brooks' beds and the height does not, and a larger amplitude does not by itself prove the relief lowered the bank; D435); a picture and the numbers go to Saved/Hydro/<configuration>_<tag>_<net>.png and .json."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& InArgs, UWorld* World)
 	{
 		// The keyed option first (edge=<uu>, anywhere), then the places in order.

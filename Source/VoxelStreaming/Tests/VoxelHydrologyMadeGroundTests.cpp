@@ -10,6 +10,7 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Dom/JsonObject.h"
+#include "Diagnostics/VoxelHydrologyMadeGround.h"
 #include "Testing/VoxelTestChunkWorld.h"
 #include "Testing/VoxelTestScopedCVar.h"
 #include "VoxelChunkManager.h"
@@ -31,9 +32,11 @@
 //   height does not, so the two counts are equal only where no bed lowers the ground at an edge past the threshold, as in
 //   this window.
 // - Each listed point carries its column's amplitude and its class (steep, zone, chain_zone, rim, tier), and
-//   edges_over_made_no_relief counts those at amplitude 0. Over 600 m at a margin of 800 the points that stand over the
+//   edges_over_made_no_relief counts those at an amplitude of none. Over 600 m at a margin of 800 the points that stand over the
 //   made ground and not over the height are at amplitude 0 (the beds lowered them); at a margin of 0 such points with an
 //   amplitude over 0 (relief-lowered banks) are there too.
+// - An amplitude at or under 0.001 uu counts as none in edges_over_made_no_relief: with the relief's amplitude at 0.0005
+//   every point over the made ground counts there, at 0.01 those at amplitude 0 alone.
 // - On the same world with no relief, and with voxel.Relief.ReadersOnHeight at 1, the survey writes nothing about the
 //   made ground.
 // ---------------------------------------------------------------------------
@@ -65,6 +68,8 @@ namespace VoxelHydrologyMadeGroundTest
 		int32 NoReliefTotal = -1;
 		/** The listed points at amplitude 0 */
 		int32 ListedNoRelief = 0;
+		/** The listed points at an amplitude over 0 and at or under 0.001 uu */
+		int32 ListedHair = 0;
 		/** The listed points that the height's list does not hold: at amplitude 0, and over it */
 		int32 MadeOnlyFlat = 0;
 		int32 MadeOnlyRelief = 0;
@@ -76,9 +81,10 @@ namespace VoxelHydrologyMadeGroundTest
 	 * @param Tag The survey's tag, which names its files
 	 * @param WaterMargin The relief's water margin; negative for a world with no relief
 	 * @param Window The survey's window
+	 * @param ReliefAmplitude The relief's amplitude, a column's own wherever nothing holds the relief off
 	 * @return What the survey wrote
 	 */
-	FSurvey Run(FAutomationTestBase& Test, const TCHAR* Tag, float WaterMargin, const TCHAR* Window = WholeWindow)
+	FSurvey Run(FAutomationTestBase& Test, const TCHAR* Tag, float WaterMargin, const TCHAR* Window = WholeWindow, float ReliefAmplitude = 300.0f)
 	{
 		FSurvey Out;
 		VoxelTesting::FTestChunkWorld W;
@@ -92,7 +98,7 @@ namespace VoxelHydrologyMadeGroundTest
 			UVoxelTerrainShapeConfiguration* Shape = NewObject<UVoxelTerrainShapeConfiguration>(W.Config);
 			FVoxelRelief3DSettings& S = Shape->Settings.Relief3D;
 			S.bEnabled = true;
-			S.Amplitude = 300.0f;
+			S.Amplitude = ReliefAmplitude;
 			S.Wavelength = 1000.0f;
 			S.Octaves = 2;
 			S.Bias = 0.0f;
@@ -162,6 +168,7 @@ namespace VoxelHydrologyMadeGroundTest
 						&& Point->HasTypedField<EJson::String>(TEXT("zone")) && Point->HasTypedField<EJson::String>(TEXT("chain_zone"))
 						&& Point->HasTypedField<EJson::Boolean>(TEXT("rim")) && Point->HasTypedField<EJson::String>(TEXT("tier"));
 					Out.ListedNoRelief += Amplitude == 0.0 ? 1 : 0;
+					Out.ListedHair += Amplitude > 0.0 && Amplitude <= 0.001 ? 1 : 0;
 					if (!OverHeight.Contains(KeyOf(*Point)))
 					{
 						Out.MadeOnlyFlat += Amplitude == 0.0 ? 1 : 0;
@@ -210,6 +217,18 @@ bool FVoxelHydrologyMadeGroundTest::RunTest(const FString& Parameters)
 	const FSurvey Held = Run(*this, TEXT("made_bank800"), 800.0f, BankWindow);
 	TestTrue(TEXT("the window, margin 800: the made ground is counted, and points stand over it (non-vacuous)"), Held.bMade && Held.EdgeOver > 0);
 	TestEqual(TEXT("the window, margin 800: as many edge points stand over the made ground as over the height"), Held.EdgesOverMade, Held.EdgeOver);
+
+	// An amplitude of a hair, as a mask's edge leaves it, moves no block: at or under 0.001 uu it counts as none
+	using VoxelHydrologyMadeGround::IsReliefAmplitudeNone;
+	TestTrue(TEXT("no relief: an amplitude of 0, of 1.2e-26 (VoxelDemo's point at a mask's edge) and of 0.001"),
+		IsReliefAmplitudeNone(0.0f) && IsReliefAmplitudeNone(1.2e-26f) && IsReliefAmplitudeNone(0.001f));
+	TestTrue(TEXT("a relief: an amplitude of 0.0011 and of 0.01"), !IsReliefAmplitudeNone(0.0011f) && !IsReliefAmplitudeNone(0.01f));
+	const FSurvey Hair = Run(*this, TEXT("made_hair"), 0.0f, WholeWindow, 0.0005f);
+	TestTrue(TEXT("amplitude 0.0005: points stand over the made ground at an amplitude over 0 (non-vacuous)"), Hair.ListedHair > 0);
+	TestEqual(TEXT("amplitude 0.0005: every point over the made ground counts as one with no relief"), Hair.NoReliefTotal, Hair.EdgesOverMade);
+	const FSurvey Small = Run(*this, TEXT("made_small"), 0.0f, WholeWindow, 0.01f);
+	TestTrue(TEXT("amplitude 0.01: points stand over the made ground at an amplitude over 0 (non-vacuous)"), Small.MadeListed > Small.ListedNoRelief && Small.ListedHair == 0);
+	TestEqual(TEXT("amplitude 0.01: the points with no relief are those at amplitude 0"), Small.NoReliefTotal, Small.ListedNoRelief);
 
 	const FSurvey None = Run(*this, TEXT("made_norelief"), -1.0f);
 	TestTrue(TEXT("no relief: nothing about the made ground"), None.bRead && !None.bMade);
