@@ -5417,12 +5417,13 @@ namespace VoxelRelief3DParity
 // with the harness's default thresholds. The cases: the material request's plane 1,000 km out at a voxel size of 75, the
 // region mask's edge, a zone and a line, a zone of strength 0 (a POI with no pad), a valley's floor, a lake, the steep
 // plane with caves and water, the island's edge, and the plane with a negative bias, a pull, a vertical scale and the
-// slope weight at a voxel size of 100. Two block cases (T7a: the relief with the steep-face density off, "Relief blocks"
-// with the region mask and the slope weight on, "Relief blocks lines" with a line and a valley through the chunk) are held
-// to no voxel more than 2 density steps apart, no material difference and at most 8 voxels a chunk that differ in being
-// solid; both take the biome blend (G363). A CPU run without the relief shows each case's relief changes at least 2 % of its
-// voxels (non-vacuous); the zone and line, the strength-0 zone, the valley, the lake and the block lines cases' keep tables hold a column
-// at 0 and one over 0.5.
+// slope weight at a voxel size of 100. Three block cases (T7a: the relief with the steep-face density off, "Relief blocks"
+// with the region mask and the slope weight on, "Relief blocks lines" with a line and a valley through the chunk, "Relief
+// blocks caves" with the cave layers, a cave entrance's tunnel and an underground depth) are held to no voxel more than 2
+// density steps apart, no material difference and at most 8 voxels a chunk that differ in being solid; all take the biome
+// blend (G363). A CPU run without the relief shows each case's relief changes at least 2 % of its voxels (non-vacuous); the
+// zone and line, the strength-0 zone, the valley, the lake and the block lines cases' keep tables hold a column at 0 and
+// one over 0.5; the cave layers and the tunnel each carve at least 50 voxels of the block caves case's chunk.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelGPUvsCPURelief3DParityTest, "VoxelWorlds.Generation.GPUvsCPURelief3DParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -5658,7 +5659,7 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 		Case.Request.bSlopeCorrectedDensity = true;
 	}
 
-	// The two block cases (T7a): the relief with the steep-face density off, as a block world's request has it, so they are
+	// The three block cases (T7a): the relief with the steep-face density off, as a block world's request has it, so they are
 	// added after the loop that turns the flag on. A voxel on the other side of the surface threshold there is a whole
 	// block, so these are held to the block bound below rather than to the harness's defaults alone.
 	{
@@ -5742,8 +5743,73 @@ bool FVoxelGPUvsCPURelief3DParityTest::RunTest(const FString& Parameters)
 			Cases.Add({ TEXT("Relief blocks lines"), Blocks, true, true });
 		}
 	}
+	// Relief blocks caves: the entrance tests' relief world meshed as blocks with an underground depth of 200 m, so the
+	// caves' depth under the relief, the entrances and the floor's flag are all in the shader's variant. The first chunk
+	// along the tunnels near the origin that the relief changes, where the cave layers and the tunnel both carve. Held to
+	// the end of the test: its request reads the world's biomes, caves and store.
+	Requests::FHeldWorld CaveBlocksHeld = Requests::MakeEntranceReliefWorld();
+	CaveBlocksHeld.Config->MeshingMode = EMeshingMode::Cubic;
+	CaveBlocksHeld.Config->UndergroundDepth = 200.0f;
+	const VoxelCaveEntranceParity::FEntranceWorld CaveBlocks(MoveTemp(CaveBlocksHeld));
+	{
+		constexpr int32 MinCarved = 50;
+		constexpr int32 MaxTries = 48;
+		TArray<VoxelCaveEntranceParity::FCellRef> Cells;
+		if (CaveBlocks.Store.IsValid())
+		{
+			Cells = CaveBlocks.ComputeWindow(FIntPoint(-3, -3), 6);
+		}
+		TSet<FIntVector> Tried;
+		bool bFound = false;
+		for (const FVoxelCaveEntranceSite* Site : VoxelCaveEntranceParity::SitesOf(Cells, 2))
+		{
+			for (const FVector& Point : Site->Points)
+			{
+				const FIntVector Chunk = CaveBlocks.ChunkOf(Point);
+				if (bFound || Tried.Num() >= MaxTries || Tried.Contains(Chunk))
+				{
+					continue;
+				}
+				Tried.Add(Chunk);
+				const FVoxelNoiseGenerationRequest Request = CaveBlocks.MakeRequest(Chunk);
+				// The tunnel alone, the cave layers alone and the relief alone, each against the chunk without it
+				const VoxelCaveEntranceParity::FProbe Tunnel = VoxelCaveEntranceParity::Probe(CPUGenerator, Request);
+				if (Tunnel.Carved < MinCarved)
+				{
+					continue;
+				}
+				FVoxelNoiseGenerationRequest NoCaves = Request;
+				NoCaves.CaveEntrances = nullptr;
+				NoCaves.bEnableCaves = false;
+				NoCaves.CaveConfiguration = nullptr;
+				FVoxelNoiseGenerationRequest NoRelief = Request;
+				NoRelief.Relief3D = FVoxelRelief3DParams();
+				TArray<FVoxelData> Uncarved, OnHeight;
+				CPUGenerator.GenerateChunkCPU(NoCaves, Uncarved);
+				CPUGenerator.GenerateChunkCPU(NoRelief, OnHeight);
+				int32 LayersCarved = 0;
+				int32 ReliefChanged = 0;
+				for (int32 Index = 0; Index < Uncarved.Num() && Index < OnHeight.Num() && Index < Tunnel.With.Num(); ++Index)
+				{
+					LayersCarved += Uncarved[Index].IsSolid() && !Tunnel.Without[Index].IsSolid() ? 1 : 0;
+					ReliefChanged += Tunnel.With[Index].Density != OnHeight[Index].Density ? 1 : 0;
+				}
+				if (LayersCarved < MinCarved || ReliefChanged * 50 < Tunnel.With.Num())
+				{
+					continue;
+				}
+				AddInfo(FString::Printf(TEXT("Relief blocks caves: chunk (%d, %d, %d), the tunnel chunk tried as number %d; the cave layers carve %d voxels, the tunnel %d more"),
+					Chunk.X, Chunk.Y, Chunk.Z, Tried.Num(), LayersCarved, Tunnel.Carved));
+				TestTrue(TEXT("Relief blocks caves: the request has the relief, the caves, the entrances and the floor, and no steep-face density"),
+					Request.Relief3D.bEnabled && Request.bEnableCaves && Request.CaveEntrances.IsValid() && Request.bCaveFloor && !Request.bSlopeCorrectedDensity);
+				Cases.Add({ TEXT("Relief blocks caves"), Request, false, true });
+				bFound = true;
+			}
+		}
+		TestTrue(TEXT("Relief blocks caves: a chunk the relief changes, carved by the cave layers and by a tunnel"), bFound);
+	}
 
-	// CPU with the relief against CPU without it (T1's flag alone; for the two block cases neither flag nor relief): the
+	// CPU with the relief against CPU without it (T1's flag alone; for the block cases neither flag nor relief): the
 	// case exercises the term; the keep tables
 	for (const FCase& Case : Cases)
 	{
