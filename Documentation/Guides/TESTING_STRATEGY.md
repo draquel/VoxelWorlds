@@ -22,24 +22,48 @@ includes is guarded: a file that uses a guarded fixture without it fails to comp
 | `Dungeon.*` | ProceduralDungeonPlugin |
 | `ItemInventory.*` | ItemInventoryPlugin (crafting and storage included) |
 | `Equipment.*` | EquipmentPlugin |
-| `Interaction.Channeled.*`, `Interaction.Flow.*`, `Interaction.WorldItem.*` | InteractionPlugin |
+| `Interaction.Channeled.*`, `.Flow.*`, `.Points.*`, `.Prompt.*`, `.Targeting.*`, `.WorldItem.*` | InteractionPlugin |
+| `VehicleDynamics.*`, `VehicleFramework.*` | the vehicle plugins |
 | `VoxelWorldSave.*` | VoxelWorldSave |
-| `WorldClock.*` | WorldClockPlugin |
-| `VoxelEngine.*` | the game module (`Source/VoxelEngine/Private/Testing/`): the framework replication test, in the editor only (below) |
+| `WorldClock.*`, `WorldWeather.*` | WorldClockPlugin, WorldWeatherPlugin |
+| `VoxelEngine.Debug.*`, `.Input.*`, `.SmoothTerrain.*`, `.Valleys.*`, `.Vehicle.*`, `.Video.*`, `.Water.*` | the game module (`Source/VoxelEngine/Private/Testing/`) |
+| `VoxelEngine.Replication.*` | the game module's replication tests, in the editor only (below): no headless root |
 
-The headless run is `Scripts/qa/run_suite.ps1 [-Tag t] [-Filter roots]`: with the editor closed it runs
+The list the runs use is `roots` in `Scripts/qa/suite_levels.json`; a new root is added there. The `Interaction` roots are
+named one by one because the bare root also catches an engine Metasound test.
+
+The headless run is `Scripts/qa/run_suite.ps1`: with the editor closed it runs
 
 ```
-UnrealEditor-Cmd.exe VoxelEngine.uproject -ExecCmds="Automation RunTests <filter>; Quit" -nullrhi -unattended -nopause -NoSound -abslog=Saved/Logs/qa_<tag>.log
+UnrealEditor-Cmd.exe VoxelEngine.uproject -ExecCmds="vf.SpotCars 0, Automation RunTests <filter>; Quit" -nullrhi -unattended -nopause -NoSound -abslog=Saved/Logs/qa_<tag>.log
 ```
 
-with the filter `Dungeon+Equipment+Interaction.Channeled+Interaction.Flow+Interaction.WorldItem+ItemInventory+VoxelCharacter+VoxelWorldSave+VoxelWorlds+WorldClock`,
-and prints the wall time, the result counts and every failure. The suite is about 751 tests (CR4 added
-`VoxelWorlds.Bench.ParseArgs` and `VoxelWorlds.Config.SettingsOverride` to 745, the framework's authority fixes eight,
-VoxelWorlds 8 took four away) and takes about 12 minutes. The filter names `Interaction.Channeled`, `Interaction.Flow`
-and `Interaction.WorldItem` rather than `Interaction` because the bare root also catches an
-engine Metasound test. Use the D: engine (`D:\Program Files\Epic Games\UE_5.9`, or `UE_ENGINE_ROOT`) and never run the
-suite during a build. `logwarnings.py <before> <after>` compares two runs' warning kinds.
+(with Claudius' and the MCP server's HTTP off) and prints the wall time, the result counts and every failure. With no
+`-Level` and no `-Filter` the filter is every root, and the script exits 0 even when a test failed. Use the D: engine
+(`D:\Program Files\Epic Games\UE_5.9`, or `UE_ENGINE_ROOT`) and never run the suite during a build.
+`logwarnings.py <before> <after>` compares two runs' warning kinds.
+
+### The levels
+
+About 2,230 tests run headless, and a few of them take most of the time, so `-Level` runs part of the suite:
+
+| `-Level` | Runs | Time |
+|---|---|---|
+| `task` | every test but the slow ones and the measures, plus the slow tests `-Slow <groups>` names | 6 min (16 with the slow `VoxelWorlds.Generation`) |
+| `pr` | every test but the measures | 32 min |
+| `full` | every test | 46 to 52 min |
+
+A level's run checks its log (each test of the level ran and passed, no test the source scan does not know) and exits 1
+when it does not hold. When each level is due, the `-Slow` groups and the editor gate's parts are in
+`Scripts/qa/README.md`.
+
+**How a test becomes slow.** A test that takes over 2.0 s and is on neither list still runs at every level; the run prints
+it as `SLOW, NOT LISTED`. `python Scripts/qa/suite_levels.py refresh <full log>...` rewrites the slow list in
+`suite_levels.json` from whole runs, by each test's slower time; then `suite_levels.py write-config` writes the engine's
+test groups into `Config/DefaultEngine.ini`, and both files are committed. Times move with the machine's load, so a test
+near 2.0 s can come and go. A new test is in the fast set until it is listed, and the lists only take a test out of a
+level by its exact name, so a renamed test runs again at every level. The measures (tests that time something) are listed
+by hand under `measures`.
 
 A single root or test runs the same way with `-Filter` (for example `-Filter VoxelWorlds.Streaming.SeamRegistry`), or
 in a running editor from the console (`Automation RunTests <filter>`), the Session Frontend, or the `unreal-mcp`
@@ -139,8 +163,11 @@ PIE session before running it. The in-editor gate runs it.
 
 ## The in-editor gate
 
-`Scripts/qa/editor_gate.py <tag> [--port=8081] [--record=<file>]` runs those tests in a running editor and checks the
-GPU against the CPU:
+`Scripts/qa/editor_gate.py <tag> [--part=gpu|replication|swim|all] [--port=8081] [--record=<file>]` runs those tests in a
+running editor and checks the GPU against the CPU. `--part` runs a part of the gate (`all` is the default): `gpu`, the GPU
+and proxy tests with the parity lines and the Nanite layouts (44 results); `replication`, the replication tests but
+`SwimSpeed` (13); `swim`, `VoxelEngine.Replication.SwimSpeed` (2); `all`, 59. It exits 0 green, 1 red and 2 when nothing
+could be run (`Scripts/qa/README.md`, "The editor gate's parts"). The whole gate:
 
 1. It waits for an editor on a Claudius port (`Scripts/qa/launch_gate_editor.ps1 -Port 8081` starts one beside the
    main checkout's editor on 8080) and turns off its background throttle (`disable_bg_throttle.py`: an unfocused

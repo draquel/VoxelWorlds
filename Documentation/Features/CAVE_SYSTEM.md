@@ -843,7 +843,7 @@ opened and ignored, counted once (`.WetRuleUnresolvedOpen`), and the unresolved 
 `dry=` parse (`.UnresolvedList`)); `VoxelWorlds.Streaming.VoxelAt.Line` (`VoxelAtLineTests.cpp`: the line `voxel.World.VoxelAt`
 prints, each flag alone and a chunk with no data); and the game module's `VoxelEngine.Debug.RouteWalk.*`
 (`Source/VoxelEngine/Private/Testing/RouteWalkTest.cpp`: the route file's stencil read, the waypoints, a waypoint's lift by stencil, `vox.TP` under
-a held view, the close walk `.Close`), which the headless suite's default roots leave out (`run_suite.ps1 -Filter VoxelEngine.Debug.RouteWalk`).
+a held view, the close walk `.Close`); the headless suite runs them with its other roots, or alone with `run_suite.ps1 -Filter VoxelEngine.Debug.RouteWalk`.
 
 ## What a deep configuration costs
 
