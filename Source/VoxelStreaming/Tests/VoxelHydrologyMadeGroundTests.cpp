@@ -68,7 +68,7 @@ namespace VoxelHydrologyMadeGroundTest
 		int32 NoReliefTotal = -1;
 		/** The listed points at amplitude 0 */
 		int32 ListedNoRelief = 0;
-		/** The listed points at an amplitude over 0 and at or under 0.001 uu */
+		/** The listed points at an amplitude over 0 and at or under NoReliefAmplitudeUU */
 		int32 ListedHair = 0;
 		/** The listed points that the height's list does not hold: at amplitude 0, and over it */
 		int32 MadeOnlyFlat = 0;
@@ -168,7 +168,7 @@ namespace VoxelHydrologyMadeGroundTest
 						&& Point->HasTypedField<EJson::String>(TEXT("zone")) && Point->HasTypedField<EJson::String>(TEXT("chain_zone"))
 						&& Point->HasTypedField<EJson::Boolean>(TEXT("rim")) && Point->HasTypedField<EJson::String>(TEXT("tier"));
 					Out.ListedNoRelief += Amplitude == 0.0 ? 1 : 0;
-					Out.ListedHair += Amplitude > 0.0 && Amplitude <= 0.001 ? 1 : 0;
+					Out.ListedHair += Amplitude > 0.0 && Amplitude <= VoxelHydrologyMadeGround::NoReliefAmplitudeUU ? 1 : 0;
 					if (!OverHeight.Contains(KeyOf(*Point)))
 					{
 						Out.MadeOnlyFlat += Amplitude == 0.0 ? 1 : 0;

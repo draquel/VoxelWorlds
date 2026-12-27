@@ -874,8 +874,9 @@ public:
 	 * (HasGeneratedRelief) the generated sample is at the relief's top (GetGeneratedReliefTop's Z), its normal and slope
 	 * the field's and its material read at that Z; the natural rung stays at the height (D233). On a block world with the
 	 * relief it is at the made top (the same Z), its normal up and its slope 0 (a block world with no relief gives the
-	 * terrain's), its material and biome read at the top block's own voxel, so two points of one block answer alike
-	 * (D435). On a smooth world the sample reads the column at float X and Y (SampleSurfacePoint), GetGeneratedReliefTop
+	 * terrain's), its material and biome read at the top block's own voxel but as the surface layer (depth 0), so two
+	 * points of one block answer alike (D435); where generation counts that block as deeper than the surface layer, the
+	 * material here is not the block's own. On a smooth world the sample reads the column at float X and Y (SampleSurfacePoint), GetGeneratedReliefTop
 	 * at doubles: the two read the same column only to a float's step in X and Y, about 1e-4 uu near the origin but about
 	 * 0.06 uu at 10 km and 1 uu at 100 km (1e7 uu).
 	 * Game thread only.

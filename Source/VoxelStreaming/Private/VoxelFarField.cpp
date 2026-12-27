@@ -1215,7 +1215,8 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 	if (bEdgeLeaf)
 	{
 		// Every vertex's chunk, and the chunks a vertex spacing away along each axis: a chunk the surface passes through
-		// between vertices is caught too, so a patch never hides over a chunk that is not drawn.
+		// between vertices is caught too, so a patch does not hide over a chunk that is not drawn. The limit is a step in the
+		// natural ground of more than a spacing between two vertices: a chunk in the middle of it can be missed.
 		const double Reach = Settings.GetPatchArc(Key.Level) / Q;
 		for (int32 J = 0; J <= Q; ++J)
 		{
@@ -1234,7 +1235,9 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 		}
 		// Between two vertices a made top can stand anywhere in the relief's reach of the height, far over or under both: a
 		// patch with relief on it waits for every layer that reach crosses at each vertex and a spacing beside it. The voxel
-		// window loads them all: it keeps a column's surface range, the reach in it, and a chunk and a half past it.
+		// window keeps a column's natural surface range, the reach in it, and a chunk and a half past it, so it loads them all
+		// but where conditioning moves the ground more than a chunk and a half less a spacing, or where the natural ground
+		// steps more than a spacing between two vertices.
 		if (bMadeTop && Amplitudes.ContainsByPredicate([](float Amplitude) { return Amplitude > 0.0f; }))
 		{
 			for (int32 J = 0; J <= Q; ++J)

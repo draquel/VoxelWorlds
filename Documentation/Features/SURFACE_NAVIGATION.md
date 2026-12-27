@@ -147,6 +147,17 @@ height a column (3.3 us against 0.26), but cold routes are dominated by the cell
 editor on the default relief world, the cold route medians were 13.195 ms on the height and 13.095 on the top over 30
 routes, 13.92 and 14.00 on the 17 that hit the sampling cap.
 
+A route over unloaded ground alone costs more with the top, because every cell pays for it. Alternated with
+`voxel.Relief.ReadersOnHeight` in one play each, headless (2026-12-27; a cell's time holds the look-up in both):
+
+| World, ground not loaded | On the height | On the made top |
+|---|---|---|
+| A block relief world (75 uu blocks, amplitude 1,800), a cell | about 1.3 us | 5.3 to 5.9 us |
+| VoxelDemo (smooth), a cell | 2.62 us | 9.78 us |
+| VoxelDemo, a cold route's mean | 0.96 ms | 3.74 ms |
+
+The two arms find different routes, so the cost of a read is the time a cell, not the route's.
+
 ### Consumers
 
 VoxelCharacterPlugin's `UVCVoxelPathProvider` (an `IVCPathProvider`) wraps the subsystem; `AVCNPCAIController` creates

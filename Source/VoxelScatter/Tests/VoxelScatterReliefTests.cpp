@@ -37,8 +37,8 @@
 //   surface, not underground.
 // - Scatter.Relief.BlockUnderARoof: the block relief plane at bias 0: every point under a roof the relief made (brute force),
 //   its roof in its own chunk or past its top face, is underground and flagged under the relief; no point under open sky is.
-// - Scatter.Relief.BlockOffIsIdentical: the block relief plane with the relief off extracts, by hash, what it did before
-//   the block extractor read the relief.
+// - Scatter.Relief.BlockOffIsIdentical: the block relief plane and plane_caves as a block world, both with the relief off,
+//   extract, by count and by hash, what they did before the block extractor read the relief.
 // Pure: the extractor on chunks generated on the CPU.
 // ---------------------------------------------------------------------------
 

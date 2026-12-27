@@ -104,7 +104,7 @@ namespace VoxelHydrologyConsole
 		double MadeGround = 0.0;
 		double MadeOther = 0.0;
 		double MadeExcess = 0.0;
-		/** The relief's amplitude of the made top's column: 0 where the relief moves nothing there */
+		/** The relief's amplitude of the made top's column: at or under VoxelHydrologyMadeGround::NoReliefAmplitudeUU the relief moves nothing there */
 		float MadeAmplitude = 0.0f;
 	};
 
