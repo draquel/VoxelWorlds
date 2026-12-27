@@ -225,11 +225,12 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	 * farther apart the height, where the relief's tops would be points picked out of its noise.
 	 * @param Relief The parameters (Frequency)
 	 * @param SampleSpacing The distance between neighbouring samples, in uu
-	 * @return SampleSpacing <= 0.25 / Frequency; false without a relief
+	 * @return SampleSpacing <= 0.25 / Frequency, the exact quarter in it; false without a relief
 	 */
 	static bool Resolves(const FVoxelRelief3DParams& Relief, double SampleSpacing)
 	{
-		return Relief.bEnabled && SampleSpacing * static_cast<double>(Relief.Frequency) <= 0.25;
+		// The frequency is the wavelength's float reciprocal, a rounding (6e-8) to either side: the exact quarter resolves
+		return Relief.bEnabled && SampleSpacing * static_cast<double>(Relief.Frequency) <= 0.25 * (1.0 + 1.0e-6);
 	}
 
 	/**

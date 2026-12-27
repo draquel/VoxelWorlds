@@ -20,6 +20,13 @@
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWaterLevels.h"
 #include "VoxelWorldConfiguration.h"
+#include "VoxelFarField.h"
+#include "VoxelMaterialRegistry.h"
+#include "VoxelValleyConfiguration.h"
+#include "VoxelValleyNetwork.h"
+#include "VoxelWorldModeFactory.h"
+// The generation suite's requests (header only): the ravine world, its layered biome and its deep piece
+#include "../../VoxelGeneration/Tests/VoxelGenerationTestRequests.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -36,6 +43,11 @@
 //   level 3 only one that meets it.
 //   With voxel.Relief.ReadersOnHeight at 1 every level draws the height's image, byte for byte (the images' CRC recorded on
 //   VoxelWorlds 5dcaa88, before the map read the relief); with it at 0 levels 0 to 2 do not and level 3 does.
+// - Map.Relief3D.RavineLayers: blocks with ravines and the relief, one biome in three layers (grass, dirt, stone). A
+//   ravine's wall reads its layers at the depth the column was cut (D240), worked out from the column's height and not
+//   from the made top. About a deep piece, where the two would give two layers, the map's pixel at levels 0 and 1 and the
+//   far field's quad have the material of UVoxelChunkManager::QuerySurfacePoint(Generated), and that is the chunk's top
+//   block's where the wall reads the deep layer.
 // - Map.Relief3D.SmoothUnchanged: a smooth relief world's tiles at levels 0, 1 and 3 are byte for byte the ones drawn
 //   before the block worlds' map read the relief: the images' CRC recorded on VoxelWorlds 5dcaa88.
 // ---------------------------------------------------------------------------
@@ -255,6 +267,259 @@ bool FVoxelMapReliefBlockTopTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("a level that does not resolve the relief draws the height's image (tiles off)"), OnDifferBeyond, 0);
 	W.Stop();
 	Biomes->RemoveFromRoot();
+	return true;
+}
+
+/** D435, D240: a ravine's wall under the relief shows the ground's layers in the map and the far field as in the chunks. */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelMapReliefRavineLayersTest,
+	"VoxelWorlds.Map.Relief3D.RavineLayers",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelMapReliefRavineLayersTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelMapReliefTest;
+	namespace Requests = VoxelGenerationTestRequests;
+	VoxelTesting::FScopedCVar Switch(ReadersOnHeightCVar, 0);
+	UVoxelBiomeConfiguration* Biomes = Requests::MakeLayeredBiomes();
+	ON_SCOPE_EXIT { Biomes->RemoveFromRoot(); };
+	// The ravine world of the generation tests, on a grid origin near the world's (the map's tiles are floats)
+	Requests::FValleyParityWorld Ravine(Biomes, FVector(1234.5, -543.25, 37.5));
+	Requests::AddRavines(Ravine);
+	FVoxelValleySegment Piece;
+	if (!TestTrue(TEXT("a ravine cut more than 1500 uu deep is found"), Requests::FindDeepRavinePiece(Ravine, 1500.0, Piece)))
+	{
+		return false;
+	}
+	const FVector2D Middle = FVector2D(0.5 * (Piece.A + Piece.B));
+
+	VoxelTesting::FTestChunkWorld W;
+	W.Create(TEXT("VoxelMapReliefRavines"));
+	W.ConfigureSmallPlane();
+	UVoxelWorldConfiguration& Config = *W.Config;
+	Config.MeshingMode = EMeshingMode::Cubic;
+	Config.WorldOrigin = Ravine.PlaneOrigin;
+	Config.VoxelSize = Ravine.VoxelSize;
+	Config.ChunkSize = Ravine.ChunkSize;
+	Config.NoiseParams = Ravine.Noise;
+	Config.HeightScale = Ravine.Terrain.HeightScale;
+	Config.BaseHeight = Ravine.Terrain.BaseHeight;
+	Config.bEnableBiomes = true;
+	Config.BiomeConfiguration = Biomes;
+	UVoxelValleyConfiguration* Valleys = NewObject<UVoxelValleyConfiguration>(&Config);
+	Valleys->Settings = Requests::MakeRavineParitySettings();
+	Config.ValleyConfiguration = Valleys;
+	UVoxelTerrainShapeConfiguration* Shape = NewObject<UVoxelTerrainShapeConfiguration>(&Config);
+	FVoxelRelief3DSettings& S = Shape->Settings.Relief3D;
+	S.bEnabled = true;
+	S.Amplitude = 1200.0f;
+	S.Wavelength = 3300.0f;
+	S.Octaves = 2;
+	S.Bias = 0.0f;
+	S.bRegionMask = false;
+	S.bSlopeWeight = false;
+	S.bSuppressUnderSea = false;
+	S.FarFieldRockShare = 0.0f;
+	Config.TerrainShapeConfiguration = Shape;
+	W.StartManager();
+	const IVoxelWorldMode& Mode = *W.Manager->GetWorldMode();
+	const TSharedPtr<const FVoxelValleyNetwork> Network = FVoxelSurfaceQuery::GetRavineNetwork(Mode);
+	UVoxelMapSubsystem* Map = W.World->GetSubsystem<UVoxelMapSubsystem>();
+	if (!TestTrue(TEXT("the world has ravines, the relief and a map"), Network.IsValid() && Mode.GetRelief3D() && Map))
+	{
+		return false;
+	}
+	const float V = Config.VoxelSize;
+	const FVector& Origin = Config.WorldOrigin;
+
+	// What the ground's readers answer at a column, and whether the made top would give another layer than the height
+	struct FColumn
+	{
+		uint8 Material = 0;
+		bool bTelling = false;
+		float Shift = 0.0f;
+		float Top = 0.0f;
+	};
+	TMap<FIntPoint, FColumn> Known;
+	const auto LayerAt = [](float Depth) { return Depth <= Requests::WallSurfaceDepth ? 0 : Depth <= Requests::WallSubsurfaceDepth ? 1 : 2; };
+	const auto ColumnAt = [&](const FVector2D& P) -> const FColumn&
+	{
+		const FIntPoint Cell(FMath::FloorToInt32((P.X - Origin.X) / V), FMath::FloorToInt32((P.Y - Origin.Y) / V));
+		if (const FColumn* Found = Known.Find(Cell))
+		{
+			return *Found;
+		}
+		const FVector Corner(Origin.X + Cell.X * static_cast<double>(V), Origin.Y + Cell.Y * static_cast<double>(V), 0.0);
+		const FVector Point = Corner + FVector(0.5 * V, 0.5 * V, 0.0);
+		FVoxelSurfaceSample Sample;
+		W.Manager->QuerySurfacePoint(Point, EVoxelSurfaceLayer::Generated, Sample);
+		const FVoxelReliefTop Top = W.Manager->GetGeneratedReliefTop(Point.X, Point.Y);
+		const float X = static_cast<float>(Corner.X), Y = static_cast<float>(Corner.Y);
+		FColumn Column;
+		Column.Material = Sample.MaterialID;
+		Column.Top = Top.Z;
+		Column.Shift = FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Network, X, Y, Top.Height, V);
+		Column.bTelling = LayerAt(Column.Shift) != LayerAt(FVoxelSurfaceQuery::GetRavineLayerShiftVoxels(*Network, X, Y, Top.Z, V));
+		return Known.Add(Cell, Column);
+	};
+
+	// The map: a pixel's material is the one whose colour, darkened, is the pixel's
+	const uint8 Layers[3] = { EVoxelMaterial::Grass, EVoxelMaterial::Dirt, EVoxelMaterial::Stone };
+	const auto MaterialOf = [&Layers](const FColor& Pixel)
+	{
+		uint8 Best = 0;
+		float Least = MAX_flt;
+		for (const uint8 Layer : Layers)
+		{
+			const FColor C = FVoxelMaterialRegistry::GetMaterialColor(Layer);
+			const float Bright = static_cast<float>(Pixel.R + Pixel.G + Pixel.B) / (C.R + C.G + C.B);
+			const float Off = FMath::Abs(Pixel.R - C.R * Bright) + FMath::Abs(Pixel.G - C.G * Bright) + FMath::Abs(Pixel.B - C.B * Bright);
+			if (Off < Least)
+			{
+				Least = Off;
+				Best = Layer;
+			}
+		}
+		return Best;
+	};
+	const double ChunkWorld = Config.ChunkSize * static_cast<double>(V);
+	for (int32 Level = 0; Level <= 1; ++Level)
+	{
+		const double TileWorld = ChunkWorld * (1 << Level);
+		const FIntPoint At(FMath::FloorToInt32((Middle.X - Origin.X) / TileWorld), FMath::FloorToInt32((Middle.Y - Origin.Y) / TileWorld));
+		TArray<FVoxelMapTileId> Ids;
+		for (int32 DY = -1; DY <= 1; ++DY)
+		{
+			for (int32 DX = -1; DX <= 1; ++DX)
+			{
+				Ids.Add(FVoxelMapTileId(At + FIntPoint(DX, DY), Level));
+			}
+		}
+		const TArray<TArray<FColor>> Images = Draw(W, Map, Ids);
+		const FVoxelMapTileFrame Frame = Map->GetTileFrame();
+		int32 Pixels = 0, Telling = 0, Wrong = 0, WrongTelling = 0;
+		for (int32 Index = 0; Index < Ids.Num(); ++Index)
+		{
+			if (!TestEqual(FString::Printf(TEXT("map level %d: a tile is drawn"), Level), Images[Index].Num(), Config.ChunkSize * Config.ChunkSize))
+			{
+				continue;
+			}
+			for (int32 PY = 0; PY < Config.ChunkSize; ++PY)
+			{
+				for (int32 PX = 0; PX < Config.ChunkSize; ++PX)
+				{
+					const FVoxelMapTileSample Sample = Frame.SampleAt(Ids[Index], PX + 1, PY + 1);
+					const FColumn& Column = ColumnAt(FVector2D(Sample.X + 0.5 * V, Sample.Y + 0.5 * V));
+					const bool bWrong = MaterialOf(Images[Index][PY * Config.ChunkSize + PX]) != Column.Material;
+					++Pixels;
+					Telling += Column.bTelling ? 1 : 0;
+					Wrong += bWrong ? 1 : 0;
+					WrongTelling += bWrong && Column.bTelling ? 1 : 0;
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("map level %d: %d pixels, %d where the made top would give another layer than the column's height; %d not the ground's material, %d of them there"),
+			Level, Pixels, Telling, Wrong, WrongTelling));
+		TestTrue(FString::Printf(TEXT("map level %d: 50 telling pixels or more"), Level), Telling >= 50);
+		TestEqual(FString::Printf(TEXT("map level %d: a pixel has the ground's material (pixels off)"), Level), Wrong, 0);
+	}
+
+	// The far field: the edge patches about the piece. A quad whose corners all stand on one material is that material
+	const TSharedPtr<IVoxelWorldMode> FarMode = FVoxelWorldModeFactory::Create(Config);
+	const TSharedPtr<const FVoxelFarFieldSurface> Surface = FVoxelFarFieldSurface::Make(Config, FarMode, FVoxelWaterLevels::FromConfig(Config));
+	FVoxelFarFieldSettings Settings;
+	Settings.bHeightmap = true;
+	Settings.GridOrigin = Origin;
+	Settings.ChunkWorldSize = ChunkWorld;
+	Settings.VoxelSize = V;
+	Settings.PatchQuads = 16;
+	Settings.Sink = V;
+	Settings.RootChunks = 64;
+	Settings.FarDistance = 150000.0;
+	Settings.Bounds = FarMode->GetWorldBounds();
+	Settings.MinAltitude = Settings.Bounds.MinZ;
+	Settings.MaxAltitude = Settings.Bounds.MaxZ;
+	Settings.EdgeLevel = FVoxelFarFieldSettings::ComputeHeightmapEdgeLevel(Settings.RootChunks);
+	const FVoxelConditioning None;
+	int32 Quads = 0, TellingQuads = 0, WrongQuads = 0;
+	const FIntPoint AtPatch(FMath::FloorToInt32((Middle.X - Origin.X) / ChunkWorld), FMath::FloorToInt32((Middle.Y - Origin.Y) / ChunkWorld));
+	for (int32 DY = -8; DY <= 8; ++DY)
+	{
+		for (int32 DX = -8; DX <= 8; ++DX)
+		{
+			const FVoxelFarFieldPatchKey Key(FVoxelFarFieldPatchKey::HeightmapFace, Settings.EdgeLevel, AtPatch.X + DX, AtPatch.Y + DY);
+			FVoxelFarFieldPatchMesh Mesh;
+			FVoxelFarField::BuildPatch(Settings, *Surface, None, Key, Mesh);
+			for (int32 T = 0; T + 5 < Settings.PatchQuads * Settings.PatchQuads * 6 && T + 5 < Mesh.Terrain.Triangles.Num(); T += 6)
+			{
+				int32 Telling = 0, Corners = 0;
+				bool bOne = true;
+				uint8 Ground = 0;
+				for (int32 K = 0; K < 6; ++K)
+				{
+					const FVector P = Mesh.Origin + FVector(Mesh.Terrain.Positions[Mesh.Terrain.Triangles[T + K]]);
+					// A vertex stands on its column's corner: asked a little inside, so rounding cannot name the column beside it
+					const FColumn& Column = ColumnAt(FVector2D(P.X + 0.25 * V, P.Y + 0.25 * V));
+					bOne &= Corners == 0 || Column.Material == Ground;
+					Ground = Column.Material;
+					Telling += Column.bTelling ? 1 : 0;
+					++Corners;
+				}
+				if (!bOne)
+				{
+					continue;
+				}
+				++Quads;
+				TellingQuads += Telling > 0 ? 1 : 0;
+				WrongQuads += FMath::RoundToInt32(Mesh.Terrain.UV1[Mesh.Terrain.Triangles[T]].X) != Ground
+					|| Mesh.Terrain.Colors[Mesh.Terrain.Triangles[T]].R != Ground ? 1 : 0;
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("far field: %d quads on one material, %d with a corner where the made top would give another layer; %d not the ground's material"),
+		Quads, TellingQuads, WrongQuads));
+	TestTrue(TEXT("far field: 50 telling quads or more"), TellingQuads >= 50);
+	TestEqual(TEXT("far field: a quad on one material has it (quads off)"), WrongQuads, 0);
+
+	// The chunks: where the wall reads the deep layer at its surface, the chunk's top block is stone, as the readers say
+	FVoxelCPUNoiseGenerator Generator;
+	Generator.Initialize();
+	FVoxelNoiseGenerationRequest Request = Ravine.MakeRequest(FVector(Middle, 0.0));
+	Request.Relief3D = *Mode.GetRelief3D();
+	int32 Deep = 0, DeepTelling = 0, ChunkOff = 0;
+	for (int32 DY = -2; DY <= 2; ++DY)
+	{
+		for (int32 DX = -2; DX <= 2; ++DX)
+		{
+			Requests::FChunkStack Stack;
+			const FIntPoint Chunk = AtPatch + FIntPoint(DX, DY);
+			if (!TestTrue(TEXT("a stack of chunks generates"), Requests::GenerateStack(Generator, Request, *FarMode, Chunk, Stack)))
+			{
+				continue;
+			}
+			for (int32 Y = 0; Y < Config.ChunkSize; ++Y)
+			{
+				for (int32 X = 0; X < Config.ChunkSize; ++X)
+				{
+					const int32 TopZ = Stack.TopOf(X, Y);
+					const FVector P = Stack.PositionOf(X, Y, FMath::Max(TopZ, 0));
+					const FColumn& Column = ColumnAt(FVector2D(P.X + 0.5 * V, P.Y + 0.5 * V));
+					// The stack is as tall as the heights: a top out of it is not the chunk's
+					if (TopZ < 0 || FMath::Abs(P.Z + V - Column.Top) > 0.5 || Column.Shift <= Requests::WallSubsurfaceDepth + 0.5f)
+					{
+						continue;
+					}
+					++Deep;
+					DeepTelling += Column.bTelling ? 1 : 0;
+					ChunkOff += Stack.At(X, Y, TopZ).MaterialID != Column.Material ? 1 : 0;
+				}
+			}
+		}
+	}
+	Generator.Shutdown();
+	AddInfo(FString::Printf(TEXT("chunks: %d columns whose wall reads the deep layer, %d of them telling, %d whose top block is not the readers' material"), Deep, DeepTelling, ChunkOff));
+	TestTrue(TEXT("chunks: 50 telling columns or more"), DeepTelling >= 50);
+	TestEqual(TEXT("chunks: the top block has the ground's material as the readers answer it"), ChunkOff, 0);
+	W.Stop();
 	return true;
 }
 

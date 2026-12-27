@@ -378,6 +378,9 @@ public:
 	 *        every world mode and pipeline a conditioning line's band where one lies
 	 * @param FallbackTempNoise The fallback climate's temperature field (the generators' hardcoded one)
 	 * @param FallbackMoistureNoise The fallback climate's moisture field
+	 * @param ColumnHeight The column's generated height (world Z) where Position is not on it (a block world's made top,
+	 *        D435), or null: a ravine's layer shift is worked out from the column's height, as generation does (D240), and
+	 *        everything else from Position. Unused on a planet
 	 * @return Surface material ID
 	 */
 	static uint8 QueryMapSurfaceMaterial(
@@ -392,7 +395,8 @@ public:
 		const FVoxelWaterLevels& Water,
 		const struct FVoxelConditioning* Conditioning,
 		const FVoxelNoiseParams& FallbackTempNoise,
-		const FVoxelNoiseParams& FallbackMoistureNoise);
+		const FVoxelNoiseParams& FallbackMoistureNoise,
+		const float* ColumnHeight = nullptr);
 
 	/**
 	 * The voxel generation makes at a world position, by density alone (material 0, no flags): the signed distance to the

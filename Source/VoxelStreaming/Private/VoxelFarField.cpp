@@ -203,10 +203,10 @@ float FVoxelFarFieldSurface::RavineLayerShiftVoxels(double WorldX, double WorldY
 }
 
 void FVoxelFarFieldSurface::SampleConditionsXY(double WorldX, double WorldY, float Height, uint8& OutMaterial, uint8& OutBiome,
-	const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Over, float MaterialDepthVoxels) const
+	const FVoxelConditioning* Conditioning, const FVoxelWaterLevels& Over, float ShiftHeight, float MaterialDepthVoxels) const
 {
 	// A ravine's wall reads its layers at the depth under the ground it was cut from, as generation does (D240)
-	const float LayerShiftVoxels = RavineLayerShiftVoxels(WorldX, WorldY, Height);
+	const float LayerShiftVoxels = RavineLayerShiftVoxels(WorldX, WorldY, ShiftHeight);
 	if (Biomes.bIsValid)
 	{
 		// The water over this column (a heightmap world's level is a world Z).
@@ -228,18 +228,18 @@ void FVoxelFarFieldSurface::SampleConditionsXY(double WorldX, double WorldY, flo
 }
 
 FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleMaterialMixXY(double WorldX, double WorldY, float Height, const FVoxelConditioning* Conditioning,
-	const FVoxelWaterLevels& Over) const
+	const FVoxelWaterLevels& Over, float ShiftHeight) const
 {
 	if (Biomes.bIsValid)
 	{
 		FVoxelWaterSample Column;
 		const bool bWater = Over.Sample(FVector(WorldX, WorldY, Height), Column);
 		return FVoxelSurfaceQuery::QuerySurfaceMaterialMix(static_cast<float>(WorldX), static_cast<float>(WorldY), Height, Biomes, WorldSeed,
-			bWater, static_cast<float>(Column.SurfaceLevel), Conditioning, nullptr, 0.0f, 0.0f, RavineLayerShiftVoxels(WorldX, WorldY, Height));
+			bWater, static_cast<float>(Column.SurfaceLevel), Conditioning, nullptr, 0.0f, 0.0f, RavineLayerShiftVoxels(WorldX, WorldY, ShiftHeight));
 	}
 	FVoxelSurfaceMaterialMix Mix;
 	uint8 Biome = 0;
-	SampleConditionsXY(WorldX, WorldY, Height, Mix.Materials[0], Biome, Conditioning, Over);
+	SampleConditionsXY(WorldX, WorldY, Height, Mix.Materials[0], Biome, Conditioning, Over, ShiftHeight);
 	Mix.Materials[1] = Mix.Materials[0];
 	Mix.BiomeID = Biome;
 	return Mix;
@@ -325,7 +325,7 @@ void FVoxelFarFieldSurface::SampleConditions(const FVoxelFarFieldSample& Sample,
 	const FVoxelWaterLevels& Over = WaterOver ? *WaterOver : Water;
 	if (bHeightmap)
 	{
-		SampleConditionsXY(Sample.XY.X, Sample.XY.Y, Altitude, OutMaterial, OutBiome, Conditioning, Over);
+		SampleConditionsXY(Sample.XY.X, Sample.XY.Y, Altitude, OutMaterial, OutBiome, Conditioning, Over, Altitude);
 		return;
 	}
 	SampleConditions(Sample.Direction, Altitude, Continentalness, OutMaterial, OutBiome, Conditioning, Over);
@@ -337,7 +337,7 @@ FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleMaterialMix(const FVoxelFa
 	const FVoxelWaterLevels& Over = WaterOver ? *WaterOver : Water;
 	if (bHeightmap)
 	{
-		return SampleMaterialMixXY(Sample.XY.X, Sample.XY.Y, Altitude, Conditioning, Over);
+		return SampleMaterialMixXY(Sample.XY.X, Sample.XY.Y, Altitude, Conditioning, Over, Altitude);
 	}
 	return SampleMaterialMix(Sample.Direction, Altitude, Continentalness, Conditioning, Over);
 }
@@ -363,14 +363,13 @@ const FVoxelRelief3DParams* FVoxelFarFieldSurface::GetFarFieldRelief() const
 	return Relief && (Relief->FarFieldRockShare > 0.0f || Relief->Bias != 0.0f) ? Relief : nullptr;
 }
 
-float FVoxelFarFieldSurface::SampleTerrainAltitude(const FVoxelFarFieldSample& Sample, const FVoxelConditioning& Conditioning,
+float FVoxelFarFieldSurface::SampleTerrainAltitudeWith(const FVoxelRelief3DParams* Relief, const FVoxelFarFieldSample& Sample, const FVoxelConditioning& Conditioning,
 	const FVoxelWaterLevels* WaterOver, float* OutContinentalness, float* OutReliefAmplitude, double SampleSpacing, float* OutHeight) const
 {
 	if (OutReliefAmplitude)
 	{
 		*OutReliefAmplitude = 0.0f;
 	}
-	const FVoxelRelief3DParams* Relief = GetFarFieldRelief();
 	const FVoxelWaterLevels& Over = WaterOver ? *WaterOver : Water;
 	if (Relief && bBlockSurface)
 	{
@@ -402,7 +401,12 @@ float FVoxelFarFieldSurface::SampleTerrainAltitude(const FVoxelFarFieldSample& S
 	if (!Relief || (Relief->Bias == 0.0f && !OutReliefAmplitude))
 	{
 		// No relief read here: the height, as every other reader of the surface has it
-		return SampleAltitude(Sample, Conditioning, OutContinentalness);
+		const float Altitude = SampleAltitude(Sample, Conditioning, OutContinentalness);
+		if (OutHeight)
+		{
+			*OutHeight = Altitude;
+		}
+		return Altitude;
 	}
 	// The column's amplitude as generation weighs it (the one formula, D233's readers'), with the generated height it
 	// samples: the height SampleHeight gives on a smooth heightmap world (GetGeneratedSurface with the conditioning), so
@@ -413,6 +417,10 @@ float FVoxelFarFieldSurface::SampleTerrainAltitude(const FVoxelFarFieldSample& S
 	float Height = 0.0f;
 	const float Amplitude = FVoxelSurfaceQuery::GetReliefColumnAmplitude(*WorldMode, X, Y, VoxelSize, NoiseParams,
 		&Conditioning, Over, &Height);
+	if (OutHeight)
+	{
+		*OutHeight = Height;
+	}
 	if (OutContinentalness)
 	{
 		*OutContinentalness = 0.0f;
@@ -427,12 +435,18 @@ float FVoxelFarFieldSurface::SampleTerrainAltitude(const FVoxelFarFieldSample& S
 	return bBlockSurface ? static_cast<float>(FVoxelBlockSurface::BlockTopForHeight(Mean, WorldOrigin.Z, VoxelSize)) : Mean;
 }
 
-FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleTerrainMaterialMix(const FVoxelFarFieldSample& Sample, float Altitude, float Continentalness,
-	float ReliefAmplitude, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels* WaterOver) const
+FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleTerrainMaterialMixWith(const FVoxelRelief3DParams* Relief, const FVoxelFarFieldSample& Sample,
+	float Altitude, float Continentalness, float ReliefAmplitude, const FVoxelConditioning* Conditioning, const FVoxelWaterLevels* WaterOver,
+	const float* ColumnHeight) const
 {
-	const FVoxelRelief3DParams* Relief = GetFarFieldRelief();
+	// The altitude decides the height rules, the water and the depth; a ravine's layer shift is the column's, from its height
+	const float ShiftHeight = ColumnHeight ? *ColumnHeight : Altitude;
 	if (!Relief || Relief->FarFieldRockShare <= 0.0f || ReliefAmplitude <= 0.0f || Relief->Amplitude <= 0.0f)
 	{
+		if (bHeightmap)
+		{
+			return SampleMaterialMixXY(Sample.XY.X, Sample.XY.Y, Altitude, Conditioning, WaterOver ? *WaterOver : Water, ShiftHeight);
+		}
 		return SampleMaterialMix(Sample, Altitude, Continentalness, Conditioning, WaterOver);
 	}
 	// The mix, and the rock the relief exposes: the material generation writes on its underside or a rock face here (the
@@ -448,13 +462,13 @@ FVoxelSurfaceMaterialMix FVoxelFarFieldSurface::SampleTerrainMaterialMix(const F
 		const bool bWater = Over.Sample(FVector(Sample.XY.X, Sample.XY.Y, Altitude), Column);
 		Mix = FVoxelSurfaceQuery::QuerySurfaceMaterialMix(static_cast<float>(Sample.XY.X), static_cast<float>(Sample.XY.Y), Altitude, Biomes, WorldSeed,
 			bWater, static_cast<float>(Column.SurfaceLevel), Conditioning, &Rock, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS, VoxelSize,
-			RavineLayerShiftVoxels(Sample.XY.X, Sample.XY.Y, Altitude));
+			RavineLayerShiftVoxels(Sample.XY.X, Sample.XY.Y, ShiftHeight));
 	}
 	else
 	{
-		Mix = SampleMaterialMixXY(Sample.XY.X, Sample.XY.Y, Altitude, Conditioning, Over);
+		Mix = SampleMaterialMixXY(Sample.XY.X, Sample.XY.Y, Altitude, Conditioning, Over, ShiftHeight);
 		uint8 Biome = 0;
-		SampleConditionsXY(Sample.XY.X, Sample.XY.Y, Altitude, Rock, Biome, Conditioning, Over, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS);
+		SampleConditionsXY(Sample.XY.X, Sample.XY.Y, Altitude, Rock, Biome, Conditioning, Over, ShiftHeight, VOXELGEN_RELIEF_UNDERSIDE_DEPTH_VOXELS);
 	}
 	if (Rock == Mix.Materials[0])
 	{
@@ -1056,7 +1070,8 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 	// from the column's amplitude and the bias (with a bias of 0, the height), and each vertex keeps its column's amplitude for its
 	// material's share of rock. On a block world a patch whose vertices resolve the relief takes the made top of each column
 	// instead (D435). Without it (a planet, no relief, a smooth world's relief with no rock share and no bias) no amplitude
-	// is computed and every sample is SampleAltitude's, as before.
+	// is computed and every sample is SampleAltitude's, as before. Asked once: every sample of the build is read with this
+	// answer, also when the development switch changes meanwhile.
 	const FVoxelRelief3DParams* Relief = Surface.GetFarFieldRelief();
 	const double VertexSpacing = Settings.GetPatchArc(Key.Level) / Q;
 	const bool bMadeTop = Relief && Surface.bBlockSurface && FVoxelRelief3D::Resolves(*Relief, VertexSpacing);
@@ -1067,12 +1082,17 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 	{
 		Amplitudes.SetNumZeroed(G * G);
 	}
-	// On the made top, each grid column's generated height, and how far the made top lies from that height's block top
+	// On a block world with the relief, each grid column's generated height, which a ravine's layer shift is worked out from
+	// (a smooth world's from the altitude); on the made top also how far that lies from the height's block top
+	const bool bBlockRelief = Relief && Surface.bBlockSurface;
 	TArray<float> Heights;
 	TArray<double> TopOffsets;
-	if (bMadeTop)
+	if (bBlockRelief)
 	{
 		Heights.SetNumUninitialized(G * G);
+	}
+	if (bMadeTop)
+	{
 		TopOffsets.SetNumUninitialized(G * G);
 	}
 	// A terrain altitude, counting the column amplitudes it computes (SampleTerrainAltitude's rule: for a made top, with the
@@ -1080,7 +1100,7 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 	auto TerrainAltitude = [&](const FVoxelFarFieldSample& Sample, float* OutContinentalness, float* OutAmplitude, float* OutHeight = nullptr)
 	{
 		Out.ReliefColumnSamples += bReliefMoves || (bRockShare && OutAmplitude) ? 1 : 0;
-		return static_cast<double>(Surface.SampleTerrainAltitude(Sample, Conditioning, WaterOver, OutContinentalness, OutAmplitude, VertexSpacing, OutHeight));
+		return static_cast<double>(Surface.SampleTerrainAltitudeWith(Relief, Sample, Conditioning, WaterOver, OutContinentalness, OutAmplitude, VertexSpacing, OutHeight));
 	};
 	for (int32 J = -1; J <= Q + 1; ++J)
 	{
@@ -1092,7 +1112,7 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 			Samples[Index] = Sample;
 			// The ring past the edges serves the normals alone: no material there, so no amplitude unless the bias needs one
 			const bool bVertex = I >= 0 && I <= Q && J >= 0 && J <= Q;
-			Altitudes[Index] = TerrainAltitude(Sample, &Cont, Relief && bVertex ? &Amplitudes[Index] : nullptr, bMadeTop ? &Heights[Index] : nullptr);
+			Altitudes[Index] = TerrainAltitude(Sample, &Cont, Relief && bVertex ? &Amplitudes[Index] : nullptr, bBlockRelief ? &Heights[Index] : nullptr);
 			if (bMadeTop)
 			{
 				TopOffsets[Index] = Altitudes[Index] - FVoxelBlockSurface::BlockTopForHeight(Heights[Index], Surface.WorldOrigin.Z, Surface.VoxelSize);
@@ -1137,8 +1157,8 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 			}
 			Normals[I + J * Row] = FVector3f(Normal);
 			FVoxelSurfaceMaterialMix& Mix = Mixes[I + J * Row];
-			Mix = Surface.SampleTerrainMaterialMix(Samples[Index], static_cast<float>(Altitudes[Index]), Continentalness[Index],
-				Relief ? Amplitudes[Index] : 0.0f, &Conditioning, WaterOver);
+			Mix = Surface.SampleTerrainMaterialMixWith(Relief, Samples[Index], static_cast<float>(Altitudes[Index]), Continentalness[Index],
+				Relief ? Amplitudes[Index] : 0.0f, &Conditioning, WaterOver, bBlockRelief ? &Heights[Index] : nullptr);
 			Materials[I + J * Row] = Mix.Materials[0];
 			Biomes[I + J * Row] = Mix.BiomeID;
 			Out.MinAltitude = FMath::Min(Out.MinAltitude, static_cast<float>(Altitudes[Index]));
@@ -1209,6 +1229,31 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 					Offset[Axis] = Reach;
 					SurfaceChunks.Add(ChunkOf(Point + Offset));
 					SurfaceChunks.Add(ChunkOf(Point - Offset));
+				}
+			}
+		}
+		// Between two vertices a made top can stand anywhere in the relief's reach of the height, far over or under both: a
+		// patch with relief on it waits for every layer that reach crosses at each vertex and a spacing beside it. The voxel
+		// window loads them all: it keeps a column's surface range, the reach in it, and a chunk and a half past it.
+		if (bMadeTop && Amplitudes.ContainsByPredicate([](float Amplitude) { return Amplitude > 0.0f; }))
+		{
+			for (int32 J = 0; J <= Q; ++J)
+			{
+				for (int32 I = 0; I <= Q; ++I)
+				{
+					const int32 Index = GridIndex(I, J);
+					const FVector2D& XY = Samples[Index].XY;
+					const double Low = Heights[Index] - Relief->ReachBelow() - Reach;
+					const double High = Heights[Index] + Relief->ReachAbove() + Surface.VoxelSize + Reach;
+					for (const FVector2D& Beside : { FVector2D(0.0, 0.0), FVector2D(Reach, 0.0), FVector2D(-Reach, 0.0), FVector2D(0.0, Reach), FVector2D(0.0, -Reach) })
+					{
+						FIntVector Chunk = ChunkOf(FVector(XY + Beside, Low));
+						const int32 Top = ChunkOf(FVector(XY + Beside, High)).Z;
+						for (; Chunk.Z <= Top; ++Chunk.Z)
+						{
+							SurfaceChunks.Add(Chunk);
+						}
+					}
 				}
 			}
 		}

@@ -158,6 +158,10 @@
 //   of 0.5 a coarse patch's vertices stand on the block top of the mean surface, and with a rock share of 0.5 both
 //   kinds carry the rock where the amplitude is over 0. With voxel.Relief.ReadersOnHeight at 1 every patch is that of the
 //   block world with no relief, bit for bit, whatever the bias and the share.
+// - Streaming.Relief3D.FarField.BlockHides (D435): a steep relief of blocks. An edge patch waits for the chunk of the made
+//   top of every voxel column under it, the ones between its vertices too, and for no chunk the voxel window never loads.
+// - Streaming.Relief3D.FarField.OneDecision (D435): the altitude's read gives the column's height on every path (blocks and
+//   smooth, with and without the relief and the rock share, either answer of the switch, a fine and a coarse spacing).
 // - Streaming.Relief3D.FarField.BlockInvalidate (D435): on a block world with the relief a changed region (a lake, a pad)
 //   rebuilds every built patch within the relief's water margin (800) of it, on one without only the patches it meets.
 // - Streaming.Relief3D.FarField.OffIsFree: on a plane with no relief, a block world with no relief and a planet with the
@@ -2737,6 +2741,136 @@ bool FVoxelReliefFarFieldBlockTopTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("%s: with voxel.Relief.ReadersOnHeight 1 every patch is the plain block world's, bit for bit (first: %s)"),
 			Case.Name, *FirstOff), OffDiffer, 0);
 	}
+	Biomes->RemoveFromRoot();
+	return true;
+}
+
+/**
+ * D435: an edge patch on the made top waits for every chunk the ground under it is in: the chunk of the made top of every
+ * voxel column of the patch, also where a top between two vertices stands far over or under both, is one of its
+ * SurfaceChunks; and every chunk it waits for is one the voxel window loads (the column's surface range with the relief in
+ * it, and the window's slack of a chunk and a half), or the patch would never hide.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldBlockHidesTest,
+	"VoxelWorlds.Streaming.Relief3D.FarField.BlockHides",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefFarFieldBlockHidesTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefFarFieldTest;
+	VoxelTesting::FScopedCVar Switch(VoxelReliefReadersTest::ReadersOnHeightCVar, 0);
+	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
+	const auto MakeBlocks = [Biomes](TFunction<void(FVoxelRelief3DSettings&)> Edit)
+	{
+		UVoxelWorldConfiguration* Config = MakePlaneConfig(Biomes, MoveTemp(Edit), EMeshingMode::Cubic);
+		Config->WorldOrigin = FVector(1234.5, -543.25, 37.5);
+		return MakeRig(Config);
+	};
+	TUniquePtr<FRig> Plain = MakeBlocks(nullptr);
+	for (const float Bias : { 0.0f, 0.5f })
+	{
+		TUniquePtr<FRig> Rig = MakeBlocks([Bias](FVoxelRelief3DSettings& S) { S.Amplitude = 1500.0f; S.Wavelength = 800.0f; S.Bias = Bias; });
+		const FVoxelFarFieldSettings& Settings = Rig->Settings;
+		const UVoxelWorldConfiguration& Config = *Rig->Config;
+		int32 Patches = 0, Columns = 0, NotWaited = 0, NotLoaded = 0, Between = 0, WaitedOn = 0, WaitedPlain = 0;
+		FString First;
+		for (const FVector2D& Site : { FVector2D(1234.0, -2345.0), FVector2D(-21000.0, 17000.0) })
+		{
+			const FVoxelFarFieldPatchKey Middle = KeyAt(Settings, Settings.EdgeLevel, Site);
+			for (int32 DY = -5; DY <= 5; ++DY)
+			{
+				for (int32 DX = -5; DX <= 5; ++DX)
+				{
+					const FVoxelFarFieldPatchKey Key(Middle.Face, Middle.Level, Middle.X + DX, Middle.Y + DY);
+					FVoxelFarFieldPatchMesh Mesh, PlainMesh;
+					FVoxelFarField::BuildPatch(Settings, *Rig->Surface, Rig->NoZones, Key, Mesh);
+					FVoxelFarField::BuildPatch(Plain->Settings, *Plain->Surface, Plain->NoZones, Key, PlainMesh);
+					++Patches;
+					WaitedOn += Mesh.SurfaceChunks.Num();
+					WaitedPlain += PlainMesh.SurfaceChunks.Num();
+					const TSet<FIntVector> Waited(Mesh.SurfaceChunks);
+					const FVector2D Min = Key.GetBox2D(Settings.GridOrigin, Settings.GetRootTileSize()).Min;
+					for (int32 J = 0; J < Config.ChunkSize; ++J)
+					{
+						for (int32 I = 0; I < Config.ChunkSize; ++I)
+						{
+							const FVector2D P = Min + FVector2D((I + 0.5) * Config.VoxelSize, (J + 0.5) * Config.VoxelSize);
+							const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefBlockTop(*Rig->Mode, P.X, P.Y, Config.VoxelSize, Config.NoiseParams,
+								&Rig->NoZones, Rig->Surface->Water, Config.WorldOrigin.X, Config.WorldOrigin.Y, Config.WorldOrigin.Z);
+							// The top block's own chunk, whose mesh draws its top face
+							const FIntVector Chunk = Rig->ChunkOf(FVector(P, static_cast<double>(Top.Z) - 0.5 * Config.VoxelSize));
+							++Columns;
+							Between += I % 2 || J % 2 ? 1 : 0;
+							if (!Waited.Contains(Chunk))
+							{
+								++NotWaited;
+								if (First.IsEmpty())
+								{
+									First = FString::Printf(TEXT("%s: the made top %.0f at (%.0f, %.0f) lies in chunk %s"), *Key.ToString(), Top.Z, P.X, P.Y, *Chunk.ToString());
+								}
+							}
+						}
+					}
+					for (const FIntVector& Chunk : Mesh.SurfaceChunks)
+					{
+						const double Size = Settings.ChunkWorldSize;
+						const FVector2D Low(Config.WorldOrigin.X + Chunk.X * Size, Config.WorldOrigin.Y + Chunk.Y * Size);
+						const auto Range = Rig->Mode->GetSurfaceRange(Low, Low + FVector2D(Size, Size), Config.NoiseParams);
+						const double Bottom = Config.WorldOrigin.Z + Chunk.Z * Size;
+						NotLoaded += Bottom + Size < Range.Min - 1.5 * Size || Bottom > Range.Max + 1.5 * Size ? 1 : 0;
+					}
+				}
+			}
+		}
+		AddInfo(FString::Printf(TEXT("bias %.1f: %d edge patches, %d columns (%d between the vertices), %d whose top's chunk the patch does not wait for; %.2f chunks a patch, %.2f with no relief; %d chunks the window does not load"),
+			Bias, Patches, Columns, Between, NotWaited, static_cast<double>(WaitedOn) / Patches, static_cast<double>(WaitedPlain) / Patches, NotLoaded));
+		TestEqual(FString::Printf(TEXT("bias %.1f: a patch waits for the chunk of every made top under it (columns it does not; first: %s)"), Bias, *First), NotWaited, 0);
+		TestEqual(FString::Printf(TEXT("bias %.1f: every chunk a patch waits for is one the window loads"), Bias), NotLoaded, 0);
+	}
+	Biomes->RemoveFromRoot();
+	return true;
+}
+
+/**
+ * D435: SampleTerrainAltitude gives the column's height on every path, whatever the switch, the spacing and the relief.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldOneDecisionTest,
+	"VoxelWorlds.Streaming.Relief3D.FarField.OneDecision",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefFarFieldOneDecisionTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefFarFieldTest;
+	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
+	int32 Asked = 0, NotWritten = 0, Far = 0;
+	for (const EMeshingMode Meshing : { EMeshingMode::Cubic, EMeshingMode::DualContouring })
+	{
+		for (const float Share : { -1.0f, 0.0f, 0.5f }) // -1: no relief
+		{
+			TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, Share < 0.0f ? TFunction<void(FVoxelRelief3DSettings&)>()
+				: [Share](FVoxelRelief3DSettings& S) { S.FarFieldRockShare = Share; }, Meshing));
+			for (const int32 OnHeight : { 0, 1 })
+			{
+				VoxelTesting::FScopedCVar Switch(VoxelReliefReadersTest::ReadersOnHeightCVar, OnHeight);
+				for (const double Spacing : { 100.0, 1600.0 })
+				{
+					for (int32 Index = 0; Index < 16; ++Index)
+					{
+						const FVoxelFarFieldSample Sample = FVoxelFarFieldSample::OfXY(FVector2D(1000.0 + 350.0 * Index, -700.0 * Index));
+						float Amplitude = 0.0f;
+						float Height = TNumericLimits<float>::Max();
+						Rig->Surface->SampleTerrainAltitude(Sample, Rig->NoZones, nullptr, nullptr, &Amplitude, Spacing, &Height);
+						++Asked;
+						NotWritten += Height == TNumericLimits<float>::Max() ? 1 : 0;
+						Far += FMath::Abs(Height - Rig->Surface->SampleAltitude(Sample, Rig->NoZones)) > Rig->Config->VoxelSize ? 1 : 0;
+					}
+				}
+			}
+		}
+	}
+	TestTrue(TEXT("samples were asked"), Asked == 16 * 24);
+	TestEqual(FString::Printf(TEXT("the column's height is written on every path (of %d samples)"), Asked), NotWritten, 0);
+	TestEqual(TEXT("and is the height, to a block"), Far, 0);
 	Biomes->RemoveFromRoot();
 	return true;
 }

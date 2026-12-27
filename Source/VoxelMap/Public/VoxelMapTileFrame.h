@@ -153,10 +153,13 @@ struct VOXELMAP_API FVoxelMapTileFrame
 	 * @param MadeTopWater Null for the height; for a tile that draws made tops (ReadsMadeTop) the water levels gathered over
 	 *        GetWaterGatherBounds
 	 * @param Memo Optional, with MadeTopWater: the tile's column heights (MakeHeightMemo), so neighbouring pixels share them
+	 * @param OutColumnHeight Optional: the column's generated height, which a ravine's layer shift is worked out from; the
+	 *        altitude itself without MadeTopWater
 	 * @return The altitude
 	 */
 	float Altitude(const IVoxelWorldMode& WorldMode, const FVoxelMapTileSample& Sample, const FVoxelNoiseParams& NoiseParams,
-		const FVoxelConditioning& Conditioning, const FVoxelWaterLevels* MadeTopWater = nullptr, FVoxelColumnHeightMemo* Memo = nullptr) const;
+		const FVoxelConditioning& Conditioning, const FVoxelWaterLevels* MadeTopWater = nullptr, FVoxelColumnHeightMemo* Memo = nullptr,
+		float* OutColumnHeight = nullptr) const;
 
 	/**
 	 * An empty memo over the columns a made-top tile's pixels read: their own and one either way. Only where neighbouring

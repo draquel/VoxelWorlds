@@ -883,6 +883,31 @@ bool FVoxelReliefTopSampleAtTopTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+/**
+ * FVoxelRelief3D::Resolves is "at most a quarter of the wavelength": the exact quarter resolves whatever the wavelength's
+ * float reciprocal rounds to, and a voxel's hundredth more does not.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefResolvesTest,
+	"VoxelWorlds.Generation.Relief3D.Resolves",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefResolvesTest::RunTest(const FString& Parameters)
+{
+	for (const float Wavelength : { 100.0f, 1000.0f, 1200.0f, 1600.0f, 2400.0f, 3200.0f, 3300.0f, 3600.0f, 4800.0f, 12000.0f, 38400.0f })
+	{
+		FVoxelRelief3DParams Relief;
+		Relief.bEnabled = true;
+		Relief.Frequency = 1.0f / Wavelength; // as FVoxelRelief3D::MakeParams
+		const double Quarter = 0.25 * Wavelength;
+		TestTrue(FString::Printf(TEXT("wavelength %.0f: the exact quarter, %.0f, resolves"), Wavelength, Quarter), FVoxelRelief3D::Resolves(Relief, Quarter));
+		TestTrue(FString::Printf(TEXT("wavelength %.0f: less does"), Wavelength), FVoxelRelief3D::Resolves(Relief, 0.5 * Quarter));
+		TestFalse(FString::Printf(TEXT("wavelength %.0f: a thousandth more does not"), Wavelength), FVoxelRelief3D::Resolves(Relief, 1.001 * Quarter));
+		Relief.bEnabled = false;
+		TestFalse(FString::Printf(TEXT("wavelength %.0f: no relief, nothing to resolve"), Wavelength), FVoxelRelief3D::Resolves(Relief, Quarter));
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefBlockTopMatchesChunkTest,
 	"VoxelWorlds.Generation.Relief3D.BlockTop.MatchesChunk",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

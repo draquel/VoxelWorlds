@@ -208,18 +208,28 @@ FVoxelMapTileSample FVoxelMapTileFrame::SampleAt(FIntPoint Tile, int32 GX, int32
 }
 
 float FVoxelMapTileFrame::Altitude(const IVoxelWorldMode& WorldMode, const FVoxelMapTileSample& Sample, const FVoxelNoiseParams& NoiseParams,
-	const FVoxelConditioning& Conditioning, const FVoxelWaterLevels* MadeTopWater, FVoxelColumnHeightMemo* Memo) const
+	const FVoxelConditioning& Conditioning, const FVoxelWaterLevels* MadeTopWater, FVoxelColumnHeightMemo* Memo, float* OutColumnHeight) const
 {
 	if (bPlanet)
 	{
-		return static_cast<const FSphericalPlanetWorldMode&>(WorldMode).GetConditionedTerrainAltitude(Sample.Direction, NoiseParams, Conditioning);
+		const float Altitude = static_cast<const FSphericalPlanetWorldMode&>(WorldMode).GetConditionedTerrainAltitude(Sample.Direction, NoiseParams, Conditioning);
+		if (OutColumnHeight)
+		{
+			*OutColumnHeight = Altitude;
+		}
+		return Altitude;
 	}
 	if (MadeTopWater)
 	{
 		// A block world whose pixels resolve the relief: the top face of the highest block in the column (D435). The sample is
 		// the column's corner in float: its middle is asked, so rounding cannot name the column beside it.
-		return FVoxelSurfaceQuery::GetReliefBlockTopNoNormal(WorldMode, Sample.X + 0.5 * VoxelSize, Sample.Y + 0.5 * VoxelSize, VoxelSize, NoiseParams,
-			&Conditioning, *MadeTopWater, WorldOrigin.X, WorldOrigin.Y, WorldOrigin.Z, Memo).Z;
+		const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefBlockTopNoNormal(WorldMode, Sample.X + 0.5 * VoxelSize, Sample.Y + 0.5 * VoxelSize, VoxelSize, NoiseParams,
+			&Conditioning, *MadeTopWater, WorldOrigin.X, WorldOrigin.Y, WorldOrigin.Z, Memo);
+		if (OutColumnHeight)
+		{
+			*OutColumnHeight = Top.Height;
+		}
+		return Top.Z;
 	}
 	// A smooth world's map draws the height, not the 3D relief's top: a tile is a map of the terrain's surface, and the
 	// relief's overhangs are not a height; reading the top would also walk the relief for every texel of every tile (D233).
@@ -230,6 +240,10 @@ float FVoxelMapTileFrame::Altitude(const IVoxelWorldMode& WorldMode, const FVoxe
 	if (!Conditioning.IsEmpty())
 	{
 		Height = Conditioning.ApplyToHeight(Sample.X, Sample.Y, Height);
+	}
+	if (OutColumnHeight)
+	{
+		*OutColumnHeight = Height;
 	}
 	return Height;
 }

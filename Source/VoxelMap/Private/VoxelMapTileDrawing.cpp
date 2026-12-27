@@ -197,31 +197,38 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 		TArray<float> Altitudes;
 		Samples.SetNum(GridSize * GridSize);
 		Altitudes.SetNumUninitialized(GridSize * GridSize);
+		// On a made top, each column's generated height: a ravine's layer shift is worked out from it (D240)
+		TArray<float> ColumnHeights;
+		if (bMadeTop)
+		{
+			ColumnHeights.SetNumUninitialized(GridSize * GridSize);
+		}
 		for (int32 GY = 0; GY < GridSize; ++GY)
 		{
 			for (int32 GX = 0; GX < GridSize; ++GX)
 			{
 				const int32 G = GY * GridSize + GX;
 				Samples[G] = Frame.SampleAt(Id, GX, GY);
-				Altitudes[G] = Frame.Altitude(*WorldMode, Samples[G], NoiseParams, Conditioning, MadeTopWater, HeightMemo.GetPtrOrNull());
+				Altitudes[G] = Frame.Altitude(*WorldMode, Samples[G], NoiseParams, Conditioning, MadeTopWater, HeightMemo.GetPtrOrNull(),
+					bMadeTop ? &ColumnHeights[G] : nullptr);
 			}
 		}
 
 		// Surface material as the generators write it at the surface voxel: the SAME shared pipeline as chunk generation,
 		// tree placement and PCG (FVoxelSurfaceQuery::QueryMapSurfaceMaterial).
-		auto AnalyticMaterialAt = [&](const FVoxelMapTileSample& Sample, float Altitude) -> uint8
+		auto AnalyticMaterialAt = [&](int32 G) -> uint8
 		{
+			const FVoxelMapTileSample& Sample = Samples[G];
+			const float Altitude = Altitudes[G];
 			return FVoxelSurfaceQuery::QueryMapSurfaceMaterial(*WorldMode, Frame.PositionAt(Sample, Altitude), Sample.Direction, Altitude,
 				Frame.VoxelSize, NoiseParams, BiomeSnapshot, bUseBiomes, TileWaterOver.IsValid() ? *TileWaterOver : Frame.Water, &Conditioning,
-				FallbackTempNoiseParams, FallbackMoistureNoiseParams);
+				FallbackTempNoiseParams, FallbackMoistureNoiseParams, bMadeTop ? &ColumnHeights[G] : nullptr);
 		};
 
 		// The tile's own pixels: the overlay build compares against them, and the game thread keeps a level-0 tile's
 		// altitude range to decide which edited chunks an overlay rebuild needs loaded.
-		TArray<FVoxelMapTileSample> PixelSamples;
 		TArray<FVector> PixelDirections;
 		TArray<float> AnalyticAltitudes;
-		PixelSamples.SetNum(NumPixels);
 		PixelDirections.SetNumUninitialized(NumPixels);
 		AnalyticAltitudes.SetNumUninitialized(NumPixels);
 		float AnalyticMin = TNumericLimits<float>::Max();
@@ -232,7 +239,6 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 			{
 				const int32 G = (PY + 1) * GridSize + PX + 1;
 				const int32 Index = PY * Resolution + PX;
-				PixelSamples[Index] = Samples[G];
 				PixelDirections[Index] = Samples[G].Direction;
 				AnalyticAltitudes[Index] = Altitudes[G];
 				AnalyticMin = FMath::Min(AnalyticMin, Altitudes[G]);
@@ -250,8 +256,7 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 			const FVoxelMapEditOverlay Built = FVoxelMapEditOverlay::Build(RebuildInput, PixelDirections, AnalyticAltitudes,
 				[&](int32 PX, int32 PY)
 				{
-					const int32 Index = PY * Resolution + PX;
-					return AnalyticMaterialAt(PixelSamples[Index], AnalyticAltitudes[Index]);
+					return AnalyticMaterialAt((PY + 1) * GridSize + PX + 1);
 				});
 			bOverlayPending = Built.PendingColumns.Num() > 0;
 			FVoxelMapEditOverlay Merged = FVoxelMapEditOverlay::MergePending(Built, OwnOverlay.Get());
@@ -382,7 +387,7 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 				}
 				else
 				{
-					MaterialID = AnalyticMaterialAt(Samples[G], Altitude);
+					MaterialID = AnalyticMaterialAt(G);
 					bWater = bWaterByPixel ? bPixelWater : Frame.IsWater(TileWater, Altitude);
 				}
 

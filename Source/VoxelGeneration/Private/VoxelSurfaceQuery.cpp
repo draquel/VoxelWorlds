@@ -572,13 +572,15 @@ uint8 FVoxelSurfaceQuery::QueryMapSurfaceMaterial(
 	const FVoxelWaterLevels& Water,
 	const FVoxelConditioning* Conditioning,
 	const FVoxelNoiseParams& FallbackTempNoise,
-	const FVoxelNoiseParams& FallbackMoistureNoise)
+	const FVoxelNoiseParams& FallbackMoistureNoise,
+	const float* ColumnHeight)
 {
 	const bool bPlanet = WorldMode.GetWorldModeType() == EWorldMode::SphericalPlanet;
 	// A ravine's wall on a heightmap world: the depth its material layer is chosen by, as generation's (D240), from the
-	// surface's world Z (a heightmap's altitude is measured from the sea level)
+	// column's height: the surface's world Z (a heightmap's altitude is measured from the sea level), or ColumnHeight where
+	// the relief moved the surface off it
 	const float LayerShiftVoxels = bPlanet ? 0.0f
-		: RavineLayerShiftVoxels(WorldMode, static_cast<float>(Position.X), static_cast<float>(Position.Y), static_cast<float>(Position.Z), VoxelSize);
+		: RavineLayerShiftVoxels(WorldMode, static_cast<float>(Position.X), static_cast<float>(Position.Y), ColumnHeight ? *ColumnHeight : static_cast<float>(Position.Z), VoxelSize);
 	uint8 MaterialID = 0;
 	if (bUseBiomes && BiomeSnapshot.bIsValid)
 	{
