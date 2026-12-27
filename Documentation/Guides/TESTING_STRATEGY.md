@@ -62,8 +62,9 @@ it as `SLOW, NOT LISTED`. `python Scripts/qa/suite_levels.py refresh <full log>.
 `suite_levels.json` from whole runs, by each test's slower time; then `suite_levels.py write-config` writes the engine's
 test groups into `Config/DefaultEngine.ini`, and both files are committed. Times move with the machine's load, so a test
 near 2.0 s can come and go. A new test is in the fast set until it is listed, and the lists only take a test out of a
-level by its exact name, so a renamed test runs again at every level. The measures (tests that time something) are listed
-by hand under `measures`.
+level by its exact name, so a renamed test runs again at every level. The three measures
+(`VoxelWorlds.Generation.CaveEntrances.Timing`, `.Caves.SkipTiming`, `.Relief3D.Timing`) are listed by hand under
+`measures`; other `.Timing` tests are ordinary tests, slow ones among them.
 
 A single root or test runs the same way with `-Filter` (for example `-Filter VoxelWorlds.Streaming.SeamRegistry`), or
 in a running editor from the console (`Automation RunTests <filter>`), the Session Frontend, or the `unreal-mcp`
@@ -172,18 +173,9 @@ could be run (`Scripts/qa/README.md`, "The editor gate's parts"). The whole gate
 1. It waits for an editor on a Claudius port (`Scripts/qa/launch_gate_editor.ps1 -Port 8081` starts one beside the
    main checkout's editor on 8080) and turns off its background throttle (`disable_bg_throttle.py`: an unfocused
    editor pins itself to 3 FPS and a run stalls).
-2. It runs `Automation RunTests VoxelWorlds.Generation.GPUvsCPU+VoxelWorlds.Generation.GPUNoiseGeneratorAsync+VoxelWorlds.Rendering.Crossfade+VoxelWorlds.Rendering.RayTracing+VoxelWorlds.Rendering.ChunkPrimitives+VoxelWorlds.Streaming.EditReachesProxy+VoxelEngine.Replication`:
-   the 20 GPU and proxy tests (VoxelWorlds#263's `Generation.GPUvsCPUClimateShapingParity` the 18th, the terrain lines plan's `Generation.GPUvsCPULineParity` the 19th, the hydrology plan's `Generation.GPUvsCPUWaterBodiesParity` the 20th), the six crossfade tests and G116's `Rendering.ChunkPrimitives.CardsFromBounds` and
-   `Rendering.ChunkPrimitives.FittedCards` that also run headless, and the game module's two replication tests (a
-   dedicated server and a client in PIE: `Replication.Framework`, the framework plugins' flows, and
-   `Replication.TerrainBase`, a pawn on voxel terrain on `VoxelDemo`, G215), **30 results** at the hydrology plan's
-   H2; the filter's later tests (each listed in `Scripts/qa/README.md`'s row for `editor_gate.py`) bring it to **51**
-   since the terrain variety plan's T6c added `Streaming.PreparedVertices.SeamBucketsSameData` (52 with `editor_gate.py`'s
-   `--extra` filter, `VoxelEngine.Debug.RouteWalk.Close`; 50 since its T6b added `Generation.GPUvsCPUDeepRockParity`, 49 since its T5b added `Generation.GPUvsCPUCaveEntranceParity`, 48 since its T4c added
-   `Generation.GPUvsCPURavineBrookParity`, 47 since its T4b added
-   `Generation.GPUvsCPURavineParity`, 46 since its T3 added `Generation.GPUvsCPUTerrainRegionsParity`)
-   (29 before the water bodies' parity test, 28 before `Replication.TerrainBase`, 27 before the conditioning lines' parity test, 19 before F3.3's `Rendering.RayTracing.ChunkGeometry`, 20 before G121's `Rendering.RayTracing.FarFieldGeometry`, 21 before G116's three `Rendering.ChunkPrimitives` tests, 24 before step 4's, 25 before the fitted cards', 26 before the climate shaping's),
-   each expected to be a single `Success`.
+2. It runs the GPU and render-proxy tests and the replication tests (a dedicated server and clients in PIE): 59
+   results for the whole gate, each expected to be a single `Success`. The filter and the count of each part are `PARTS`
+   in `editor_gate.py`; what the tests cover is in `Scripts/qa/README.md` (its row for `editor_gate.py`).
 3. It extracts the **parity lines** (the parity tests' `[N voxels]: density~` lines, one per case and LOD: density,
    material, biome and metadata agreement and the GPU's CRC) and compares them with the record, since the terrain
    variety plan's T7a, its second piece,
