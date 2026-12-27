@@ -1236,8 +1236,8 @@ void FVoxelFarField::BuildPatch(const FVoxelFarFieldSettings& Settings, const FV
 		// Between two vertices a made top can stand anywhere in the relief's reach of the height, far over or under both: a
 		// patch with relief on it waits for every layer that reach crosses at each vertex and a spacing beside it. The voxel
 		// window keeps a column's natural surface range, the reach in it, and a chunk and a half past it, so it loads them all
-		// but where conditioning moves the ground more than a chunk and a half less a spacing, or where the natural ground
-		// steps more than a spacing between two vertices.
+		// but where conditioning moves the ground more than a chunk and a half less a spacing. The limit above, a step in the
+		// natural ground, holds here too: it can leave a chunk out of the ones waited for, not out of the ones loaded.
 		if (bMadeTop && Amplitudes.ContainsByPredicate([](float Amplitude) { return Amplitude > 0.0f; }))
 		{
 			for (int32 J = 0; J <= Q; ++J)
