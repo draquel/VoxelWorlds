@@ -123,6 +123,74 @@ struct FVoxelReliefTop
 };
 
 /**
+ * The generated heights of a square of neighbouring columns, each worked out at most once: a reader of a whole block of
+ * columns (a map tile) hands one to FVoxelSurfaceQuery::GetReliefBlockTopNoNormal, whose slope weight reads the four columns
+ * round each. A height is kept under the exact position it was sampled at and given to a question at that position alone,
+ * so the answers are those without a memo, bit for bit. For one thread, one world mode, noise and conditioning.
+ */
+class FVoxelColumnHeightMemo
+{
+public:
+	/**
+	 * @param FirstX The first column's X (its corner); columns outside the square are sampled and not kept
+	 * @param FirstY The first column's Y
+	 * @param InVoxelSize The voxel size: the columns' step
+	 * @param InColumns Columns along a side
+	 */
+	FVoxelColumnHeightMemo(double FirstX, double FirstY, float InVoxelSize, int32 InColumns)
+		: First(FirstX, FirstY), VoxelSize(InVoxelSize), Columns(InColumns)
+	{
+		Xs.Init(TNumericLimits<double>::Max(), Columns);
+		Ys.Init(TNumericLimits<double>::Max(), Columns);
+		Heights.SetNumUninitialized(Columns * Columns);
+		Known.Init(false, Columns * Columns);
+	}
+
+	/**
+	 * @param X World X of a column
+	 * @param Y World Y of the column
+	 * @param Sample Samples the generated height at (X, Y)
+	 * @return The height at (X, Y)
+	 */
+	template<typename FSampleFn>
+	float Get(double X, double Y, FSampleFn&& Sample)
+	{
+		const int32 I = FMath::RoundToInt32((X - First.X) / VoxelSize);
+		const int32 J = FMath::RoundToInt32((Y - First.Y) / VoxelSize);
+		if (I < 0 || J < 0 || I >= Columns || J >= Columns || !Holds(Xs[I], X) || !Holds(Ys[J], Y))
+		{
+			return Sample();
+		}
+		const int32 Index = I + J * Columns;
+		if (!Known[Index])
+		{
+			Heights[Index] = Sample();
+			Known[Index] = true;
+		}
+		return Heights[Index];
+	}
+
+private:
+	/** Whether a line of columns is at a coordinate: the first one asked names it */
+	static bool Holds(double& Line, double Coordinate)
+	{
+		if (Line == TNumericLimits<double>::Max())
+		{
+			Line = Coordinate;
+		}
+		return Line == Coordinate;
+	}
+
+	FVector2D First;
+	double VoxelSize;
+	int32 Columns;
+	TArray<double> Xs;
+	TArray<double> Ys;
+	TArray<float> Heights;
+	TArray<bool> Known;
+};
+
+/**
  * Stateless, thread-safe surface queries against the procedural generator.
  *
  * Answers "what is the terrain surface at world X,Y" (height, normal, slope, biome,
@@ -413,6 +481,7 @@ public:
 	 * @param OutHeight Optional: the generated height (GetGeneratedSurface's Position.Z); on a planet the surface point's world Z
 	 * @param OutHeightGradient Optional: the generated height's central-difference gradient over one voxel on a heightmap
 	 *        world (sampled for it when the amplitude did not need it); zero on a planet
+	 * @param Memo Optional: the heights of the columns round here already sampled, read and filled
 	 * @return The amplitude in uu; 0 on a world with no relief (no relief setting, a planet) and on a column
 	 *         the relief is kept off (a pad, a road, a water body, a valley floor, outside the region mask)
 	 */
@@ -423,7 +492,8 @@ public:
 		const struct FVoxelConditioning* Conditioning,
 		const FVoxelWaterLevels& Water,
 		float* OutHeight = nullptr,
-		FVector2f* OutHeightGradient = nullptr);
+		FVector2f* OutHeightGradient = nullptr,
+		FVoxelColumnHeightMemo* Memo = nullptr);
 
 	/**
 	 * The 3D relief's top on a heightmap column, without any chunk: the highest crossing of the relief's field, a floating
@@ -486,6 +556,23 @@ public:
 		const struct FVoxelConditioning* Conditioning,
 		const FVoxelWaterLevels& Water,
 		double GridOriginX, double GridOriginY, double GridOriginZ);
+
+	/**
+	 * GetReliefBlockTop without the normal, for a reader of many columns that shades from its own samples (the far field,
+	 * the map): the same walk, so the same Z, Height and Amplitude, bit for bit, less the normal's six noise samples and the
+	 * neighbour heights only it reads. The parameters are GetReliefBlockTop's.
+	 *
+	 * @param Memo Optional: the heights of the block of columns the caller reads, read and filled
+	 * @return The top, its Normal up (not worked out)
+	 */
+	static FVoxelReliefTop GetReliefBlockTopNoNormal(
+		const IVoxelWorldMode& WorldMode,
+		double WorldX, double WorldY, float VoxelSize,
+		const FVoxelNoiseParams& NoiseParams,
+		const struct FVoxelConditioning* Conditioning,
+		const FVoxelWaterLevels& Water,
+		double GridOriginX, double GridOriginY, double GridOriginZ,
+		FVoxelColumnHeightMemo* Memo = nullptr);
 
 	// ==================== A ravine's wall (D240) ====================
 
@@ -766,4 +853,15 @@ public:
 		const TArray<FVoxelData>& ColumnLowToHigh,
 		float BaseZ, float VoxelSize,
 		float& OutHeight, uint8& OutMaterialID, uint8& OutBiomeID);
+
+private:
+	/** GetReliefBlockTop and GetReliefBlockTopNoNormal: one walk, the normal where asked for */
+	static FVoxelReliefTop ReliefBlockTop(
+		const IVoxelWorldMode& WorldMode,
+		double WorldX, double WorldY, float VoxelSize,
+		const FVoxelNoiseParams& NoiseParams,
+		const struct FVoxelConditioning* Conditioning,
+		const FVoxelWaterLevels& Water,
+		double GridOriginX, double GridOriginY, double GridOriginZ,
+		bool bNormal, FVoxelColumnHeightMemo* Memo);
 };

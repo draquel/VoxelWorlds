@@ -13,7 +13,7 @@ extern TAutoConsoleVariable<float> CVarStreamMeshStuckSeconds;
 
 #if !UE_BUILD_SHIPPING
 /** voxel.Relief.ReadersOnHeight: the generated rung's readers answer with the height (UVoxelChunkManager::HasGeneratedRelief
- *  reads it; defined in Diagnostics/VoxelReliefConsole.cpp) */
+ *  and FVoxelFarFieldSurface::GetFarFieldRelief read it; defined in Diagnostics/VoxelReliefConsole.cpp) */
 extern TAutoConsoleVariable<int32> CVarReliefReadersOnHeight;
 #endif
 

@@ -30,15 +30,16 @@
 // The generated rung's readers on a relief world (GetGeneratedSurfacePoint and the relief-top samples) answer with the
 // relief's top (the made top on a block world, D435); at 1 they answer with the height, as before the relief was read, so
 // a cost or a behaviour can be measured before and after in one editor by alternating it. Read through
-// UVoxelChunkManager::HasGeneratedRelief, on any thread.
+// UVoxelChunkManager::HasGeneratedRelief, and by a block world's far field (FVoxelFarFieldSurface::GetFarFieldRelief), on
+// any thread.
 TAutoConsoleVariable<int32> CVarReliefReadersOnHeight(
 	TEXT("voxel.Relief.ReadersOnHeight"),
 	0,
 	TEXT("A measurement switch for worlds with the 3D relief (the terrain variety plan, T2b): 1 = the generated rung's readers ")
 	TEXT("(GetGeneratedSurfacePoint, the relief-top samples: spawn, standing things on the ground) answer with the generated height, ")
-	TEXT("as before the relief was read; 0 (default) = with the relief's top. For alternating before-and-after measurements in ")
+	TEXT("as before the relief was read, and a block world's far field and map draw the height; 0 (default) = with the relief's top. For alternating before-and-after measurements in ")
 	TEXT("one editor: set it in every run (it persists across PIE). The voxels and the readers of the voxels do not change. ")
-	TEXT("A change rebuilds nothing already placed: spawned things, trees, navigation tiles and other caches keep what they read. ")
+	TEXT("A change rebuilds nothing already placed: spawned things, trees, navigation tiles, far field patches, map tiles and other caches keep what they read. ")
 	TEXT("Every process of a session (the server and each client) must hold the same value. Not in Shipping."),
 	ECVF_Default);
 

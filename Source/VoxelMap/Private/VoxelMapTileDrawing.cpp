@@ -93,12 +93,16 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 	// bounds, with what is at hand (the tile is drawn again when a body arrives: UVoxelChunkManager::OnWaterBodiesChanged).
 	// Null with the sea alone: the frame's own serves, one level a tile.
 	TSharedPtr<const FVoxelWaterLevels> TileWaterOver;
+	// A block world whose pixels resolve the 3D relief draws the made tops (D435), unless the development switch keeps the
+	// readers on the height (HasGeneratedRelief). Its water is then gathered as far as the relief weighs it.
+	bool bMadeTop = false;
 	if (UVoxelChunkManager* ChunkMgr = CachedChunkManagerWeak.Get())
 	{
+		bMadeTop = Frame.ReadsMadeTop(Id.Level) && ChunkMgr->HasGeneratedRelief();
 		Frame.GatherConditioning(*ChunkMgr, Id, Conditioning);
 		if (ChunkMgr->HasWaterBodies())
 		{
-			FVoxelWaterLevels Gathered = ChunkMgr->GatherWaterLevels(Frame.GetTileBounds(Id), EVoxelConditioningGather::Ready);
+			FVoxelWaterLevels Gathered = ChunkMgr->GatherWaterLevels(bMadeTop ? Frame.GetWaterGatherBounds(Id) : Frame.GetTileBounds(Id), EVoxelConditioningGather::Ready);
 			if (!Gathered.IsSeaAlone())
 			{
 				TileWaterOver = MakeShared<const FVoxelWaterLevels>(MoveTemp(Gathered));
@@ -172,7 +176,7 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask,
 		[WeakThis, Id, Generation, WorldMode, Frame, NoiseParams, bUseBiomes, BiomeSnapshot,
 		 FallbackTempNoiseParams, FallbackMoistureNoiseParams, MaterialPalette = MoveTemp(MaterialPalette),
-		 Conditioning = MoveTemp(Conditioning), TileWaterOver, OwnOverlay, SourceOverlays = MoveTemp(SourceOverlays), RebuildInput, bRebuild]() mutable
+		 Conditioning = MoveTemp(Conditioning), TileWaterOver, bMadeTop, OwnOverlay, SourceOverlays = MoveTemp(SourceOverlays), RebuildInput, bRebuild]() mutable
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelMap_DrawTile);
 		const double DrawStart = FPlatformTime::Seconds();
@@ -187,6 +191,8 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 		// every side. The apron lets the hillshade gradient use real neighbour altitudes at the tile border, so shading
 		// is continuous across tile seams instead of flattening at the edges. A coarse tile's points are 2^L voxel
 		// columns apart, each a point sample.
+		const FVoxelWaterLevels* const MadeTopWater = !bMadeTop ? nullptr : TileWaterOver.IsValid() ? TileWaterOver.Get() : &Frame.Water;
+		TOptional<FVoxelColumnHeightMemo> HeightMemo = bMadeTop ? Frame.MakeHeightMemo(Id) : TOptional<FVoxelColumnHeightMemo>();
 		TArray<FVoxelMapTileSample> Samples;
 		TArray<float> Altitudes;
 		Samples.SetNum(GridSize * GridSize);
@@ -197,7 +203,7 @@ void UVoxelMapSubsystem::GenerateTileAsync(const FVoxelMapTileId& Id, uint32 Gen
 			{
 				const int32 G = GY * GridSize + GX;
 				Samples[G] = Frame.SampleAt(Id, GX, GY);
-				Altitudes[G] = Frame.Altitude(*WorldMode, Samples[G], NoiseParams, Conditioning);
+				Altitudes[G] = Frame.Altitude(*WorldMode, Samples[G], NoiseParams, Conditioning, MadeTopWater, HeightMemo.GetPtrOrNull());
 			}
 		}
 

@@ -148,8 +148,20 @@
 //   carries the rock as a quad's second material. On a world with the region mask on (wavelength 6,000) and the slope
 //   weight on (floor 0.5): at a column of amplitude 0 the mix is the height's bit for bit, and between 0 and the full
 //   amplitude the rock's weight is FarFieldRockShare x Amplitude / the relief's Amplitude.
-// - Streaming.Relief3D.FarField.OffIsFree: on a plane with no relief, a block world and a planet (both with the relief's
-//   asset named) the far field reads no relief: the terrain samples are SampleAltitude's and SampleMaterialMix's bit for
+// - Streaming.Relief3D.FarField.BlockTop (D435): the same world as blocks, over an origin off the grid's zero. A patch
+//   whose vertices lie at most a quarter of the wavelength apart (100 and 200 uu here, the edge level and one coarser;
+//   a quarter is 250) has every surface vertex on the made top of its column (FVoxelSurfaceQuery::GetReliefBlockTop), one
+//   whose vertices lie farther apart (400 and 1,600) on the height's block top (SampleAltitude), each less the sink, with
+//   vertices present where the two differ; where a patch meets one of the other kind its skirt reaches the other's
+//   surface: at least the largest gap at its edges' vertices between the made top and the height's block top; and it
+//   reaches the made tops sampled 2^SkirtLevels times finer along its edges, which the build bounds and does not walk. With a bias
+//   of 0.5 a coarse patch's vertices stand on the block top of the mean surface, and with a rock share of 0.5 both
+//   kinds carry the rock where the amplitude is over 0. With voxel.Relief.ReadersOnHeight at 1 every patch is that of the
+//   block world with no relief, bit for bit, whatever the bias and the share.
+// - Streaming.Relief3D.FarField.BlockInvalidate (D435): on a block world with the relief a changed region (a lake, a pad)
+//   rebuilds every built patch within the relief's water margin (800) of it, on one without only the patches it meets.
+// - Streaming.Relief3D.FarField.OffIsFree: on a plane with no relief, a block world with no relief and a planet with the
+//   relief's asset named the far field reads no relief: the terrain samples are SampleAltitude's and SampleMaterialMix's bit for
 //   bit at the test patches' vertices (200 directions on the planet) and a built patch computed no column amplitude
 //   (FVoxelFarFieldPatchMesh::ReliefColumnSamples 0). On the relief world with FarFieldRockShare 0 and Bias 0, the patches
 //   are bit for bit those of the same world with no relief asset (every array and figure a patch holds but its build
@@ -2567,7 +2579,244 @@ bool FVoxelReliefFarFieldRockTest::RunTest(const FString& Parameters)
 }
 
 /**
- * D224 (a), off is free: a world whose far field reads no relief (none, a block world, a planet, a relief with no share and
+ * D435: a block world's far-field vertex stands on the made top where the patch's vertices resolve the relief, and on the
+ * height's block top beyond.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldBlockTopTest,
+	"VoxelWorlds.Streaming.Relief3D.FarField.BlockTop",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefFarFieldBlockTopTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefFarFieldTest;
+	VoxelTesting::FScopedCVar Switch(VoxelReliefReadersTest::ReadersOnHeightCVar, 0);
+	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
+	const auto MakeBlocks = [Biomes](TFunction<void(FVoxelRelief3DSettings&)> Edit)
+	{
+		UVoxelWorldConfiguration* Config = MakePlaneConfig(Biomes, MoveTemp(Edit), EMeshingMode::Cubic);
+		Config->WorldOrigin = FVector(1234.5, -543.25, 37.5);
+		return MakeRig(Config);
+	};
+	TUniquePtr<FRig> Plain = MakeBlocks(nullptr);
+	const auto KeysOf = [](const FVoxelFarFieldSettings& Settings)
+	{
+		TArray<FVoxelFarFieldPatchKey> Keys = TestKeys(Settings);
+		Keys.Add(KeyAt(Settings, Settings.EdgeLevel - 1, FVector2D(1234.0, -2345.0)));
+		Keys.Add(KeyAt(Settings, Settings.EdgeLevel - 1, FVector2D(-21000.0, 17000.0)));
+		return Keys;
+	};
+	struct FCase
+	{
+		const TCHAR* Name;
+		float Bias;
+		float Share;
+	};
+	for (const FCase& Case : { FCase{ TEXT("the defaults"), 0.0f, 0.0f }, FCase{ TEXT("bias 0.5, rock share 0.5"), 0.5f, 0.5f } })
+	{
+		TUniquePtr<FRig> Rig = MakeBlocks([&Case](FVoxelRelief3DSettings& S) { S.Bias = Case.Bias; S.FarFieldRockShare = Case.Share; });
+		const FVoxelFarFieldSettings& Settings = Rig->Settings;
+		const UVoxelWorldConfiguration& Config = *Rig->Config;
+		const FVoxelRelief3DParams* Relief = Rig->Mode->GetRelief3D();
+		if (!TestNotNull(FString::Printf(TEXT("%s: the block world has the relief"), Case.Name), Relief))
+		{
+			break;
+		}
+		int32 Vertices[2] = { 0, 0 }, Off[2] = { 0, 0 }, TopNotHeight[2] = { 0, 0 }, Rock[2] = { 0, 0 };
+		int32 Patches[2] = { 0, 0 }, ShallowSkirts = 0, OffDiffer = 0, ShallowFine = 0, FineChecked = 0;
+		FString First, FirstOff, FineSkirts;
+		for (const FVoxelFarFieldPatchKey& Key : KeysOf(Settings))
+		{
+			FVoxelFarFieldPatchMesh Mesh;
+			FVoxelFarField::BuildPatch(Settings, *Rig->Surface, Rig->NoZones, Key, Mesh);
+			const double Spacing = Settings.GetPatchArc(Key.Level) / Settings.PatchQuads;
+			const int32 Kind = Spacing <= 0.25 * 1000.0 ? 1 : 0; // a quarter of the wavelength
+			const double Tolerance = PatchTolerance(Settings, Key);
+			double WorstEdgeGap = 0.0;
+			++Patches[Kind];
+			for (int32 V = 0; V < Mesh.TerrainSurfaceVertices; ++V)
+			{
+				const FVector World = Mesh.Origin + FVector(Mesh.Terrain.Positions[V]);
+				const FIntPoint IJ = GridOf(Settings, Key, World);
+				const FVoxelFarFieldSample Sample = Rig->Frame().SampleOf(Key, static_cast<double>(IJ.X) / Settings.PatchQuads,
+					static_cast<double>(IJ.Y) / Settings.PatchQuads);
+				const FVoxelReliefTop Top = FVoxelSurfaceQuery::GetReliefBlockTop(*Rig->Mode, Sample.XY.X, Sample.XY.Y, Config.VoxelSize,
+					Config.NoiseParams, &Rig->NoZones, Rig->Surface->Water, Config.WorldOrigin.X, Config.WorldOrigin.Y, Config.WorldOrigin.Z);
+				// Beyond the resolution: the block top of the height, moved by the bias as on a smooth world (over the height, pulled)
+				const float Mean = Case.Bias > 0.0f ? Top.Height + Top.Amplitude * Case.Bias / Relief->AboveHeightPull : Top.Height;
+				const double MeanTop = FVoxelBlockSurface::BlockTopForHeight(Mean, Config.WorldOrigin.Z, Config.VoxelSize);
+				const double Expected = (Kind ? static_cast<double>(Top.Z) : MeanTop) - Settings.Sink;
+				++Vertices[Kind];
+				TopNotHeight[Kind] += static_cast<double>(Top.Z) != MeanTop ? 1 : 0;
+				if (FMath::Abs(World.Z - Expected) > Tolerance)
+				{
+					++Off[Kind];
+					if (First.IsEmpty())
+					{
+						First = FString::Printf(TEXT("%s vertex %d at Z %.2f, expected %.2f (made top %.2f, mean top %.2f)"), *Key.ToString(), V, World.Z,
+							Expected, Top.Z, MeanTop);
+					}
+				}
+				if (IJ.X == 0 || IJ.Y == 0 || IJ.X == Settings.PatchQuads || IJ.Y == Settings.PatchQuads)
+				{
+					WorstEdgeGap = FMath::Max(WorstEdgeGap, FMath::Abs(static_cast<double>(Top.Z) - MeanTop));
+				}
+				const uint8 Underside = UndersideMaterial(*Rig->Surface, Sample.XY.X, Sample.XY.Y, static_cast<float>(Expected + Settings.Sink));
+				const FColor& Colour = Mesh.Terrain.Colors[V];
+				Rock[Kind] += Colour.R == Underside && Colour.A < 255 ? 1 : 0;
+			}
+			// These patches (spacings 100, 200 and 400, with 3 skirt levels) have neighbours of the other kind
+			if (Spacing < 500.0 && Mesh.SkirtDepth < WorstEdgeGap)
+			{
+				++ShallowSkirts;
+			}
+
+			// A finer neighbour on the made top: its surface between this patch's edge vertices, at the finest it may be
+			const int32 Fine = 1 << Settings.SkirtLevels;
+			if (Spacing / Fine <= 0.25 * 1000.0)
+			{
+				const FVoxelFarFieldFrame Frame = Rig->Frame();
+				const int32 Q = Settings.PatchQuads;
+				const auto DrawnZ = [&](double FU, double FV, double AtSpacing)
+				{
+					return static_cast<double>(Rig->Surface->SampleTerrainAltitude(Frame.SampleOf(Key, FU, FV), Rig->NoZones, nullptr, nullptr, nullptr, AtSpacing));
+				};
+				double WorstFine = 0.0;
+				for (int32 Edge = 0; Edge < 4; ++Edge)
+				{
+					const auto At = [&](double Along, double AtSpacing)
+					{
+						const double Across = Edge & 1 ? 1.0 : 0.0;
+						return Edge < 2 ? DrawnZ(Along, Across, AtSpacing) : DrawnZ(Across, Along, AtSpacing);
+					};
+					for (int32 K = 0; K < Q; ++K)
+					{
+						const double A = At(static_cast<double>(K) / Q, Spacing), B = At(static_cast<double>(K + 1) / Q, Spacing);
+						for (int32 S = 1; S < Fine; ++S)
+						{
+							const double T = static_cast<double>(S) / Fine;
+							WorstFine = FMath::Max(WorstFine, FMath::Abs(At((K + T) / Q, Spacing / Fine) - FMath::Lerp(A, B, T)));
+						}
+					}
+				}
+				FineSkirts += FString::Printf(TEXT("; spacing %.0f: %.0f under a gap of %.0f"), Spacing, Mesh.SkirtDepth, WorstFine);
+				ShallowFine += Mesh.SkirtDepth < WorstFine ? 1 : 0;
+				++FineChecked;
+			}
+
+			// The switch: the block world with no relief
+			FVoxelFarFieldPatchMesh MeshOff, MeshPlain;
+			{
+				VoxelTesting::FScopedCVar OnHeight(VoxelReliefReadersTest::ReadersOnHeightCVar, 1);
+				FVoxelFarField::BuildPatch(Settings, *Rig->Surface, Rig->NoZones, Key, MeshOff);
+			}
+			FVoxelFarField::BuildPatch(Plain->Settings, *Plain->Surface, Plain->NoZones, Key, MeshPlain);
+			FString What;
+			if (!SamePatch(MeshOff, MeshPlain, What))
+			{
+				++OffDiffer;
+				FirstOff = FirstOff.IsEmpty() ? FString::Printf(TEXT("%s: %s"), *Key.ToString(), *What) : FirstOff;
+			}
+		}
+		for (int32 Kind = 0; Kind < 2; ++Kind)
+		{
+			const TCHAR* Name = Kind ? TEXT("a patch that resolves the relief") : TEXT("a patch that does not");
+			AddInfo(FString::Printf(TEXT("%s, %s: %d patches, %d vertices, %d where the made top is not the mean surface's block top, %d off, %d with the rock"),
+				Case.Name, Name, Patches[Kind], Vertices[Kind], TopNotHeight[Kind], Off[Kind], Rock[Kind]));
+			TestTrue(FString::Printf(TEXT("%s, %s: the two tops differ at vertices (non-vacuous)"), Case.Name, Name), TopNotHeight[Kind] >= 200);
+			TestEqual(FString::Printf(TEXT("%s, %s: every vertex on the %s (first off: %s)"), Case.Name, Name,
+				Kind ? TEXT("made top") : TEXT("mean surface's block top"), *First), Off[Kind], 0);
+			if (Case.Share > 0.0f)
+			{
+				TestTrue(FString::Printf(TEXT("%s, %s: it carries the rock"), Case.Name, Name), Rock[Kind] >= 200);
+			}
+		}
+		TestEqual(FString::Printf(TEXT("%s: a skirt reaches a neighbour's surface of the other kind (patches whose skirt does not)"), Case.Name), ShallowSkirts, 0);
+		AddInfo(FString::Printf(TEXT("%s: skirts%s"), Case.Name, *FineSkirts));
+		TestTrue(FString::Printf(TEXT("%s: patches with a finer neighbour on the made top (%d)"), Case.Name, FineChecked), FineChecked >= 4);
+		TestEqual(FString::Printf(TEXT("%s: a skirt reaches the made top between its edge's vertices (patches whose skirt does not)"), Case.Name), ShallowFine, 0);
+		TestEqual(FString::Printf(TEXT("%s: with voxel.Relief.ReadersOnHeight 1 every patch is the plain block world's, bit for bit (first: %s)"),
+			Case.Name, *FirstOff), OffDiffer, 0);
+	}
+	Biomes->RemoveFromRoot();
+	return true;
+}
+
+/**
+ * D435: a body of water or a zone added beside a built patch of a block relief world rebuilds the patch, whose relief it
+ * weakens as far as the water margin.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldBlockInvalidateTest,
+	"VoxelWorlds.Streaming.Relief3D.FarField.BlockInvalidate",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelReliefFarFieldBlockInvalidateTest::RunTest(const FString& Parameters)
+{
+	using namespace VoxelReliefFarFieldTest;
+	VoxelTesting::FScopedCVar Switch(VoxelReliefReadersTest::ReadersOnHeightCVar, 0);
+	UVoxelBiomeConfiguration* Biomes = MakeBiomes();
+	for (const bool bRelief : { true, false })
+	{
+		const TCHAR* Case = bRelief ? TEXT("with the relief") : TEXT("with no relief");
+		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, bRelief ? TFunction<void(FVoxelRelief3DSettings&)>([](FVoxelRelief3DSettings&) {}) : nullptr,
+			EMeshingMode::Cubic));
+		const FVector2D Site(1234.0, -2345.0);
+		FVoxelFarFieldSample At;
+		At.XY = Site;
+		const FVoxelFarFieldView View = Rig->MakeView(Rig->SurfacePoint(At) + FVector(0.0, 0.0, 300.0));
+		const auto NoChunk = [](const FIntVector&) { return false; };
+		TestTrue(FString::Printf(TEXT("%s: the far field settles"), Case), Rig->Converge(View, NoChunk) > 0);
+		TMap<uint64, uint32> Serials;
+		Rig->FarField.ForEachPatch([&Serials](const FVoxelFarField::FPatchState& Patch)
+		{
+			if (Patch.bBuilt)
+			{
+				Serials.Add(Patch.Key.Pack(), Patch.BuildSerial);
+			}
+		});
+		// Half a voxel inside the +X edge of an edge patch, so the patch beside it lies in the margin (800) alone
+		FVoxelFarFieldRegion Region;
+		const FBox2D Here = KeyAt(Rig->Settings, Rig->Settings.EdgeLevel, Site).GetBox2D(Rig->Settings.GridOrigin, Rig->Settings.GetRootTileSize());
+		const FVector2D Spot(Here.Max.X - 0.5 * Rig->Settings.VoxelSize, Here.GetCenter().Y);
+		Region.Box = FBox2D(Spot - FVector2D(10.0), Spot + FVector2D(10.0));
+		Rig->FarField.InvalidateRegion(Region);
+		TestTrue(FString::Printf(TEXT("%s: it settles again"), Case), Rig->Converge(View, NoChunk) > 0);
+		const FVoxelFarFieldFrame Frame = Rig->Frame();
+		int32 Rebuilt = 0, Beside = 0, BesideRebuilt = 0, FarRebuilt = 0;
+		Rig->FarField.ForEachPatch([&](const FVoxelFarField::FPatchState& Patch)
+		{
+			const uint32* Serial = Serials.Find(Patch.Key.Pack());
+			if (!Serial || !Patch.bBuilt || !Frame.TakesZones(Patch))
+			{
+				return;
+			}
+			const double Line = Frame.LeastLineHalfWidth(Patch.Key.Level);
+			const bool bRebuilt = Patch.BuildSerial != *Serial;
+			if (Frame.Intersects(Patch, Frame.GrownBy(Region, Line)))
+			{
+				Rebuilt += bRebuilt ? 1 : 0;
+			}
+			else if (Frame.Intersects(Patch, Frame.GrownBy(Region, 800.0)))
+			{
+				++Beside;
+				BesideRebuilt += bRebuilt ? 1 : 0;
+			}
+			else if (!Frame.Intersects(Patch, Frame.GrownBy(Region, Line + 800.0)))
+			{
+				FarRebuilt += bRebuilt ? 1 : 0;
+			}
+		});
+		AddInfo(FString::Printf(TEXT("%s: %d patches at the region rebuilt; of %d within the water margin alone %d; %d beyond"), Case, Rebuilt, Beside, BesideRebuilt, FarRebuilt));
+		TestTrue(FString::Printf(TEXT("%s: the patches at the region rebuild"), Case), Rebuilt > 0);
+		TestTrue(FString::Printf(TEXT("%s: patches lie within the margin alone"), Case), Beside > 0);
+		TestEqual(FString::Printf(TEXT("%s: those rebuild with the relief alone"), Case), BesideRebuilt, bRelief ? Beside : 0);
+		TestEqual(FString::Printf(TEXT("%s: none beyond"), Case), FarRebuilt, 0);
+	}
+	Biomes->RemoveFromRoot();
+	return true;
+}
+
+/**
+ * D224 (a), off is free: a world whose far field reads no relief (none, a block world without it, a planet, a smooth relief with no share and
  * no bias) builds its patches as before, computing no column amplitude.
  */
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelReliefFarFieldOffIsFreeTest,
@@ -2623,12 +2872,11 @@ bool FVoxelReliefFarFieldOffIsFreeTest::RunTest(const FString& Parameters)
 	};
 	const auto WithRelief = [](FVoxelRelief3DSettings& S) { S.bSlopeWeight = true; S.Bias = 0.25f; };
 
-	// A plane with no relief; a block world with the relief's asset named (it generates the relief, D435; its patches
-	// stay on the height)
+	// A plane and a block world with no relief
 	for (const bool bBlocks : { false, true })
 	{
-		const TCHAR* Case = bBlocks ? TEXT("block world with the relief's asset") : TEXT("plane with no relief");
-		TUniquePtr<FRig> Rig = MakeRig(bBlocks ? MakePlaneConfig(Biomes, WithRelief, EMeshingMode::Cubic) : MakePlaneConfig(Biomes, nullptr));
+		const TCHAR* Case = bBlocks ? TEXT("block world with no relief") : TEXT("plane with no relief");
+		TUniquePtr<FRig> Rig = MakeRig(MakePlaneConfig(Biomes, nullptr, bBlocks ? EMeshingMode::Cubic : EMeshingMode::DualContouring));
 		int32 ReliefColumns = 0;
 		CheckSamples(Case, *Rig->Surface, PatchSamples(*Rig, &ReliefColumns));
 		TestEqual(FString::Printf(TEXT("%s: the patches computed no column amplitude"), Case), ReliefColumns, 0);

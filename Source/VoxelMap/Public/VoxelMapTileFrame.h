@@ -8,6 +8,8 @@
 #include "VoxelWorldModeTypes.h"
 #include "VoxelCoreTypes.h"
 #include "VoxelTerrainConditioning.h"
+#include "VoxelRelief3D.h"
+#include "VoxelSurfaceQuery.h"
 #include "VoxelMapTypes.h"
 
 class IVoxelWorldMode;
@@ -55,6 +57,12 @@ struct VOXELMAP_API FVoxelMapTileFrame
 	/** The world's water levels (UVoxelChunkManager::GetWaterLevels): each tile draws its water at the range over its own bounds */
 	FVoxelWaterLevels Water;
 
+	/**
+	 * A block world's 3D relief (D435): the tiles whose pixels resolve it draw the made top (ReadsMadeTop). Not enabled on a
+	 * smooth world, whose map draws the height (D233), a planet and a world with no relief.
+	 */
+	FVoxelRelief3DParams BlockRelief;
+
 	/** The terrain's extent for the elevation and depth shading: a heightmap's height bounds, a planet's altitude bounds */
 	float MinAltitude = 0.0f;
 	float MaxAltitude = 0.0f;
@@ -64,6 +72,18 @@ struct VOXELMAP_API FVoxelMapTileFrame
 	 * asks the water levels' range over (GetTileWater).
 	 */
 	FBox GetTileBounds(const FVoxelMapTileId& Id) const;
+
+	/**
+	 * Whether a level's tiles draw a block world's made tops: the world is of blocks with the 3D relief and the level's
+	 * pixels, 2^Level voxels apart, resolve it (FVoxelRelief3D::Resolves).
+	 */
+	bool ReadsMadeTop(int32 Level) const;
+
+	/**
+	 * The box a tile gathers its water levels over: GetTileBounds, and where its pixels are made tops (ReadsMadeTop) its
+	 * apron too, grown by the relief's water margin (FVoxelRelief3D::GrowWaterGatherBox), as a chunk's request is.
+	 */
+	FBox GetWaterGatherBounds(const FVoxelMapTileId& Id) const;
 
 	/** The water levels' range over a tile: the one level the tile's water is drawn and tested at. */
 	FVoxelWaterLevelRange GetTileWater(const FVoxelMapTileId& Id) const { return Water.GetRange(GetTileBounds(Id)); }
@@ -123,10 +143,29 @@ struct VOXELMAP_API FVoxelMapTileFrame
 
 	/**
 	 * The generated surface's altitude at a sample, conditioning applied: the generated height (its world Z) on a
-	 * heightmap world, the conditioned terrain altitude along the direction on a planet.
+	 * heightmap world, the conditioned terrain altitude along the direction on a planet. With MadeTopWater the made top of
+	 * the sample's block column instead (D435, FVoxelSurfaceQuery::GetReliefBlockTopNoNormal).
+	 *
+	 * @param WorldMode The world mode
+	 * @param Sample The sample
+	 * @param NoiseParams Terrain noise
+	 * @param Conditioning The conditioning over the tile (GatherConditioning)
+	 * @param MadeTopWater Null for the height; for a tile that draws made tops (ReadsMadeTop) the water levels gathered over
+	 *        GetWaterGatherBounds
+	 * @param Memo Optional, with MadeTopWater: the tile's column heights (MakeHeightMemo), so neighbouring pixels share them
+	 * @return The altitude
 	 */
 	float Altitude(const IVoxelWorldMode& WorldMode, const FVoxelMapTileSample& Sample, const FVoxelNoiseParams& NoiseParams,
-		const FVoxelConditioning& Conditioning) const;
+		const FVoxelConditioning& Conditioning, const FVoxelWaterLevels* MadeTopWater = nullptr, FVoxelColumnHeightMemo* Memo = nullptr) const;
+
+	/**
+	 * An empty memo over the columns a made-top tile's pixels read: their own and one either way. Only where neighbouring
+	 * pixels read the same columns, levels 0 and 1; none beyond.
+	 *
+	 * @param Id The tile
+	 * @return The memo, or unset
+	 */
+	TOptional<FVoxelColumnHeightMemo> MakeHeightMemo(const FVoxelMapTileId& Id) const;
 
 	/** The world point of a sample at an altitude: (X, Y, altitude); centre + direction x (radius + altitude). */
 	FVector PositionAt(const FVoxelMapTileSample& Sample, float InAltitude) const;
@@ -239,7 +278,8 @@ struct VOXELMAP_API FVoxelMapTileFrame
 
 	/**
 	 * The region a tile gathers its conditioning over (GatherConditioning): the tile and its apron, grown by the least
-	 * half width its level takes lines with; a box on a heightmap world, a cap on a planet.
+	 * half width its level takes lines with, and by a voxel where its pixels are made tops (ReadsMadeTop: the relief's slope
+	 * weight reads the heights a voxel either way); a box on a heightmap world, a cap on a planet.
 	 * @param Id The tile
 	 * @param OutLeastHalfWidth The least half width a line is taken to have at the tile's level (0 at level 0 and at a
 	 *                          level that takes no lines)
@@ -249,7 +289,8 @@ struct VOXELMAP_API FVoxelMapTileFrame
 
 	/**
 	 * Whether a change of conditioning reaches a tile's image: the changed region meets the region the tile gathers its
-	 * conditioning over (everywhere reaches every tile; a region of the other kind of world reaches none).
+	 * conditioning over (everywhere reaches every tile; a region of the other kind of world reaches none). Where its pixels
+	 * are made tops, also a region within the relief's water margin of it: a lake there changes the tops.
 	 * @param Id The tile
 	 * @param Region Where the conditioning changed
 	 */

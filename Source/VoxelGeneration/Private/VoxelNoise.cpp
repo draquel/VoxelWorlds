@@ -314,16 +314,26 @@ float FVoxelNoise::FBM3D(const FVector& Position, const FVoxelNoiseParams& Param
 float FVoxelNoise::FBM3D(const FVector& Origin, const FVector3f& Offset, const FVoxelNoiseParams& Params,
 	EVoxelSimplexGradients Gradients)
 {
-	float Frequencies[MaxOctaves];
-	FVoxelNoiseSplit Splits[MaxOctaves];
-	const int32 Count = SplitOctaves(Origin, Params, Splits);
-	OctaveFrequencies(Params, Frequencies);
+	FFBMOrigin Split;
+	MakeFBMOrigin(Origin, Params, Split);
+	return FBM3DAt(Split, Offset, Params, Gradients);
+}
+
+void FVoxelNoise::MakeFBMOrigin(const FVector& Origin, const FVoxelNoiseParams& Params, FFBMOrigin& Out)
+{
+	Out.Count = SplitOctaves(Origin, Params, Out.Splits);
+	OctaveFrequencies(Params, Out.Frequencies);
+}
+
+float FVoxelNoise::FBM3DAt(const FFBMOrigin& Origin, const FVector3f& Offset, const FVoxelNoiseParams& Params,
+	EVoxelSimplexGradients Gradients)
+{
 	float Total = 0.0f;
 	float Amplitude = 1.0f;
 	float MaxValue = 0.0f;
-	for (int32 i = 0; i < Count; ++i)
+	for (int32 i = 0; i < Origin.Count; ++i)
 	{
-		const float Value = Sample(Splits[i], Offset * Frequencies[i], Params.NoiseType, Params.Seed, Gradients);
+		const float Value = Sample(Origin.Splits[i], Offset * Origin.Frequencies[i], Params.NoiseType, Params.Seed, Gradients);
 		Total += (Params.bRidged ? RidgedOctave(Value) : Value) * Amplitude;
 		MaxValue += Amplitude;
 		Amplitude *= Params.Persistence;

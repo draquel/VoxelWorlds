@@ -83,16 +83,27 @@ namespace
 		Mix.Weight = 0.0f;
 	}
 
+	/** A heightmap column's generated height, from a memo of heights where the caller keeps one */
+	FORCEINLINE float GeneratedHeight(const IVoxelWorldMode& WorldMode, const FVector& ColumnPos, const FVoxelNoiseParams& NoiseParams,
+		const FVoxelConditioning* Conditioning, FVoxelColumnHeightMemo* Memo)
+	{
+		const auto Sample = [&]()
+		{
+			return static_cast<float>(FVoxelSurfaceQuery::GetGeneratedSurface(WorldMode, ColumnPos, NoiseParams, Conditioning).Position.Z);
+		};
+		return Memo ? Memo->Get(ColumnPos.X, ColumnPos.Y, Sample) : Sample();
+	}
+
 	/**
 	 * The generated heights one voxel away in X and Y from a heightmap column (-X, +X, -Y, +Y: the columns a chunk reads,
 	 * with the same conditioning), for the steep-face density's slope divisor and the relief's height gradient.
 	 */
 	void NeighbourGeneratedHeights(const IVoxelWorldMode& WorldMode, const FVector& ColumnPos, float VoxelSize,
-		const FVoxelNoiseParams& NoiseParams, const FVoxelConditioning* Conditioning, float OutHeights[4])
+		const FVoxelNoiseParams& NoiseParams, const FVoxelConditioning* Conditioning, float OutHeights[4], FVoxelColumnHeightMemo* Memo = nullptr)
 	{
 		auto NeighbourHeight = [&](double OffsetX, double OffsetY)
 		{
-			return static_cast<float>(FVoxelSurfaceQuery::GetGeneratedSurface(WorldMode, ColumnPos + FVector(OffsetX, OffsetY, 0.0), NoiseParams, Conditioning).Position.Z);
+			return GeneratedHeight(WorldMode, ColumnPos + FVector(OffsetX, OffsetY, 0.0), NoiseParams, Conditioning, Memo);
 		};
 		OutHeights[0] = NeighbourHeight(-VoxelSize, 0.0);
 		OutHeights[1] = NeighbourHeight(VoxelSize, 0.0);
@@ -177,10 +188,10 @@ namespace
 		return FInfinitePlaneWorldMode::SignedDistanceToDensity(Field, VoxelSize);
 	}
 
-	/** The relief's field on a column at an offset from its height; Origin is the column at the height (the noise's origin) */
-	FORCEINLINE float ReliefColumnField(const FVoxelRelief3DParams& Relief, float Height, float Amplitude, const FVector& Origin, float Offset)
+	/** The relief's field on a column at an offset from its height; Noise is the relief's about the column at the height */
+	FORCEINLINE float ReliefColumnField(const FVoxelRelief3DParams& Relief, float Height, float Amplitude, const FVoxelRelief3D::FNoiseAbout& Noise, float Offset)
 	{
-		return FVoxelRelief3D::Field(Relief, Height, Height + Offset, Amplitude, FVoxelRelief3D::Noise(Relief, Origin, FVector3f(0.0f, 0.0f, Offset)));
+		return FVoxelRelief3D::Field(Relief, Height, Height + Offset, Amplitude, Noise.At(FVector3f(0.0f, 0.0f, Offset)));
 	}
 
 	/** Where WalkReliefColumn stopped: the cell of the voxel grid the topmost crossing lies in, as offsets from the height */
@@ -220,16 +231,18 @@ namespace
 	 * @param Relief The parameters
 	 * @param Height The column's generated height
 	 * @param Amplitude The column's amplitude, over 0
-	 * @param HeightGradient The height's gradient there
+	 * @param HeightGradient Gives the height's gradient there; asked for only where a density's rounding decides a layer
 	 * @param Origin The column's X and Y at the height
+	 * @param Noise The relief's noise about Origin
 	 * @param VoxelSize The voxel size
 	 * @param GridOriginZ The Z of the voxel grid's origin
 	 * @param bBandOnly Take a grid Z over the column's band (FVoxelRelief3D::InBand) as air whatever its field: the first one
 	 *        can lie a hair over the band, where the chunk takes the height's own density
 	 * @return The bracket
 	 */
-	FReliefWalk WalkReliefColumn(const FVoxelRelief3DParams& Relief, float Height, float Amplitude, const FVector2f& HeightGradient,
-		const FVector& Origin, float VoxelSize, double GridOriginZ, bool bBandOnly)
+	template<typename FHeightGradientFn>
+	FReliefWalk WalkReliefColumn(const FVoxelRelief3DParams& Relief, float Height, float Amplitude, FHeightGradientFn&& HeightGradient,
+		const FVector& Origin, const FVoxelRelief3D::FNoiseAbout& Noise, float VoxelSize, double GridOriginZ, bool bBandOnly)
 	{
 		const float Reach = FVoxelRelief3D::Reach(Relief, Amplitude);
 		// Whether the voxel at a grid Z is solid, as the chunk decides it: the density ReliefBandDensity gives, against the
@@ -240,7 +253,7 @@ namespace
 		auto SolidAt = [&](float GridZ, float& OutField)
 		{
 			const float Offset = GridZ - Height;
-			OutField = ReliefColumnField(Relief, Height, Amplitude, Origin, Offset);
+			OutField = ReliefColumnField(Relief, Height, Amplitude, Noise, Offset);
 			if (bBandOnly && Offset > 0.0f && !FVoxelRelief3D::InBand(Relief, Height, GridZ, Amplitude))
 			{
 				return false;
@@ -254,7 +267,7 @@ namespace
 				return false;
 			}
 			return ReliefBandDensity(Relief, Height, GridZ, Amplitude, Origin, FVector3f(0.0f, 0.0f, Offset), VoxelSize,
-				[&HeightGradient]() { return HeightGradient; }) >= VOXEL_SURFACE_THRESHOLD;
+				HeightGradient) >= VOXEL_SURFACE_THRESHOLD;
 		};
 		// The grid's indices: the lowest grid Z at or over the reach over the height, the highest at or under the reach under it
 		const int64 TopIndex = FMath::CeilToInt64((static_cast<double>(Height) + Reach / Relief.AboveHeightPull - GridOriginZ) / VoxelSize);
@@ -843,10 +856,11 @@ float FVoxelSurfaceQuery::GetReliefColumnAmplitude(
 	const FVoxelConditioning* Conditioning,
 	const FVoxelWaterLevels& Water,
 	float* OutHeight,
-	FVector2f* OutHeightGradient)
+	FVector2f* OutHeightGradient,
+	FVoxelColumnHeightMemo* Memo)
 {
 	const FVector ColumnPos(WorldX, WorldY, 0.0);
-	const float Height = static_cast<float>(GetGeneratedSurface(WorldMode, ColumnPos, NoiseParams, Conditioning).Position.Z);
+	const float Height = GeneratedHeight(WorldMode, ColumnPos, NoiseParams, Conditioning, Memo);
 	if (OutHeight)
 	{
 		*OutHeight = Height;
@@ -867,7 +881,7 @@ float FVoxelSurfaceQuery::GetReliefColumnAmplitude(
 	{
 		if (!bNeighbourHeights)
 		{
-			NeighbourGeneratedHeights(WorldMode, ColumnPos, VoxelSize, NoiseParams, Conditioning, NeighbourHeights);
+			NeighbourGeneratedHeights(WorldMode, ColumnPos, VoxelSize, NoiseParams, Conditioning, NeighbourHeights, Memo);
 			bNeighbourHeights = true;
 		}
 		return HeightGradientOf(NeighbourHeights, VoxelSize);
@@ -918,13 +932,15 @@ FVoxelReliefTop FVoxelSurfaceQuery::GetReliefTop(
 	// The walk brackets the topmost crossing in one cell of the voxel grid; the true field's crossing is bisected in it
 	const FVoxelRelief3DParams& Relief = *WorldMode.GetRelief3D();
 	const FVector Origin(WorldX, WorldY, static_cast<double>(Top.Height));
-	FReliefWalk Walk = WalkReliefColumn(Relief, Top.Height, Top.Amplitude, HeightGradient, Origin, VoxelSize, GridOriginZ, /*bBandOnly*/ false);
+	const FVoxelRelief3D::FNoiseAbout Noise(Relief, Origin);
+	FReliefWalk Walk = WalkReliefColumn(Relief, Top.Height, Top.Amplitude, [&HeightGradient]() { return HeightGradient; }, Origin, Noise, VoxelSize,
+		GridOriginZ, /*bBandOnly*/ false);
 	if (!Walk.bTopSolid)
 	{
 		for (int32 Bisection = 0; Bisection < 6; ++Bisection)
 		{
 			const float MidOffset = 0.5f * (Walk.AirOffset + Walk.SolidOffset);
-			const float MidField = ReliefColumnField(Relief, Top.Height, Top.Amplitude, Origin, MidOffset);
+			const float MidField = ReliefColumnField(Relief, Top.Height, Top.Amplitude, Noise, MidOffset);
 			if (MidField >= 0.0f)
 			{
 				Walk.SolidOffset = MidOffset;
@@ -951,6 +967,30 @@ FVoxelReliefTop FVoxelSurfaceQuery::GetReliefBlockTop(
 	const FVoxelWaterLevels& Water,
 	double GridOriginX, double GridOriginY, double GridOriginZ)
 {
+	return ReliefBlockTop(WorldMode, WorldX, WorldY, VoxelSize, NoiseParams, Conditioning, Water, GridOriginX, GridOriginY, GridOriginZ, /*bNormal*/ true, nullptr);
+}
+
+FVoxelReliefTop FVoxelSurfaceQuery::GetReliefBlockTopNoNormal(
+	const IVoxelWorldMode& WorldMode,
+	double WorldX, double WorldY, float VoxelSize,
+	const FVoxelNoiseParams& NoiseParams,
+	const FVoxelConditioning* Conditioning,
+	const FVoxelWaterLevels& Water,
+	double GridOriginX, double GridOriginY, double GridOriginZ,
+	FVoxelColumnHeightMemo* Memo)
+{
+	return ReliefBlockTop(WorldMode, WorldX, WorldY, VoxelSize, NoiseParams, Conditioning, Water, GridOriginX, GridOriginY, GridOriginZ, /*bNormal*/ false, Memo);
+}
+
+FVoxelReliefTop FVoxelSurfaceQuery::ReliefBlockTop(
+	const IVoxelWorldMode& WorldMode,
+	double WorldX, double WorldY, float VoxelSize,
+	const FVoxelNoiseParams& NoiseParams,
+	const FVoxelConditioning* Conditioning,
+	const FVoxelWaterLevels& Water,
+	double GridOriginX, double GridOriginY, double GridOriginZ,
+	bool bNormal, FVoxelColumnHeightMemo* Memo)
+{
 	if (WorldMode.GetWorldModeType() == EWorldMode::SphericalPlanet)
 	{
 		// A planet has no block column: its generated surface, as GetReliefTop gives it
@@ -962,19 +1002,38 @@ FVoxelReliefTop FVoxelSurfaceQuery::GetReliefBlockTop(
 	const double CornerY = FVoxelBlockSurface::ColumnCorner(WorldY, GridOriginY, VoxelSize);
 	FVoxelReliefTop Top;
 	FVector2f HeightGradient = FVector2f::ZeroVector;
-	Top.Amplitude = GetReliefColumnAmplitude(WorldMode, CornerX, CornerY, VoxelSize, NoiseParams, Conditioning, Water, &Top.Height, &HeightGradient);
+	Top.Amplitude = GetReliefColumnAmplitude(WorldMode, CornerX, CornerY, VoxelSize, NoiseParams, Conditioning, Water, &Top.Height,
+		bNormal ? &HeightGradient : nullptr, Memo);
 	// The highest layer the height alone makes solid: the answer with no relief on the column
 	int64 Layer = FVoxelBlockSurface::TopSolidLayerForHeight(Top.Height, GridOriginZ, VoxelSize);
 	if (Top.Amplitude <= 0.0f)
 	{
-		Top.Normal = FVector3f(-HeightGradient.X, -HeightGradient.Y, 1.0f).GetSafeNormal();
+		if (bNormal)
+		{
+			Top.Normal = FVector3f(-HeightGradient.X, -HeightGradient.Y, 1.0f).GetSafeNormal();
+		}
 	}
 	else
 	{
 		const FVoxelRelief3DParams& Relief = *WorldMode.GetRelief3D();
 		const FVector Origin(CornerX, CornerY, static_cast<double>(Top.Height));
-		const FReliefWalk Walk = WalkReliefColumn(Relief, Top.Height, Top.Amplitude, HeightGradient, Origin, VoxelSize, GridOriginZ, /*bBandOnly*/ true);
-		Top.Normal = ReliefColumnNormal(Relief, Top.Height, Top.Amplitude, HeightGradient, Origin, Walk.CrossingOffset(), VoxelSize);
+		// Without the normal the gradient is sampled only where the walk asks for it: the same four heights
+		const auto WalkGradient = [&]()
+		{
+			if (bNormal)
+			{
+				return HeightGradient;
+			}
+			float Heights[4];
+			NeighbourGeneratedHeights(WorldMode, FVector(CornerX, CornerY, 0.0), VoxelSize, NoiseParams, Conditioning, Heights, Memo);
+			return HeightGradientOf(Heights, VoxelSize);
+		};
+		const FVoxelRelief3D::FNoiseAbout Noise(Relief, Origin);
+		const FReliefWalk Walk = WalkReliefColumn(Relief, Top.Height, Top.Amplitude, WalkGradient, Origin, Noise, VoxelSize, GridOriginZ, /*bBandOnly*/ true);
+		if (bNormal)
+		{
+			Top.Normal = ReliefColumnNormal(Relief, Top.Height, Top.Amplitude, HeightGradient, Origin, Walk.CrossingOffset(), VoxelSize);
+		}
 		// The chunk takes the relief's field inside the column's band alone. Over a band thinner than a voxel the height's
 		// own density decides, and by its rounding it can make solid a layer a hair over the height, which the walk calls air
 		const float HeightLayerZ = static_cast<float>(GridOriginZ + static_cast<double>(Layer) * VoxelSize);

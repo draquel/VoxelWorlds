@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "VoxelNoise.h"
 
 class UVoxelWorldConfiguration;
 class IVoxelWorldMode;
@@ -102,6 +103,31 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	static float Noise(const FVoxelRelief3DParams& Relief, const FVector& Origin, const FVector3f& Offset);
 
 	/**
+	 * Noise about one origin, for a caller that samples many offsets from it (a column's walk): the origin's octaves are
+	 * split once, and At(Offset) is Noise(Relief, Origin, Offset).
+	 */
+	class VOXELGENERATION_API FNoiseAbout
+	{
+	public:
+		/**
+		 * @param Relief The parameters
+		 * @param Origin The origin (a double position)
+		 */
+		FNoiseAbout(const FVoxelRelief3DParams& Relief, const FVector& Origin);
+
+		/**
+		 * @param Offset The point's offset from the origin
+		 * @return The noise, clamped to [-1, 1]
+		 */
+		float At(const FVector3f& Offset) const;
+
+	private:
+		FVoxelNoiseParams Params;
+		float VerticalScale;
+		FVoxelNoise::FFBMOrigin Split;
+	};
+
+	/**
 	 * A column's region mask: M = 0.5 + 0.5 * fBm(x, y, 0; MaskFrequency, VOXELGEN_RELIEF_MASK_OCTAVES, MaskSeed) and the
 	 * mask is smoothstep(MaskThreshold - MaskFade, MaskThreshold + MaskFade, M).
 	 * @param Relief The parameters
@@ -190,6 +216,20 @@ struct VOXELGENERATION_API FVoxelRelief3D
 	static FBox GrowWaterGatherBox(const FBox& PointsBox, const FVoxelRelief3DParams* Relief)
 	{
 		return Relief ? PointsBox.ExpandBy(FVector(Relief->WaterMargin, Relief->WaterMargin, 0.0)) : PointsBox;
+	}
+
+	/**
+	 * Whether samples a distance apart resolve the relief: they lie at most a quarter of its first octave's wavelength
+	 * apart. The one rule of the readers that sample a block world's surface at a spacing of their own, the far field's
+	 * patches and the map's tiles (D435): closer than that they read the made top (FVoxelSurfaceQuery::GetReliefBlockTop),
+	 * farther apart the height, where the relief's tops would be points picked out of its noise.
+	 * @param Relief The parameters (Frequency)
+	 * @param SampleSpacing The distance between neighbouring samples, in uu
+	 * @return SampleSpacing <= 0.25 / Frequency; false without a relief
+	 */
+	static bool Resolves(const FVoxelRelief3DParams& Relief, double SampleSpacing)
+	{
+		return Relief.bEnabled && SampleSpacing * static_cast<double>(Relief.Frequency) <= 0.25;
 	}
 
 	/**

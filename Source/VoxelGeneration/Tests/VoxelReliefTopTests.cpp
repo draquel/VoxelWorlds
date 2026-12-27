@@ -55,7 +55,8 @@
 //   voxel sizes 75 and 100, about the origin (its Z at 0 and at 37.5) and 500 km from it, the top is the top face of the
 //   highest solid voxel of the generated chunks on every column, asked at the column's corner and at a place inside it;
 //   roofed columns (more than one crossing), present in each window, answer with the roof's top. The same with the slope
-//   weight on, and at amplitudes under a voxel.
+//   weight on, and at amplitudes under a voxel. GetReliefBlockTopNoNormal gives the same Z, height and amplitude bit for
+//   bit on every one of these columns, with a memo of the block's heights and without.
 // - Generation.Relief3D.BlockTop.Kept: under a pad and a road, where the amplitude is 0, the top is BlockTopForHeight of
 //   the generated height bit for bit with the height's normal, and the chunks' highest solid voxel's top face; the same on
 //   a world with no relief.
@@ -389,8 +390,9 @@ namespace VoxelReliefTopTest
 	{
 		const TSharedRef<FInfinitePlaneWorldMode> Mode = MakeMode(Block.Base);
 		const double V = Block.VoxelSize;
-		int32 Columns = 0, Differs = 0, InsideDiffers = 0, Roofed = 0, RoofedDiffers = 0, OffTheHeight = 0;
+		int32 Columns = 0, Differs = 0, InsideDiffers = 0, Roofed = 0, RoofedDiffers = 0, OffTheHeight = 0, BareDiffers = 0;
 		FString Where;
+		FVoxelColumnHeightMemo HeightMemo(Block.ColumnXY[0].X - V, Block.ColumnXY[0].Y - V, Block.VoxelSize, Block.SizeX() + 2);
 		for (int32 Y = 0; Y < Block.SizeY(); ++Y)
 		{
 			for (int32 X = 0; X < Block.SizeX(); ++X)
@@ -403,6 +405,12 @@ namespace VoxelReliefTopTest
 				++Columns;
 				Roofed += bRoofed ? 1 : 0;
 				OffTheHeight += Top.Z != static_cast<float>(FVoxelBlockSurface::BlockTopForHeight(Top.Height, Block.Base.WorldOrigin.Z, Block.VoxelSize)) ? 1 : 0;
+				for (FVoxelColumnHeightMemo* Memo : { static_cast<FVoxelColumnHeightMemo*>(nullptr), &HeightMemo })
+				{
+					const FVoxelReliefTop Bare = FVoxelSurfaceQuery::GetReliefBlockTopNoNormal(*Mode, XY.X, XY.Y, Block.VoxelSize, Block.Base.NoiseParams,
+						&Block.Base.Conditioning, FVoxelWaterLevels(), Block.Base.WorldOrigin.X, Block.Base.WorldOrigin.Y, Block.Base.WorldOrigin.Z, Memo);
+					BareDiffers += Bare.Z != Top.Z || Bare.Height != Top.Height || Bare.Amplitude != Top.Amplitude ? 1 : 0;
+				}
 				InsideDiffers += Inside.Z != Top.Z || Inside.Height != Top.Height || Inside.Amplitude != Top.Amplitude || Inside.Normal != Top.Normal ? 1 : 0;
 				if (Top.Z != Face)
 				{
@@ -421,6 +429,7 @@ namespace VoxelReliefTopTest
 		Test.TestEqual(FString::Printf(TEXT("%s: 64 x 64 columns"), *Case), Columns, 64 * 64);
 		Test.TestEqual(FString::Printf(TEXT("%s: the top face of the highest solid voxel on every column"), *Case), Differs, 0);
 		Test.TestEqual(FString::Printf(TEXT("%s: a place inside a column answers as its corner"), *Case), InsideDiffers, 0);
+		Test.TestEqual(FString::Printf(TEXT("%s: without the normal, with a memo of heights and without, the same Z, height and amplitude"), *Case), BareDiffers, 0);
 		Test.TestTrue(FString::Printf(TEXT("%s: at least %d roofed columns (%d)"), *Case, MinRoofed, Roofed), Roofed >= MinRoofed);
 	}
 }
