@@ -11,6 +11,7 @@
 #include "VoxelHydrologyNetwork.h"
 #include "VoxelHydrologyRavines.h"
 #include "VoxelRiverCourse.h"
+#include "VoxelSurfaceQuery.h"
 #include "VoxelValleyNetwork.h"
 #include "VoxelWorldConfiguration.h"
 #include "Async/ParallelFor.h"
