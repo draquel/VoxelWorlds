@@ -150,7 +150,7 @@ routes, 13.92 and 14.00 on the 17 that hit the sampling cap.
 A route over unloaded ground alone costs more with the top, because every cell pays for it. Alternated with
 `voxel.Relief.ReadersOnHeight` in one play each, headless (2026-12-27; a cell's time holds the look-up in both):
 
-| World, ground not loaded | On the height | On the made top |
+| World, ground not loaded | On the height | On the relief's top (blocks: the made top) |
 |---|---|---|
 | A block relief world (75 uu blocks, amplitude 1,800), a cell | about 1.3 us | 5.3 to 5.9 us |
 | VoxelDemo (smooth), a cell | 2.62 us | 9.78 us |

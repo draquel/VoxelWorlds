@@ -517,11 +517,11 @@ read it. `voxel.Relief.ReadersOnHeight 1` puts every patch on the height.
 - **What reads no made top.** A quad's centre, where nothing is drawn, takes the height's block top moved by its four
   corners' mean offset. A skirt takes the height's block top and is deeper by the most the made top can lie from it. Where
   a patch on the made top meets one on the height, both skirts are deeper by the relief's reach and a voxel.
-- **Hiding.** An edge patch with relief on it waits for every chunk layer the relief's reach crosses at each vertex and a
-  spacing beside it before it hides (13.8 chunks on average against 9.4). Two limits: conditioning that moves the ground
-  more than a chunk and a half less a spacing can ask for a chunk the window does not load, and a natural step of more
-  than a spacing between two vertices can be missed. While patches wait, small ones show through the loaded blocks: in a
-  recording that stopped at 200 m about eight at 52 s and four at 54 s, where it ended.
+- **Hiding.** An edge patch with relief on it waits for every chunk layer the relief's reach crosses at each vertex and
+  a spacing beside it before it hides (13.8 chunks on average against 9.3 on the height). Two limits: conditioning that
+  moves the ground more than a chunk and a half less a spacing can ask for a chunk the window does not load, and a
+  natural step of more than a spacing between two vertices can be missed. While patches wait, small ones show through
+  the loaded blocks: in a recording that stopped at 200 m about eight at 52 s and four at 54 s, where it ended.
 - **The material** is read at the vertex's own altitude, and a ravine's layer shift at the column's height, as generation
   takes it. On a smooth relief world with a bias other than 0 the shift is still taken from the mean surface (G591). A
   ravine's wall under a grass rim shows stripes of dirt from afar, with the made top read or not (G590).

@@ -1213,8 +1213,6 @@ writes them from a control file's `terrain_shape.relief3d`.
   3.7 to 4.0 km from the spawn. Since the plan's T6c (D262) the regions candidate is VoxelDemo's own world
   (`VoxelDemoTerrainShapeConfig`), and `Scripts/qa/demo_targets.py` reads the same walk under cliff 70 there.
 
----
-
 ### The 3D relief on a block world
 
 Since the terrain variety plan's T7a (D435, D446) a plane or an island meshed as blocks generates the relief its terrain
@@ -1269,6 +1267,8 @@ cheap chunk can cost up to 2.28 times as much at 1800 uu and 2.73 times at 3600.
 MB at 1800 uu. The frame's cost on a 400 m flight is not settled: sixteen pairs on a shared machine kept no sign. One
 read of the made top on ground that is not loaded costs about four times the height's (`SURFACE_NAVIGATION.md`). The whole
 record is the plan's section 9, "T7a: the 3D relief on block worlds".
+
+---
 
 ## Relief per region
 
