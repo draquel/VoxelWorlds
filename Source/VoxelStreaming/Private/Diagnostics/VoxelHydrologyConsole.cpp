@@ -103,6 +103,8 @@ namespace VoxelHydrologyConsole
 		double MadeGround = 0.0;
 		double MadeOther = 0.0;
 		double MadeExcess = 0.0;
+		/** The relief's amplitude of the made top's column: 0 where the relief moves nothing there */
+		float MadeAmplitude = 0.0f;
 	};
 
 	/** The survey's name of a reach's tier of bank rules (G390): none off the ravines */
@@ -121,7 +123,11 @@ namespace VoxelHydrologyConsole
 	 * point (GetGeneratedReliefTop: the relief's, and on a block world the top face of the column's highest block, the
 	 * brook's bed and any other conditioning in it) and any other water there. The numbers then hold edges_over_made
 	 * beside edge_over, edge_made_worst_uu and edge_made_list (every such point with its place, the worst first), and the
-	 * log line holds the count. On any other world neither holds anything of it.
+	 * log line holds the count. The made ground includes the brooks' beds and the height does not, so a point over the made
+	 * ground alone need not be the relief's doing: each listed point carries its column's amplitude and its class (steep,
+	 * zone, chain_zone, rim, tier, as edge_list's), and edges_over_made_no_relief, in the numbers and the log line, counts
+	 * the points at amplitude 0, which the relief did not lower. A non-zero amplitude does not by itself prove that the
+	 * relief lowered the bank. On any other world neither the numbers nor the log line holds anything of it.
 	 *
 	 * @param Manager The play world's chunk manager
 	 * @param Network Its hydrology network
@@ -220,6 +226,7 @@ namespace VoxelHydrologyConsole
 		// The same points against the made ground (D435), where the readers answer with the relief; every one of them kept.
 		const bool bMadeGround = Manager.HasGeneratedRelief();
 		double MadeWorst = 0.0;
+		int32 MadeNoRelief = 0;
 		TArray<FEdgePoint> MadeList;
 		for (const TSharedRef<const FVoxelHydrologySystem>& System : Region.Systems)
 		{
@@ -361,9 +368,12 @@ namespace VoxelHydrologyConsole
 							EdgeWorst = FMath::Max(EdgeWorst, Excess);
 							// A relief world is a heightmap world: the place is world X and Y, and the made top a world Z.
 							double MadeGround = 0.0, MadeOther = NoWater, MadeExcess = 0.0;
+							float MadeAmplitude = 0.0f;
 							if (bMadeGround)
 							{
-								MadeGround = Manager.GetGeneratedReliefTop(Place.X, Place.Y).Z;
+								const FVoxelReliefTop Top = Manager.GetGeneratedReliefTop(Place.X, Place.Y);
+								MadeGround = Top.Z;
+								MadeAmplitude = Top.Amplitude;
 								const double OverMade = FVoxelRiverCourse::GetBodyLevelAt(EdgeWater, Place, MadeGround);
 								MadeOther = FMath::IsNaN(OverMade) ? NoWater : OverMade;
 								MadeExcess = FVoxelHydrology::EdgeOverGround(Surface, MadeGround, MadeOther);
@@ -410,6 +420,8 @@ namespace VoxelHydrologyConsole
 									Point.MadeGround = MadeGround;
 									Point.MadeOther = MadeOther;
 									Point.MadeExcess = MadeExcess;
+									Point.MadeAmplitude = MadeAmplitude;
+									MadeNoRelief += MadeAmplitude == 0.0f ? 1 : 0;
 									MadeList.Add(Point);
 								}
 							}
@@ -688,15 +700,16 @@ namespace VoxelHydrologyConsole
 		FString MadeNote;
 		if (bMadeGround)
 		{
-			MadeNote = FString::Printf(TEXT(" edges_over_made=%d edge_made_worst=%.1f"), MadeList.Num(), MadeWorst);
-			Json += FString::Printf(TEXT(" \"edges_over_made\": %d, \"edge_made_worst_uu\": %.1f,\n \"edge_made_list\": ["), MadeList.Num(), MadeWorst);
+			MadeNote = FString::Printf(TEXT(" edges_over_made=%d edges_over_made_no_relief=%d edge_made_worst=%.1f"), MadeList.Num(), MadeNoRelief, MadeWorst);
+			Json += FString::Printf(TEXT(" \"edges_over_made\": %d, \"edges_over_made_no_relief\": %d, \"edge_made_worst_uu\": %.1f,\n \"edge_made_list\": ["), MadeList.Num(), MadeNoRelief, MadeWorst);
 			for (int32 Index = 0; Index < MadeList.Num(); ++Index)
 			{
 				const FEdgePoint& Point = MadeList[Index];
 				const FString Other = Point.MadeOther <= NoWater ? FString(TEXT("null")) : FString::Printf(TEXT("%.1f"), Point.MadeOther);
-				Json += FString::Printf(TEXT("%s\n  {\"reach\": %u, \"vertex\": %d, \"side\": \"%s\", \"at\": [%.0f, %.0f], \"world\": [%.1f, %.1f, %.1f], \"surface\": %.1f, \"ground\": %.1f, \"made_ground\": %.1f, \"made_other\": %s, \"made_excess\": %.1f}"),
+				Json += FString::Printf(TEXT("%s\n  {\"reach\": %u, \"vertex\": %d, \"side\": \"%s\", \"at\": [%.0f, %.0f], \"world\": [%.1f, %.1f, %.1f], \"surface\": %.1f, \"ground\": %.1f, \"made_ground\": %.1f, \"made_other\": %s, \"made_excess\": %.1f, \"amplitude\": %.9g, \"steep\": %s, \"zone\": \"%c\", \"chain_zone\": \"%c\", \"rim\": %s, \"tier\": \"%s\"}"),
 					Index ? TEXT(",") : TEXT(""), Point.ReachId, Point.Vertex, Point.Side > 0 ? TEXT("right") : TEXT("left"), Point.At.X, Point.At.Y,
-					Point.World.X, Point.World.Y, Point.World.Z, Point.Surface, Point.GroundHeight, Point.MadeGround, *Other, Point.MadeExcess);
+					Point.World.X, Point.World.Y, Point.World.Z, Point.Surface, Point.GroundHeight, Point.MadeGround, *Other, Point.MadeExcess,
+					Point.MadeAmplitude, Point.bSteep ? TEXT("true") : TEXT("false"), Point.Zone, Point.ChainZone, Point.bRim ? TEXT("true") : TEXT("false"), Point.Tier);
 			}
 			Json += MadeList.IsEmpty() ? TEXT("],\n") : TEXT("\n ],\n");
 		}
@@ -780,7 +793,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelHydrologySurveyCmd(
 	TEXT("The generated hydrology over a window of every play world that has it (the hydrology plan's H7 and H8): voxel.Water.Hydrology.Survey [x y | pawn] [half=300000] [tag] [edge=10]. ")
 	TEXT("On a planet x and y are a latitude and a longitude in degrees and the window is a square on the plane tangent there. ")
 	TEXT("Works the window's ponds and brooks out (whatever is streamed), checks each river reach against the rules that keep a river watertight, and logs the counts, ")
-	TEXT("the violations and a digest of the bodies (the same on a server and its clients), and apart from them the points of the reaches' footprint edges where the surface stands more than edge= uu over the natural ground and any other water there (G390); on a world whose readers answer with the 3D relief also the points where it stands more than edge= uu over the made ground (edges_over_made, every one listed in the numbers; D435); a picture and the numbers go to Saved/Hydro/<configuration>_<tag>_<net>.png and .json."),
+	TEXT("the violations and a digest of the bodies (the same on a server and its clients), and apart from them the points of the reaches' footprint edges where the surface stands more than edge= uu over the natural ground and any other water there (G390); on a world whose readers answer with the 3D relief also the points where it stands more than edge= uu over the made ground (edges_over_made, every one listed in the numbers with its column's relief amplitude; edges_over_made_no_relief those at amplitude 0; the made ground includes the brooks' beds and the height does not, and a non-zero amplitude does not by itself prove the relief lowered the bank; D435); a picture and the numbers go to Saved/Hydro/<configuration>_<tag>_<net>.png and .json."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& InArgs, UWorld* World)
 	{
 		// The keyed option first (edge=<uu>, anywhere), then the places in order.

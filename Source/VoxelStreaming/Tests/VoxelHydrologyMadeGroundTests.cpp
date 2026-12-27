@@ -6,6 +6,7 @@
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
+#include "Logging/LogScopedVerbosityOverride.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Dom/JsonObject.h"
@@ -13,6 +14,7 @@
 #include "Testing/VoxelTestScopedCVar.h"
 #include "VoxelChunkManager.h"
 #include "VoxelHydrologyNetwork.h"
+#include "VoxelStreaming.h"
 #include "VoxelTerrainShapeConfiguration.h"
 #include "VoxelWorldConfiguration.h"
 
@@ -28,6 +30,10 @@
 //   settings' margin of 800, which holds the relief off the banks. The made ground has the brooks' beds in it, which the
 //   height does not, so the two counts are equal only where no bed lowers the ground at an edge past the threshold, as in
 //   this window.
+// - Each listed point carries its column's amplitude and its class (steep, zone, chain_zone, rim, tier), and
+//   edges_over_made_no_relief counts those at amplitude 0. Over 600 m at a margin of 800 the points that stand over the
+//   made ground and not over the height are at amplitude 0 (the beds lowered them); at a margin of 0 such points with an
+//   amplitude over 0 (relief-lowered banks) are there too.
 // - On the same world with no relief, and with voxel.Relief.ReadersOnHeight at 1, the survey writes nothing about the
 //   made ground.
 // ---------------------------------------------------------------------------
@@ -53,6 +59,15 @@ namespace VoxelHydrologyMadeGroundTest
 		int32 MadeListed = 0;
 		/** Whether every listed point has a place and stands over the made ground by more than the threshold */
 		bool bListSound = true;
+		/** Whether every listed point has its amplitude and the five fields of its class */
+		bool bFieldsPresent = true;
+		/** edges_over_made_no_relief, -1 when not written */
+		int32 NoReliefTotal = -1;
+		/** The listed points at amplitude 0 */
+		int32 ListedNoRelief = 0;
+		/** The listed points that the height's list does not hold: at amplitude 0, and over it */
+		int32 MadeOnlyFlat = 0;
+		int32 MadeOnlyRelief = 0;
 	};
 
 	/**
@@ -104,7 +119,12 @@ namespace VoxelHydrologyMadeGroundTest
 		const FString File = FPaths::ProjectSavedDir() / TEXT("Hydro") / Name;
 		IFileManager::Get().Delete(*File);
 		const FString Command = FString::Printf(TEXT("voxel.Water.Hydrology.Survey %s %s edge=%.0f"), Window, Tag, EdgeThreshold);
-		IConsoleManager::Get().ProcessUserConsoleInput(*Command, *GLog, W.World);
+		{
+			// The survey logs its counts and each refused river system as warnings: held back for this run alone, so the
+			// suite's log gains no warning kind; its errors still log, and fail the test
+			LOG_SCOPE_VERBOSITY_OVERRIDE(LogVoxelStreaming, ELogVerbosity::Error);
+			IConsoleManager::Get().ProcessUserConsoleInput(*Command, *GLog, W.World);
+		}
 
 		FString Text;
 		TSharedPtr<FJsonObject> Json;
@@ -119,20 +139,42 @@ namespace VoxelHydrologyMadeGroundTest
 			Out.EdgeOver = Json->GetIntegerField(TEXT("edge_over"));
 			Out.bMade = Json->HasField(TEXT("edges_over_made")) || Json->HasField(TEXT("edge_made_list"));
 			const TArray<TSharedPtr<FJsonValue>>* List = nullptr;
+			const auto KeyOf = [](const FJsonObject& Point)
+			{
+				return FString::Printf(TEXT("%.0f/%d/%s"), Point.GetNumberField(TEXT("reach")), Point.GetIntegerField(TEXT("vertex")), *Point.GetStringField(TEXT("side")));
+			};
+			// The height's list keeps the worst 20 alone: it names every point over the height only while there are no more
+			TSet<FString> OverHeight;
+			for (const TSharedPtr<FJsonValue>& Value : Json->GetArrayField(TEXT("edge_list")))
+			{
+				OverHeight.Add(KeyOf(*Value->AsObject()));
+			}
+			Test.TestEqual(FString::Printf(TEXT("%s: the height's list names every point over the height (the fixture)"), Tag), OverHeight.Num(), Out.EdgeOver);
+			Json->TryGetNumberField(TEXT("edges_over_made_no_relief"), Out.NoReliefTotal);
 			if (Json->TryGetNumberField(TEXT("edges_over_made"), Out.EdgesOverMade) && Json->TryGetArrayField(TEXT("edge_made_list"), List))
 			{
 				Out.MadeListed = List->Num();
 				for (const TSharedPtr<FJsonValue>& Value : *List)
 				{
 					const TSharedPtr<FJsonObject> Point = Value->AsObject();
+					double Amplitude = -1.0;
+					Out.bFieldsPresent &= Point->TryGetNumberField(TEXT("amplitude"), Amplitude) && Point->HasTypedField<EJson::Boolean>(TEXT("steep"))
+						&& Point->HasTypedField<EJson::String>(TEXT("zone")) && Point->HasTypedField<EJson::String>(TEXT("chain_zone"))
+						&& Point->HasTypedField<EJson::Boolean>(TEXT("rim")) && Point->HasTypedField<EJson::String>(TEXT("tier"));
+					Out.ListedNoRelief += Amplitude == 0.0 ? 1 : 0;
+					if (!OverHeight.Contains(KeyOf(*Point)))
+					{
+						Out.MadeOnlyFlat += Amplitude == 0.0 ? 1 : 0;
+						Out.MadeOnlyRelief += Amplitude > 0.0 ? 1 : 0;
+					}
 					Out.bListSound &= Point->HasField(TEXT("world")) && Point->HasField(TEXT("at")) && Point->GetNumberField(TEXT("made_excess")) > EdgeThreshold
 						// each number is written to a tenth
 						&& FMath::IsNearlyEqual(Point->GetNumberField(TEXT("made_excess")), Point->GetNumberField(TEXT("surface"))
 							- FMath::Max(Point->GetNumberField(TEXT("made_ground")), Point->HasTypedField<EJson::Number>(TEXT("made_other")) ? Point->GetNumberField(TEXT("made_other")) : -1.0e30), 0.2);
 				}
 			}
-			Test.AddInfo(FString::Printf(TEXT("%s: %d edge point(s), %d over the height, %d over the made ground (%d listed)"),
-				Tag, Out.EdgePoints, Out.EdgeOver, Out.EdgesOverMade, Out.MadeListed));
+			Test.AddInfo(FString::Printf(TEXT("%s: %d edge point(s), %d over the height, %d over the made ground (%d listed, %d at amplitude 0, total %d; over the made ground alone: %d at amplitude 0, %d over it)"),
+				Tag, Out.EdgePoints, Out.EdgeOver, Out.EdgesOverMade, Out.MadeListed, Out.ListedNoRelief, Out.NoReliefTotal, Out.MadeOnlyFlat, Out.MadeOnlyRelief));
 		}
 		W.Stop();
 		return Out;
@@ -153,6 +195,15 @@ bool FVoxelHydrologyMadeGroundTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("margin 0: every point over the made ground is listed, not the worst 20"), AtWater.MadeListed, AtWater.EdgesOverMade);
 	TestTrue(TEXT("margin 0: more than 20 are listed (non-vacuous)"), AtWater.MadeListed > 20);
 	TestTrue(TEXT("margin 0: each listed point has its place and its water over the made ground"), AtWater.bListSound);
+
+	TestTrue(TEXT("margin 0: each listed point has its amplitude and its class"), AtWater.bFieldsPresent);
+	TestEqual(TEXT("margin 0: the total of points with no relief is the list's at amplitude 0"), AtWater.NoReliefTotal, AtWater.ListedNoRelief);
+	TestTrue(TEXT("margin 0: a relief-lowered bank's point has an amplitude over 0"), AtWater.MadeOnlyRelief > 0);
+
+	const FSurvey Margin = Run(*this, TEXT("made_margin800"), 800.0f);
+	TestTrue(TEXT("margin 800: points stand over the made ground alone, at amplitude 0 (a bed lowered them)"), Margin.MadeOnlyFlat > 0 && Margin.MadeOnlyRelief == 0);
+	TestEqual(TEXT("margin 800: the total of points with no relief is the list's at amplitude 0"), Margin.NoReliefTotal, Margin.ListedNoRelief);
+	TestTrue(TEXT("margin 800: each listed point has its amplitude and its class"), Margin.bFieldsPresent);
 
 	const FSurvey Bank = Run(*this, TEXT("made_bank0"), 0.0f, BankWindow);
 	TestTrue(TEXT("the window, margin 0: the relief lowered a bank there too"), Bank.EdgesOverMade > Bank.EdgeOver);
